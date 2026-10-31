@@ -9,6 +9,7 @@
 - Ubuntu 22.04.5 / Mono 6.8.0.105 实际启动、HTTP/TCP 监听、心跳与截图解密同步已验证；40,000 次合成心跳无失败，真实 5000 台网络及 systemd 管理器仍需目标机验收（详见 README）。
 - 解密后的证据原图目录新增权限加固：Linux 目录 0700 / 文件 0600，并限制创建时 umask；Windows 目录和已有文件 ACL 只允许 SYSTEM/Administrators。Linux 下以 `nobody` 读取原图被拒绝；Windows 提权运行场景仍需目标机验证。
 - Guard 增加消息泵卡死监测，连续 4.5 秒无心跳时退出，由 SYSTEM 服务重启。
+- 看门狗计时在启动消息泵前重新起算，避免慢速 Windows/XP 机器初始化较久时误判卡死。
 
 ## 1. 单文件安装包
 - 新增 `setup/NetGuardSetup.cs`（WinForms，.NET 3.5）与 `build_setup.bat`。

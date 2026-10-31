@@ -374,6 +374,8 @@ namespace NetGuard.Guard
             Thread pumpWatchdog = new Thread(MessagePumpWatchdogLoop);
             pumpWatchdog.IsBackground = true;
             try { pumpWatchdog.Name = "NetGuardMessagePumpWatchdog"; } catch { }
+            // Do not count one-time Guard initialization against the 4.5s stall budget.
+            Interlocked.Exchange(ref _messagePumpBeatTicks, DateTime.UtcNow.Ticks);
             pumpWatchdog.Start();
 
             MSG msg;
