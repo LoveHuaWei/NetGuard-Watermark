@@ -117,7 +117,12 @@ namespace NetGuard.Server
             System.Threading.Mutex serverLock = null;
             try
             {
-                serverLock = new System.Threading.Mutex(true, "Global\\NetGuard_Watermark_Server", out createdNew);
+                // Windows named mutexes use the Global namespace; Mono/Linux does not.
+                // Keep the single-instance guard effective on both runtime families.
+                string mutexName = Environment.OSVersion.Platform == PlatformID.Win32NT
+                    ? "Global\\NetGuard_Watermark_Server"
+                    : "NetGuard_Watermark_Server";
+                serverLock = new System.Threading.Mutex(true, mutexName, out createdNew);
             }
             catch { createdNew = true; } // 互斥体创建异常时不阻断启动
             if (!createdNew)
@@ -350,6 +355,8 @@ namespace NetGuard.Server
                 "  \"badgeColorRgb\": \"178,34,34\",\n" +
                 "  \"badgeMarginRight\": 40,\n" +
                 "  \"badgeMarginTop\": 14,\n" +
+                "  \"badgePosX\": 1000,\n" +
+                "  \"badgePosY\": 0,\n" +
                 "  \"badgeBgAlpha\": 80,\n" +
                 "  \"badgeTextAlpha\": 235,\n" +
                 "  \"badgeBgColorRgb\": \"\",\n" +
@@ -357,6 +364,7 @@ namespace NetGuard.Server
                 "  \"shot_vault_max_mb\": 512,\n" +
                 "  \"shot_vault_days\": 90,\n" +
                 "  \"forensic_fetch\": \"on\",\n" +
+                "  \"shot_auto_sync\": \"off\",\n" +
                 "  \"updatedAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"\n" +
                 "}";
 
@@ -1455,6 +1463,27 @@ namespace NetGuard.Server
             catch { return ""; }
         }
 
+        private static byte[] ReadBytesLimited(Stream input, int limitBytes)
+        {
+            if (input == null) return new byte[0];
+            try
+            {
+                byte[] buf = new byte[64 * 1024];
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    int total = 0, n;
+                    while ((n = input.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += n;
+                        if (total > limitBytes) return null;
+                        ms.Write(buf, 0, n);
+                    }
+                    return ms.ToArray();
+                }
+            }
+            catch { return null; }
+        }
+
         // FIX C7: 统一的 JSON 错误响应（早退路径必须自己关闭 response）
         private static void ReplyError(HttpListenerContext context, int status, string error)
         {
@@ -1544,6 +1573,7 @@ namespace NetGuard.Server
                     {
                         long len = new FileInfo(files[i]).Length;
                         File.Delete(files[i]);
+                        try { string sidecar = files[i] + ".meta.json"; if (File.Exists(sidecar)) File.Delete(sidecar); } catch { }
                         total -= len;
                     }
                     catch { }
@@ -2721,7 +2751,11 @@ namespace NetGuard.Server
                 // v2.22 控制台: 已回传存证清单 (含下载 id) / 下载解密后的 PNG
                 else if (path == "/api/shots/evidence" && request.HttpMethod == "GET")
                 {
-                    byte[] eb = Encoding.UTF8.GetBytes(EvidenceJson(request.QueryString["device"]));
+                    int evidenceLimit = 1000;
+                    int.TryParse(request.QueryString["limit"], out evidenceLimit);
+                    if (evidenceLimit < 1) evidenceLimit = 1000;
+                    if (evidenceLimit > 2000) evidenceLimit = 2000;
+                    byte[] eb = Encoding.UTF8.GetBytes(EvidenceJson(request.QueryString["device"], request.QueryString["ip"], request.QueryString["category"], evidenceLimit));
                     response.ContentType = "application/json; charset=utf-8";
                     response.ContentLength64 = eb.Length;
                     response.OutputStream.Write(eb, 0, eb.Length);
@@ -2734,7 +2768,9 @@ namespace NetGuard.Server
                     {
                         byte[] png = File.ReadAllBytes(full);
                         response.ContentType = "image/png";
-                        response.AddHeader("Content-Disposition", "attachment; filename=\"" + eid + "\"");
+                        // Browser preview is the normal review path; users can still save through
+                        // the browser's image context menu without forcing an attachment download.
+                        response.AddHeader("Content-Disposition", "inline; filename=\"" + eid + "\"");
                         response.ContentLength64 = png.Length;
                         response.OutputStream.Write(png, 0, png.Length);
                         NgInfo("EVIDENCE", "存证图片已下载", new string[] { "id=" + eid, "bytes=" + png.Length, "operator=" + CurrentAdminUser(request), "ip=" + clientIp });
@@ -2773,6 +2809,10 @@ namespace NetGuard.Server
                 // v2.22 客户端(服务)回传密文: 解密成功才落盘, 并记一条审计(谁在何时取走了哪张证)
                 else if (path == "/api/forensic/upload" && request.HttpMethod == "POST")
                 {
+                    // Separate bounded lane: only two image decrypts/base64 bodies at once.
+                    if (!_forensicUploadGate.WaitOne(0)) { ReplyError(context, 429, "forensic upload busy"); return; }
+                    try
+                    {
                     // FIX C7 (SRV-02): 取证回传限额 + 必须有未过期的取件任务 + sha256 校验 + evidence 配额
                     if (request.ContentLength64 > 12L * 1024 * 1024)
                     { ReplyError(context, 413, "body too large"); return; }
@@ -2860,6 +2900,57 @@ namespace NetGuard.Server
                     response.ContentType = "application/json; charset=utf-8";
                     response.ContentLength64 = ub2.Length;
                     response.OutputStream.Write(ub2, 0, ub2.Length);
+                    }
+                    finally { _forensicUploadGate.Release(); }
+                }
+                else if (path == "/api/forensic/sync" && request.HttpMethod == "POST")
+                {
+                    if (!_forensicUploadGate.WaitOne(0)) { ReplyError(context, 429, "forensic upload busy"); return; }
+                    try
+                    {
+                        if (request.ContentLength64 > 8L * 1024 * 1024) { ReplyError(context, 413, "encrypted image exceeds 8MB"); return; }
+                        if (request.ContentType == null || !request.ContentType.StartsWith("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+                        { ReplyError(context, 415, "application/octet-stream required"); return; }
+                        byte[] encrypted = ReadBytesLimited(request.InputStream, 8 * 1024 * 1024);
+                        if (encrypted == null) { ReplyError(context, 413, "encrypted image exceeds 8MB"); return; }
+                        string syncDev = request.QueryString["device"] ?? "";
+                        string syncPath = request.QueryString["path"] ?? "";
+                        string syncSha = request.QueryString["sha256"] ?? "";
+                        bool registered = false;
+                        _registryLock.EnterReadLock();
+                        try
+                        {
+                            if (!string.IsNullOrEmpty(syncDev))
+                            {
+                                foreach (ClientInfo registeredClient in _clientRegistry.Values)
+                                {
+                                    if (registeredClient != null && string.Equals(registeredClient.DeviceId, syncDev, StringComparison.OrdinalIgnoreCase))
+                                    { registered = true; break; }
+                                }
+                            }
+                        }
+                        finally { _registryLock.ExitReadLock(); }
+                        if (!registered) { ReplyError(context, 403, "device is not registered"); return; }
+                        if (encrypted.Length == 0 || encrypted.Length > 8 * 1024 * 1024) { ReplyError(context, 413, "encrypted image exceeds 8MB"); return; }
+                        if (!string.Equals(Sha256HexBytes(encrypted), syncSha, StringComparison.OrdinalIgnoreCase)) { ReplyError(context, 400, "sha256 mismatch"); return; }
+                        string decryptError;
+                        byte[] png = DecryptVaultBlob(encrypted, out decryptError);
+                        if (png == null) { ReplyError(context, 400, "decrypt failed: " + decryptError); return; }
+                        string shotId = Path.GetFileNameWithoutExtension(syncPath ?? "shot");
+                        if (string.IsNullOrEmpty(shotId) || shotId.IndexOf("..", StringComparison.Ordinal) >= 0) { ReplyError(context, 400, "invalid shot id"); return; }
+                        string fileName = SafeName(syncDev) + "__" + SafeName(shotId) + ".png";
+                        string target = Path.Combine(EvidencePath(), fileName);
+                        if (!File.Exists(target)) File.WriteAllBytes(target, png);
+                        TrimEvidenceDir(2L * 1024 * 1024 * 1024);
+                        AppendEvidenceIndex(fileName, syncDev, clientIp, FindEvidenceCategory(syncDev, shotId), png.Length, syncSha);
+                        byte[] syncReply = Encoding.UTF8.GetBytes("{\"success\":true,\"id\":\"" + JsonEscape(fileName) + "\"}");
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = syncReply.Length;
+                        response.OutputStream.Write(syncReply, 0, syncReply.Length);
+                        NgInfo("EVIDENCE", "自动截图同步完成", new string[] { "device=" + syncDev, "ip=" + clientIp, "shotId=" + shotId, "bytes=" + png.Length });
+                    }
+                    catch (Exception ex) { ReplyError(context, 400, "sync failed: " + ex.Message); }
+                    finally { _forensicUploadGate.Release(); }
                 }
                 else if (path == "/api/audit/events" && request.HttpMethod == "POST")
                 {
@@ -3320,6 +3411,8 @@ namespace NetGuard.Server
                 KvPut(sb, "badge_color", ExtractJsonVal(json, "badgeColorRgb"));
                 n = ParseIntRange(ExtractJsonVal(json, "badgeMarginRight"), 0, 800, -1); if (n >= 0) sb.AppendLine("badge_margin_right=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "badgeMarginTop"), 0, 400, -1); if (n >= 0) sb.AppendLine("badge_margin_top=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "badgePosX"), 0, 1000, -1); if (n >= 0) sb.AppendLine("badge_pos_x=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "badgePosY"), 0, 1000, -1); if (n >= 0) sb.AppendLine("badge_pos_y=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "badgeBgAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_bg_alpha=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "badgeTextAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_text_alpha=" + n);
                 KvPut(sb, "badge_bg_color", ExtractJsonVal(json, "badgeBgColorRgb"));
@@ -3328,6 +3421,7 @@ namespace NetGuard.Server
                 n = ParseIntRange(ExtractJsonVal(json, "shot_vault_max_mb"), 50, 10240, -1); if (n >= 0) sb.AppendLine("shot_vault_max_mb=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "shot_vault_days"), 0, 3650, -2); if (n != -2) sb.AppendLine("shot_vault_days=" + n);
                 KvPut(sb, "forensic_fetch", ExtractJsonVal(json, "forensic_fetch"));
+                KvPut(sb, "shot_auto_sync", ExtractJsonVal(json, "shot_auto_sync"));
                 n = ParseIntRange(ExtractJsonVal(json, "policyRev"), 0, 2147483647, -1); if (n >= 0) sb.AppendLine("policy_rev=" + n);
                 KvPut(sb, "policy_hash", ExtractJsonVal(json, "policyHash"));
                 return sb.ToString();
@@ -3365,6 +3459,7 @@ namespace NetGuard.Server
             // v2.22 终端侧取件任务与回传 (仅暴露"是否有取件任务"/接收密文; 解密与落盘在服务端)
             if (path == "/api/forensic/pending" && method == "GET") return true;
             if (path == "/api/forensic/upload" && method == "POST") return true;
+            if (path == "/api/forensic/sync" && method == "POST") return true;
             // FIX-B §2.2: 客户端错误/健康上报（免认证，只允许写入；GET 查询仍需登录）
             if (path == "/api/client/errors" && method == "POST") return true;
             // v2.26: 卸载通知此前不在白名单, Guard 不带 token 调用必然 401,
@@ -4464,6 +4559,14 @@ namespace NetGuard.Server
             if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeMarginTop");
             int badgeMarginTop = double.IsNaN(bnum) ? 14 : (int)Math.Round(bnum);
             if (badgeMarginTop < 0) badgeMarginTop = 0; if (badgeMarginTop > 400) badgeMarginTop = 400;
+            bnum = ExtractJsonNumber(policyJson, "badgePosX");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgePosX");
+            int badgePosX = double.IsNaN(bnum) ? 1000 : (int)Math.Round(bnum);
+            if (badgePosX < 0) badgePosX = 0; if (badgePosX > 1000) badgePosX = 1000;
+            bnum = ExtractJsonNumber(policyJson, "badgePosY");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgePosY");
+            int badgePosY = double.IsNaN(bnum) ? 0 : (int)Math.Round(bnum);
+            if (badgePosY < 0) badgePosY = 0; if (badgePosY > 1000) badgePosY = 1000;
             bnum = ExtractJsonNumber(policyJson, "badgeBgAlpha");
             if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeBgAlpha");
             int badgeBgAlpha = double.IsNaN(bnum) ? 80 : (int)Math.Round(bnum);
@@ -4494,6 +4597,8 @@ namespace NetGuard.Server
             if (shotVaultDays > 3650) shotVaultDays = 3650;
             string forensicRaw = PolicyVal(policyJson, currentFlat, "forensic_fetch", "on").Trim().ToLowerInvariant();
             bool forensicOn = !(forensicRaw == "off" || forensicRaw == "0" || forensicRaw == "false" || forensicRaw == "no");
+            string shotAutoSyncRaw = PolicyVal(policyJson, currentFlat, "shot_auto_sync", "off").Trim().ToLowerInvariant();
+            bool shotAutoSyncOn = shotAutoSyncRaw == "on" || shotAutoSyncRaw == "1" || shotAutoSyncRaw == "true";
 
             StringBuilder sbFlat = new StringBuilder();
             sbFlat.Append("{\n");
@@ -4516,6 +4621,8 @@ namespace NetGuard.Server
             sbFlat.Append("  \"badgeColorRgb\": ").Append(JsonQuote(badgeColorRgb)).Append(",\n");
             sbFlat.Append("  \"badgeMarginRight\": ").Append(badgeMarginRight).Append(",\n");
             sbFlat.Append("  \"badgeMarginTop\": ").Append(badgeMarginTop).Append(",\n");
+            sbFlat.Append("  \"badgePosX\": ").Append(badgePosX).Append(",\n");
+            sbFlat.Append("  \"badgePosY\": ").Append(badgePosY).Append(",\n");
             sbFlat.Append("  \"badgeBgAlpha\": ").Append(badgeBgAlpha).Append(",\n");
             sbFlat.Append("  \"badgeTextAlpha\": ").Append(badgeTextAlpha).Append(",\n");
             sbFlat.Append("  \"badgeBgColorRgb\": ").Append(JsonQuote(badgeBgColorRgb)).Append(",\n");
@@ -4523,6 +4630,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"shot_vault_max_mb\": ").Append(shotVaultMaxMb).Append(",\n");
             sbFlat.Append("  \"shot_vault_days\": ").Append(shotVaultDays).Append(",\n");
             sbFlat.Append("  \"forensic_fetch\": ").Append(JsonQuote(forensicOn ? "on" : "off")).Append(",\n");
+            sbFlat.Append("  \"shot_auto_sync\": ").Append(JsonQuote(shotAutoSyncOn ? "on" : "off")).Append(",\n");
             sbFlat.Append("  \"updatedAt\": ").Append(JsonQuote(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))).Append("\n");
             sbFlat.Append("}");
             return sbFlat.ToString();
@@ -4538,11 +4646,11 @@ namespace NetGuard.Server
         private static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "fontFamily", "colorRgb", "screenshotPolicy",
             "badgeText", "badgeColorRgb", "badgeBgColorRgb",
-            "shot_vault", "forensic_fetch"
+            "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
         private static readonly string[] FlatNumberFields = new string[] {
             "opacity", "fontSize", "spacingX", "spacingY", "angle",
-            "badgeFontSize", "badgeMarginRight", "badgeMarginTop",
+            "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
             "badgeBgAlpha", "badgeTextAlpha",
             "shot_vault_max_mb", "shot_vault_days"
         };
@@ -5189,6 +5297,7 @@ namespace NetGuard.Server
         private static readonly Dictionary<string, FetchTask> _pendingFetch =
             new Dictionary<string, FetchTask>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _fetchLock = new object();
+        private static readonly Semaphore _forensicUploadGate = new Semaphore(2, 2);
         private static readonly string EvidenceDir = "evidence";
 
         private static string EvidencePath()
@@ -5200,6 +5309,48 @@ namespace NetGuard.Server
                 return d;
             }
             catch { return EvidenceDir; }
+        }
+
+        private static void AppendEvidenceIndex(string fileName, string device, string ip, string category, int bytes, string sha)
+        {
+            try
+            {
+                string metadataPath = Path.Combine(EvidencePath(), fileName + ".meta.json");
+                string json = "{\"id\":\"" + JsonEscape(fileName) + "\",\"device\":\"" + JsonEscape(device) +
+                    "\",\"ip\":\"" + JsonEscape(ip) + "\",\"category\":\"" + JsonEscape(category) +
+                    "\",\"bytes\":" + bytes + ",\"sha256\":\"" + JsonEscape(sha) +
+                    "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}";
+                File.WriteAllText(metadataPath, json, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static string FindEvidenceCategory(string device, string shotId)
+        {
+            try
+            {
+                string[] events;
+                lock (_auditMemLock) events = _shotRecent.ToArray();
+                string shotToken = "\"shotId\":\"" + shotId + "\"";
+                string deviceToken = "\"deviceId\":\"" + device + "\"";
+                for (int i = events.Length - 1; i >= 0; i--)
+                {
+                    string line = events[i];
+                    if (line.IndexOf(shotToken, StringComparison.OrdinalIgnoreCase) < 0 ||
+                        line.IndexOf(deviceToken, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string detail = ExtractJsonVal(line, "detail");
+                    int at = detail.IndexOf("source=", StringComparison.OrdinalIgnoreCase);
+                    if (at >= 0)
+                    {
+                        string source = detail.Substring(at + 7).Trim();
+                        int end = source.IndexOfAny(new char[] { ',', ';', ' ', '\\' });
+                        if (end >= 0) source = source.Substring(0, end);
+                        if (source.Length > 0) return source;
+                    }
+                }
+            }
+            catch { }
+            return "clipboard";
         }
 
         private static string SafeName(string s)
@@ -5270,7 +5421,7 @@ namespace NetGuard.Server
         }
 
         /// <summary>v2.22 已回传并解密的存证清单 (按设备过滤), 供控制台轮询后给下载链接。</summary>
-        private static string EvidenceJson(string device)
+        private static string EvidenceJson(string device, string ipFilter, string categoryFilter, int limit)
         {
             StringBuilder sb = new StringBuilder();
             sb.Append("{\"success\":true,\"data\":[");
@@ -5278,19 +5429,39 @@ namespace NetGuard.Server
             {
                 string dir = EvidencePath();
                 string[] files = Directory.GetFiles(dir, "*.png");
+                Array.Sort(files, delegate(string a, string b)
+                {
+                    long ta = 0, tb = 0;
+                    try { ta = File.GetLastWriteTimeUtc(a).Ticks; } catch { }
+                    try { tb = File.GetLastWriteTimeUtc(b).Ticks; } catch { }
+                    return tb.CompareTo(ta);
+                });
                 bool first = true;
+                int returned = 0;
                 for (int i = 0; i < files.Length; i++)
                 {
+                    if (returned >= limit) break;
                     string fn = Path.GetFileName(files[i]);
                     if (!string.IsNullOrEmpty(device))
                     {
                         string prefix = SafeName(device) + "__";
                         if (!fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
                     }
+                    string metaPath = files[i] + ".meta.json";
+                    string meta = "";
+                    try { if (File.Exists(metaPath)) meta = File.ReadAllText(metaPath, Encoding.UTF8); } catch { }
+                    string ip = ExtractJsonVal(meta, "ip");
+                    string category = ExtractJsonVal(meta, "category");
+                    if (!string.IsNullOrEmpty(ipFilter) && ip.IndexOf(ipFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (!string.IsNullOrEmpty(categoryFilter) && category.IndexOf(categoryFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     if (!first) sb.Append(",");
                     first = false;
+                    returned++;
                     sb.Append("{\"id\":\"").Append(JsonEscape(fn)).Append("\",");
                     sb.Append("\"shotId\":\"").Append(JsonEscape(fn.Replace(".png", ""))).Append("\",");
+                    sb.Append("\"device\":\"").Append(JsonEscape(ExtractJsonVal(meta, "device"))).Append("\",");
+                    sb.Append("\"ip\":\"").Append(JsonEscape(ip)).Append("\",");
+                    sb.Append("\"category\":\"").Append(JsonEscape(category)).Append("\",");
                     sb.Append("\"bytes\":").Append(new FileInfo(files[i]).Length).Append(",");
                     sb.Append("\"time\":\"").Append(File.GetLastWriteTime(files[i]).ToString("yyyy-MM-dd HH:mm:ss")).Append("\"}");
                 }

@@ -383,6 +383,9 @@ namespace NetGuard.Watermark
         private int _badgeR = 178, _badgeG = 34, _badgeB = 34;   // 警示暗红
         private int _badgeMarginRight = 40;                      // 默认留 40px; 允许 0=贴右边缘
         private int _badgeMarginTop = 14;
+        // Position is expressed in thousandths of the available screen travel, so policy
+        // behaves consistently across resolutions and multi-monitor sizes. -1 keeps legacy top-right.
+        private int _badgePosX = -1, _badgePosY = -1;
         private int _badgeBgAlpha = 80;                          // 底色条透明度 (0=无底色)
         private int _badgeTextAlpha = 235;                       // v2.10 标语文字透明度 (0~255)
         private int _badgeBgR = -1, _badgeBgG = -1, _badgeBgB = -1; // v2.10 底纹颜色, -1=自动反差
@@ -1038,6 +1041,8 @@ namespace NetGuard.Watermark
                     }
                     else if (key == "badge_margin_right") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 800) _badgeMarginRight = v; }
                     else if (key == "badge_margin_top") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 400) _badgeMarginTop = v; }
+                    else if (key == "badge_pos_x") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 1000) _badgePosX = v; }
+                    else if (key == "badge_pos_y") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 1000) _badgePosY = v; }
                     else if (key == "badge_bg_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeBgAlpha = v; }
                     // v2.10: 标语文字透明度与底纹颜色
                     else if (key == "badge_text_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeTextAlpha = v; }
@@ -1139,6 +1144,8 @@ namespace NetGuard.Watermark
                     }
                     else if (key == "badge_margin_right") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 800) _badgeMarginRight = v; }
                     else if (key == "badge_margin_top") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 400) _badgeMarginTop = v; }
+                    else if (key == "badge_pos_x") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 1000) _badgePosX = v; }
+                    else if (key == "badge_pos_y") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 1000) _badgePosY = v; }
                     else if (key == "badge_bg_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeBgAlpha = v; }
                     // v2.10: 标语文字透明度与底纹颜色
                     else if (key == "badge_text_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeTextAlpha = v; }
@@ -1391,6 +1398,10 @@ namespace NetGuard.Watermark
                 if (!double.IsNaN(bmr)) { int v = (int)Math.Round(bmr); if (v >= 0 && v <= 800 && v != _badgeMarginRight) { _badgeMarginRight = v; changed = true; } }
                 double bmt = MiniJson.ExtractJsonNumber(json, "badgeMarginTop");
                 if (!double.IsNaN(bmt)) { int v = (int)Math.Round(bmt); if (v >= 0 && v <= 400 && v != _badgeMarginTop) { _badgeMarginTop = v; changed = true; } }
+                double bpx = MiniJson.ExtractJsonNumber(json, "badgePosX");
+                if (!double.IsNaN(bpx)) { int v = (int)Math.Round(bpx); if (v >= 0 && v <= 1000 && v != _badgePosX) { _badgePosX = v; changed = true; } }
+                double bpy = MiniJson.ExtractJsonNumber(json, "badgePosY");
+                if (!double.IsNaN(bpy)) { int v = (int)Math.Round(bpy); if (v >= 0 && v <= 1000 && v != _badgePosY) { _badgePosY = v; changed = true; } }
                 double bba = MiniJson.ExtractJsonNumber(json, "badgeBgAlpha");
                 if (!double.IsNaN(bba)) { int v = (int)Math.Round(bba); if (v >= 0 && v <= 255 && v != _badgeBgAlpha) { _badgeBgAlpha = v; changed = true; } }
                 // v2.10: 标语文字透明度与底纹颜色 (空串=恢复自动反差)
@@ -2156,9 +2167,10 @@ namespace NetGuard.Watermark
                         SizeF ts = g.MeasureString(_badgeText, bf);
                         int bPadX = 16, bPadY = 9;
                         int bw = (int)ts.Width + bPadX * 2 + 6, bh = (int)ts.Height + bPadY * 2;
-                        int bx = bounds.Width - bw - _badgeMarginRight;
-                        if (bx < 0) bx = 0;
-                        badgeRect = new Rectangle(bx, _badgeMarginTop, bw, bh);
+                        int bx = _badgePosX < 0 ? bounds.Width - bw - _badgeMarginRight : (int)Math.Round((bounds.Width - bw) * (_badgePosX / 1000.0));
+                        int by = _badgePosY < 0 ? _badgeMarginTop : (int)Math.Round((bounds.Height - bh) * (_badgePosY / 1000.0));
+                        if (bx < 0) bx = 0; if (by < 0) by = 0;
+                        badgeRect = new Rectangle(Math.Min(bx, Math.Max(0, bounds.Width - bw)), Math.Min(by, Math.Max(0, bounds.Height - bh)), bw, bh);
                     }
                     catch { }
                     finally { if (bf != null) bf.Dispose(); }

@@ -32,6 +32,12 @@
 > ```
 > 不设置则沿用 `WatermarkOverlay.exe` / `WatermarkGuard.exe` / `NetGuardWatermarkService`，与原版完全一致。
 
+### Linux 服务端（Mono 兼容运行方式）
+
+服务端代码已包含 Mono/Linux 兼容处理，仓库提供 `templates/start_server.sh` 和 `templates/netguard-server.service`。可在 Ubuntu 或麒麟系统上尝试运行**服务端**；Windows 客户端、水印 Overlay、Guard 和 Windows Service 仍然只能运行在 Windows。Linux 运行时仍需现场验证 Mono 版本、`HttpListener` URL 前缀权限、控制台资源文件、中文编码和 5000 台目标并发，不能将此启动脚本视为已完成麒麟认证或负载验收。
+
+建议将服务端部署到独立可写目录（例 `/opt/netguard/server`），由专用 `netguard` 用户运行，开放 TCP 8888/8889。将 `WatermarkServer.exe`、`index.html`、`login.html` 与 `start_server.sh` 放入该目录；复制 systemd 模板后按现场路径修改，再执行 `systemctl daemon-reload && systemctl enable --now netguard-server`。Mono 运行时需由管理员按内网软件源离线安装。
+
 ### 第二步：客户端安装（两种方式）
 
 **方式 A：交互安装（单机 / 小批量）**
@@ -176,11 +182,12 @@ WatermarkGuard.exe /vaultpath                                            打印�
 控制台「审计日志」页签中：
 - 顶部**存证统计条**显示「存证 N 张 · 合计 X MB · 最新时间」，点「只看存证」一键筛出全部存证事件。
 - 每条 `shot_archived` 事件以专用样式展示 shotId / 大小 / 路径 / sha256 摘要，并有**「复制解密命令」**按钮（生成 `/exportshotv` 命令，粘到管理员命令行执行即可定位那一张）。
-- 搜索框支持按 shotId / 设备 / 用户检索。
+- 管理员按需取回完成后，PNG 在控制台点击会以浏览器内联方式预览；浏览器仍可另存图片。截图自动同步默认关闭，可在策略中心单独开启；开启后 SYSTEM 服务错峰扫描并每轮上传 1 张密文（成功后 15~45 分钟再传，失败后 15~60 分钟重试），服务端最多并行解密 2 张，保存终端/IP/截图来源元数据供检索。
+- 搜索框支持按 shotId / 设备 / 用户 / 已同步截图的 IP 和类别检索。
 
 ### 溯源建议
 - 服务端保留的 shotId 与终端保管库 `Vault\年\月\日\` 一一对应；管理员在任意机器上运行 `WatermarkGuard.exe /exportshotv <路径> out.png` 即可解密（密钥内置，与终端无关）。
-- 如需"服务器集中归档"：以管理员身份把各终端的 `Vault` 目录备份到管理端即可（密文可安全流转）。
+- 如需服务器集中归档，可启用策略中心的自动同步；传输的是密文，服务端解密后供管理员按需预览。同步按设备错峰，首次可能需要较长时间覆盖全网。
 
 ---
 

@@ -432,12 +432,12 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="range" id="b_ba" min="0" max="255" step="1" value="80" oninput="updateBadgePreview()">
         </div>
         <div class="form-item">
-          <label>右侧留白 (0~800, 0=贴右边缘)</label>
-          <input type="number" id="b_mr" min="0" max="800" value="40" oninput="updateBadgePreview()">
+          <label>屏幕水平位置 (0=左侧, 500=居中, 1000=右侧)</label>
+          <input type="number" id="b_mr" min="0" max="1000" value="1000" oninput="updateBadgePreview()">
         </div>
         <div class="form-item">
-          <label>顶部边距 (0~400)</label>
-          <input type="number" id="b_mt" min="0" max="400" value="14" oninput="updateBadgePreview()">
+          <label>屏幕垂直位置 (0=顶部, 500=居中, 1000=底部)</label>
+          <input type="number" id="b_mt" min="0" max="1000" value="0" oninput="updateBadgePreview()">
         </div>
       </div>
       <div class="badge-preview-wrap">
@@ -639,6 +639,10 @@ table.data tr:hover td { background: #f8fbff; }
           <label>一键解密取回 forensic_fetch</label>
           <select id="v_fetch"><option value="on">开启</option><option value="off">关闭</option></select>
         </div>
+        <div class="form-item">
+          <label>截图自动同步到服务端</label>
+          <select id="v_sync"><option value="off">关闭（默认）</option><option value="on">开启（按策略分批同步）</option></select>
+        </div>
       </div>
       <div class="action-bar">
         <button class="btn btn-primary" onclick="dispatchVaultPolicy()">保存存证策略并全网下发</button>
@@ -739,13 +743,13 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
       <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
         <span>🗄️ 截图存证：<b id="shotCount">0</b> 张 · 合计 <b id="shotSize">0 B</b> · 最新 <b id="shotLatest">—</b></span>
-        <span style="color:#5b7a63;">图像密文存于各终端 screens 目录，服务端仅存 shotId/路径/sha256 元数据</span>
+        <span style="color:#5b7a63;">自动同步默认关闭；开启后受控上传至服务端，按终端/IP/类别检索，管理员按需预览原图</span>
         <button class="btn" id="shotOnlyBtn" onclick="showShotsOnly()">只看存证</button>
         <button class="btn" onclick="exportShotsHint()">取证导出方法</button>
       </div>
       <div class="fleet-toolbar">
         <div class="ft-cell ft-search">
-          <input type="text" id="auditQ" placeholder="🔍 搜索: 终端 / 用户 / 事件详情…" oninput="auditFilterChanged()">
+          <input type="text" id="auditQ" placeholder="🔍 搜索: 终端 / 用户 / IP / 截图类别 / 事件…" oninput="auditFilterChanged()">
         </div>
         <div class="ft-cell">
           <select id="auditType" onchange="auditFilterChanged()">
@@ -1238,6 +1242,8 @@ table.data tr:hover td { background: #f8fbff; }
     $("b_color").value = rgbToHex(flat.badgeColorRgb || "178,34,34");
     $("b_mr").value = (flat.badgeMarginRight === 0 || flat.badgeMarginRight) ? flat.badgeMarginRight : 40;
     $("b_mt").value = (flat.badgeMarginTop === 0 || flat.badgeMarginTop) ? flat.badgeMarginTop : 14;
+    if (flat.badgePosX !== undefined) $("b_mr").value = flat.badgePosX;
+    if (flat.badgePosY !== undefined) $("b_mt").value = flat.badgePosY;
     // v2.10: 文字透明度与底纹颜色回显
     $("b_ta").value = (flat.badgeTextAlpha === 0 || flat.badgeTextAlpha) ? flat.badgeTextAlpha : 235;
     var bgc = flat.badgeBgColorRgb || "";
@@ -1251,6 +1257,7 @@ table.data tr:hover td { background: #f8fbff; }
     if ($("v_max")) $("v_max").value = flat.shot_vault_max_mb || 512;
     if ($("v_days")) $("v_days").value = (flat.shot_vault_days === 0 || flat.shot_vault_days) ? flat.shot_vault_days : 90;
     if ($("v_fetch")) $("v_fetch").value = (flat.forensic_fetch === "off" || flat.forensic_fetch === false) ? "off" : "on";
+    if ($("v_sync")) $("v_sync").value = (flat.shot_auto_sync === "on" || flat.shot_auto_sync === true) ? "on" : "off";
     onStyleChange();
     updateBadgePreview();
     updateBadgeToggle();
@@ -1284,8 +1291,8 @@ table.data tr:hover td { background: #f8fbff; }
       var ta = Math.max(20, Math.min(235, parseInt($("b_ta").value, 10) || 235));
       var bc = $("b_color").value;
       badge.style.color = "rgba(" + hexToRgb(bc).split(",").join(",") + "," + (ta / 255).toFixed(2) + ")";
-      var mr = parseInt($("b_mr").value, 10); if (isNaN(mr)) mr = 40; mr = Math.max(0, Math.min(800, mr)); badge.style.right = mr + "px";
-      badge.style.top = Math.max(0, parseInt($("b_mt").value, 10) || 14) + "px";
+      var mr = Math.max(0, Math.min(1000, parseInt($("b_mr").value, 10) || 0)); badge.style.left = "calc(" + (mr / 10) + "% - " + (badge.offsetWidth * mr / 1000) + "px)"; badge.style.right = "auto";
+      var mt = Math.max(0, Math.min(1000, parseInt($("b_mt").value, 10) || 0)); badge.style.top = "calc(" + (mt / 10) + "% - " + (badge.offsetHeight * mt / 1000) + "px)";
       // 底纹: 自动反差(浅色预览背景→深色条) 或 自定义色; 透明度 0=无底纹
       var ba = Math.max(0, Math.min(255, parseInt($("b_ba").value, 10) || 0));
       var bgRgb = bgCustom ? hexToRgb($("b_bg_color").value) : "22,26,34";
@@ -1307,8 +1314,8 @@ table.data tr:hover td { background: #f8fbff; }
     obj.badgeTextAlpha = Math.max(20, Math.min(235, parseInt($("b_ta").value, 10) || 235));
     obj.badgeBgColorRgb = $("b_bg_mode").value === "custom" ? hexToRgb($("b_bg_color").value) : "";
     obj.badgeBgAlpha = Math.max(0, Math.min(255, parseInt($("b_ba").value, 10) || 0));
-    var mr = parseInt($("b_mr").value, 10); if (isNaN(mr)) mr = 40; obj.badgeMarginRight = Math.max(0, Math.min(800, mr));
-    obj.badgeMarginTop = Math.max(0, Math.min(400, parseInt($("b_mt").value, 10) || 14));
+    obj.badgePosX = Math.max(0, Math.min(1000, parseInt($("b_mr").value, 10) || 0));
+    obj.badgePosY = Math.max(0, Math.min(1000, parseInt($("b_mt").value, 10) || 0));
     return obj;
   }
   window.buildBadgeFields = buildBadgeFields;
@@ -1499,6 +1506,7 @@ table.data tr:hover td { background: #f8fbff; }
       shot_vault_max_mb: vMax,
       shot_vault_days: vDays,
       forensic_fetch: $("v_fetch") ? $("v_fetch").value : "on",
+      shot_auto_sync: $("v_sync") ? $("v_sync").value : "off",
       source: "web-console-v27",
       updatedAt: formatNow()
     };
@@ -1627,6 +1635,7 @@ table.data tr:hover td { background: #f8fbff; }
         if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
         if ($("v_days")) $("v_days").value = (p.shot_vault_days === 0 || p.shot_vault_days) ? p.shot_vault_days : 90;
         if ($("v_fetch")) $("v_fetch").value = (p.forensic_fetch === "off" || p.forensic_fetch === false) ? "off" : "on";
+        if ($("v_sync")) $("v_sync").value = (p.shot_auto_sync === "on" || p.shot_auto_sync === true) ? "on" : "off";
         if (p.screenshotPolicy) { state.screenshotPolicy = p.screenshotPolicy; selectShotUI(p.screenshotPolicy); }
         onStyleChange();
         setMsg("policyMsg", "已载入策略「" + (p.name || p.id) + "」" + (dispatchAfter ? "，正在下发…" : "，修改后点击下发生效"), true);
@@ -2286,7 +2295,8 @@ table.data tr:hover td { background: #f8fbff; }
         if (!t || now - t > span) continue;
       }
       if (auditState.q) {
-        var hay = ((e.deviceId || "") + " " + (e.username || "") + " " + (e.detail || "") + " " + (e.type || "") + " " + (e.shotId || "") + " " + (e.shotPath || "")).toLowerCase();
+        var sm = (window._evidenceMeta || {})[e.shotId] || {};
+        var hay = ((e.deviceId || "") + " " + (e.username || "") + " " + (e.detail || "") + " " + (e.type || "") + " " + (e.shotId || "") + " " + (e.shotPath || "") + " " + (sm.ip || "") + " " + (sm.category || "")).toLowerCase();
         if (hay.indexOf(auditState.q) < 0) continue;
       }
       out.push(e);
@@ -2334,7 +2344,7 @@ table.data tr:hover td { background: #f8fbff; }
         var actHtml;
         if (evId) {
           actHtml = ' <a class="btn btn-mini" href="/api/shots/evidence/file?id=' + encodeURIComponent(evId) +
-                    '" target="_blank">下载 PNG</a>';
+                    '" target="_blank">预览原图</a>';
         } else if (fetching) {
           actHtml = ' <span class="shot-wait">等待终端回传…（约 15~30 秒）</span>';
         } else {
@@ -2343,11 +2353,13 @@ table.data tr:hover td { background: #f8fbff; }
                     "'" + jsArgEsc(e.deviceId) + "','" + jsArgEsc(e.shotPath || "") + "','" + jsArgEsc(e.shotId) + "'" +
                     ')">一键解密</button>';
         }
+        var shotMeta = (window._evidenceMeta || {})[e.shotId] || {};
         detailHtml =
           '<div class="shot-cell">' +
             '<div class="shot-id">' + esc(e.shotId) + " · " + humanSize(e.shotBytes) + actHtml +
               ' <button class="btn btn-mini" onclick="copyShotCmd(' + cmdIdx + ')">复制命令</button></div>' +
             '<div class="shot-sub">' + esc(e.shotPath || "-") + "</div>" +
+            (shotMeta.ip || shotMeta.category ? '<div class="shot-sub">IP ' + esc(shotMeta.ip || "-") + ' · 类别 ' + esc(shotMeta.category || "-") + '</div>' : "") +
             '<div class="shot-sub">sha256 ' + esc(String(e.shotSha256 || "").substring(0, 24)) + "…</div>" +
           "</div>";
       } else {
@@ -2505,19 +2517,27 @@ table.data tr:hover td { background: #f8fbff; }
   window.pollEvidence = pollEvidence;
 
   // 进审计页时顺带拉一次已有证据, 让"下载 PNG"按钮在刷新后依然可用
-  function refreshEvidenceIndex() {
-    api("GET", "/api/shots/evidence?t=" + new Date().getTime(), null, function (err, res) {
+  var _lastEvidenceIndexAt = 0;
+  function refreshEvidenceIndex(force) {
+    var now = new Date().getTime();
+    if (!force && now - _lastEvidenceIndexAt < 60000) return;
+    _lastEvidenceIndexAt = now;
+    api("GET", "/api/shots/evidence?limit=2000&t=" + now, null, function (err, res) {
       if (err || !res || !res.data) return;
       var map = {};
+      var metaMap = {};
       for (var i = 0; i < res.data.length; i++) {
         var id = String(res.data[i].id || "");
         var parts = id.split("__");
         if (parts.length >= 2) {
           var sid = parts[parts.length - 1].replace(/\.png$/i, "");
           map[sid] = id;
+          metaMap[sid] = { ip: String(res.data[i].ip || ""), category: String(res.data[i].category || "") };
         }
       }
       window._evidenceReady = map;
+      window._evidenceMeta = metaMap;
+      if (auditState && auditState.cache) renderAuditRows();
     });
   }
   window.refreshEvidenceIndex = refreshEvidenceIndex;
@@ -2925,6 +2945,7 @@ table.data tr:hover td { background: #f8fbff; }
       state.nowMs = new Date().getTime();
       refreshAudit();
       refreshShotStats();   // v2.18: 存证统计条随审计页签同步刷新
+      refreshEvidenceIndex(); // 1 分钟节流：发现异步同步到达的截图，不逐次扫描大目录
     }
   }
 

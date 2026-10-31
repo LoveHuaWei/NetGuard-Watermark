@@ -195,9 +195,11 @@ namespace NetGuard.Service
         private static bool _vaultAclOk = false;
         // v2.22 取证取件 + 安装目录自愈
         private DateTime _lastFetchPoll = DateTime.MinValue;
+        private static DateTime _nextAutoShotSync = DateTime.MinValue;
         private DateTime _lastSelfHeal = DateTime.MinValue;
         private static bool _legacyDataMigrated = false;   // v2.28: C: -> 安装目录 data 迁移只做一次
         private static bool _forensicFetchOn = true;
+        private static bool _shotAutoSyncOn = false;
         private static bool _backupAclOk = false;
 
         /// <summary>
@@ -780,6 +782,71 @@ namespace NetGuard.Service
             catch (Exception ex) { ServiceLog.Write("[Fetch] exception: " + ex.Message); }
         }
 
+        // Background auto-sync: one encrypted vault item per interval, always off the
+        // clipboard/Guard path. Per-device jitter spreads fleet reconnects over minutes.
+        private void AutoShotSyncTick()
+        {
+            try
+            {
+                if (!_shotAutoSyncOn || !_isRunning) return;
+                if (_nextAutoShotSync == DateTime.MinValue)
+                {
+                    int seed = Environment.MachineName.GetHashCode() ^ Environment.TickCount;
+                    Random jitter = new Random(seed);
+                    _nextAutoShotSync = DateTime.Now.AddSeconds(jitter.Next(300, 3601));
+                    return;
+                }
+                if (DateTime.Now < _nextAutoShotSync) return;
+                _nextAutoShotSync = DateTime.Now.AddMinutes(15);
+
+                string vault = VaultDirPath();
+                if (string.IsNullOrEmpty(vault) || !Directory.Exists(vault)) return;
+                string stateDir = Path.Combine(NgStorage.DataRoot(), "syncstate");
+                Directory.CreateDirectory(stateDir);
+                string[] files = Directory.GetFiles(vault, "*.ngs", SearchOption.AllDirectories);
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string shotId = Path.GetFileNameWithoutExtension(files[i]);
+                    string marker = Path.Combine(stateDir, shotId + ".sent");
+                    if (File.Exists(marker)) continue;
+                    FileInfo fi = new FileInfo(files[i]);
+                    if (fi.Length <= 0 || fi.Length > 8L * 1024 * 1024) continue;
+                    string sha;
+                    byte[] hash;
+                    using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create())
+                    using (FileStream hashStream = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        hash = h.ComputeHash(hashStream);
+                        StringBuilder hs = new StringBuilder(hash.Length * 2);
+                        for (int j = 0; j < hash.Length; j++) hs.Append(hash[j].ToString("x2"));
+                        sha = hs.ToString();
+                    }
+                    string rel = files[i].Substring(vault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length)
+                        .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+                    string url = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) +
+                        ":" + BakedConfig.ServerPort + "/api/forensic/sync?device=" + Uri.EscapeDataString(Environment.MachineName) +
+                        "&path=" + Uri.EscapeDataString(rel) + "&sha256=" + Uri.EscapeDataString(sha);
+                    string response = HttpPostFile(url, files[i], 30000);
+                    if (!string.IsNullOrEmpty(response) && response.IndexOf("\"success\":true", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        File.WriteAllText(marker, DateTime.UtcNow.ToString("o"), Encoding.UTF8);
+                        ServiceLog.Write("[ShotSync] uploaded " + shotId + " bytes=" + fi.Length);
+                        Random successJitter = new Random(Environment.TickCount ^ shotId.GetHashCode());
+                        _nextAutoShotSync = DateTime.Now.AddSeconds(successJitter.Next(900, 2701));
+                    }
+                    else
+                    {
+                        ServiceLog.Write("[ShotSync] server rejected " + shotId + ": " + (response ?? "no response"));
+                        Random retryJitter = new Random(Environment.TickCount ^ shotId.GetHashCode());
+                        _nextAutoShotSync = DateTime.Now.AddSeconds(retryJitter.Next(900, 3601));
+                    }
+                    return; // At most one image per tick.
+                }
+            }
+            catch (Exception ex) { try { ServiceLog.Write("[ShotSync] " + ex.Message); } catch { } }
+        }
+
         private static string JsonEscLocal(string v)
         {
             if (string.IsNullOrEmpty(v)) return "";
@@ -817,6 +884,32 @@ namespace NetGuard.Service
                 using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     return sr.ReadToEnd();
+            }
+            catch (Exception ex) { return "ERR:" + ex.Message; }
+        }
+
+        // Stream ciphertext directly; avoid a second full-size Base64/JSON copy on low-memory clients.
+        private static string HttpPostFile(string url, string filePath, int timeoutMs)
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(filePath);
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/octet-stream";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.KeepAlive = false;
+                req.ContentLength = fi.Length;
+                byte[] buffer = new byte[64 * 1024];
+                using (FileStream input = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (Stream output = req.GetRequestStream())
+                {
+                    int n;
+                    while ((n = input.Read(buffer, 0, buffer.Length)) > 0) output.Write(buffer, 0, n);
+                }
+                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return sr.ReadToEnd();
             }
             catch (Exception ex) { return "ERR:" + ex.Message; }
         }
@@ -1120,6 +1213,11 @@ namespace NetGuard.Service
                         // v2.22 是否允许服务端"一键解密"取回存证 (默认开; off 可完全关闭该通道)
                         _forensicFetchOn = !(v == "off" || v == "0" || v == "false");
                     }
+                    else if (k == "shot_auto_sync")
+                    {
+                        _shotAutoSyncOn = (v == "on" || v == "1" || v == "true");
+                        if (!_shotAutoSyncOn) _nextAutoShotSync = DateTime.MinValue;
+                    }
                     else if (k == "shot_vault_days")
                     {
                         // v2.21 保留天数 (0 = 只按容量配额, 不按时间删)
@@ -1167,6 +1265,7 @@ namespace NetGuard.Service
                     VaultMaintenance();
                     SelfHealTick();
                     ForensicFetchTick();
+                    AutoShotSyncTick();
                 }
                 catch (Exception ex)
                 {
