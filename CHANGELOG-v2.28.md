@@ -1,0 +1,30 @@
+# NetGuard v2.28 — D 批：单安装包 + 日志/审计历史查询
+
+## 1. 单文件安装包
+- 新增 `setup/NetGuardSetup.cs`（WinForms，.NET 3.5）与 `build_setup.bat`。
+- 产物：`release/client/NetGuard-Setup.exe`（约 250KB），嵌入 3 个客户端 exe、3 个 config、install/uninstall/diagnose/export_shots。
+- 运行：解压到 `%TEMP%\NetGuardSetup_<guid>` → `install.cmd /silent /elevated` → 清理；检测到已安装则询问修复/升级。
+- 卸载仍需安装目录 `uninstall.cmd`（需卸载密码），Setup 不保存密码。
+- 仍保留 3 个进程：Service 在 Session 0，Overlay/Guard 在用户会话，这是 Windows 会话隔离的硬约束；用户侧无托盘/快捷方式，安装后看不到常驻程序。
+
+## 2. 服务端日志
+- 每天一个 `logs\server_yyyyMMdd.log`，**不设单日大小上限**；保留 90 天；启动时清理 90 天前文件；去掉 200MB 总量提前删除。
+- `/api/logs` 支持 `level/category/date/q/scope=ops`；`scope=ops` 只返回登录/权限/策略/取证/维护/安全等重点操作，过滤心跳/普通 HTTP/TCP 噪声。
+- 控制台「运行日志」页签增加“重点操作”复选；CMD 默认只显示启动 + WARN/ERROR。
+
+## 3. 审计/截图历史查询
+- `GET /api/audit/events?date=yyyymmdd&device=&type=&q=&offset=&limit=`：从 `watermark_audit_yyyyMMdd.jsonl` 扫描过滤 + 分页（单次最多 32MB），返回 `stats.total/scanned/returned/hasMore`；内存 20k 环保留为实时快路径。
+- `GET /api/shots?date=&device=&q=&offset=&limit=`：返回 `shot_archived` 元数据（不搬图像），支持历史/分页。
+- 控制台审计页增加“历史日期/终端名/上一页/下一页”；不填日期维持原实时 300 条视图，旧服务端自动回退。
+
+## 4. 验证
+- 4 组件 .NET 3.5 csc 编译通过；`server_smoke.sh` 44 项全 PASS；JS 语法 4 页面 OK。
+- 审计历史 API 用 fixture 验证：`PC-001` 两条、`offset=0&limit=1` 返回 1 条、`hasMore=true`；截图历史同。
+- 日志保留：创建 2020 年旧日志，重启服务端后被清理；`scope=ops` 返回重点操作。
+- Setup payload 反射/解压验证 10 个文件齐全；未在本机执行真实安装（会改系统）。
+- release 已按 127.0.0.1 测试构建重建；正式分发前按现场 IP 重跑 `build_all.bat` + `build_setup.bat`。
+
+## 5. 已知限制
+- 审计历史是按日期文件扫描，未建倒排索引；90 天×5000 台的海量检索建议后续加“按设备/类型”索引文件。
+- 单进程不可行；如需减到 2 进程，需要把 Guard 合并进 Overlay（大重构，暂未做）。
+- 真实 XP/Win7 安装、D 盘选择、卸载保留 data、升级回滚仍需真机验收。

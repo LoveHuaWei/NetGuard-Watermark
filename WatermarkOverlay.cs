@@ -1,0 +1,3118 @@
+﻿// ============================================================================
+// NetGuard 极简绿色免配置屏幕水印核心 (WatermarkOverlay.cs)
+// 极致通用性: Win7 SP1 / Win8 / Win10 / Win11 / Windows Server 2008R2-2025 全兼容
+// 核心特性:
+//   1. 绝对置顶 (Absolute TopMost): 拦截 WM_WINDOWPOSCHANGING，对抗任意全屏游戏/视频/置顶应用抢占
+//   2. 32位 ARGB 硬件分层图层 (UpdateLayeredWindow): 彻底根除黑边锯齿，ClearType 平滑抗锯齿
+//   3. 鼠标完全点击穿透 (WS_EX_TRANSPARENT + WS_EX_LAYERED)
+//   4. 硬件级底层防截屏与录屏黑屏 (WDA_MONITOR / SetWindowDisplayAffinity 动态安全调用)
+//   5. 动态多屏幕与 DPI 缩放感知 (SystemEvents.DisplaySettingsChanged 自动自适应)
+//   6. 离线零依赖: .NET 3.5 / 4.0 / 4.8 离线 csc.exe 一键编译
+//   7. 策略热重载: 即时同步服务端的透明度、字号、文本模板、部门与色彩
+// ============================================================================
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace NetGuard.Watermark
+{
+    public class WatermarkForm : Form
+    {
+        // Window Extended Styles
+        private const int WS_EX_TOPMOST     = 0x00000008; // 强制绝对置顶
+        private const int WS_EX_TRANSPARENT = 0x00000020; // 鼠标点击完全穿透
+        private const int WS_EX_TOOLWINDOW  = 0x00000080; // 任务栏与 Alt+Tab 隐藏
+        private const int WS_EX_LAYERED     = 0x00080000; // 分层透明窗口 (32位 ARGB 硬件混合)
+        private const int WS_EX_NOACTIVATE  = 0x08000000; // 不抢夺输入焦点
+
+        // Window Messages for TopMost Assertion
+        private const int WM_WINDOWPOSCHANGING = 0x0046;
+        private const int WM_WINDOWPOSCHANGED  = 0x0047;
+        private const int WM_ACTIVATEAPP       = 0x001C;
+        private const int WM_DISPLAYCHANGE     = 0x007E;
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOMOVE       = 0x0002;
+        private const uint SWP_NOSIZE       = 0x0001;
+        private const uint SWP_NOACTIVATE   = 0x0010;
+        private const uint SWP_SHOWWINDOW   = 0x0040;
+
+        private const byte AC_SRC_OVER = 0x00;
+        private const byte AC_SRC_ALPHA = 0x01;
+        private const uint ULW_ALPHA = 0x00000002;
+        private const uint WDA_MONITOR = 1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int x;
+            public int y;
+            public POINT(int x, int y) { this.x = x; this.y = y; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SIZE
+        {
+            public int cx;
+            public int cy;
+            public SIZE(int cx, int cy) { this.cx = cx; this.cy = cy; }
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x;
+            public int y;
+            public int cx;
+            public int cy;
+            public uint flags;
+        }
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, [In] ref BLENDFUNCTION pblend, uint dwFlags);
+
+        // v2.25 工作集回收: 全屏 32 位位图(1080p 约 9MB, 4K 约 33MB)在每次重绘时分配,
+        // GC 回收后页面往往仍挂在进程工作集里, 任务管理器看起来就是"内存占用高"。
+        // 空闲时把工作集还给系统 (页面进入待命列表, 需要时再换入), 明显降低可见占用。
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr min, IntPtr max);
+
+        private static DateTime _lastTrim = DateTime.MinValue;
+
+        private static long CurrentWorkingSetMB()
+        {
+            try { using (System.Diagnostics.Process p = System.Diagnostics.Process.GetCurrentProcess()) return p.WorkingSet64 / (1024 * 1024); }
+            catch { return 0; }
+        }
+
+        /// <summary>把工作集还给系统 (仅在占用超过阈值时执行, 避免频繁换页拖慢重绘)。</summary>
+        private static void TrimWorkingSetIfLarge(long thresholdMb)
+        {
+            try
+            {
+                // v2.26: 旧实现没有间隔判断, 每秒重绘后都会 SetProcessWorkingSetSize,
+                //        把刚画好的整屏位图页换出、下一秒再换入; Win7 机械盘上反而卡。
+                if ((DateTime.Now - _lastTrim).TotalSeconds < 60) return;
+                if (CurrentWorkingSetMB() < thresholdMb) return;
+                SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+                _lastTrim = DateTime.Now;
+            }
+            catch { }
+        }
+
+        // ── FIX-C: UI 心跳 / 卡死看门狗 / 后台工作集回收 ──────────────────────
+        /// <summary>UI 线程每进入一个可能阻塞的步骤前打点; 看门狗据此区分"在忙"和"卡死"。</summary>
+        private static void BeatUi(string operation)
+        {
+            try
+            {
+                // 只有 UI 线程的心跳才算数；SystemEvents 在独立线程触发，
+                // 若让它打点，UI 真卡死时会被事件线程"伪装"成存活。
+                if (_uiThreadId != 0 && Thread.CurrentThread.ManagedThreadId != _uiThreadId) return;
+                lock (_uiWatchLock) { _uiLastOperation = operation; }
+                Interlocked.Exchange(ref _uiHeartbeatTicks, DateTime.Now.Ticks);
+            }
+            catch { }
+        }
+
+        /// <summary>工作集回收放到线程池, 绝不在 UI 线程调用 SetProcessWorkingSetSize(Win7 机械盘会卡数秒)。</summary>
+        private static void QueueWorkingSetTrim(long thresholdMb)
+        {
+            try
+            {
+                if ((DateTime.Now - _lastTrimQueuedAt).TotalSeconds < 60) return;
+                _lastTrimQueuedAt = DateTime.Now;
+                if (Interlocked.CompareExchange(ref _trimInFlight, 1, 0) != 0) return;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { TrimWorkingSetIfLarge(thresholdMb); }
+                    catch { }
+                    finally { Interlocked.Exchange(ref _trimInFlight, 0); }
+                });
+            }
+            catch { try { Interlocked.Exchange(ref _trimInFlight, 0); } catch { } }
+        }
+
+        /// <summary>后台刷新 IP/MAC 缓存; 网络枚举(VPN/禁用网卡/慢 DHCP)在 Win7 可能阻塞数秒, 不能上 UI 线程。</summary>
+        private static void QueueNetworkInfoRefresh()
+        {
+            try
+            {
+                DateTime now = DateTime.Now;
+                if (now < _netNextRefreshTry) return;
+                if (Interlocked.CompareExchange(ref _netRefreshInFlight, 1, 0) != 0) return;
+                _netNextRefreshTry = now.AddSeconds(30);   // 失败重试间隔, 防止慢网卡上每秒重试
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        NetworkInterface nic = FindPrimaryNic();
+                        string ip = "127.0.0.1";
+                        string mac = "00:00:00:00:00:00";
+                        bool found = false;
+                        if (nic != null)
+                        {
+                            try
+                            {
+                                foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
+                                {
+                                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                                    if (IPAddress.IsLoopback(ua.Address)) continue;
+                                    if (ua.Address.ToString().StartsWith("169.254.")) continue;
+                                    ip = ua.Address.ToString();
+                                    break;
+                                }
+                                string raw = nic.GetPhysicalAddress() == null ? "" : nic.GetPhysicalAddress().ToString();
+                                if (!string.IsNullOrEmpty(raw) && raw.Length >= 12)
+                                {
+                                    mac = string.Format("{0}:{1}:{2}:{3}:{4}:{5}",
+                                        raw.Substring(0, 2), raw.Substring(2, 2), raw.Substring(4, 2),
+                                        raw.Substring(6, 2), raw.Substring(8, 2), raw.Substring(10, 2));
+                                }
+                                found = true;
+                            }
+                            catch { }
+                        }
+                        lock (_netLock)
+                        {
+                            if (found)
+                            {
+                                _cachedIp = ip;
+                                _cachedMac = mac;
+                                _cachedNetAt = DateTime.Now;
+                            }
+                            else if (string.IsNullOrEmpty(_cachedIp))
+                            {
+                                // 没有可用网卡时保留回退值, 但 30s 后继续探测 (网络恢复后自动更新)
+                                _cachedIp = "127.0.0.1";
+                                _cachedMac = "00:00:00:00:00:00";
+                                _cachedNetAt = DateTime.MinValue;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally { Interlocked.Exchange(ref _netRefreshInFlight, 0); }
+                });
+            }
+            catch { try { Interlocked.Exchange(ref _netRefreshInFlight, 0); } catch { } }
+        }
+
+        /// <summary>UI 卡死看门狗: 后台每 250ms 检查一次心跳; 早于 Windows 5s 未响应判定主动退出。</summary>
+        private void StartUiWatchdog()
+        {
+            if (Interlocked.Exchange(ref _uiWatchdogStarted, 1) == 1) return;
+            BeatUi("startup");
+            try
+            {
+                Thread t = new Thread(delegate()
+                {
+                    while (!_uiWatchdogStop)
+                    {
+                        try
+                        {
+                            Thread.Sleep(250);
+                            if (_uiSessionLocked) continue;
+                            long nowTicks = DateTime.Now.Ticks;
+                            long suppress = Interlocked.Read(ref _uiWatchdogSuppressUntilTicks);
+                            if (nowTicks < suppress) continue;
+                            long armed = Interlocked.Read(ref _uiWatchdogArmedTicks);
+                            if (armed == 0) continue;
+                            if ((nowTicks - armed) < 3L * TimeSpan.TicksPerSecond) continue; // OnLoad 后 3s 宽限
+                            long beat = Interlocked.Read(ref _uiHeartbeatTicks);
+                            if (beat == 0) continue;
+                            double stall = (nowTicks - beat) / (double)TimeSpan.TicksPerSecond;
+                            if (stall <= 0) continue;
+                            // 不在此处用 BeatUi 伪装"恢复": 否则 >60s 的真卡死会被永久掩盖。
+                            // 睡眠/休眠由 PowerModeChanged 提前给 30s 宽限；无事件的时钟跳变
+                            // 宁可让 Guard/Service 快速重启，也不留下一个卡死的透明窗口。
+                            if (stall >= HangLogSeconds && Interlocked.Exchange(ref _uiHangLogged, 1) == 0)
+                            {
+                                string op;
+                                lock (_uiWatchLock) { op = _uiLastOperation; }
+                                string detail;
+                                try
+                                {
+                                    detail = "[Hang] uiStall=" + stall.ToString("F1") + "s lastOp=" + op +
+                                        " policy=" + (_screenshotPolicy == null ? "?" : _screenshotPolicy) +
+                                        " screen=" + SystemInformation.VirtualScreen.Width + "x" + SystemInformation.VirtualScreen.Height +
+                                        " ws=" + CurrentWorkingSetMB() + "MB";
+                                }
+                                catch { detail = "[Hang] uiStall=" + stall.ToString("F1") + "s lastOp=" + op; }
+                                // 写日志放线程池: 若 UI 卡在磁盘 I/O, 看门狗不能被同一磁盘再卡住
+                                ThreadPool.QueueUserWorkItem(delegate { AppendAuditLog("overlay_error.log", detail); });
+                            }
+                            if (stall >= HangExitSeconds)
+                            {
+                                // 退出前再确认一次: 若刚恢复心跳就放过; 真卡死则由 Guard/Service 2s 内复活
+                                long beat2 = Interlocked.Read(ref _uiHeartbeatTicks);
+                                double stall2 = (DateTime.Now.Ticks - beat2) / (double)TimeSpan.TicksPerSecond;
+                                if (stall2 >= HangExitSeconds)
+                                {
+                                    try { Environment.Exit(7); } catch { }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                });
+                t.IsBackground = true;
+                t.Name = "NetGuardUiWatchdog";
+                try { t.Priority = ThreadPriority.AboveNormal; } catch { } // 抢在 Windows 5s 判定前执行
+                t.Start();
+            }
+            catch { }
+        }
+
+        /// <summary>慢重绘诊断: 只在 >2s 时异步记一条, 不影响 UI。</summary>
+        private static void LogSlowRedraw(double elapsedMs)
+        {
+            try
+            {
+                if ((DateTime.Now - _lastSlowRedrawLog).TotalSeconds < 300) return;
+                _lastSlowRedrawLog = DateTime.Now;
+                double ms = elapsedMs;
+                ThreadPool.QueueUserWorkItem(delegate { AppendAuditLog("overlay_error.log", "slow redraw " + (int)ms + "ms"); });
+            }
+            catch { }
+        }
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        // FIX-C: 抑制 Win7/WER 的"程序已停止工作/未响应"系统弹窗; 崩溃由 Guard/Service 静默复活。
+        [DllImport("kernel32.dll")]
+        private static extern uint SetErrorMode(uint uMode);
+        private const uint SEM_FAILCRITICALERRORS = 0x0001;
+        private const uint SEM_NOGPFAULTERRORBOX = 0x0002;
+
+        /// <summary>供 Program.Main 在创建任何窗口前调用; 只影响本进程, 不弹系统崩溃/无响应框。</summary>
+        public static void SuppressSystemErrorDialogs()
+        {
+            try { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); } catch { }
+        }
+
+        // FIX-B B-2: 亮度采样改为"一次 StretchBlt 缩到小位图 + LockBits 批量读", 不再逐点 GetPixel(屏幕DC)
+        private const uint SRCCOPY = 0x00CC0020;
+        private const int HALFTONE = 4;
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+            IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
+
+        private System.Windows.Forms.Timer _refreshTimer;
+        private System.Windows.Forms.Timer _heartbeatTimer;
+        private System.Windows.Forms.Timer _topmostGuardTimer;
+
+        private string _serverIp = "127.0.0.1";
+        private int _serverPort = 8888;
+        private string _watermarkTemplate = "{username} | {dept} | {ip} | {time}";
+        private string _dept = "核心业务研发部";
+        private string _empId = "";
+        private int _opacity = 22; // 默认高雅微透 (0~255)，丝滑抗锯齿
+        private int _fontSize = 13;
+        private string _fontFamily = "Microsoft YaHei";
+        private bool _isBold = false;
+        private int _colorR = 120;
+        private int _colorG = 130;
+        private int _colorB = 145;
+        private int _spacingX = 380;
+        private int _spacingY = 240;
+        private int _angle = -22;
+
+        // ── 右上角标语模块 (v2.9) — 与平铺水印相互独立的第二个控制模块 ──
+        // 平铺水印在标语区域自动让位, 避免互相遮挡; 标语有自己的内容/字号/颜色/边距。
+        private bool _badgeEnabled = true;
+        private string _badgeText = "泄露必究，拍照留痕";
+        private int _badgeFontSize = 17;
+        private int _badgeR = 178, _badgeG = 34, _badgeB = 34;   // 警示暗红
+        private int _badgeMarginRight = 40;                      // 默认留 40px; 允许 0=贴右边缘
+        private int _badgeMarginTop = 14;
+        private int _badgeBgAlpha = 80;                          // 底色条透明度 (0=无底色)
+        private int _badgeTextAlpha = 235;                       // v2.10 标语文字透明度 (0~255)
+        private int _badgeBgR = -1, _badgeBgG = -1, _badgeBgB = -1; // v2.10 底纹颜色, -1=自动反差
+        // 背景自适应变色: 依据屏幕背景亮度自动切换深色/浅色墨水，并附加反向描边光晕,
+        // 保证水印在任何明暗背景下都不会完全融入背景 (目视可见) 且不干扰正常阅读。
+        private bool _adaptiveColor = true;
+        // v2.26: 由后台线程每 3 秒采样; 只读缓存, 绝不在 UI 线程做 420 次 GetPixel。
+        private volatile int _bgLuminance = -1; // 最近一次采样的屏幕背景中位亮度 (0~255), -1 表示未采样
+
+        // ── v2.7 策略版本 / 截图管控 / 本地持久化 ──────────────────────────
+        private int _tcpPort = 8889;                // 服务端 TCP 实时广播端口
+        private int _appliedRev = 0;                // 已应用的策略版本号 (心跳回报服务端)
+        private string _appliedHash = "";           // 已应用的策略指纹
+        private string _screenshotPolicy = "audit";
+        private string _lastWdaPolicy = "";
+        private bool _wdaBlocked = false;
+ // 截图管控: block/audit/watermark/allow
+        private string _policyCachePath = "";       // policy_cache.txt (服务端策略本地持久化)
+        private string _auditQueuePath = "";        // audit_queue.jsonl (审计事件待上传队列)
+        private bool _respawned = false;            // 由守护进程复活拉起 (首个心跳上报 tamperEvent)
+        private bool _policyTamper = false;         // v2.15: 本地策略文件被篡改 (首个心跳上报 tamperEvent)
+        private string _lastHklmPolicyText = null;  // v2.16: 最近一次见到的注册表策略文本 (变化检测)
+        private Random _rng = new Random();
+
+        // ── FIX-A 批次A (audit-overlay) 新增状态 ──────────────────────────────
+        // FIX OVL-02/OVL-03: WDA 状态闸门 + 心跳回报"防截屏是否真生效"
+        private bool _wdaEffective = true;               // 心跳 JSON 上报 (block 且 WDA 失败时为 false)
+        private DateTime _lastWdaRestartLog = DateTime.MinValue;
+        private DateTime _lastWdaUnsupportedLog = DateTime.MinValue;
+        // FIX OVL-05: 心跳/审计上传加固 (在途互斥 + 指数退避 5s→300s)
+        private static int _hbInFlight = 0;
+        private int _hbBackoffSec = 0;   // 0=当前 5s, 失败翻倍到 300s
+        private DateTime _hbNextTry = DateTime.MinValue;
+        private int _auditBackoffSec = 0;   // 0=当前 5s, 失败翻倍到 300s
+        private DateTime _auditNextTry = DateTime.MinValue;
+        // FIX OVL-11: 重绘异常兜底日志限流 (1 次/5 分钟)
+        private static DateTime _lastRedrawErrorLog = DateTime.MinValue;
+        // FIX-B B-1: 全屏帧缓冲复用 + 周期位图(tile)缓存 + 渲染签名短路
+        private Bitmap _frameBitmap = null;              // 全屏 ARGB 帧缓冲, 尺寸变化才重建
+        private Bitmap _periodBitmap = null;             // 一个周期的平铺位图 (spacingX × 2*spacingY)
+        private string _periodSig = "";                  // 周期位图渲染签名
+        private string _lastRenderSig = "";              // 整帧渲染签名 (未变化则整帧短路)
+        private RectangleF _stampContentBox = RectangleF.Empty; // 单块文字内容(含描边/旋转)包围盒
+        private const long MaxPeriodPixels = 4000000;    // 周期位图像素上限 (≈16MB), 超出回退矢量绘制
+        // FIX-B B-3 (OVL-08): WDA 调用去重 —— 已应用状态 + 失败 30s 退避
+        private string _wdaAppliedPolicy = "";           // ""=未知 / "block" / "none"
+        private DateTime _wdaRetryAt = DateTime.MinValue;
+
+        // ── FIX-C (现场 Win7 偶发"应用程序无响应") ────────────────────────────
+        // 1) 网络信息改后台线程刷新, UI 只读缓存; 2) 工作集回收移出 UI 线程;
+        // 3) UI 看门狗: 心跳 >3s 记日志, >4.2s 主动退出, 早于 Windows 5s 的"未响应"判定,
+        //    由 Guard/Service 2s 内复活, 用户不再看到卡死窗口; 4) 抑制 WER 弹窗。
+        private System.Windows.Forms.Timer _uiBeatTimer;
+        private static long _uiHeartbeatTicks = 0;                 // UI 线程心跳 (DateTime.Ticks, Interlocked)
+        private static string _uiLastOperation = "startup";        // 最后进入的 UI 操作, 卡死时定位
+        private static readonly object _uiWatchLock = new object();
+        private static volatile bool _uiWatchdogStop = false;
+        private static long _uiWatchdogArmedTicks = 0;             // OnLoad 后开始计时; 0=未武装
+        private static long _uiWatchdogSuppressUntilTicks = 0;     // 睡眠唤醒/切会话宽限
+        private static int _uiHangLogged = 0;                      // 一次卡死只写一条详细日志
+        private static int _uiWatchdogStarted = 0;
+        private static int _uiThreadId = 0;                       // 创建窗体/消息泵的 UI 线程 id
+        private static volatile bool _uiSessionLocked = false;    // 锁屏/断开会话期间不判卡死
+        private static int _trimInFlight = 0;                      // 工作集回收在途
+        private static DateTime _lastTrimQueuedAt = DateTime.MinValue;
+        private static int _netRefreshInFlight = 0;                // 网络信息后台刷新在途
+        private static DateTime _netNextRefreshTry = DateTime.MinValue;
+        private const int NetworkCacheSeconds = 300;               // IP/MAC 缓存 5 分钟
+        private const double HangLogSeconds = 3.0;                 // 卡死 3s 写 overlay_error.log
+        private const double HangExitSeconds = 4.2;                // 卡死 4.2s 主动退出 (Windows 5s 弹窗)
+        private static DateTime _lastSlowRedrawLog = DateTime.MinValue;
+
+        // v2.17: XP compatibility - Windows XP has no "Microsoft YaHei" installed and
+        // GDI+ silently substitutes an arbitrary default when the family is missing
+        // (Chinese glyphs can degrade to boxes). We probe the installed font list once
+        // per preference value and fall back YaHei -> SimHei -> SimSun, so the
+        // watermark always renders real glyphs on every OS / locale.
+        private static string _fontPrefCached = "\u0001";
+        private static string _fontResolvedCached = "SimSun";
+
+        private static string ResolveFontFamily(string preferred)
+        {
+            try
+            {
+                string pref = string.IsNullOrEmpty(preferred) ? "Microsoft YaHei" : preferred;
+                if (pref == _fontPrefCached) return _fontResolvedCached;
+                string[] candidates = new string[] { pref, "Microsoft YaHei", "微软雅黑", "SimHei", "黑体", "SimSun", "宋体" };
+                string pick = null;
+                try
+                {
+                    using (System.Drawing.Text.InstalledFontCollection ifc = new System.Drawing.Text.InstalledFontCollection())
+                    {
+                        foreach (string cand in candidates)
+                        {
+                            if (string.IsNullOrEmpty(cand)) continue;
+                            foreach (System.Drawing.FontFamily ff in ifc.Families)
+                            {
+                                if (string.Equals(ff.Name, cand, StringComparison.OrdinalIgnoreCase)) { pick = cand; break; }
+                            }
+                            if (pick != null) break;
+                        }
+                    }
+                }
+                catch { }
+                if (pick == null) pick = System.Drawing.FontFamily.GenericSansSerif.Name;
+                _fontPrefCached = pref;
+                _fontResolvedCached = pick;
+                return pick;
+            }
+            catch { return "SimSun"; }
+        }
+
+        public WatermarkForm()
+        {
+            // 0. 开启高 DPI 感知 (Windows 7/8/10/11 通用，防止 125%/150% 缩放导致虚拟全屏像素错位)
+            try { SetProcessDPIAware(); } catch { }
+
+            // FIX-C: 先启动 UI 卡死看门狗 (OnLoad 前只观察/不武装), 并预热 IP/MAC 后台缓存
+            _uiThreadId = Thread.CurrentThread.ManagedThreadId;
+            StartUiWatchdog();
+            QueueNetworkInfoRefresh();
+
+            // 1. 窗口基础样式: 无边框、全屏透明、置顶、无焦点
+            this.FormBorderStyle = FormBorderStyle.None;
+            this.ShowInTaskbar = false;
+            this.TopMost = true;
+            this.StartPosition = FormStartPosition.Manual;
+
+            // 2. 覆盖当前所有外接显示器 (多屏幕虚拟全屏)
+            UpdateVirtualScreenBounds();
+
+            // 3. 监听系统屏幕分辨率变更及插拔显示器事件 (多显示器/投影仪自适应)
+            try
+            {
+                // v2.26: SystemEvents 在自己的线程触发, 直接 SetBounds/UpdateLayeredWindow
+                //        不是线程安全的; 统一切回 UI 线程, 避免插投影仪/RDP 时卡死。
+                SystemEvents.DisplaySettingsChanged += delegate { OnDisplaySettingsChanged(); };
+            }
+            catch { }
+
+            // FIX-C: 睡眠唤醒/解锁时给看门狗 30s 宽限, 防止系统挂起期间被误判为 UI 卡死
+            try
+            {
+                SystemEvents.PowerModeChanged += delegate(object s, PowerModeChangedEventArgs e)
+                {
+                    if (e.Mode == PowerModes.Resume)
+                    {
+                        Interlocked.Exchange(ref _uiWatchdogSuppressUntilTicks, DateTime.Now.Ticks + 30L * TimeSpan.TicksPerSecond);
+                        BeatUi("resume");
+                    }
+                };
+                SystemEvents.SessionSwitch += delegate(object s, SessionSwitchEventArgs e)
+                {
+                    if (e.Reason == SessionSwitchReason.SessionUnlock)
+                    {
+                        _uiSessionLocked = false;
+                        Interlocked.Exchange(ref _uiWatchdogSuppressUntilTicks, DateTime.Now.Ticks + 15L * TimeSpan.TicksPerSecond);
+                        BeatUi("unlock");
+                    }
+                    else if (e.Reason == SessionSwitchReason.SessionLock ||
+                             e.Reason == SessionSwitchReason.ConsoleDisconnect ||
+                             e.Reason == SessionSwitchReason.RemoteDisconnect)
+                    {
+                        // 锁屏/RDP 断开时桌面线程可能长时间不泵消息, 看门狗不得误杀
+                        _uiSessionLocked = true;
+                        BeatUi("session-locked");
+                    }
+                    else if (e.Reason == SessionSwitchReason.ConsoleConnect ||
+                             e.Reason == SessionSwitchReason.RemoteConnect)
+                    {
+                        _uiSessionLocked = false;
+                        Interlocked.Exchange(ref _uiWatchdogSuppressUntilTicks, DateTime.Now.Ticks + 15L * TimeSpan.TicksPerSecond);
+                        BeatUi("session-connected");
+                    }
+                };
+            }
+            catch { }
+
+            // 4. 读取本地 server_config.txt 配置 + 服务端策略持久化缓存 (断网容灾)
+            LoadServerConfig();
+
+            // 4b. 由守护看门狗复活拉起时, 首个心跳上报 tamperEvent (服务端控制台告警)
+            try
+            {
+                string[] bootArgs = Environment.GetCommandLineArgs();
+                if (bootArgs != null)
+                {
+                    foreach (string a in bootArgs)
+                    {
+                        if (!string.IsNullOrEmpty(a) && a.ToLower().IndexOf("respawn") >= 0) { _respawned = true; break; }
+                    }
+                }
+            }
+            catch { }
+
+            // 4c. v2.26: 取消 TCP 长连。5000 台每台一条阻塞长连会占满服务端线程池,
+            //     且服务端首包是全网默认配置, 会把定向策略冲掉; 改由心跳 (≤6s) 拉取
+            //     该终端自己的有效策略。这里只保留后台采样线程。
+            try
+            {
+                Thread sampleThread = new Thread(delegate()
+                {
+                    while (true)
+                    {
+                        try { SampleBackgroundLuminance(); } catch { }
+                        // FIX-B B-2: 采样周期 3 秒 -> 10 秒 (背景亮度是慢变量, 10 秒足够)
+                        try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
+                    }
+                });
+                sampleThread.IsBackground = true;
+                sampleThread.Name = "NetGuardBgSample";
+                // FIX-B B-2: 采样线程降为低优先级, 不跟办公机前台应用抢 CPU
+                try { sampleThread.Priority = ThreadPriority.BelowNormal; } catch { }
+                sampleThread.Start();
+            }
+            catch { }
+
+            // 5. 定时 1 秒刷新置顶层级与时钟跳动 (硬件级重绘 ARGB 丝滑抗锯齿图层)
+            _refreshTimer = new System.Windows.Forms.Timer();
+            _refreshTimer.Interval = 1000;
+            _refreshTimer.Tick += delegate(object s, EventArgs e)
+            {
+                BeatUi("refresh");
+                EnforceTopMost();
+                // v2.26: 每秒兜底校准一次截图保护状态。
+                // 首次策略到达可能早于窗体句柄创建, BeginInvoke 失败后旧代码不会再次调用,
+                // 表现就是"切到 audit 仍然黑屏/不能截图"; 这里是幂等的。
+                BeatUi("screenshot");
+                EnforceScreenshotPolicy();
+                // FIX OVL-11: 走异常兜底封装, 失败限流写 overlay_error.log, 不让异常静默杀掉重绘
+                BeatUi("redraw");
+                SafeRedrawLayeredWatermark();
+            };
+            _refreshTimer.Start();
+
+            // 6. 极速置顶守护定时器 (300ms 快速巡检，对抗任务管理器、CAD、全屏播放器置顶抢占)
+            _topmostGuardTimer = new System.Windows.Forms.Timer();
+            _topmostGuardTimer.Interval = 300;
+            _topmostGuardTimer.Tick += delegate(object s, EventArgs e)
+            {
+                BeatUi("topmost");
+                EnforceTopMost();
+            };
+            _topmostGuardTimer.Start();
+
+            // 7. 定时向内网服务端异步上报心跳 (4500ms~6000ms 动态抖动，消除 5000+ 终端惊群效应)
+            Random rnd = new Random();
+            _heartbeatTimer = new System.Windows.Forms.Timer();
+            _heartbeatTimer.Interval = 4500 + rnd.Next(0, 1500);
+            _heartbeatTimer.Tick += delegate(object s, EventArgs e)
+            {
+                _heartbeatTimer.Interval = 4500 + rnd.Next(0, 1500);
+                BeatUi("heartbeat");
+                // v2.25 空闲兜底: 工作集偏高时回收一次; FIX-C 移到线程池, 不在 UI 线程做 SetProcessWorkingSetSize
+                QueueWorkingSetTrim(60 + CachedFrameMB());
+                AsyncSyncWithServer();
+            };
+            _heartbeatTimer.Start();
+
+            // FIX-C: 500ms UI 心跳; 只做 Interlocked, 几乎零开销
+            _uiBeatTimer = new System.Windows.Forms.Timer();
+            _uiBeatTimer.Interval = 500;
+            _uiBeatTimer.Tick += delegate(object s, EventArgs e)
+            {
+                BeatUi("beat");
+            };
+            _uiBeatTimer.Start();
+
+            // 启动时小幅抖动延迟异步上报 (0~1000ms)，打散开机瞬时峰值
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Thread.Sleep(rnd.Next(100, 1000));
+                AsyncSyncWithServer();
+            });
+        }
+
+        /// <summary>v2.26: 显示器/会话变化统一回 UI 线程处理, 避免跨线程 SetBounds/UpdateLayeredWindow。</summary>
+        private void OnDisplaySettingsChanged()
+        {
+            try
+            {
+                if (!this.IsHandleCreated) return;
+                BeatUi("displaychange");
+                this.BeginInvoke((MethodInvoker)delegate
+                {
+                    try
+                    {
+                        BeatUi("displaychange-ui");
+                        UpdateVirtualScreenBounds();
+                        SafeRedrawLayeredWatermark();   // FIX OVL-11: 异常兜底
+                    }
+                    catch { }
+                });
+            }
+            catch { }
+        }
+
+        private void UpdateVirtualScreenBounds()
+        {
+            try
+            {
+                Rectangle bounds = SystemInformation.VirtualScreen;
+                if (bounds.Width > 0 && bounds.Height > 0)
+                {
+                    this.SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+                }
+            }
+            catch { }
+        }
+
+        private void EnforceTopMost()
+        {
+            try
+            {
+                BeatUi("topmost");
+                // Win+D "显示桌面" 会把全屏覆盖窗最小化 —— 守护巡检立即还原并重新钉在顶层
+                if (this.WindowState == FormWindowState.Minimized)
+                {
+                    this.WindowState = FormWindowState.Normal;
+                    UpdateVirtualScreenBounds();
+                }
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            catch { }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // 关键: 赋予强制置顶、鼠标穿透、分层透明、无任务栏、无焦点特性
+                cp.ExStyle |= (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+                return cp;
+            }
+        }
+
+        /// <summary>
+        /// 核心消息循环拦截: 当任意第三方软件试图抢占置顶或修改本窗体 Z-Order 时，
+        /// 强制锁定 hwndInsertAfter 为 HWND_TOPMOST，确保永不被压入下层。
+        /// </summary>
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_WINDOWPOSCHANGING)
+            {
+                try
+                {
+                    WINDOWPOS wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
+                    wp.hwndInsertAfter = HWND_TOPMOST;
+                    wp.flags &= ~(uint)0x0004; // 确保不被移除 TOPMOST 标志
+                    Marshal.StructureToPtr(wp, m.LParam, true);
+                }
+                catch { }
+            }
+            else if (m.Msg == WM_ACTIVATEAPP || m.Msg == WM_DISPLAYCHANGE)
+            {
+                BeatUi("wndproc");
+                EnforceTopMost();
+            }
+
+            base.WndProc(ref m);
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+
+            // FIX-C: 窗体已创建, 武装 UI 看门狗; 3s 宽限后若 UI 心跳停滞即记录/主动退出
+            Interlocked.Exchange(ref _uiWatchdogArmedTicks, DateTime.Now.Ticks);
+            BeatUi("loaded");
+
+            // v2.7: 按服务端截图管控策略启用/解除硬件级防截屏 (block=捕获变黑, 其余=截图自带水印)
+            EnforceScreenshotPolicy();
+
+            EnforceTopMost();
+            SafeRedrawLayeredWatermark();   // FIX OVL-11: 异常兜底
+            StartGuardWatchdog();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            // FIX-C: 退出前停掉所有定时器/看门狗, 避免进程退出阶段误判
+            _uiWatchdogStop = true;
+            try { if (_uiBeatTimer != null) _uiBeatTimer.Stop(); } catch { }
+            try { if (_refreshTimer != null) _refreshTimer.Stop(); } catch { }
+            try { if (_topmostGuardTimer != null) _topmostGuardTimer.Stop(); } catch { }
+            try { if (_heartbeatTimer != null) _heartbeatTimer.Stop(); } catch { }
+            base.OnFormClosed(e);
+        }
+
+        /// <summary>
+        /// v2.7 反向看门狗: Guard 进程被终止后 2 秒内静默拉起, 与 Guard 形成
+        /// 互为守护闭环; SYSTEM 服务层再守护两者, 普通用户无法从任务管理器
+        /// 杀出持久缺口。
+        /// </summary>
+        private void StartGuardWatchdog()
+        {
+            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate()
+            {
+                // v2.20: Guard 名字从构建期烧入的配置取, 支持改名部署 (缺省回退原名)
+                string guardName = "WatermarkGuard.exe";
+                string guardProc = "WatermarkGuard";
+                try { if (!string.IsNullOrEmpty(BakedConfig.GuardExe)) guardName = BakedConfig.GuardExe; } catch { }
+                try { if (!string.IsNullOrEmpty(BakedConfig.GuardProc)) guardProc = BakedConfig.GuardProc; } catch { }
+                string guardPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, guardName);
+                while (true)
+                {
+                    try
+                    {
+                        if (System.IO.File.Exists(guardPath))
+                        {
+                            // v2.18: 按完整路径校验, 同名空壳进程不再能骗过反向看门狗
+                            bool running = false;
+                            string want = null;
+                            try { want = System.IO.Path.GetFullPath(guardPath); } catch { }
+                            System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName(guardProc);
+                            for (int i = 0; i < procs.Length; i++)
+                            {
+                                try
+                                {
+                                    bool pathOk = true;
+                                    if (want != null)
+                                    {
+                                        try
+                                        {
+                                            string actual = procs[i].MainModule == null ? null : procs[i].MainModule.FileName;
+                                            if (!string.IsNullOrEmpty(actual))
+                                                pathOk = string.Equals(System.IO.Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase);
+                                        }
+                                        catch { }
+                                    }
+                                    if (pathOk) { running = true; break; }
+                                }
+                                catch { }
+                                finally { try { procs[i].Dispose(); } catch { } }
+                            }
+                            if (!running)
+                            {
+                                System.Diagnostics.ProcessStartInfo pi = new System.Diagnostics.ProcessStartInfo(guardPath);
+                                pi.UseShellExecute = false;
+                                pi.CreateNoWindow = true;
+                                pi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+                                System.Diagnostics.Process.Start(pi);
+                            }
+                        }
+                    }
+                    catch { }
+                    System.Threading.Thread.Sleep(2000);
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        /// <summary>
+        /// v2.7 配置装载优先级: server_config.txt (安装基线) → policy_cache.txt (服务端最后一次下发的持久化)。
+        /// 彻底修复"服务器端数值没有存入本地、重启后回退默认"的问题。
+        /// </summary>
+        private void LoadServerConfig()
+        {
+            try
+            {
+                _policyCachePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
+                // v2.16k: 审计队列写入 audit 子目录 (install.cmd 已授权 Users 可写)
+                try
+                {
+                    string auditDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit");
+                    if (!Directory.Exists(auditDir)) Directory.CreateDirectory(auditDir);
+                }
+                catch { }
+                _auditQueuePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit\\audit_queue.jsonl");
+            }
+            catch { }
+            // v2.14: 构建期固化参数 (build_all.bat Step 0 编译进 exe) 作为最低基线。
+            // v2.15: 所有本地策略文件必须携带 HMAC-SHA256 签名 (密钥编译进 exe),
+            //        无签名/验签失败一律删除并上报 tamperEvent —— 员工手改透明度/模板
+            //        不再生效。HKLM 注册表副本由 SYSTEM 服务验证提升, 普通用户只读,
+            //        作为最高优先可信源兜底 (文件被删/被改均无法绕过)。
+            ApplyBakedConfig();
+            // v2.16: 策略文件彻底退役 —— 遗留 policy_cache.txt / server_config.txt 发现即删,
+            // 唯一持久层为 HKLM\\SOFTWARE\\NetGuard\\PolicyCache (SYSTEM 服务写入, 普通用户只读)
+            try
+            {
+                string legacyCache = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
+                if (File.Exists(legacyCache)) File.Delete(legacyCache);
+                string legacySrvCfg = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "server_config.txt");
+                if (File.Exists(legacySrvCfg)) File.Delete(legacySrvCfg);
+            }
+            catch { }
+            _lastHklmPolicyText = ReadHklmPolicyText();
+            ApplyHklmPolicyCache();
+        }
+
+        /// <summary>
+        /// v2.15 策略签名密钥: 由构建期固化的卸载密码 MD5 派生 (员工不可见, 编译进 exe)。
+        /// </summary>
+        private static byte[] PolicyHmacKey()
+        {
+            string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardPolicyCache|v2.16";
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+        }
+
+        /// <summary>
+        /// v2.15 对策略文本计算 HMAC-SHA256 (hex)。裸调用不用 using 的 IDisposable 语义歧义。
+        /// </summary>
+        private static string PolicyHmacHex(string content)
+        {
+            try
+            {
+                System.Security.Cryptography.HMACSHA256 h = new System.Security.Cryptography.HMACSHA256(PolicyHmacKey());
+                byte[] code = h.ComputeHash(Encoding.UTF8.GetBytes(content == null ? "" : content));
+                h.Clear();
+                StringBuilder sb = new StringBuilder(code.Length * 2);
+                foreach (byte b in code) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// v2.15 带签名校验的策略文件装载。验签失败 => 删除文件 + 标记篡改上报。
+        /// </summary>
+        /// <summary>
+        /// v2.16 运行期注册表轮询: SYSTEM 服务每 30 秒把最新服务端策略写入 HKLM,
+        /// Overlay 在心跳里检测值变化, 验签通过后立即应用 —— 策略更新延迟 <= 心跳间隔+30s。
+        /// </summary>
+        private void CheckHklmPolicyUpdate()
+        {
+            try
+            {
+                string text = ReadHklmPolicyText();
+                if (string.IsNullOrEmpty(text) || text == _lastHklmPolicyText) return;
+                _lastHklmPolicyText = text;
+                if (!IsPolicyTextTrusted(text)) return;
+                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// v2.16 读取 HKLM\\SOFTWARE\\NetGuard\\PolicyCache (普通用户只读)。
+        /// </summary>
+        private static string ReadHklmPolicyText()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
+                {
+                    if (k == null) return "";
+                    object v = k.GetValue("PolicyCache");
+                    return v == null ? "" : v.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// v2.15 校验策略文本: 末行必须是 #hmac=xx (对其余全文的 HMAC-SHA256)。
+        /// trimTrailing=true 时会容忍行尾差异 (写盘时 CRLF/读回一致即可)。
+        /// </summary>
+        private static bool IsPolicyTextTrusted(string text)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text)) return false;
+                int idx = text.LastIndexOf("#hmac=", StringComparison.Ordinal);
+                if (idx < 0) return false;
+                string body = text.Substring(0, idx);
+                string mac = text.Substring(idx + 6).Trim();
+                if (mac.Length != 64) return false;
+                string calc = PolicyHmacHex(body);
+                return calc.Length == 64 && calc == mac;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// v2.15 应用 HKLM\SOFTWARE\NetGuard\PolicyCache (SYSTEM 服务验证提升的可信副本)。
+        /// 普通用户对 HKLM 无写权限, 文件级篡改/删除均无法绕过此层。
+        /// </summary>
+        private void ApplyHklmPolicyCache()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
+                {
+                    if (k == null) return;
+                    object v = k.GetValue("PolicyCache");
+                    if (v == null) return;
+                    string text = v.ToString();
+                    if (!IsPolicyTextTrusted(text)) return;
+                    ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// v2.16b 直接应用策略行数组 (HKLM 注册表副本 / 运行期轮询共用解析核心)。
+        /// 键集合与解析语义和 ApplyPolicyKeyValueFile 的循环体完全一致。
+        /// </summary>
+        private void ApplyPolicyKeyValueLines(string[] lines)
+        {
+            if (lines == null) return;
+            try
+            {
+                bool explicitShot = false;
+                foreach (string line in lines)
+                {
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("#") || trimmed.StartsWith(";") || trimmed.Length < 3) continue;
+                    int eq = trimmed.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = trimmed.Substring(0, eq).Trim().ToLower();
+                    string val = trimmed.Substring(eq + 1).Trim();
+                    if (key == "server_ip") { if (val.Length > 0) _serverIp = val; }
+                    else if (key == "server_port") { int p; if (int.TryParse(val, out p) && p > 0 && p < 65536) _serverPort = p; }
+                    else if (key == "tcp_port") { int p; if (int.TryParse(val, out p) && p > 0 && p < 65536) _tcpPort = p; }
+                    else if (key == "opacity") { int v; if (int.TryParse(val, out v) && v >= 1 && v <= 255) _opacity = v; }
+                    else if (key == "font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _fontSize = v; }
+                    else if (key == "font_family") { if (val.Length > 0) _fontFamily = val; }
+                    else if (key == "is_bold") _isBold = (val == "1" || val.ToLower() == "true");
+                    else if (key == "template") { if (val.Length > 0) _watermarkTemplate = val; }
+                    else if (key == "dept") { if (val.Length > 0) _dept = val; }
+                    else if (key == "emp_id") { _empId = val; }
+                    else if (key == "color_rgb")
+                    {
+                        string[] rgb = val.Split(',');
+                        if (rgb.Length == 3)
+                        {
+                            int r, g2, b;
+                            if (int.TryParse(rgb[0].Trim(), out r) && int.TryParse(rgb[1].Trim(), out g2) && int.TryParse(rgb[2].Trim(), out b))
+                            {
+                                _colorR = r; _colorG = g2; _colorB = b;
+                            }
+                        }
+                    }
+                    else if (key == "spacing_x") { int v; if (int.TryParse(val, out v) && v >= 60 && v <= 2000) _spacingX = v; }
+                    else if (key == "spacing_y") { int v; if (int.TryParse(val, out v) && v >= 40 && v <= 2000) _spacingY = v; }
+                    else if (key == "angle") { int v; if (int.TryParse(val, out v) && v >= -90 && v <= 90) _angle = v; }
+                    // ── 右上角标语模块 (v2.9): 独立配置键 ──
+                    else if (key == "badge_enabled") _badgeEnabled = (val == "1" || val.ToLower() == "true");
+                    else if (key == "badge_text") { if (val.Length > 0 && val.Length <= 64) _badgeText = val; }
+                    else if (key == "badge_font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _badgeFontSize = v; }
+                    else if (key == "badge_color")
+                    {
+                        string[] bp = val.Split(',');
+                        int br2, bg2, bb2;
+                        if (bp.Length == 3 && int.TryParse(bp[0].Trim(), out br2) && int.TryParse(bp[1].Trim(), out bg2) && int.TryParse(bp[2].Trim(), out bb2)
+                            && br2 >= 0 && br2 <= 255 && bg2 >= 0 && bg2 <= 255 && bb2 >= 0 && bb2 <= 255)
+                        { _badgeR = br2; _badgeG = bg2; _badgeB = bb2; }
+                    }
+                    else if (key == "badge_margin_right") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 800) _badgeMarginRight = v; }
+                    else if (key == "badge_margin_top") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 400) _badgeMarginTop = v; }
+                    else if (key == "badge_bg_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeBgAlpha = v; }
+                    // v2.10: 标语文字透明度与底纹颜色
+                    else if (key == "badge_text_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeTextAlpha = v; }
+                    else if (key == "badge_bg_color")
+                    {
+                        string[] bp2 = val.Split(',');
+                        int br3, bg3, bb3;
+                        if (bp2.Length == 3 && int.TryParse(bp2[0].Trim(), out br3) && int.TryParse(bp2[1].Trim(), out bg3) && int.TryParse(bp2[2].Trim(), out bb3)
+                            && br3 >= 0 && br3 <= 255 && bg3 >= 0 && bg3 <= 255 && bb3 >= 0 && bb3 <= 255)
+                        { _badgeBgR = br3; _badgeBgG = bg3; _badgeBgB = bb3; }
+                        else if (val.Length == 0) { _badgeBgR = -1; _badgeBgG = -1; _badgeBgB = -1; }
+                    }
+                    else if (key == "adaptive_color") _adaptiveColor = (val == "1" || val.ToLower() == "true");
+                    else if (key == "policy_rev") { int v; if (int.TryParse(val, out v) && v >= 0) _appliedRev = v; }
+                    else if (key == "policy_hash") _appliedHash = val;
+                    else if (key == "screenshot_policy")
+                    {
+                        if (val == "block" || val == "audit" || val == "watermark" || val == "allow")
+                        {
+                            _screenshotPolicy = val;
+                            explicitShot = true;
+                        }
+                    }
+                    else if (key == "anti_capture")
+                    {
+                        // 旧版兼容: 仅在未显式给出 screenshot_policy 时把 anti_capture 映射为四级策略
+                        if (!explicitShot) _screenshotPolicy = (val == "1" || val.ToLower() == "true") ? "block" : "watermark";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// v2.14 应用构建期固化的连接参数 (ConfigBaked.cs 编译进本 exe)。
+        /// </summary>
+        private void ApplyBakedConfig()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(BakedConfig.ServerIp)) _serverIp = BakedConfig.ServerIp;
+                if (BakedConfig.ServerPort > 0 && BakedConfig.ServerPort < 65536) _serverPort = BakedConfig.ServerPort;
+                if (BakedConfig.TcpPort > 0 && BakedConfig.TcpPort < 65536) _tcpPort = BakedConfig.TcpPort;
+            }
+            catch { }
+        }
+
+        private void ApplyPolicyKeyValueFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                bool explicitShot = false;
+                foreach (string line in lines)
+                {
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("#") || trimmed.StartsWith(";") || trimmed.Length < 3) continue;
+                    int eq = trimmed.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = trimmed.Substring(0, eq).Trim().ToLower();
+                    string val = trimmed.Substring(eq + 1).Trim();
+                    if (key == "server_ip") { if (val.Length > 0) _serverIp = val; }
+                    else if (key == "server_port") { int p; if (int.TryParse(val, out p) && p > 0 && p < 65536) _serverPort = p; }
+                    else if (key == "tcp_port") { int p; if (int.TryParse(val, out p) && p > 0 && p < 65536) _tcpPort = p; }
+                    else if (key == "opacity") { int v; if (int.TryParse(val, out v) && v >= 1 && v <= 255) _opacity = v; }
+                    else if (key == "font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _fontSize = v; }
+                    else if (key == "font_family") { if (val.Length > 0) _fontFamily = val; }
+                    else if (key == "is_bold") _isBold = (val == "1" || val.ToLower() == "true");
+                    else if (key == "template") { if (val.Length > 0) _watermarkTemplate = val; }
+                    else if (key == "dept") { if (val.Length > 0) _dept = val; }
+                    else if (key == "emp_id") { _empId = val; }
+                    else if (key == "color_rgb")
+                    {
+                        string[] rgb = val.Split(',');
+                        if (rgb.Length == 3)
+                        {
+                            int r, g2, b;
+                            if (int.TryParse(rgb[0].Trim(), out r) && int.TryParse(rgb[1].Trim(), out g2) && int.TryParse(rgb[2].Trim(), out b))
+                            {
+                                _colorR = r; _colorG = g2; _colorB = b;
+                            }
+                        }
+                    }
+                    else if (key == "spacing_x") { int v; if (int.TryParse(val, out v) && v >= 60 && v <= 2000) _spacingX = v; }
+                    else if (key == "spacing_y") { int v; if (int.TryParse(val, out v) && v >= 40 && v <= 2000) _spacingY = v; }
+                    else if (key == "angle") { int v; if (int.TryParse(val, out v) && v >= -90 && v <= 90) _angle = v; }
+                    // ── 右上角标语模块 (v2.9): 独立配置键 ──
+                    else if (key == "badge_enabled") _badgeEnabled = (val == "1" || val.ToLower() == "true");
+                    else if (key == "badge_text") { if (val.Length > 0 && val.Length <= 64) _badgeText = val; }
+                    else if (key == "badge_font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _badgeFontSize = v; }
+                    else if (key == "badge_color")
+                    {
+                        string[] bp = val.Split(',');
+                        int br2, bg2, bb2;
+                        if (bp.Length == 3 && int.TryParse(bp[0].Trim(), out br2) && int.TryParse(bp[1].Trim(), out bg2) && int.TryParse(bp[2].Trim(), out bb2)
+                            && br2 >= 0 && br2 <= 255 && bg2 >= 0 && bg2 <= 255 && bb2 >= 0 && bb2 <= 255)
+                        { _badgeR = br2; _badgeG = bg2; _badgeB = bb2; }
+                    }
+                    else if (key == "badge_margin_right") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 800) _badgeMarginRight = v; }
+                    else if (key == "badge_margin_top") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 400) _badgeMarginTop = v; }
+                    else if (key == "badge_bg_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeBgAlpha = v; }
+                    // v2.10: 标语文字透明度与底纹颜色
+                    else if (key == "badge_text_alpha") { int v; if (int.TryParse(val, out v) && v >= 0 && v <= 255) _badgeTextAlpha = v; }
+                    else if (key == "badge_bg_color")
+                    {
+                        string[] bp2 = val.Split(',');
+                        int br3, bg3, bb3;
+                        if (bp2.Length == 3 && int.TryParse(bp2[0].Trim(), out br3) && int.TryParse(bp2[1].Trim(), out bg3) && int.TryParse(bp2[2].Trim(), out bb3)
+                            && br3 >= 0 && br3 <= 255 && bg3 >= 0 && bg3 <= 255 && bb3 >= 0 && bb3 <= 255)
+                        { _badgeBgR = br3; _badgeBgG = bg3; _badgeBgB = bb3; }
+                        else if (val.Length == 0) { _badgeBgR = -1; _badgeBgG = -1; _badgeBgB = -1; }
+                    }
+                    else if (key == "adaptive_color") _adaptiveColor = (val == "1" || val.ToLower() == "true");
+                    else if (key == "policy_rev") { int v; if (int.TryParse(val, out v) && v >= 0) _appliedRev = v; }
+                    else if (key == "policy_hash") _appliedHash = val;
+                    else if (key == "screenshot_policy")
+                    {
+                        if (val == "block" || val == "audit" || val == "watermark" || val == "allow")
+                        {
+                            _screenshotPolicy = val;
+                            explicitShot = true;
+                        }
+                    }
+                    else if (key == "anti_capture")
+                    {
+                        // 旧版兼容: 仅在未显式给出 screenshot_policy 时把 anti_capture 映射为四级策略
+                        if (!explicitShot) _screenshotPolicy = (val == "1" || val.ToLower() == "true") ? "block" : "watermark";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// v2.7 核心: 服务端下发的策略立即原子落盘 (临时文件 + 替换), 断网或重启后仍保持最后策略。
+        /// </summary>
+        /// <summary>v2.9 右上角标语底条用圆角矩形路径</summary>
+        private static GraphicsPath RoundedRectPath(Rectangle r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = radius * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            p.AddArc(r.X, r.Y, d, d, 180f, 90f);
+            p.AddArc(r.Right - d, r.Y, d, d, 270f, 90f);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0f, 90f);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90f, 90f);
+            p.CloseFigure();
+            return p;
+        }
+
+        private static string JsonEsc(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            return value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n");
+        }
+
+        private void AsyncSyncWithServer()
+        {
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                // FIX OVL-05 (契约 C10-HTTP): 在途互斥, 上一发未回时本轮直接跳过,
+                // 避免服务端卡顿时每 4.5~6 秒堆一个阻塞线程。
+                if (Interlocked.Exchange(ref _hbInFlight, 1) == 1) return;
+                try
+                {
+                    // FIX OVL-05: 指数退避 5s→300s, 服务端故障期不再每 5 秒轰一次
+                    if (DateTime.Now < _hbNextTry) return;
+                    try
+                    {
+                        string url = string.Format("http://{0}:{1}/api/clients/heartbeat", _serverIp, _serverPort);
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                        req.Method = "POST";
+                        req.ContentType = "application/json; charset=utf-8";
+                        req.Timeout = 2000;
+                        // FIX OVL-05 (契约 C10-HTTP): 纯内网强制直连 (否则 IE 代理/WPAD 会让
+                        // 内网请求失败或极慢); 响应体读取单独限时, 否则服务端卡住时阻塞 300 秒。
+                        req.Proxy = null;
+                        req.ReadWriteTimeout = 3000;
+                        req.KeepAlive = false;
+
+                        // v2.7: 心跳扩展 —— 回报已应用策略版本/指纹/截图策略, 服务端据此计算"策略达标率";
+                        //        防篡改复活拉起时附带 tamperEvent 告警
+                        string tamperNote = _respawned ? "guard-respawn" : (_policyTamper ? "policy-tamper" : "");
+                        // v2.15: 本地策略被篡改时附带 tamperEvent 上报 (一次性)
+                        string tamperPart = tamperNote.Length > 0 ? ",\"tamperEvent\":true,\"tamperNote\":\"" + tamperNote + "\"" : "";
+                        if (_policyTamper) _policyTamper = false;
+                        // (原单行判定由上方三行替代)
+                        // FIX OVL-03 (契约 C4): 末尾追加 wdaEffective, 让服务端知道 block 是否真生效
+                        string jsonBody = string.Format(
+                            "{{\"deviceId\":\"{0}\",\"hostname\":\"{1}\",\"ip\":\"{2}\",\"mac\":\"{3}\",\"username\":\"{4}\",\"status\":\"online\",\"os\":\"Windows\",\"osVersion\":\"{5}\",\"agentVersion\":\"2.28\",\"appliedRev\":{6},\"appliedHash\":\"{7}\",\"screenshotPolicy\":\"{8}\"{9},\"wdaEffective\":{10}}}",
+                            JsonEsc(Environment.MachineName), JsonEsc(Environment.MachineName), JsonEsc(GetLocalIP()), JsonEsc(GetLocalMac()), JsonEsc(Environment.UserName),
+                            JsonEsc(Environment.OSVersion.VersionString), _appliedRev, JsonEsc(_appliedHash), _screenshotPolicy, tamperPart,
+                            _wdaEffective ? "true" : "false");
+                        byte[] data = Encoding.UTF8.GetBytes(jsonBody);
+                        req.ContentLength = data.Length;
+                        using (Stream stream = req.GetRequestStream())
+                        {
+                            stream.Write(data, 0, data.Length);
+                        }
+
+                        using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                        using (StreamReader reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                        {
+                            // FIX OVL-05: 非 2xx 视为失败 (进入退避), 不应用响应体
+                            int code = (int)res.StatusCode;
+                            if (code < 200 || code >= 300) throw new WebException("heartbeat http status " + code);
+                            string respText = reader.ReadToEnd();
+                            ParseServerConfigResponse(respText);
+                            FlushAuditQueue();
+                            if (_respawned) _respawned = false;
+                        }
+                        _hbBackoffSec = 0;              // 成功复位退避
+                        _hbNextTry = DateTime.MinValue;
+                    }
+                    catch
+                    {
+                        // 纯内网脱机容灾：网络不通时不影响本地水印守护
+                        _hbBackoffSec = Math.Min(300, (_hbBackoffSec <= 0 ? 5 : _hbBackoffSec * 2));
+                        _hbNextTry = DateTime.Now.AddSeconds(_hbBackoffSec);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _hbInFlight, 0);
+                }
+            });
+        }
+
+        /// <summary>
+        /// v2.7 服务端策略应答解析 (心跳响应 / TCP 实时推送)。
+        /// 旧实现用 IndexOf 裸找键值, 数字与布尔字段 (opacity/fontSize/spacing/rotation/isBold) 永远解析失败,
+        /// 导致"服务端改什么终端都用默认值"; 现改用 MiniJson 稳健提取器, 全字段生效并持久化本地。
+        /// </summary>
+        private void ParseServerConfigResponse(string json)
+        {
+            if (string.IsNullOrEmpty(json) || json.Length < 8) return;
+            try
+            {
+                bool changed = false;
+
+                // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后落盘并回报 ──
+                double revNum = MiniJson.ExtractJsonNumber(json, "policyRev");
+                if (!double.IsNaN(revNum))
+                {
+                    int rev = (int)revNum;
+                    if (rev >= 0 && rev != _appliedRev) { _appliedRev = rev; changed = true; }
+                }
+                string srvHash = MiniJson.ExtractJsonString(json, "policyHash");
+                if (srvHash.Length > 0 && srvHash != _appliedHash) { _appliedHash = srvHash; changed = true; }
+
+                // ── 截图管控策略 (block / audit / watermark / allow) ──
+                string shot = MiniJson.ExtractJsonString(json, "screenshotPolicy").Trim().ToLower();
+                if (shot.Length > 0 && shot != _screenshotPolicy &&
+                    (shot == "block" || shot == "audit" || shot == "watermark" || shot == "allow"))
+                {
+                    _screenshotPolicy = shot;
+                    changed = true;
+                    try { this.BeginInvoke((MethodInvoker)delegate { EnforceScreenshotPolicy(); }); } catch { }
+                }
+
+                double opNum = MiniJson.ExtractJsonNumber(json, "opacity");
+                if (!double.IsNaN(opNum))
+                {
+                    int op = (int)Math.Round(opNum);
+                    if (op >= 1 && op <= 255 && op != _opacity) { _opacity = op; changed = true; }
+                }
+
+                double fsNum = MiniJson.ExtractJsonNumber(json, "fontSize");
+                if (!double.IsNaN(fsNum))
+                {
+                    int fs = (int)Math.Round(fsNum);
+                    if (fs >= 8 && fs <= 60 && fs != _fontSize) { _fontSize = fs; changed = true; }
+                }
+
+                string ff = MiniJson.ExtractJsonString(json, "fontFamily");
+                if (ff.Length > 0 && ff != _fontFamily) { _fontFamily = ff; changed = true; }
+
+                if (MiniJson.HasJsonField(json, "fontWeight"))
+                {
+                    bool bold = MiniJson.ExtractJsonString(json, "fontWeight").Trim().ToLower() == "bold";
+                    if (bold != _isBold) { _isBold = bold; changed = true; }
+                }
+                else if (MiniJson.HasJsonField(json, "isBold"))
+                {
+                    bool bold2 = MiniJson.ExtractJsonBool(json, "isBold");
+                    if (bold2 != _isBold) { _isBold = bold2; changed = true; }
+                }
+
+                string rgb = MiniJson.ExtractJsonString(json, "colorRgb");
+                if (rgb.Length > 0)
+                {
+                    string[] parts = rgb.Split(',');
+                    if (parts.Length == 3)
+                    {
+                        int r, g2, b;
+                        if (int.TryParse(parts[0].Trim(), out r) && int.TryParse(parts[1].Trim(), out g2) && int.TryParse(parts[2].Trim(), out b))
+                        {
+                            if (r != _colorR || g2 != _colorG || b != _colorB) { _colorR = r; _colorG = g2; _colorB = b; changed = true; }
+                        }
+                    }
+                }
+
+                double sxNum = MiniJson.ExtractJsonNumber(json, "spacingX");
+                if (!double.IsNaN(sxNum)) { int v = (int)Math.Round(sxNum); if (v >= 60 && v <= 2000 && v != _spacingX) { _spacingX = v; changed = true; } }
+
+                double syNum = MiniJson.ExtractJsonNumber(json, "spacingY");
+                if (!double.IsNaN(syNum)) { int v = (int)Math.Round(syNum); if (v >= 40 && v <= 2000 && v != _spacingY) { _spacingY = v; changed = true; } }
+
+                double angNum = MiniJson.ExtractJsonNumber(json, "angle");
+                if (!double.IsNaN(angNum)) { int v = (int)Math.Round(angNum); if (v >= -90 && v <= 90 && v != _angle) { _angle = v; changed = true; } }
+
+                string tpl = MiniJson.ExtractJsonString(json, "template");
+                if (tpl.Length > 0 && tpl != _watermarkTemplate) { _watermarkTemplate = tpl; changed = true; }
+
+                string dept = MiniJson.ExtractJsonString(json, "dept");
+                if (dept.Length > 0 && dept != _dept) { _dept = dept; changed = true; }
+
+                if (MiniJson.HasJsonField(json, "adaptiveColor"))
+                {
+                    bool ad = MiniJson.ExtractJsonBool(json, "adaptiveColor");
+                    if (ad != _adaptiveColor) { _adaptiveColor = ad; changed = true; }
+                }
+
+                // ── 右上角标语模块 (v2.9): 独立 JSON 字段, 不影响平铺水印任何参数 ──
+                if (MiniJson.HasJsonField(json, "badgeEnabled"))
+                {
+                    bool be = MiniJson.ExtractJsonBool(json, "badgeEnabled");
+                    if (be != _badgeEnabled) { _badgeEnabled = be; changed = true; }
+                }
+                string btxt = MiniJson.ExtractJsonString(json, "badgeText");
+                if (btxt.Length > 0 && btxt.Length <= 64 && btxt != _badgeText) { _badgeText = btxt; changed = true; }
+                double bfs = MiniJson.ExtractJsonNumber(json, "badgeFontSize");
+                if (!double.IsNaN(bfs)) { int v = (int)Math.Round(bfs); if (v >= 8 && v <= 60 && v != _badgeFontSize) { _badgeFontSize = v; changed = true; } }
+                string brgb = MiniJson.ExtractJsonString(json, "badgeColorRgb");
+                if (brgb.Length > 0)
+                {
+                    string[] parts = brgb.Split(',');
+                    if (parts.Length == 3)
+                    {
+                        int r, g2, b;
+                        if (int.TryParse(parts[0].Trim(), out r) && int.TryParse(parts[1].Trim(), out g2) && int.TryParse(parts[2].Trim(), out b)
+                            && r >= 0 && r <= 255 && g2 >= 0 && g2 <= 255 && b >= 0 && b <= 255)
+                        {
+                            if (r != _badgeR || g2 != _badgeG || b != _badgeB) { _badgeR = r; _badgeG = g2; _badgeB = b; changed = true; }
+                        }
+                    }
+                }
+                double bmr = MiniJson.ExtractJsonNumber(json, "badgeMarginRight");
+                if (!double.IsNaN(bmr)) { int v = (int)Math.Round(bmr); if (v >= 0 && v <= 800 && v != _badgeMarginRight) { _badgeMarginRight = v; changed = true; } }
+                double bmt = MiniJson.ExtractJsonNumber(json, "badgeMarginTop");
+                if (!double.IsNaN(bmt)) { int v = (int)Math.Round(bmt); if (v >= 0 && v <= 400 && v != _badgeMarginTop) { _badgeMarginTop = v; changed = true; } }
+                double bba = MiniJson.ExtractJsonNumber(json, "badgeBgAlpha");
+                if (!double.IsNaN(bba)) { int v = (int)Math.Round(bba); if (v >= 0 && v <= 255 && v != _badgeBgAlpha) { _badgeBgAlpha = v; changed = true; } }
+                // v2.10: 标语文字透明度与底纹颜色 (空串=恢复自动反差)
+                double bta = MiniJson.ExtractJsonNumber(json, "badgeTextAlpha");
+                if (!double.IsNaN(bta)) { int v = (int)Math.Round(bta); if (v >= 0 && v <= 255 && v != _badgeTextAlpha) { _badgeTextAlpha = v; changed = true; } }
+                if (MiniJson.HasJsonField(json, "badgeBgColorRgb"))
+                {
+                    string bcol2 = MiniJson.ExtractJsonString(json, "badgeBgColorRgb").Trim();
+                    int nbgR = _badgeBgR, nbgG = _badgeBgG, nbgB = _badgeBgB;
+                    string[] bparts = bcol2.Split(',');
+                    int br4, bg4, bb4;
+                    if (bparts.Length == 3 && int.TryParse(bparts[0].Trim(), out br4) && int.TryParse(bparts[1].Trim(), out bg4) && int.TryParse(bparts[2].Trim(), out bb4)
+                        && br4 >= 0 && br4 <= 255 && bg4 >= 0 && bg4 <= 255 && bb4 >= 0 && bb4 <= 255)
+                    { nbgR = br4; nbgG = bg4; nbgB = bb4; }
+                    else if (bcol2.Length == 0) { nbgR = -1; nbgG = -1; nbgB = -1; }
+                    if (nbgR != _badgeBgR || nbgG != _badgeBgG || nbgB != _badgeBgB) { _badgeBgR = nbgR; _badgeBgG = nbgG; _badgeBgB = nbgB; changed = true; }
+                }
+
+                if (changed)
+                {
+                    CheckHklmPolicyUpdate(); // v2.16: 持久化转 HKLM, 注册表有更新则即时应用
+                }
+            }
+            catch { }
+        }
+
+        // ── FIX OVL-02/OVL-03/OVL-11: audit 目录日志与 WDA 重启闸门辅助 ──────────
+        /// <summary>FIX OVL-02/03/11: 写 audit\ 下的状态日志; 失败静默 (日志不能影响水印)。</summary>
+        private static void AppendAuditLog(string fileName, string message)
+        {
+            try
+            {
+                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, fileName),
+                    "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + message + "\r\n", Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        /// <summary>FIX OVL-11: 重绘失败日志, 限流 1 次/5 分钟, 避免异常循环写爆磁盘。</summary>
+        private static void LogRedrawFailure(string message)
+        {
+            try
+            {
+                if ((DateTime.Now - _lastRedrawErrorLog).TotalSeconds < 300) return;
+                _lastRedrawErrorLog = DateTime.Now;
+                AppendAuditLog("overlay_error.log", "redraw failed: " + message);
+            }
+            catch { }
+        }
+
+        /// <summary>FIX OVL-02: block→audit 清 WDA 失败时的重启闸门文件 (10 分钟最多重启一次)。</summary>
+        private static string WdaRestartMarkerPath()
+        {
+            try { return Path.Combine(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit"), "wda_restart.marker"); }
+            catch { return ""; }
+        }
+
+        private static DateTime GetWdaRestartMarkerTime()
+        {
+            try
+            {
+                string p = WdaRestartMarkerPath();
+                if (p.Length > 0 && File.Exists(p)) return File.GetLastWriteTime(p);
+            }
+            catch { }
+            return DateTime.MinValue;
+        }
+
+        private static bool TouchWdaRestartMarker()
+        {
+            try
+            {
+                string p = WdaRestartMarkerPath();
+                if (p.Length == 0) return false;
+                Directory.CreateDirectory(Path.GetDirectoryName(p));
+                File.WriteAllText(p, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), Encoding.UTF8);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// v2.7 截图管控执行器: 按 _screenshotPolicy 动态开关硬件级 WDA 保护。
+        ///   block    → 叠加层受 WDA_MONITOR 保护, 任何 GDI/DXGI 捕获输出为纯黑 (完全不能截图)
+        ///   audit    → 截图放行 + 水印 + 事件上报
+        ///   watermark→ 截图放行但强制自带水印 (默认企业 DLP 模式)
+        ///   allow    → 完全放开, 仅保留水印显示
+        /// </summary>
+        private void EnforceScreenshotPolicy()
+        {
+            try
+            {
+                if (!this.IsHandleCreated) return;
+                if (_lastWdaPolicy != _screenshotPolicy)
+                {
+                    _lastWdaPolicy = _screenshotPolicy;
+                    try
+                    {
+                        string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit");
+                        Directory.CreateDirectory(dir);
+                        File.AppendAllText(Path.Combine(dir, "overlay_policy.log"),
+                            "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] screenshot_policy=" + _screenshotPolicy + "\r\n", Encoding.UTF8);
+                    }
+                    catch { }
+                }
+                bool wantBlock = _screenshotPolicy == "block";
+                if (!wantBlock && _wdaBlocked && DateTime.Now >= _wdaRetryAt)
+                {
+                    // FIX OVL-02 (契约 C4): 先原地清除 WDA; 只有清除失败才允许"换干净窗口",
+                    // 且用 audit\wda_restart.marker 做 10 分钟闸门, 根除每 3~4 秒自杀的永久
+                    // 重启循环 (HKLM 与心跳策略口径不一致时, 旧逻辑会无限循环)。
+                    // FIX-B B-3: 清除失败后 30 秒才重试, 不再每秒调用 SetWindowDisplayAffinity。
+                    bool cleared = false;
+                    try { cleared = SetWindowDisplayAffinity(this.Handle, 0); } catch { }
+                    if (cleared)
+                    {
+                        _wdaBlocked = false;
+                        _wdaEffective = true;
+                        _wdaAppliedPolicy = "none";
+                        _wdaRetryAt = DateTime.MinValue;
+                        AppendAuditLog("overlay_wda.log", "block->audit cleared");
+                    }
+                    else
+                    {
+                        _wdaAppliedPolicy = "block";
+                        _wdaRetryAt = DateTime.Now.AddSeconds(30);
+                        DateTime markerAt = GetWdaRestartMarkerTime();
+                        bool canRestart = (markerAt == DateTime.MinValue) || ((DateTime.Now - markerAt).TotalMinutes >= 10);
+                        if (canRestart)
+                        {
+                            // FIX OVL-02: 闸门文件写不进去就绝不退出, 否则会退化成旧版"每 3~4 秒
+                            // 自杀一次"的无限重启循环 (audit 目录权限异常时)。
+                            if (TouchWdaRestartMarker())
+                            {
+                                AppendAuditLog("overlay_wda.log", "block->audit clear failed; restarting overlay for clean WDA window (10min gate)");
+                                try { Environment.Exit(0); } catch { }
+                            }
+                            else
+                            {
+                                AppendAuditLog("overlay_wda.log", "block->audit clear failed; marker not writable, keep running");
+                            }
+                        }
+                        else if ((DateTime.Now - _lastWdaRestartLog).TotalMinutes >= 10)
+                        {
+                            _lastWdaRestartLog = DateTime.Now;
+                            AppendAuditLog("overlay_wda.log", "block->audit clear failed; restart suppressed by 10min marker, keep running");
+                        }
+                    }
+                }
+                // FIX-B B-3 (OVL-08): 只有"期望状态 != 已应用状态"且退避到期才调用 WDA;
+                // 稳态下每秒巡检不再触碰 SetWindowDisplayAffinity (旧实现每秒都调一次)。
+                string wdaDesired = wantBlock ? "block" : "none";
+                if (wdaDesired != _wdaAppliedPolicy && DateTime.Now >= _wdaRetryAt)
+                {
+                    bool wdaOk = false;
+                    try { wdaOk = SetWindowDisplayAffinity(this.Handle, wantBlock ? WDA_MONITOR : 0); } catch { }
+                    if (wantBlock)
+                    {
+                        _wdaBlocked = wdaOk;
+                        // FIX OVL-03 (契约 C4): WDA 失败不再静默 —— 写日志, 并让心跳上报
+                        // wdaEffective=false, 服务端才能看出"block 策略未真正生效"。
+                        _wdaEffective = wdaOk;
+                        if (wdaOk)
+                        {
+                            _wdaAppliedPolicy = "block";
+                            _wdaRetryAt = DateTime.MinValue;
+                        }
+                        else
+                        {
+                            _wdaAppliedPolicy = "";
+                            _wdaRetryAt = DateTime.Now.AddSeconds(30);   // FIX-B B-3: 失败 30s 退避
+                            if ((DateTime.Now - _lastWdaUnsupportedLog).TotalMinutes >= 10)
+                            {
+                                _lastWdaUnsupportedLog = DateTime.Now;
+                                AppendAuditLog("overlay_wda.log", "WDA unsupported/failed (block ineffective)");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _wdaEffective = true;
+                        _wdaBlocked = false;
+                        if (wdaOk)
+                        {
+                            _wdaAppliedPolicy = "none";
+                            _wdaRetryAt = DateTime.MinValue;
+                        }
+                        else
+                        {
+                            _wdaAppliedPolicy = "";
+                            _wdaRetryAt = DateTime.Now.AddSeconds(30);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// v2.7 TCP 实时策略通道: 连接服务端 8889 广播端口, 服务端一保存策略立即秒级下发;
+        /// 断线自动重连 (5~8s 退避), 纯接收不回包, 对服务端零压力。
+        /// </summary>
+        private void TcpPolicyListener()
+        {
+            while (true)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = new TcpClient();
+                    client.NoDelay = true;
+                    client.Connect(_serverIp, _tcpPort);
+                    using (System.IO.StreamReader reader = new System.IO.StreamReader(client.GetStream(), Encoding.UTF8))
+                    {
+                        while (true)
+                        {
+                            string line = reader.ReadLine();
+                            if (line == null) break;
+                            if (line.Trim().Length > 0)
+                            {
+                                ParseServerConfigResponse(line);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                try { if (client != null) client.Close(); } catch { }
+                try { Thread.Sleep(5000 + _rng.Next(0, 3000)); } catch { Thread.Sleep(5000); }
+            }
+        }
+
+        // ── FIX OVL-06 (契约 C1): 审计队列"分段"上传端 ──────────────────────────
+        // 目录 <安装目录>\audit\; 文件 audit_queue.<ticks>.<seq>.jsonl 由 Guard 唯一写入,
+        // legacy audit_queue.jsonl 视为最旧段 (Guard 不再追加); Overlay 是唯一上传者:
+        // 每次心跳成功后按 legacy → ticks 升序枚举, 单轮最多 3 段 / 合计 ≤512KB,
+        // HTTP 2xx 才删段, 失败停止本轮并按 5s→300s 指数退避; 不再使用 .sending。
+        private class AuditSegment
+        {
+            public string Path = "";
+            public bool IsLegacy = false;
+            public long Ticks = 0;
+            public int Seq = 0;
+        }
+
+        private static DateTime _lastAuditSkipLog = DateTime.MinValue;
+
+        private static string AuditDirPath()
+        {
+            try { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit"); }
+            catch { return ""; }
+        }
+
+        /// <summary>FIX OVL-06: 枚举待上传段 (legacy 最旧, 其后按 ticks/seq 升序)。</summary>
+        private static List<AuditSegment> ListAuditSegments(string dir, string legacyPath)
+        {
+            List<AuditSegment> list = new List<AuditSegment>();
+            try
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(legacyPath) && File.Exists(legacyPath))
+                    {
+                        AuditSegment ls = new AuditSegment();
+                        ls.Path = legacyPath;
+                        ls.IsLegacy = true;
+                        list.Add(ls);
+                    }
+                }
+                catch { }
+                string[] files = Directory.GetFiles(dir, "audit_queue.*.jsonl");
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string name = Path.GetFileName(files[i]);
+                    Match m = Regex.Match(name, "^audit_queue\\.(\\d+)\\.(\\d{3})\\.jsonl$", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    AuditSegment seg = new AuditSegment();
+                    seg.Path = files[i];
+                    try { seg.Ticks = long.Parse(m.Groups[1].Value); } catch { continue; }
+                    try { seg.Seq = int.Parse(m.Groups[2].Value); } catch { continue; }
+                    list.Add(seg);
+                }
+                list.Sort(delegate(AuditSegment a, AuditSegment b)
+                {
+                    if (a.IsLegacy != b.IsLegacy) return a.IsLegacy ? -1 : 1;
+                    if (a.Ticks != b.Ticks) return a.Ticks < b.Ticks ? -1 : 1;
+                    if (a.Seq != b.Seq) return a.Seq < b.Seq ? -1 : 1;
+                    return 0;
+                });
+            }
+            catch { }
+            return list;
+        }
+
+        /// <summary>FIX OVL-06: 段内是否至少有一行合法 JSON 事件 (决定"预算不足时不能删段")。</summary>
+        private static bool HasAnyAuditLine(string content)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(content)) return false;
+                int pos = 0;
+                while (pos < content.Length)
+                {
+                    int nl = content.IndexOf('\n', pos);
+                    int end = nl < 0 ? content.Length : nl;
+                    string line = content.Substring(pos, end - pos).Trim();
+                    pos = nl < 0 ? content.Length : nl + 1;
+                    if (line.Length >= 2 && line[0] == '{' && line[line.Length - 1] == '}') return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>FIX OVL-06: 段在"读取→上传"期间是否未被 Guard 追加过 (由大小/修改时间判定)。</summary>
+        private static bool AuditSegmentUnchanged(string path, long expectedLen, DateTime expectedMtime)
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                if (!fi.Exists) return true;
+                if (expectedLen > 0 && fi.Length != expectedLen) return false;
+                if (expectedMtime != DateTime.MinValue && fi.LastWriteTime != expectedMtime) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// FIX OVL-06: 仅当段在读取后没有被追加过才删除/回写, 避免"读完快照→删除"之间
+        /// Guard 刚追加的事件被连带删掉 (丢审计事件); 有变化则留到下一轮重传 (允许重复)。
+        /// </summary>
+        private static void TryRemoveAuditSegmentIfUnchanged(string path, long expectedLen, DateTime expectedMtime)
+        {
+            if (!AuditSegmentUnchanged(path, expectedLen, expectedMtime)) return;
+            TryRemoveAuditSegment(path);
+        }
+
+        /// <summary>FIX OVL-06: 删除已上传段; 删除失败用 .done 改名兜底 (失败忽略, 下轮会重发)。</summary>
+        private static void TryRemoveAuditSegment(string path)
+        {
+            try { File.Delete(path); return; } catch { }
+            try { File.Move(path, path + ".done"); } catch { }
+        }
+
+        /// <summary>FIX OVL-06: 超大 legacy 段分片上传后, 把未上传的尾部写回原文件。</summary>
+        private static void RewriteAuditSegmentRemainder(string path, int consumedChars)
+        {
+            string tmp = path + ".tmp";
+            try
+            {
+                using (StreamReader sr = new StreamReader(path, Encoding.UTF8))
+                using (StreamWriter sw = new StreamWriter(tmp, false, new UTF8Encoding(false)))
+                {
+                    char[] buf = new char[65536];
+                    long left = consumedChars;
+                    while (left > 0)
+                    {
+                        int n = sr.Read(buf, 0, (int)Math.Min((long)buf.Length, left));
+                        if (n <= 0) break;
+                        left -= n;
+                    }
+                    int m;
+                    while ((m = sr.Read(buf, 0, buf.Length)) > 0) sw.Write(buf, 0, m);
+                }
+                try { File.Replace(tmp, path, null); }
+                catch
+                {
+                    try { File.Delete(path); } catch { }
+                    try { File.Move(tmp, path); } catch { }
+                }
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        /// <summary>FIX OVL-05: POST 一批审计事件; 只有 HTTP 2xx 返回 true。</summary>
+        private bool PostAuditEvents(string jsonArray)
+        {
+            string url = string.Format("http://{0}:{1}/api/audit/events", _serverIp, _serverPort);
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.ContentType = "application/json; charset=utf-8";
+            req.Timeout = 5000;
+            // FIX OVL-05 (契约 C10-HTTP): 纯内网强制直连 + 响应体读取限时
+            req.Proxy = null;
+            req.ReadWriteTimeout = 3000;
+            req.KeepAlive = false;
+            byte[] data = Encoding.UTF8.GetBytes(jsonArray);
+            req.ContentLength = data.Length;
+            using (Stream stream = req.GetRequestStream())
+            {
+                stream.Write(data, 0, data.Length);
+            }
+            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+            {
+                int code = (int)res.StatusCode;
+                return code >= 200 && code < 300;
+            }
+        }
+
+        /// <summary>
+        /// FIX OVL-06 (契约 C1): 审计事件分段上传。避免旧实现 .sending 改名残留导致
+        /// "审计事件永久静默停止上传"的死锁, 也避免整文件无上限重发打爆服务端。
+        /// </summary>
+        private void FlushAuditQueue()
+        {
+            try
+            {
+                if (DateTime.Now < _auditNextTry) return;              // FIX OVL-06: 退避中
+                string dir = AuditDirPath();
+                if (dir.Length == 0 || !Directory.Exists(dir)) return;
+                string legacyPath = string.IsNullOrEmpty(_auditQueuePath)
+                    ? Path.Combine(dir, "audit_queue.jsonl") : _auditQueuePath;
+                List<AuditSegment> segs = ListAuditSegments(dir, legacyPath);
+                if (segs.Count == 0) return;
+                int segBudget = 3;                                     // 单轮最多 3 段
+                long byteBudget = 512 * 1024;                          // 单轮合计 ≤512KB
+                int used = 0;
+                for (int i = 0; i < segs.Count; i++)
+                {
+                    if (used >= segBudget || byteBudget <= 0) break;
+                    AuditSegment seg = segs[i];
+                    string content = "";
+                    bool wholeFile = false;                            // true=整个文件内容都读进了 content
+                    long segLen = 0;                                   // FIX OVL-06: 读时快照, 删/回写前复核
+                    DateTime segMtime = DateTime.MinValue;
+                    try
+                    {
+                        FileInfo fi = new FileInfo(seg.Path);
+                        if (!fi.Exists || fi.Length <= 0) { TryRemoveAuditSegment(seg.Path); continue; }
+                        segLen = fi.Length;
+                        try { segMtime = fi.LastWriteTime; } catch { }
+                        if (fi.Length <= 2 * 1024 * 1024)
+                        {
+                            content = File.ReadAllText(seg.Path, Encoding.UTF8);
+                            wholeFile = true;
+                        }
+                        else
+                        {
+                            // 历史遗留的超大 legacy 段: 只读前 2M 字符, 剩余尾部成功后再写回
+                            using (FileStream fs = new FileStream(seg.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                            {
+                                char[] bigBuf = new char[2 * 1024 * 1024];
+                                int n = sr.Read(bigBuf, 0, bigBuf.Length);
+                                content = n > 0 ? new string(bigBuf, 0, n) : "";
+                            }
+                        }
+                    }
+                    catch { continue; }
+
+                    if (string.IsNullOrEmpty(content)) { TryRemoveAuditSegment(seg.Path); continue; }
+
+                    bool needPartial = false;                          // 段装不下时必须分片(仅已封口/legacy 允许)
+                    if (!seg.IsLegacy)
+                    {
+                        // FIX OVL-06: 非 legacy 段优先整段上传 (Guard 可能仍在追加, 不重写它);
+                        // 单批受契约限制: ≤剩余字节预算 且 ≤1000 事件 (服务端超限返回 413)。
+                        if (!wholeFile)
+                        {
+                            if ((DateTime.Now - _lastAuditSkipLog).TotalMinutes >= 10)
+                            {
+                                _lastAuditSkipLog = DateTime.Now;
+                                AppendAuditLog("overlay_error.log", "audit segment too large, skipped: " + Path.GetFileName(seg.Path));
+                            }
+                            continue;
+                        }
+                        StringBuilder one = new StringBuilder("[");
+                        int n1 = 0;
+                        int p1 = 0;
+                        while (p1 < content.Length)
+                        {
+                            int nl1 = content.IndexOf('\n', p1);
+                            int end1 = nl1 < 0 ? content.Length : nl1;
+                            string ln1 = content.Substring(p1, end1 - p1).Trim();
+                            p1 = nl1 < 0 ? content.Length : nl1 + 1;
+                            if (ln1.Length < 2 || ln1[0] != '{' || ln1[ln1.Length - 1] != '}') continue;
+                            if (n1 > 0) one.Append(",");
+                            one.Append(ln1);
+                            n1++;
+                        }
+                        if (n1 == 0) { TryRemoveAuditSegment(seg.Path); continue; }
+                        one.Append("]");
+                        long segBytes = Encoding.UTF8.GetByteCount(content);
+                        if (n1 <= 1000 && segBytes <= byteBudget)
+                        {
+                            bool ok1 = false;
+                            try { ok1 = PostAuditEvents(one.ToString()); } catch { ok1 = false; }
+                            if (!ok1)
+                            {
+                                _auditBackoffSec = Math.Min(300, (_auditBackoffSec <= 0 ? 5 : _auditBackoffSec * 2));
+                                _auditNextTry = DateTime.Now.AddSeconds(_auditBackoffSec);
+                                return;
+                            }
+                            _auditBackoffSec = 0;
+                            _auditNextTry = DateTime.MinValue;
+                            // FIX OVL-06: 上传期间若 Guard 又追加了事件则不删, 下轮重传(允许重复)
+                            TryRemoveAuditSegmentIfUnchanged(seg.Path, segLen, segMtime);
+                            used++;
+                            byteBudget -= segBytes;
+                            continue;
+                        }
+                        // 装不下: 仅当该段已"封口"(60 秒内无改动, Guard 大概率已换段)才允许
+                        // 分片上传 + 就地回写剩余行; 否则留到下一轮, 绝不改写正在追加的段。
+                        if (segMtime == DateTime.MinValue || (DateTime.Now - segMtime).TotalSeconds < 60) continue;
+                        needPartial = true;
+                    }
+
+                    // legacy 段 或 已封口的非 legacy 段: 按本轮字节预算/事件数取完整行,
+                    // 成功后就地写回未上传的剩余行 (legacy 由 Overlay 独占, 封口段已不再追加)。
+                    if (seg.IsLegacy || needPartial)
+                    {
+                        // FIX OVL-06: 混版过渡期旧版 Guard 仍可能往 legacy 追加; 等文件静默
+                        // 30 秒再处理, 避免"读完快照 → 回写/删除"之间丢掉刚追加的事件。
+                        if (seg.IsLegacy)
+                        {
+                            DateTime legacyMtime = DateTime.MinValue;
+                            try { legacyMtime = File.GetLastWriteTime(seg.Path); } catch { }
+                            if ((DateTime.Now - legacyMtime).TotalSeconds < 30) continue;
+                        }
+                        StringBuilder arr = new StringBuilder("[");
+                        int evCount = 0;
+                        long takenBytes = 0;
+                        int consumedChars = 0;
+                        int pos = 0;
+                        while (pos < content.Length)
+                        {
+                            int nl = content.IndexOf('\n', pos);
+                            int lineEnd = nl < 0 ? content.Length : nl;
+                            string line = content.Substring(pos, lineEnd - pos).Trim();
+                            pos = nl < 0 ? content.Length : nl + 1;
+                            if (line.Length < 2 || line[0] != '{' || line[line.Length - 1] != '}') { consumedChars = pos; continue; }
+                            int need = Encoding.UTF8.GetByteCount(line) + 1;
+                            if ((takenBytes + need) > byteBudget || evCount >= 1000) break;
+                            if (evCount > 0) arr.Append(",");
+                            arr.Append(line);
+                            evCount++;
+                            takenBytes += need;
+                            consumedChars = pos;
+                        }
+                        if (evCount == 0)
+                        {
+                            // 预算被前几段耗尽导致一行都放不下: 绝不能删段(会丢事件), 停本轮, 下轮预算重置
+                            if (HasAnyAuditLine(content)) break;
+                            TryRemoveAuditSegment(seg.Path);   // 空段/非法内容, 与旧实现一致直接清掉
+                            continue;
+                        }
+                        arr.Append("]");
+                        bool ok = false;
+                        try { ok = PostAuditEvents(arr.ToString()); } catch { ok = false; }
+                        if (!ok)
+                        {
+                            // FIX OVL-06: 非 2xx 一律不删段; 停止本轮并指数退避
+                            _auditBackoffSec = Math.Min(300, (_auditBackoffSec <= 0 ? 5 : _auditBackoffSec * 2));
+                            _auditNextTry = DateTime.Now.AddSeconds(_auditBackoffSec);
+                            return;
+                        }
+                        _auditBackoffSec = 0;
+                        _auditNextTry = DateTime.MinValue;
+                        used++;
+                        byteBudget -= takenBytes;
+                        bool complete = wholeFile && consumedChars >= content.Length;
+                        if (complete)
+                        {
+                            // FIX OVL-06: 上传期间若被追加过则不删, 下轮重传(允许重复), 绝不丢事件
+                            TryRemoveAuditSegmentIfUnchanged(seg.Path, segLen, segMtime);
+                        }
+                        else if (AuditSegmentUnchanged(seg.Path, segLen, segMtime))
+                        {
+                            RewriteAuditSegmentRemainder(seg.Path, consumedChars);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private string ReplaceVariable(string template, string varName, string realValue)
+        {
+            if (string.IsNullOrEmpty(template)) return "";
+            string val = realValue == null ? "" : realValue;
+            return Regex.Replace(template, "\\{" + Regex.Escape(varName) + "\\}", delegate(Match m) { return val; }, RegexOptions.IgnoreCase);
+        }
+
+        /// <summary>
+        /// FIX-B B-2: 只有"自动配色/自动底色"才需要背景亮度, 其余配置完全跳过采样 (零开销)。
+        /// </summary>
+        private bool NeedBackgroundSample()
+        {
+            try { return _adaptiveColor || (_badgeBgR < 0); }
+            catch { return true; }
+        }
+
+        /// <summary>
+        /// FIX-B B-2: 背景亮度采样 —— 一次 StretchBlt 把虚拟屏缩到 128×72 小位图 (HALFTONE),
+        /// 再用 LockBits 批量读 40 个采样点算中位亮度。替代原来每点 4.15ms 的 GetPixel(屏幕DC),
+        /// 避免长时间持有 GDI 显示表面锁、与 Word 等前台应用的 GDI 重绘抢锁。
+        /// </summary>
+        private void SampleBackgroundLuminance()
+        {
+            try
+            {
+                if (!NeedBackgroundSample()) return;   // FIX-B B-2: 不需要自动配色时彻底跳过
+                Rectangle bounds = SystemInformation.VirtualScreen;
+                if (bounds.Width <= 0 || bounds.Height <= 0) return;
+                const int tw = 128, th = 72;
+                using (Bitmap small = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
+                {
+                    IntPtr screenDc = GetDC(IntPtr.Zero);
+                    if (screenDc == IntPtr.Zero) return;
+                    try
+                    {
+                        using (Graphics g = Graphics.FromImage(small))
+                        {
+                            IntPtr dstDc = g.GetHdc();
+                            try
+                            {
+                                SetStretchBltMode(dstDc, HALFTONE);
+                                SetBrushOrgEx(dstDc, 0, 0, IntPtr.Zero);
+                                // 一次缩图拷贝 (整屏只碰一次显示表面)
+                                if (!StretchBlt(dstDc, 0, 0, tw, th, screenDc, bounds.X, bounds.Y, bounds.Width, bounds.Height, SRCCOPY))
+                                    return;
+                            }
+                            finally { g.ReleaseHdc(dstDc); }
+                        }
+                        BitmapData bd = small.LockBits(new Rectangle(0, 0, tw, th), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                        try
+                        {
+                            int stride = bd.Stride;
+                            if (stride <= 0) return;                       // 本方法创建的位图应自上而下, 异常布局直接放弃
+                            int bytes = stride * th;
+                            byte[] buf = new byte[bytes];
+                            Marshal.Copy(bd.Scan0, buf, 0, bytes);
+                            List<int> lums = new List<int>(40);
+                            for (int gy = 0; gy < 5; gy++)
+                            {
+                                int py = (gy * 2 + 1) * th / 10;
+                                for (int gx = 0; gx < 8; gx++)
+                                {
+                                    int px = (gx * 2 + 1) * tw / 16;
+                                    int off = py * stride + px * 3;        // 24bpp: B,G,R 顺序
+                                    if (off + 2 >= bytes) continue;
+                                    int b = buf[off];
+                                    int gg = buf[off + 1];
+                                    int r = buf[off + 2];
+                                    lums.Add((r * 299 + gg * 587 + b * 114) / 1000);
+                                }
+                            }
+                            if (lums.Count > 0)
+                            {
+                                lums.Sort();
+                                _bgLuminance = lums[lums.Count / 2];
+                            }
+                        }
+                        finally { small.UnlockBits(bd); }
+                    }
+                    finally { ReleaseDC(IntPtr.Zero, screenDc); }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// FIX OVL-11: 重绘异常兜底 —— 单帧失败 (内存不足/显卡驱动异常/虚拟屏异常大) 只记限流
+        /// 日志并保持上一帧, 绝不让异常静默把水印打挂; 日志 1 次/5 分钟, 避免写爆磁盘。
+        /// </summary>
+        private void SafeRedrawLayeredWatermark()
+        {
+            try
+            {
+                RedrawLayeredWatermark();
+            }
+            catch (Exception ex)
+            {
+                LogRedrawFailure(ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 核心渲染：使用 32位 ARGB 硬件分层图层 (UpdateLayeredWindow) 进行 ClearType 抗锯齿平滑渲染。
+        /// 彻底根除 Windows 传统 ColorKey 产生的黑边、锯齿与点阵残影！
+        /// </summary>
+        /// <summary>
+        /// 核心渲染：使用 32位 ARGB 硬件分层图层 (UpdateLayeredWindow) 进行 ClearType 抗锯齿平滑渲染。
+        /// FIX-B B-1 (OVL-04) 性能改造, 视觉与旧实现逐像素一致:
+        ///   1) 渲染签名短路: 无时间模板未被改动时整帧不重绘 (只保留置顶/WDA 巡检);
+        ///      含 {time} 时签名含秒级时间, 只在秒变化时重绘;
+        ///   2) 全屏帧缓冲复用: 尺寸不变就复用同一张 Bitmap, 每帧只 Clear, 不再每秒 new 8MB;
+        ///   3) 周期位图平铺: 只把"两块水印"(spacingX × 2*spacingY 的周期)渲染一次, 再用
+        ///      TextureBrush 轴对齐 1:1 填充整屏 —— 42 块矢量绘制降为 1 次周期渲染 + 1 次填充,
+        ///      且不经过旋转重采样, 文字清晰度与旧实现完全一致。
+        /// </summary>
+        public void RedrawLayeredWatermark()
+        {
+            BeatUi("redraw");
+            DateTime redrawStarted = DateTime.Now;
+            Rectangle bounds = SystemInformation.VirtualScreen;
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+
+            // ── FIX-B B-1: 先算文本与参数, 组成渲染签名; 签名未变化则整帧短路 ──
+            string curUser = Environment.UserName;
+            string curHost = Environment.MachineName;
+            string curIp = GetLocalIP();
+            string curMac = GetLocalMac();
+            string curTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string curEmpId = string.IsNullOrEmpty(_empId) ? ("EMP-" + Math.Abs(curUser.GetHashCode() % 90000 + 10000)) : _empId;
+            string curDept = string.IsNullOrEmpty(_dept) ? "核心业务研发部" : _dept;
+
+            string displayText = _watermarkTemplate;
+            displayText = ReplaceVariable(displayText, "username", curUser);
+            displayText = ReplaceVariable(displayText, "user", curUser);
+            displayText = ReplaceVariable(displayText, "empId", curEmpId);
+            displayText = ReplaceVariable(displayText, "empid", curEmpId);
+            displayText = ReplaceVariable(displayText, "dept", curDept);
+            displayText = ReplaceVariable(displayText, "department", curDept);
+            displayText = ReplaceVariable(displayText, "ip", curIp);
+            displayText = ReplaceVariable(displayText, "mac", curMac);
+            displayText = ReplaceVariable(displayText, "deviceId", curHost);
+            displayText = ReplaceVariable(displayText, "deviceid", curHost);
+            displayText = ReplaceVariable(displayText, "host", curHost);
+            displayText = ReplaceVariable(displayText, "hostname", curHost);
+            displayText = ReplaceVariable(displayText, "time", curTime);
+            displayText = ReplaceVariable(displayText, "timestamp", curTime);
+
+            int safeOpacity = Math.Max(1, Math.Min(255, _opacity));
+            FontStyle style = _isBold ? FontStyle.Bold : FontStyle.Regular;
+            string[] lines = displayText.Replace("\\n", "\n").Split(new char[] { '\n' });
+            // v2.17: resolve against installed fonts (XP has no YaHei; falls back to SimHei/SimSun)
+            string targetFontFamily = ResolveFontFamily(_fontFamily);
+            float lineSpacing = _fontSize * 1.45f;
+
+            string renderSig = BuildRenderSignature(displayText, bounds, targetFontFamily);
+            if (renderSig == _lastRenderSig && _frameBitmap != null
+                && _frameBitmap.Width == bounds.Width && _frameBitmap.Height == bounds.Height)
+            {
+                // 画面内容与上一帧完全一致 (无时间模板/同一秒内重复调用): 不重绘、不 ULW
+                return;
+            }
+
+            Bitmap bitmap = EnsureFrameBitmap(bounds);
+            if (bitmap == null) return;
+
+            using (Graphics g = Graphics.FromImage(bitmap))
+            {
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // 消除一切黑边锯齿，丝滑文字抗锯齿！
+                g.Clear(Color.Transparent);   // FIX-B B-1: 复用帧缓冲必须先清空
+
+                // ── 右上角标语区域计算 (v2.9, 与原实现完全一致) ──
+                Rectangle badgeRect = Rectangle.Empty;
+                if (_badgeEnabled && _badgeText != null && _badgeText.Length > 0)
+                {
+                    Font bf = null;
+                    try
+                    {
+                        bf = new Font(targetFontFamily, _badgeFontSize, FontStyle.Bold);
+                        SizeF ts = g.MeasureString(_badgeText, bf);
+                        int bPadX = 16, bPadY = 9;
+                        int bw = (int)ts.Width + bPadX * 2 + 6, bh = (int)ts.Height + bPadY * 2;
+                        int bx = bounds.Width - bw - _badgeMarginRight;
+                        if (bx < 0) bx = 0;
+                        badgeRect = new Rectangle(bx, _badgeMarginTop, bw, bh);
+                    }
+                    catch { }
+                    finally { if (bf != null) bf.Dispose(); }
+                }
+
+                // ── FIX-B B-1: 周期位图渲染 + TextureBrush 一次平铺 ──
+                bool periodOk = EnsureWatermarkPeriod(displayText, lines, targetFontFamily, style, safeOpacity, lineSpacing);
+                if (periodOk && _periodBitmap != null)
+                {
+                    if (!_stampContentBox.IsEmpty)
+                    {
+                        using (TextureBrush tb = new TextureBrush(_periodBitmap, WrapMode.Tile))
+                        {
+                            // 与旧实现 x 起点 -100 / y 起点 40 对齐; 周期 = spacingX × 2*spacingY
+                            tb.TranslateTransform(-100f, 40f);
+                            g.FillRectangle(tb, 0, 0, bounds.Width, bounds.Height);
+                        }
+                        // 右上角"让位": 把旧逻辑会整块跳过的 tile 内容按原包围盒清空 (SourceCopy 透明)
+                        ClearSkippedWatermarkTiles(g, bounds, badgeRect, lineSpacing, lines.Length);
+                        // 旧实现是"从左往右有限列"的网格; 无限平铺会多出奇数行左侧一列残影, 修复还原
+                        RepairLeftEdgeTiles(g, bounds, badgeRect, lines, targetFontFamily, style, safeOpacity, lineSpacing);
+                    }
+                }
+                else
+                {
+                    // 极端间距(周期位图超像素上限)回退旧的逐块矢量绘制, 保证画面不受影响
+                    DrawWatermarkTilesByVector(g, bounds, badgeRect, lines, targetFontFamily, style, safeOpacity, lineSpacing);
+                }
+
+                // ── 右上角标语绘制 (v2.9): 独立模块, 平铺水印已在此区域让位 ──
+                // (必须位于 using(Graphics g) 块内, g/badgeRect/targetFontFamily 在此作用域有效)
+                if (!badgeRect.IsEmpty)
+                {
+                    Font bfont = null;
+                    try
+                    {
+                        bfont = new Font(targetFontFamily, _badgeFontSize, FontStyle.Bold);
+                        int bPadX = 16, bPadY = 9;
+                        // 底色条: v2.10 管理员可指定颜色; 未指定(-1)时按屏幕亮度自动取反差深/浅色
+                        int bgr, bgg, bgb;
+                        if (_badgeBgR < 0)
+                        {
+                            int bgLum2 = _bgLuminance < 0 ? 150 : _bgLuminance;
+                            bool darkScr = bgLum2 < 128;
+                            bgr = darkScr ? 22 : 248; bgg = darkScr ? 26 : 248; bgb = darkScr ? 34 : 250;
+                        }
+                        else { bgr = Math.Max(0, Math.Min(255, _badgeBgR)); bgg = Math.Max(0, Math.Min(255, _badgeBgG)); bgb = Math.Max(0, Math.Min(255, _badgeBgB)); }
+                        using (GraphicsPath rp = RoundedRectPath(badgeRect, 8f))
+                        using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, _badgeBgAlpha)), bgr, bgg, bgb)))
+                        using (Pen borderPen = new Pen(Color.FromArgb(Math.Min(255, _badgeBgAlpha + 60), bgr, bgg, bgb), 1f))
+                        {
+                            g.FillPath(bgBrush, rp);
+                            g.DrawPath(borderPen, rp);
+                        }
+                        // 文字: 标语自有颜色 + 管理员可调透明度 (v2.10) + 反差描边, 保证深/浅色背景下都清晰
+                        float emSize2 = bfont.Size * (g.DpiX / 72f);
+                        Color bcol = Color.FromArgb(Math.Max(0, Math.Min(255, _badgeTextAlpha)), Math.Max(0, Math.Min(255, _badgeR)), Math.Max(0, Math.Min(255, _badgeG)), Math.Max(0, Math.Min(255, _badgeB)));
+                        int blum = (_badgeR * 299 + _badgeG * 587 + _badgeB * 114) / 1000;
+                        int boR = blum >= 128 ? 15 : 250, boG = blum >= 128 ? 18 : 250, boB = blum >= 128 ? 24 : 252;
+                        using (GraphicsPath gp = new GraphicsPath())
+                        using (SolidBrush tb = new SolidBrush(bcol))
+                        using (Pen op = new Pen(Color.FromArgb(Math.Min(150, Math.Max(0, _badgeTextAlpha)), boR, boG, boB), Math.Max(1.4f, _badgeFontSize / 8f)))
+                        {
+                            gp.AddString(_badgeText, bfont.FontFamily, (int)bfont.Style, emSize2,
+                                new PointF(badgeRect.X + bPadX, badgeRect.Y + bPadY), StringFormat.GenericDefault);
+                            g.DrawPath(op, gp);
+                            g.FillPath(tb, gp);
+                        }
+                    }
+                    catch { }
+                    finally { if (bfont != null) bfont.Dispose(); }
+                }
+            }
+
+            // 调用 Windows 底层 UpdateLayeredWindow API 进行无锯齿硬件合成
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(screenDc);
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldBitmap = IntPtr.Zero;
+            bool ulwOk = false;
+
+            try
+            {
+                hBitmap = bitmap.GetHbitmap(Color.FromArgb(0)); // 纯透明 Alpha 底色
+                if (hBitmap == IntPtr.Zero)
+                {
+                    // FIX OVL-11: 位图分配失败不再静默 —— 限流记录并保持上一帧
+                    LogRedrawFailure("GetHbitmap returned NULL");
+                    _lastRenderSig = "";      // FIX-B B-1: 下个 tick 重试
+                    return;
+                }
+                oldBitmap = SelectObject(memDc, hBitmap);
+
+                SIZE size = new SIZE(bounds.Width, bounds.Height);
+                POINT pointSource = new POINT(0, 0);
+                POINT topPos = new POINT(bounds.X, bounds.Y);
+                BLENDFUNCTION blend = new BLENDFUNCTION();
+                blend.BlendOp = AC_SRC_OVER;
+                blend.BlendFlags = 0;
+                blend.SourceConstantAlpha = 255;
+                blend.AlphaFormat = AC_SRC_ALPHA;
+
+                ulwOk = UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                if (!ulwOk)
+                {
+                    // FIX OVL-11: 分层窗口更新失败 (句柄/DC/尺寸异常) 限流记录
+                    int ulwErr = 0;
+                    try { ulwErr = Marshal.GetLastWin32Error(); } catch { }
+                    LogRedrawFailure("UpdateLayeredWindow failed (win32=" + ulwErr + ")");
+                }
+            }
+            catch { }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screenDc);
+                if (hBitmap != IntPtr.Zero)
+                {
+                    SelectObject(memDc, oldBitmap);
+                    DeleteObject(hBitmap);
+                }
+                DeleteDC(memDc);
+            }
+
+            if (ulwOk)
+            {
+                _lastRenderSig = renderSig;   // FIX-B B-1: 只有真正上屏成功才记住签名
+                // v2.25: 重绘刚用完一整张屏幕位图, 若工作集明显偏高就还给系统
+                // FIX-B Lead 集成调整: 帧缓冲常驻后工作集基线抬高 ~8MB(1080p)~33MB(4K);
+                // 固定阈值会导致每 60 秒把帧缓冲换出、下一帧再换入(老机械盘一次明显 I/O)。
+                // 阈值改为 60MB + 帧缓冲大小, 只回收真正的异常增长。
+                // FIX-C: 工作集回收移到线程池, 避免 UI 线程 SetProcessWorkingSetSize 在 Win7 机械盘上卡数秒
+                QueueWorkingSetTrim(60 + CachedFrameMB());
+                try
+                {
+                    double elapsed = (DateTime.Now - redrawStarted).TotalMilliseconds;
+                    if (elapsed > 2000) LogSlowRedraw(elapsed);
+                }
+                catch { }
+            }
+            else
+            {
+                _lastRenderSig = "";          // 失败则下个 tick 重试
+            }
+        }
+
+        /// <summary>FIX-B Lead: 当前帧缓冲占用 MB (未分配返回 0), 用于动态工作集回收阈值。</summary>
+        private long CachedFrameMB()
+        {
+            try
+            {
+                if (_frameBitmap == null) return 0;
+                return ((long)_frameBitmap.Width * (long)_frameBitmap.Height * 4L) / (1024L * 1024L);
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>FIX-B B-1: 全屏帧缓冲复用 (尺寸变化才重建), 避免每秒 new 8MB 位图。</summary>
+        private Bitmap EnsureFrameBitmap(Rectangle bounds)
+        {
+            try
+            {
+                if (_frameBitmap == null || _frameBitmap.Width != bounds.Width || _frameBitmap.Height != bounds.Height)
+                {
+                    if (_frameBitmap != null) { try { _frameBitmap.Dispose(); } catch { } _frameBitmap = null; }
+                    _frameBitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+                    _lastRenderSig = "";   // 新缓冲必须完整体重绘
+                }
+                return _frameBitmap;
+            }
+            catch
+            {
+                if (_frameBitmap != null) { try { _frameBitmap.Dispose(); } catch { } _frameBitmap = null; }
+                return null;
+            }
+        }
+
+        /// <summary>FIX-B B-1: 整帧渲染签名 (文本/参数/虚拟屏/亮度分桶/徽标), 未变化则跳过重绘。</summary>
+        private string BuildRenderSignature(string displayText, Rectangle bounds, string fontFamily)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            sb.Append(displayText).Append('\n')
+              .Append(bounds.X).Append(',').Append(bounds.Y).Append(',').Append(bounds.Width).Append(',').Append(bounds.Height).Append('\n')
+              .Append(_opacity).Append(',').Append(_fontSize).Append(',').Append(_isBold).Append(',').Append(fontFamily).Append('\n')
+              .Append(_colorR).Append(',').Append(_colorG).Append(',').Append(_colorB).Append('\n')
+              .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append('\n')
+              .Append(LuminanceBucket()).Append('\n')
+              .Append(_badgeEnabled).Append(',').Append(_badgeText).Append(',').Append(_badgeFontSize).Append('\n')
+              .Append(_badgeR).Append(',').Append(_badgeG).Append(',').Append(_badgeB).Append('\n')
+              .Append(_badgeMarginRight).Append(',').Append(_badgeMarginTop).Append(',')
+              .Append(_badgeBgAlpha).Append(',').Append(_badgeTextAlpha).Append('\n')
+              .Append(_badgeBgR).Append(',').Append(_badgeBgG).Append(',').Append(_badgeBgB);
+            return sb.ToString();
+        }
+
+        /// <summary>FIX-B B-1: 周期位图渲染签名 (只含影响平铺画面的参数)。</summary>
+        private string BuildPeriodSig(string displayText, string fontFamily)
+        {
+            return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
+                   _colorR + "," + _colorG + "," + _colorB + "|" + _spacingX + "|" + _spacingY + "|" +
+                   _angle + "|" + _adaptiveColor + "|" + LuminanceBucket();
+        }
+
+        /// <summary>FIX-B B-1: 亮度分桶 (深/浅二值, 与旧实现 lum &lt; 128 判断一致)。</summary>
+        private int LuminanceBucket()
+        {
+            int lum = _bgLuminance;
+            if (lum < 0) return -1;
+            return lum < 128 ? 0 : 1;
+        }
+
+        /// <summary>
+        /// FIX-B B-1: 渲染一个周期的平铺位图 = spacingX × 2*spacingY。
+        /// 周期内按原布局画 2 行 (行 0 x 偏移 0; 行 1 x 偏移 spacingX/2, y 偏移 spacingY), 并对
+        /// 文字做 -2..+2 格的环绕副本 —— 旋转文字会跨格, 画上环绕副本才能像旧实现那样无缝平铺。
+        /// 返回 false 表示周期过大 (极端间距配置), 由调用方回退旧的逐块矢量绘制。
+        /// </summary>
+        private bool EnsureWatermarkPeriod(string displayText, string[] lines, string fontFamily, FontStyle style, int safeOpacity, float lineSpacing)
+        {
+            try
+            {
+                int pw = Math.Max(1, _spacingX);
+                int ph = Math.Max(1, _spacingY * 2);
+                if ((long)pw * (long)ph > MaxPeriodPixels) return false;   // 周期过大: 回退矢量绘制
+                // FIX-B B-1: 非自适应模式旧实现是纯 DrawString (单帧仅十几 ms), 周期方案反而更慢,
+                // 直接走矢量回退, 避免办公机上的性能回退。
+                if (!_adaptiveColor) return false;
+                string sig = BuildPeriodSig(displayText, fontFamily);
+                if (_periodBitmap != null && sig == _periodSig && _periodBitmap.Width == pw && _periodBitmap.Height == ph)
+                    return true;   // FIX-B B-1: 周期位图复用 (尺寸固定就不每秒 new)
+
+                // ── 墨色/描边 (与旧实现逐项一致) ──
+                int mainR = _colorR, mainG = _colorG, mainB = _colorB;
+                if (_adaptiveColor)
+                {
+                    int lum = _bgLuminance < 0 ? 150 : _bgLuminance;
+                    bool darkScreen = lum < 128;
+                    int inkR = darkScreen ? 240 : 52;
+                    int inkG = darkScreen ? 246 : 62;
+                    int inkB = darkScreen ? 255 : 84;
+                    mainR = (inkR * 4 + _colorR) / 5;
+                    mainG = (inkG * 4 + _colorG) / 5;
+                    mainB = (inkB * 4 + _colorB) / 5;
+                }
+                int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
+                int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
+                float penWidth = Math.Max(1.2f, _fontSize / 9f);
+
+                Font font = null;
+                try { font = new Font(fontFamily, _fontSize, style); }
+                catch { font = new Font(ResolveFontFamily(null), _fontSize, style); }
+                try
+                {
+                    if (_periodBitmap == null || _periodBitmap.Width != pw || _periodBitmap.Height != ph)
+                    {
+                        if (_periodBitmap != null) { try { _periodBitmap.Dispose(); } catch { } _periodBitmap = null; }
+                        _periodBitmap = new Bitmap(pw, ph, PixelFormat.Format32bppArgb);
+                    }
+                    using (Graphics pg = Graphics.FromImage(_periodBitmap))
+                    {
+                        pg.SmoothingMode = SmoothingMode.HighQuality;
+                        pg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        pg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                        GraphicsPath gp = null;
+                        try
+                        {
+                            float emSize = font.Size * (pg.DpiX / 72f);
+                            RectangleF ink;
+                            if (_adaptiveColor)
+                            {
+                                gp = new GraphicsPath();
+                                for (int li = 0; li < lines.Length; li++)
+                                    gp.AddString(lines[li], font.FontFamily, (int)font.Style, emSize, new PointF(0f, li * lineSpacing), StringFormat.GenericDefault);
+                                ink = gp.GetBounds();
+                            }
+                            else
+                            {
+                                float w = 0f, h = 0f;
+                                for (int li = 0; li < lines.Length; li++)
+                                {
+                                    SizeF sz = pg.MeasureString(lines[li], font);
+                                    if (sz.Width > w) w = sz.Width;
+                                    float bottom = li * lineSpacing + sz.Height;
+                                    if (bottom > h) h = bottom;
+                                }
+                                ink = new RectangleF(0f, 0f, w, h);
+                            }
+                            if (ink.Width <= 0f || ink.Height <= 0f)
+                            {
+                                pg.Clear(Color.Transparent);
+                                _stampContentBox = RectangleF.Empty;
+                                _periodSig = sig;
+                                return true;
+                            }
+                            float pad = _adaptiveColor ? (float)Math.Ceiling(penWidth + 1.1f + 3f) : 3f;
+                            RectangleF exp = RectangleF.FromLTRB(ink.Left - pad, ink.Top - pad, ink.Right + pad, ink.Bottom + pad);
+                            _stampContentBox = RotateBounds(exp, _angle);
+                            // FIX-B B-1: 周期预合成与逐块绘制在"块几乎不重叠"时视觉一致 (仅抗锯齿边缘
+                            // 有 ≤1 LSB 合成舍入差异, 截图对比不可见)。一旦块与相邻块重叠超过 15%
+                            // (大字号/小间距/特殊角度), 半透明叠加顺序差异会变明显, 回退矢量绘制保证完全一致。
+                            if (_stampContentBox.Width > (float)pw * 1.15f || _stampContentBox.Height > (float)_spacingY * 1.15f)
+                                return false;
+
+                            pg.Clear(Color.Transparent);
+                            using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
+                            using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
+                            using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
+                            using (Pen darkPen = new Pen(darkBrush, penWidth))
+                            using (Pen lightPen = new Pen(lightBrush, penWidth))
+                            {
+                                // 周期内两行: 行 0 (x 偏移 0, y 偏移 0), 行 1 (x 偏移 spacingX/2, y 偏移 spacingY)
+                                int[] ox = new int[] { 0, pw / 2 };
+                                int[] oy = new int[] { 0, _spacingY };
+                                int copies = 0;
+                                for (int r = 0; r < 2; r++)
+                                {
+                                    // 按"文字实际包围盒跨几格"精确计算环绕副本范围:
+                                    //   ox + i*pw + Right > 0  =>  i > (-ox - Right)/pw
+                                    //   ox + i*pw + Left  < pw =>  i < (pw - ox - Left)/pw
+                                    int iLo = (int)Math.Floor((-ox[r] - _stampContentBox.Right) / (double)pw) + 1;
+                                    int iHi = (int)Math.Ceiling((pw - ox[r] - _stampContentBox.Left) / (double)pw) - 1;
+                                    int jLo = (int)Math.Floor((-oy[r] - _stampContentBox.Bottom) / (double)ph) + 1;
+                                    int jHi = (int)Math.Ceiling((ph - oy[r] - _stampContentBox.Top) / (double)ph) - 1;
+                                    if (iLo > iHi || jLo > jHi) continue;   // 该行完全落在周期外 (理论不会发生)
+                                    copies += (iHi - iLo + 1) * (jHi - jLo + 1);
+                                    if (copies > 36) return false;   // 极端配置: 回退矢量绘制
+                                    for (int i = iLo; i <= iHi; i++)
+                                    {
+                                        for (int j = jLo; j <= jHi; j++)
+                                        {
+                                            float shiftX = ox[r] + i * pw;
+                                            float shiftY = oy[r] + j * ph;
+                                            // 只画与周期位图相交的环绕副本 (文字跨格时保证无缝拼接)
+                                            if (shiftX + _stampContentBox.Right <= 0f) continue;
+                                            if (shiftY + _stampContentBox.Bottom <= 0f) continue;
+                                            if (shiftX + _stampContentBox.Left >= pw) continue;
+                                            if (shiftY + _stampContentBox.Top >= ph) continue;
+                                            pg.TranslateTransform(shiftX, shiftY);
+                                            pg.RotateTransform(_angle);
+                                            DrawWatermarkStamp(pg, _adaptiveColor, font, lines, lineSpacing, gp, darkPen, lightPen, fillBrush);
+                                            pg.ResetTransform();
+                                        }
+                                    }
+                                }
+                            }
+                            _periodSig = sig;
+                            return true;
+                        }
+                        finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+                    }
+                }
+                finally { if (font != null) { try { font.Dispose(); } catch { } } }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>FIX-B B-1: 计算矩形绕原点旋转 angle 度后的包围盒 (角度与 GDI+ 一致: 正=顺时针)。</summary>
+        private static RectangleF RotateBounds(RectangleF r, float angle)
+        {
+            double rad = angle * Math.PI / 180.0;
+            double cos = Math.Cos(rad), sin = Math.Sin(rad);
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            for (int k = 0; k < 4; k++)
+            {
+                double x = (k == 0 || k == 3) ? r.Left : r.Right;
+                double y = (k < 2) ? r.Top : r.Bottom;
+                double rx = x * cos - y * sin;
+                double ry = x * sin + y * cos;
+                if (rx < minX) minX = rx;
+                if (rx > maxX) maxX = rx;
+                if (ry < minY) minY = ry;
+                if (ry > maxY) maxY = ry;
+            }
+            return RectangleF.FromLTRB((float)minX, (float)minY, (float)maxX, (float)maxY);
+        }
+
+        /// <summary>
+        /// FIX-B B-1: 原样复刻旧实现的"一块水印"绘制 (自适应=双色描边+填充; 非自适应=DrawString)。
+        /// 调用方负责 Translate/Rotate 与 ResetTransform; 本方法只依赖当前变换。
+        /// </summary>
+        private static void DrawWatermarkStamp(Graphics target, bool adaptive, Font font, string[] lines, float lineSpacing,
+                                               GraphicsPath gp, Pen darkPen, Pen lightPen, Brush fillBrush)
+        {
+            if (adaptive)
+            {
+                if (gp == null) return;
+                target.TranslateTransform(1.1f, 1.1f);
+                target.DrawPath(darkPen, gp);
+                target.TranslateTransform(-2.2f, -2.2f);
+                target.DrawPath(lightPen, gp);
+                target.TranslateTransform(1.1f, 1.1f);
+                target.FillPath(fillBrush, gp);
+            }
+            else
+            {
+                for (int li = 0; li < lines.Length; li++)
+                    target.DrawString(lines[li], font, fillBrush, 0f, li * lineSpacing);
+            }
+        }
+
+        /// <summary>
+        /// FIX-B B-1: 回退路径 (周期位图过大时) —— 完整复刻旧实现: 逐块 Translate/Rotate 后画一块水印。
+        /// 只把 GraphicsPath 提出来复用, 画面与旧实现一致, 仅用于极端间距配置。
+        /// </summary>
+        private void DrawWatermarkTilesByVector(Graphics g, Rectangle bounds, Rectangle badgeRect, string[] lines,
+                                                string fontFamily, FontStyle style, int safeOpacity, float lineSpacing)
+        {
+            int mainR = _colorR, mainG = _colorG, mainB = _colorB;
+            if (_adaptiveColor)
+            {
+                int lum = _bgLuminance < 0 ? 150 : _bgLuminance;
+                bool darkScreen = lum < 128;
+                int inkR = darkScreen ? 240 : 52;
+                int inkG = darkScreen ? 246 : 62;
+                int inkB = darkScreen ? 255 : 84;
+                mainR = (inkR * 4 + _colorR) / 5;
+                mainG = (inkG * 4 + _colorG) / 5;
+                mainB = (inkB * 4 + _colorB) / 5;
+            }
+            int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
+            int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
+            float penWidth = Math.Max(1.2f, _fontSize / 9f);
+
+            Font font = null;
+            try { font = new Font(fontFamily, _fontSize, style); }
+            catch { font = new Font(ResolveFontFamily(null), _fontSize, style); }
+            try
+            {
+                GraphicsPath gp = null;
+                try
+                {
+                    if (_adaptiveColor)
+                    {
+                        float emSize = font.Size * (g.DpiX / 72f);
+                        gp = new GraphicsPath();
+                        for (int li = 0; li < lines.Length; li++)
+                            gp.AddString(lines[li], font.FontFamily, (int)font.Style, emSize, new PointF(0f, li * lineSpacing), StringFormat.GenericDefault);
+                    }
+                    using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
+                    using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
+                    using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
+                    using (Pen darkPen = new Pen(darkBrush, penWidth))
+                    using (Pen lightPen = new Pen(lightBrush, penWidth))
+                    {
+                        int rowIdx = 0;
+                        for (int y = 40; y < bounds.Height + 180; y += _spacingY)
+                        {
+                            int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
+                            for (int x = -100 + offsetX; x < bounds.Width + 220; x += _spacingX)
+                            {
+                                // v2.9: 平铺水印在右上角标语区域让位, 避免互相遮挡
+                                if (!badgeRect.IsEmpty)
+                                {
+                                    Rectangle tileRect = new Rectangle(x - 10, y - 10, _spacingX + 20, (int)(lineSpacing * lines.Length) + 20);
+                                    if (tileRect.IntersectsWith(badgeRect)) continue;
+                                }
+                                g.TranslateTransform(x, y);
+                                g.RotateTransform(_angle);
+                                DrawWatermarkStamp(g, _adaptiveColor, font, lines, lineSpacing, gp, darkPen, lightPen, fillBrush);
+                                g.ResetTransform();
+                            }
+                            rowIdx++;
+                        }
+                    }
+                }
+                finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+            }
+            finally { if (font != null) { try { font.Dispose(); } catch { } } }
+        }
+
+        /// <summary>
+        /// FIX-B B-1: 复刻旧实现的"右上角让位": 旧代码按 tileRect 与徽标相交就整块跳过,
+        /// 这里把被跳过块的**实际内容包围盒**(含旋转溢出)用 SourceCopy 清成透明, 效果完全一致。
+        /// </summary>
+        private void ClearSkippedWatermarkTiles(Graphics g, Rectangle bounds, Rectangle badgeRect, float lineSpacing, int lineCount)
+        {
+            if (badgeRect.IsEmpty || _stampContentBox.IsEmpty) return;
+            try
+            {
+                CompositingMode oldMode = g.CompositingMode;
+                g.CompositingMode = CompositingMode.SourceCopy;
+                try
+                {
+                    using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))
+                    {
+                        int rowIdx = 0;
+                        for (int y = 40; y < bounds.Height + 180; y += _spacingY)
+                        {
+                            int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
+                            for (int x = -100 + offsetX; x < bounds.Width + 220; x += _spacingX)
+                            {
+                                Rectangle tileRect = new Rectangle(x - 10, y - 10, _spacingX + 20, (int)(lineSpacing * lineCount) + 20);
+                                if (!tileRect.IntersectsWith(badgeRect)) continue;
+                                RectangleF cb = new RectangleF(x + _stampContentBox.X - 1f, y + _stampContentBox.Y - 1f,
+                                                               _stampContentBox.Width + 2f, _stampContentBox.Height + 2f);
+                                g.FillRectangle(clearBrush, cb);
+                            }
+                            rowIdx++;
+                        }
+                    }
+                }
+                finally { g.CompositingMode = oldMode; }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// FIX-B B-1: 旧实现是"从 x = -100 + offset 起始的有限列"网格 (不会画更左的列);
+        /// 周期平铺是无限网格, 奇数行会在 x &lt; 90 处多出一列残影, 且该残影会与本行第一列内容
+        /// 在半透明层面重叠 —— 不能简单清空。这里先清"残影覆盖区", 再把第一列块用矢量补画回来
+        /// (裁剪到残影区, 避免重复叠加), 使左边缘与旧实现逐像素一致。
+        /// </summary>
+        private void RepairLeftEdgeTiles(Graphics g, Rectangle bounds, Rectangle badgeRect, string[] lines, string fontFamily,
+                                         FontStyle style, int safeOpacity, float lineSpacing)
+        {
+            if (_stampContentBox.IsEmpty) return;
+            float penWidth = Math.Max(1.2f, _fontSize / 9f);
+            Font font = null;
+            try { font = new Font(fontFamily, _fontSize, style); }
+            catch { font = new Font(ResolveFontFamily(null), _fontSize, style); }
+            try
+            {
+                int mainR = _colorR, mainG = _colorG, mainB = _colorB;
+                if (_adaptiveColor)
+                {
+                    int lum = _bgLuminance < 0 ? 150 : _bgLuminance;
+                    bool darkScreen = lum < 128;
+                    int inkR = darkScreen ? 240 : 52;
+                    int inkG = darkScreen ? 246 : 62;
+                    int inkB = darkScreen ? 255 : 84;
+                    mainR = (inkR * 4 + _colorR) / 5;
+                    mainG = (inkG * 4 + _colorG) / 5;
+                    mainB = (inkB * 4 + _colorB) / 5;
+                }
+                int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
+                int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
+                GraphicsPath gp = null;
+                try
+                {
+                    if (_adaptiveColor)
+                    {
+                        float emSize = font.Size * (g.DpiX / 72f);
+                        gp = new GraphicsPath();
+                        for (int li = 0; li < lines.Length; li++)
+                            gp.AddString(lines[li], font.FontFamily, (int)font.Style, emSize, new PointF(0f, li * lineSpacing), StringFormat.GenericDefault);
+                    }
+                    using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
+                    using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
+                    using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
+                    using (Pen darkPen = new Pen(darkBrush, penWidth))
+                    using (Pen lightPen = new Pen(lightBrush, penWidth))
+                    using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))
+                    {
+                        CompositingMode oldMode = g.CompositingMode;
+                        try
+                        {
+                            int rowIdx = 0;
+                            for (int y = 40; y < bounds.Height + 180; y += _spacingY)
+                            {
+                                int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
+                                int firstOrigin = -100 + offsetX;
+                                if (firstOrigin > 0)
+                                {
+                                    // 残影右边界 = 上一列块内容右边界 (可能与本行第一列内容重叠)
+                                    float extraEnd = firstOrigin - _spacingX + _stampContentBox.Right;
+                                    if (extraEnd > 0f)
+                                    {
+                                        RectangleF band = new RectangleF(0f, y + _stampContentBox.Y,
+                                                                         extraEnd, _stampContentBox.Height);
+                                        // 1) 清掉残影 + 被它污染的合法内容
+                                        g.CompositingMode = CompositingMode.SourceCopy;
+                                        g.FillRectangle(clearBrush, band);
+                                        // 2) 把本行第一列块补画回来 (只画在残影区内, 避免重复叠加);
+                                        //    若该块本来会被"标语让位"跳过, 则不能补画, 否则标语区会多出水印。
+                                        g.CompositingMode = oldMode;
+                                        Rectangle tileRect = new Rectangle(firstOrigin - 10, y - 10,
+                                            _spacingX + 20, (int)(lineSpacing * lines.Length) + 20);
+                                        bool badgeSkip = !badgeRect.IsEmpty && tileRect.IntersectsWith(badgeRect);
+                                        if (!badgeSkip)
+                                        {
+                                            Region oldClip = g.Clip;
+                                            try
+                                            {
+                                                g.SetClip(band, CombineMode.Replace);
+                                                g.TranslateTransform(firstOrigin, y);
+                                                g.RotateTransform(_angle);
+                                                DrawWatermarkStamp(g, _adaptiveColor, font, lines, lineSpacing, gp, darkPen, lightPen, fillBrush);
+                                                g.ResetTransform();
+                                            }
+                                            finally
+                                            {
+                                                g.Clip = oldClip;
+                                                try { oldClip.Dispose(); } catch { }
+                                            }
+                                        }
+                                    }
+                                }
+                                rowIdx++;
+                            }
+                        }
+                        finally { g.CompositingMode = oldMode; }
+                    }
+                }
+                finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+            }
+            finally { if (font != null) { try { font.Dispose(); } catch { } } }
+        }
+
+        // v2.26: IP/MAC 缓存 60 秒, 且不再调用 Dns.GetHostEntry。
+        // 旧实现每秒重绘都在 UI 线程做一次 DNS 解析; 内网没有 DNS/断网时
+        // GetHostEntry 可能阻塞数秒, 直接把 Overlay 卡成"未响应"。
+        private static readonly object _netLock = new object();
+        private static string _cachedIp = null;
+        private static string _cachedMac = null;
+        private static DateTime _cachedNetAt = DateTime.MinValue;
+
+        /// <summary>选出主用网卡: 优先有默认网关、有非 169.254 IPv4 的 Up 网卡。</summary>
+        private static NetworkInterface FindPrimaryNic()
+        {
+            NetworkInterface fallback = null;
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    try
+                    {
+                        if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                        if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                        if (nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                        IPInterfaceProperties props = nic.GetIPProperties();
+                        bool hasV4 = false;
+                        foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                            if (IPAddress.IsLoopback(ua.Address)) continue;
+                            if (ua.Address.ToString().StartsWith("169.254.")) continue;
+                            hasV4 = true;
+                            break;
+                        }
+                        if (!hasV4) continue;
+                        if (props.GatewayAddresses != null && props.GatewayAddresses.Count > 0) return nic;
+                        if (fallback == null) fallback = nic;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        private string GetLocalIP()
+        {
+            try
+            {
+                string cached;
+                bool stale;
+                lock (_netLock)
+                {
+                    cached = _cachedIp;
+                    stale = string.IsNullOrEmpty(cached) || (DateTime.Now - _cachedNetAt).TotalSeconds >= NetworkCacheSeconds;
+                }
+                // FIX-C: UI 线程只读缓存; 到期/首次由后台线程枚举网卡, 绝不在 UI 线程阻塞数秒
+                if (stale) QueueNetworkInfoRefresh();
+                return string.IsNullOrEmpty(cached) ? "127.0.0.1" : cached;
+            }
+            catch { return "127.0.0.1"; }
+        }
+
+        private string GetLocalMac()
+        {
+            try
+            {
+                string cached;
+                bool stale;
+                lock (_netLock)
+                {
+                    cached = _cachedMac;
+                    stale = string.IsNullOrEmpty(cached) || (DateTime.Now - _cachedNetAt).TotalSeconds >= NetworkCacheSeconds;
+                }
+                if (stale) QueueNetworkInfoRefresh();
+                return string.IsNullOrEmpty(cached) ? "00:00:00:00:00:00" : cached;
+            }
+            catch { return "00:00:00:00:00:00"; }
+        }
+    }
+
+    /// <summary>
+    /// v2.7 轻量 JSON 提取器: 字符串/数字/布尔全支持, 带转义与空白容忍。
+    /// 替代旧 IndexOf 裸解析 —— 那是"策略永远默认值"的直接根因之一。
+    /// </summary>
+    public static class MiniJson
+    {
+        public static int FindJsonValueStart(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return -1;
+            string needle = "\"" + key + "\"";
+            int searchFrom = 0;
+            while (true)
+            {
+                int idx = json.IndexOf(needle, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) return -1;
+                int cursor = idx + needle.Length;
+                while (cursor < json.Length && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) cursor++;
+                if (cursor >= json.Length || json[cursor] != ':') { searchFrom = idx + 1; continue; }
+                cursor++;
+                while (cursor < json.Length && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) cursor++;
+                if (cursor >= json.Length) return -1;
+                return cursor;
+            }
+        }
+
+        public static string ExtractJsonString(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0 || start >= json.Length || json[start] != '"') return "";
+                StringBuilder sb = new StringBuilder();
+                int i = start + 1;
+                while (i < json.Length)
+                {
+                    char c = json[i];
+                    if (c == '\\')
+                    {
+                        if (i + 1 >= json.Length) break;
+                        char n = json[i + 1];
+                        if (n == 'n') sb.Append('\n');
+                        else if (n == 'r') sb.Append('\r');
+                        else if (n == 't') sb.Append('\t');
+                        else if (n == 'u' && i + 5 < json.Length)
+                        {
+                            int code;
+                            if (int.TryParse(json.Substring(i + 2, 4), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out code))
+                            {
+                                sb.Append((char)code);
+                                i += 6;
+                                continue;
+                            }
+                            else sb.Append(n);
+                        }
+                        else sb.Append(n);
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '"') break;
+                    sb.Append(c);
+                    i++;
+                }
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        public static double ExtractJsonNumber(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0) return double.NaN;
+                if (json[start] == '"')
+                {
+                    string sv = ExtractJsonString(json, key);
+                    double dv;
+                    if (double.TryParse(sv, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) return dv;
+                    return double.NaN;
+                }
+                int end = start;
+                while (end < json.Length && "-+.eE0123456789".IndexOf(json[end]) >= 0) end++;
+                double val;
+                if (double.TryParse(json.Substring(start, end - start), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out val)) return val;
+                return double.NaN;
+            }
+            catch { return double.NaN; }
+        }
+
+        public static bool ExtractJsonBool(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0) return false;
+                if (json[start] == '"')
+                {
+                    string sv = ExtractJsonString(json, key).ToLower();
+                    return sv == "true" || sv == "1" || sv == "on";
+                }
+                int remain = json.Length - start;
+                if (remain >= 4)
+                {
+                    return string.Compare(json, start, "true", 0, 4, StringComparison.OrdinalIgnoreCase) == 0;
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        public static bool HasJsonField(string json, string key)
+        {
+            return FindJsonValueStart(json, key) >= 0;
+        }
+    }
+
+    static class Program
+    {
+        // FIX OVL-01 (契约 C3): 单实例互斥提为静态字段, 防止 GC 回收句柄把单实例保护弄丢
+        private static Mutex _overlayMutex = null;
+
+        /// <summary>
+        /// v2.14 启动时自注册构建期固化的卸载密码 (MD5) 到 HKLM,
+        /// 替代旧的 .uninstall_key 落地文件。无管理员权限时静默跳过
+        /// (服务模式下由 SYSTEM 级 Service 必然完成注册)。
+        /// </summary>
+        private static void TryRegisterUninstallKey()
+        {
+            try
+            {
+                string hash = BakedConfig.UninstallKeyHash;
+                if (string.IsNullOrEmpty(hash) || hash.Length < 16) return;
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", true))
+                {
+                    if (k == null)
+                    {
+                        using (Microsoft.Win32.RegistryKey ck = Microsoft.Win32.Registry.LocalMachine.CreateSubKey("SOFTWARE\\NetGuard")) { }
+                        return; // 本轮无权限/创建失败时由下一次启动或 Service 完成
+                    }
+                    if (k.GetValue("UninstallKey") == null) k.SetValue("UninstallKey", hash);
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// FIX OVL-01 (契约 C3): 判断本会话是否已有"合法的"水印实例在运行。
+        /// 按烧入的 OverlayProc 枚举进程, 排除自身; MainModule 路径可读且与本 exe 完全一致
+        /// 才算合法 (不可读视为不合法) —— 同名空壳/互斥占位都无法骗过它。
+        /// </summary>
+        private static bool LegitOverlayRunning()
+        {
+            try
+            {
+                string procName = "WatermarkOverlay";
+                try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) procName = BakedConfig.OverlayProc; } catch { }
+                string selfPath = null;
+                try { selfPath = System.IO.Path.GetFullPath(System.Windows.Forms.Application.ExecutablePath); } catch { }
+                int selfId = -1;
+                try { using (System.Diagnostics.Process self = System.Diagnostics.Process.GetCurrentProcess()) selfId = self.Id; } catch { }
+                System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName(procName);
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        if (procs[i].Id == selfId) continue;
+                        string actual = null;
+                        try { actual = procs[i].MainModule == null ? null : procs[i].MainModule.FileName; } catch { actual = null; }
+                        if (string.IsNullOrEmpty(actual)) continue;   // 路径不可读 => 不合法
+                        if (selfPath != null &&
+                            string.Equals(System.IO.Path.GetFullPath(actual), selfPath, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                    catch { }
+                    finally { try { procs[i].Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            // FIX-C: 禁止 Win7/WER 弹出"程序已停止工作/未响应"对话框; 崩溃由 Guard/Service 静默复活。
+            WatermarkForm.SuppressSystemErrorDialogs();
+
+            // v2.7b 单实例互斥: 服务与守护同时复活时避免图层叠加变深 (Local\ 前缀 = 按会话隔离, 多用户/RDS 兼容)
+            // FIX OVL-01 (契约 C3): 互斥提为静态字段 + GC.KeepAlive, 防止 GC 回收句柄后单实例保护失效;
+            // createdNew==false 时不再直接退出 —— 先校验已有实例是否本目录的合法 Overlay,
+            // 若只是同名互斥被占位, 记录一次并继续运行, 避免普通用户长期关闭水印。
+            try
+            {
+                bool createdNew;
+                _overlayMutex = new System.Threading.Mutex(true, "Local\\NetGuard_Watermark_Overlay", out createdNew);
+                GC.KeepAlive(_overlayMutex);
+                if (!createdNew)
+                {
+                    if (LegitOverlayRunning()) return;   // 真的已有水印在运行, 直接退出
+                    try
+                    {
+                        File.AppendAllText(LogPath("overlay_error.log"),
+                            "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] mutex occupied, no legit overlay instance found; continue running\r\n",
+                            Encoding.UTF8);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            TryRegisterUninstallKey(); // v2.14: 固化卸载密钥自注册 (无权限时静默跳过)
+
+            // v2.14b: Win7 加固 —— UI 线程异常只写日志绝不弹 ThreadExceptionDialog;
+            // 后台线程异常写 overlay_error.log 后由 Guard/Service 看门狗复活, 全程无弹窗
+            try
+            {
+                Application.ThreadException += new System.Threading.ThreadExceptionEventHandler(delegate(object s, System.Threading.ThreadExceptionEventArgs e)
+                {
+                    try
+                    {
+                        File.AppendAllText(LogPath("overlay_error.log"),
+                            "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] ui: " + e.Exception.ToString() + "\r\n", Encoding.UTF8);
+                    }
+                    catch { }
+                });
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                AppDomain.CurrentDomain.UnhandledException += new UnhandledExceptionEventHandler(delegate(object s, UnhandledExceptionEventArgs e)
+                {
+                    try
+                    {
+                        File.AppendAllText(LogPath("overlay_error.log"),
+                            "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] unhandled: " +
+                            (e.ExceptionObject == null ? "null" : e.ExceptionObject.ToString()) + "\r\n", Encoding.UTF8);
+                    }
+                    catch { }
+                });
+            }
+            catch { }
+
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new WatermarkForm());
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    string logFile = LogPath("client_error.log");
+                    File.AppendAllText(logFile, string.Format("[{0:yyyy-MM-dd HH:mm:ss}] 启动异常: {1}\r\n", DateTime.Now, ex.ToString()));
+                }
+                catch { }
+            }
+        }
+
+        // v2.20: 日志统一写到 audit 子目录 (install.cmd 已授权 Users 可写),
+        // 主目录收紧为"用户只读"以防 exe 被替换 —— 主目录已不能再写日志。
+        private static string LogPath(string name)
+        {
+            try
+            {
+                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return Path.Combine(dir, name);
+            }
+            catch { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name); }
+        }
+
+    }
+}

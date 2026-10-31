@@ -1,0 +1,1789 @@
+// ============================================================================
+// NetGuard 企业级 SYSTEM 跨 Session 穿透服务 (WatermarkService.cs)
+// 参考历史代码架构融合：
+// 1. 作为 Windows 服务以 SYSTEM 权限运行，普通用户/任务管理器无法杀掉
+// 2. 利用 SessionHelper (WTSQueryUserToken + CreateProcessAsUser) 穿透 Session 0
+// 3. 在所有登录用户的真实活动桌面会话中静默拉起 WatermarkOverlay.exe 并看门狗保活
+// ============================================================================
+
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.ServiceProcess;
+using System.Threading;
+
+namespace NetGuard.Service
+{
+    public class WatermarkWindowsService : ServiceBase
+    {
+        private Thread _workerThread;
+        // v2.26: 策略拉取/保管库/自愈/取件单独一个线程, 不再阻塞 2 秒会话巡检
+        private Thread _maintenanceThread;
+        private volatile bool _isRunning = false;
+        // FIX SVC-02: 登录/解锁/唤醒事件强制清空拉活退避, 保证用户回到桌面后水印立即补齐
+        // (预登录阶段会话可能已存在但取不到用户 token, 退避会被推到 300s, 不能让它压住登录后的首次拉起)
+        private volatile bool _forceRetry = false;
+        // v2.7c: 复活后存活校验 (-1=无需校验; N=已复活 N 次, 等待下一轮巡检确认是否真的活着)
+        private int _overlayVerify = -1;
+        private int _guardVerify = -1;
+
+        public WatermarkWindowsService()
+        {
+            // v2.20: 服务名可配置 (构建时烧入, 见 build_all.bat 的 NG_SVCNAME)。
+            // install.cmd 用同一个名字注册, 二者同源, 不存在对不上的可能。
+            string sn = null;
+            try { sn = BakedConfig.ServiceName; } catch { }
+            this.ServiceName = string.IsNullOrEmpty(sn) ? "NetGuardWatermarkService" : sn;
+            this.CanStop = true;
+            this.CanShutdown = true;
+            this.CanPauseAndContinue = false;
+            // v2.7d (借鉴 win7watermark 参考实现): 订阅会话切换 + 电源事件
+            this.CanHandleSessionChangeEvent = true;
+            this.CanHandlePowerEvent = true;
+        }
+
+        // v2.20: 进程/可执行文件名统一从构建期烧入的配置取 (缺省回退原名)
+        private static string OverlayExeName()
+        {
+            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayExe)) return BakedConfig.OverlayExe; } catch { }
+            return "WatermarkOverlay.exe";
+        }
+        private static string GuardExeName()
+        {
+            try { if (!string.IsNullOrEmpty(BakedConfig.GuardExe)) return BakedConfig.GuardExe; } catch { }
+            return "WatermarkGuard.exe";
+        }
+        private static string ServiceExeName()
+        {
+            try { if (!string.IsNullOrEmpty(BakedConfig.ServiceExe)) return BakedConfig.ServiceExe; } catch { }
+            return "WatermarkService.exe";
+        }
+        private static string OverlayProcName()
+        {
+            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) return BakedConfig.OverlayProc; } catch { }
+            return "WatermarkOverlay";
+        }
+        private static string GuardProcName()
+        {
+            try { if (!string.IsNullOrEmpty(BakedConfig.GuardProc)) return BakedConfig.GuardProc; } catch { }
+            return "WatermarkGuard";
+        }
+
+        // v2.7d: 唤醒信号 —— 会话/电源事件触发 WorkerLoop 立即巡检 (不等 2 秒轮询)。
+        // 真实缺口: Win7 睡眠唤醒/快速用户切换后, overlay 进程可能仍在但图层已失效
+        // (DWM 重置 / 桌面切换丢失 z-order), 仅靠"进程存在"巡检发现不了; 参考程序
+        // 在 SessionUnlock / ResumeSuspend 时主动拉起, 互斥锁保证不产生双图层。
+        private static System.Threading.AutoResetEvent _wakeSignal =
+            new System.Threading.AutoResetEvent(false);
+
+        /// <summary>
+        /// v2.14 启动时自注册构建期固化的卸载密码 (MD5) 到 HKLM。
+        /// v2.16k.3: 打开可写的 HKLM\SOFTWARE\NetGuard 键, 不存在则自动创建。
+        /// 旧行为 OpenSubKey(...,true) 在键不存在时返回 null, 服务首次拉取的
+        /// 策略会被静默丢弃 (键由 Overlay 稍后才创建), 造成策略短暂/持续缺失。
+        private Microsoft.Win32.RegistryKey OpenNetGuardKeyWritable()
+        {
+            try
+            {
+                // v2.17: v2.16k.3 accidentally made this method call ITSELF (infinite
+                // recursion -> StackOverflowException, uncatchable) so the service
+                // crashed on first successful policy pull / uninstall-key register.
+                // Correct semantics: open writable, auto-create when missing.
+                Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", true);
+                if (k == null) k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey("SOFTWARE\\NetGuard");
+                return k;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 服务以 SYSTEM 运行, 写入必然成功, 兜底覆盖用户态权限不足场景。
+        /// </summary>
+        private void TryRegisterUninstallKey()
+        {
+            try
+            {
+                string hash = BakedConfig.UninstallKeyHash;
+                if (string.IsNullOrEmpty(hash) || hash.Length < 16) return;
+                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable())
+                {
+                    if (k != null && k.GetValue("UninstallKey") == null) k.SetValue("UninstallKey", hash);
+                }
+            }
+            catch { }
+        }
+
+        private void WakeWorker()
+        {
+            try { _wakeSignal.Set(); } catch { }
+        }
+
+        // 登录/解锁: 用户会话重建或桌面切换, 立即巡检补齐该会话的 overlay/guard
+        protected override void OnSessionChange(SessionChangeDescription changeDescription)
+        {
+            base.OnSessionChange(changeDescription);
+            if (changeDescription.Reason == SessionChangeReason.SessionLogon ||
+                changeDescription.Reason == SessionChangeReason.SessionUnlock ||
+                changeDescription.Reason == SessionChangeReason.RemoteConnect)
+            {
+                ServiceLog.Write("SessionEvent: " + changeDescription.Reason + " (session " + changeDescription.SessionId + ") -> immediate patrol");
+                _forceRetry = true;   // FIX SVC-02: 会话状态变化后强制重试 (不受退避限制)
+                WakeWorker();
+            }
+        }
+
+        // 睡眠唤醒 (S3/S4): Win7 唤醒后 overlay 图层大概率失效, 立即巡检复活
+        protected override bool OnPowerEvent(PowerBroadcastStatus powerStatus)
+        {
+            if (powerStatus == PowerBroadcastStatus.ResumeSuspend ||
+                powerStatus == PowerBroadcastStatus.ResumeAutomatic ||
+                powerStatus == PowerBroadcastStatus.ResumeCritical)
+            {
+                ServiceLog.Write("PowerEvent: " + powerStatus + " -> immediate patrol");
+                _forceRetry = true;   // FIX SVC-02: 唤醒后强制重试 (不受退避限制)
+                WakeWorker();
+            }
+            return base.OnPowerEvent(powerStatus);
+        }
+
+        protected override void OnStart(string[] args)
+        {
+            TryRegisterUninstallKey(); // v2.14: SYSTEM 权限下注册构建期固化卸载密钥
+            EnsureDataDirs();          // v2.28: 安装目录\data 下的截图/保管库/日志/备份
+            ServiceLog.Write("=== NetGuardWatermarkService started (PID " + Process.GetCurrentProcess().Id + ") ===");
+            _isRunning = true;
+            _workerThread = new Thread(new ThreadStart(WorkerLoop));
+            _workerThread.IsBackground = true;
+            _workerThread.Start();
+            _maintenanceThread = new Thread(new ThreadStart(MaintenanceLoop));
+            _maintenanceThread.IsBackground = true;
+            _maintenanceThread.Start();
+        }
+
+        protected override void OnStop()
+        {
+            ServiceLog.Write("=== NetGuardWatermarkService stopping (CLEAN stop) ===");
+            _isRunning = false;
+            // v2.18: 用信号 + Join 优雅停机, 不再 Thread.Abort() —— Abort 会把
+            // 工作线程从 WaitOne/内核调用中硬撕裂, 注册表句柄/令牌可能停在
+            // 不一致状态; 且 .NET 2.0+ 已弃用。工作线程每轮都检查 _isRunning
+            // 且最多等 2 秒唤醒信号, Join(5s) 足够, 永不残留线程。
+            try { WakeWorker(); } catch { }
+            try
+            {
+                if (_workerThread != null && _workerThread.IsAlive)
+                    _workerThread.Join(5000);
+                if (_maintenanceThread != null && _maintenanceThread.IsAlive)
+                    _maintenanceThread.Join(5000);
+            }
+            catch { }
+        }
+
+        private string _lastPulledKv = null;       // v2.16: 最近一次拉取并写入 HKLM 的策略 (去重)
+        private string _lastPromotedText = null;   // v2.16: 最近一次迁移提升的遗留策略文本 (去重)
+        private DateTime _lastPolicyPull = DateTime.MinValue;
+        private bool _legacyMigrated = false;      // v2.16: 旧 policy_cache.txt 迁移只做一次
+
+        // ── v2.19 截图存证保管库 (SYSTEM 独占) ──
+        private DateTime _lastVaultMove = DateTime.MinValue;
+        private DateTime _lastVaultPrune = DateTime.MinValue;
+        private static int _vaultMaxMb = 512;
+        private static int _vaultRetainDays = 90;   // v2.21: 保留天数, 超期自动删除
+        private static bool _vaultAclOk = false;
+        // v2.22 取证取件 + 安装目录自愈
+        private DateTime _lastFetchPoll = DateTime.MinValue;
+        private DateTime _lastSelfHeal = DateTime.MinValue;
+        private static bool _legacyDataMigrated = false;   // v2.28: C: -> 安装目录 data 迁移只做一次
+        private static bool _forensicFetchOn = true;
+        private static bool _backupAclOk = false;
+
+        /// <summary>
+        /// v2.16 策略获取与持久化 (SYSTEM 服务专属职责):
+        ///   1) 首次运行时若 HKLM 无策略副本且本地存在验签通过的 policy_cache.txt
+        ///      (v2.15 遗留), 将其迁移进 HKLM 后删除 —— 客户端目录从此不再有任何策略文件;
+        ///   2) 每 30 秒 GET /api/policy (免认证 KV 文本), 以与 v2.15 相同的 HMAC 密钥
+        ///      签名后写入 HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。
+        /// Overlay/Guard 启动与运行期只读注册表, 策略文件彻底退役。
+        /// </summary>
+        private void PolicyPullTick()
+        {
+            try
+            {
+                if (!_legacyMigrated)
+                {
+                    _legacyMigrated = true;
+                    MigrateLegacyPolicyFile();
+                }
+                if ((DateTime.Now - _lastPolicyPull).TotalSeconds < 30) return;
+                _lastPolicyPull = DateTime.Now;
+
+                string url = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort + "/api/policy?deviceId=" + Uri.EscapeDataString(Environment.MachineName);
+                // FIX C4: 追加活动控制台会话用户名, 降低 HKLM 缓存与心跳/Guard 有效策略的口径不一致
+                string activeUser = ActiveConsoleUserName();
+                if (activeUser.Length > 0) url += "&username=" + Uri.EscapeDataString(activeUser);
+                string kv = HttpGetString(url, 5000);
+                if (string.IsNullOrEmpty(kv) || kv.IndexOf("=", StringComparison.Ordinal) < 0) return; // 未拉到: 保留 HKLM 现有副本
+
+                kv = kv.TrimEnd() + Environment.NewLine;
+                ParseVaultPolicy(kv); // v2.19: 从服务端策略里取保管库配额
+                string signed = kv + "#hmac=" + HmacHexSv(kv);
+                if (signed == _lastPulledKv) return; // 内容无变化不重写
+                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable())
+                {
+                    if (k == null) return;
+                    k.SetValue("PolicyCache", signed);
+                }
+                _lastPulledKv = signed;
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// FIX C4: 取"活动控制台会话"的登录用户名 (WTSQuerySessionInformation/WTSUserName),
+        /// 取不到 (Session 0 / 登录界面 / 无会话) 返回空串 —— 调用方省略 username 参数。
+        /// </summary>
+        private static string ActiveConsoleUserName()
+        {
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                uint sid = SessionHelper.WTSGetActiveConsoleSessionId();
+                if (sid == 0xFFFFFFFF) return "";
+                int bytes = 0;
+                // WTSUserName = 5 (WTS_INFO_CLASS)
+                if (!SessionHelper.WTSQuerySessionInformation(IntPtr.Zero, sid, 5, out buf, out bytes)) return "";
+                if (buf == IntPtr.Zero || bytes <= 1) return "";
+                string name = Marshal.PtrToStringUni(buf);
+                return name == null ? "" : name.Trim();
+            }
+            catch { return ""; }
+            finally
+            {
+                if (buf != IntPtr.Zero) { try { SessionHelper.WTSFreeMemory(buf); } catch { } }
+            }
+        }
+
+        /// <summary>
+        /// v2.16 把 v2.15 遗留的带签名 policy_cache.txt 迁移进 HKLM 后删除文件。
+        /// 迁移失败不阻塞 —— 下一次 HTTP 拉取会覆盖 HKLM。
+        /// </summary>
+        private void MigrateLegacyPolicyFile()
+        {
+            try
+            {
+                string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
+                if (!File.Exists(p)) return;
+                string text = File.ReadAllText(p, Encoding.UTF8);
+                try { File.Delete(p); } catch { } // 无论是否可迁移, 本地文件一律退役
+                if (!IsPolicyTextTrustedSv(text)) return;
+                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable())
+                {
+                    if (k == null) return;
+                    if (k.GetValue("PolicyCache") == null) k.SetValue("PolicyCache", text);
+                }
+            }
+            catch { }
+        }
+
+        private static string HmacHexSv(string content)
+        {
+            try
+            {
+                System.Security.Cryptography.HMACSHA256 h = new System.Security.Cryptography.HMACSHA256(PolicyHmacKeySv());
+                byte[] code = h.ComputeHash(Encoding.UTF8.GetBytes(content == null ? "" : content));
+                h.Clear();
+                StringBuilder sb = new StringBuilder(code.Length * 2);
+                foreach (byte b in code) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// v2.16 轻量 HTTP GET (仅策略拉取用), 超时短, 任何失败返回空串。
+        /// </summary>
+        private static string HttpGetString(string url, int timeoutMs)
+        {
+            try
+            {
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.KeepAlive = false;
+                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+                {
+                    if (resp.StatusCode != System.Net.HttpStatusCode.OK) return "";
+                    using (System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        return reader.ReadToEnd();
+                }
+            }
+            catch { return ""; }
+        }
+
+
+        /// <summary>
+        /// v2.15 SYSTEM 级策略提升: 验签通过的 policy_cache.txt 内容写入
+        /// HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。Overlay/Guard
+        /// 启动与运行期都以该副本为最高优先可信源, 文件级篡改无法绕过。
+        /// </summary>
+        private void PromotePolicyCache()
+        {
+            try
+            {
+                string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
+                if (!File.Exists(p)) return;
+                string text = File.ReadAllText(p, Encoding.UTF8);
+                if (text == _lastPromotedText) return;          // 无变化不重写
+                if (!IsPolicyTextTrustedSv(text)) return;       // 无签名/验签失败 => 不提升
+                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable()) // v2.17: auto-create the key
+                {
+                    if (k == null) return;
+                    k.SetValue("PolicyCache", text);
+                }
+                _lastPromotedText = text;
+            }
+            catch { }
+        }
+
+        private static byte[] PolicyHmacKeySv()
+        {
+            string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardPolicyCache|v2.16";
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+        }
+
+        private static bool IsPolicyTextTrustedSv(string text)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text)) return false;
+                int idx = text.LastIndexOf("#hmac=", StringComparison.Ordinal);
+                if (idx < 0) return false;
+                string mac = text.Substring(idx + 6).Trim();
+                if (mac.Length != 64) return false;
+                System.Security.Cryptography.HMACSHA256 h = new System.Security.Cryptography.HMACSHA256(PolicyHmacKeySv());
+                byte[] code = h.ComputeHash(Encoding.UTF8.GetBytes(text.Substring(0, idx)));
+                h.Clear();
+                StringBuilder sb = new StringBuilder(code.Length * 2);
+                foreach (byte b in code) sb.Append(b.ToString("x2"));
+                return sb.ToString() == mac;
+            }
+            catch { return false; }
+        }
+
+        // ══════════════ v2.19 截图存证保管库 (SYSTEM 独占, 用户不可读/不可删) ══════════════
+
+        private static void EnsureDataDirs()
+        {
+            try
+            {
+                string root = NgStorage.InstallRoot();
+                if (string.IsNullOrEmpty(root)) return;
+                Directory.CreateDirectory(Path.Combine(root, "data"));
+                Directory.CreateDirectory(NgStorage.StagingDir());
+                Directory.CreateDirectory(NgStorage.VaultDir());
+                Directory.CreateDirectory(NgStorage.LogDir());
+                Directory.CreateDirectory(NgStorage.BackupDir());
+            }
+            catch (Exception ex) { try { ServiceLog.Write("[Storage] EnsureDataDirs: " + ex.Message); } catch { } }
+        }
+
+        private static string VaultDirPath()
+        {
+            try
+            {
+                // v2.28: 保管库随安装目录下沉 (<安装目录>\data\Vault),
+                // 安装器优先把安装目录放到 D: 等非系统盘, 截图密文不再默认写 C:。
+                string v = NgStorage.VaultDir();
+                if (!string.IsNullOrEmpty(v)) return v;
+            }
+            catch { }
+            try
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                return Path.Combine(Path.Combine(appData, "NetGuard"), "Vault");
+            }
+            catch { return ""; }
+        }
+
+        private static string StagingDirPath()
+        {
+            try
+            {
+                string s = NgStorage.StagingDir();
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+            catch { }
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screens");
+        }
+
+        /// <summary>
+        /// v2.28: 一次性把旧版 C:\ProgramData\NetGuard\Vault、安装目录\screens
+        /// 和旧 backup 搬到新安装目录 data 下。升级到 D: 安装目录后, 用户不丢
+        /// 已有取证文件, 也不再持续写 C:。失败只记日志, 不阻塞服务。
+        /// </summary>
+        private static void MigrateLegacyDataOnce()
+        {
+            if (_legacyDataMigrated) return;
+            _legacyDataMigrated = true;
+            try
+            {
+                MoveNgsTree(NgStorage.LegacyStagingDir(), NgStorage.StagingDir(), "[Migrate] screens");
+                MoveNgsTree(NgStorage.LegacyVaultDir(), NgStorage.VaultDir(), "[Migrate] vault");
+
+                string oldBak = "";
+                try
+                {
+                    oldBak = Path.Combine(Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "NetGuard"), "backup");
+                }
+                catch { }
+                string newBak = NgStorage.BackupDir();
+                if (!string.IsNullOrEmpty(oldBak) && !string.IsNullOrEmpty(newBak) &&
+                    Directory.Exists(oldBak) && !PathEquals(oldBak, newBak))
+                {
+                    Directory.CreateDirectory(newBak);
+                    string[] names = new string[] { "manifest.txt", "WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe",
+                        "WatermarkOverlay.exe.config", "WatermarkGuard.exe.config", "WatermarkService.exe.config" };
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        string src = Path.Combine(oldBak, names[i]);
+                        string dst = Path.Combine(newBak, names[i]);
+                        try { if (File.Exists(src) && !File.Exists(dst)) File.Copy(src, dst, false); }
+                        catch { }
+                    }
+                }
+            }
+            catch (Exception ex) { try { ServiceLog.Write("[Migrate] legacy data: " + ex.Message); } catch { } }
+        }
+
+        private static bool PathEquals(string a, string b)
+        {
+            try
+            {
+                return string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+        }
+
+        private static void MoveNgsTree(string oldRoot, string newRoot, string tag)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(oldRoot) || string.IsNullOrEmpty(newRoot)) return;
+                if (PathEquals(oldRoot, newRoot) || !Directory.Exists(oldRoot)) return;
+                Directory.CreateDirectory(newRoot);
+                string[] files = Directory.GetFiles(oldRoot, "*.ngs", SearchOption.AllDirectories);
+                int moved = 0, skipped = 0;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try
+                    {
+                        string rel = files[i].Substring(oldRoot.Length).TrimStart('\\');
+                        string dst = Path.Combine(newRoot, rel);
+                        if (File.Exists(dst)) { skipped++; continue; }
+                        string dir = Path.GetDirectoryName(dst);
+                        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                        try { File.Move(files[i], dst); }
+                        catch { File.Copy(files[i], dst, false); try { File.Delete(files[i]); } catch { } }
+                        moved++;
+                    }
+                    catch { skipped++; }
+                }
+                if (moved > 0 || skipped > 0)
+                    ServiceLog.Write(tag + ": moved=" + moved + " skipped=" + skipped + " -> " + newRoot);
+            }
+            catch (Exception ex) { try { ServiceLog.Write(tag + " failed: " + ex.Message); } catch { } }
+        }
+
+        /// <summary>
+        /// v2.19 保管库落地与加固:
+        ///   1) 目录不存在则创建 (SYSTEM 创建 => 属主 SYSTEM);
+        ///   2) 明确 SetOwner(SYSTEM) —— 实测证明: 若属主是某个普通用户 (例如用户
+        ///      抢先建了该目录), 他能凭"属主可改 DACL"的规则夺回权限并删除, 加固
+        ///      就形同虚设。SYSTEM 持有属主后, 普通用户再无任何抓手;
+        ///   3) \NetGuard\Vault: 断开继承, 仅 SYSTEM + Administrators 完全控制
+        ///      => 普通用户不可读、不可写、不可删 (实测三项全部被拒);
+        ///   4) \NetGuard (父目录): SYSTEM + Administrators 完全控制, Users 仅
+        ///      读取执行 (diagnose 仍可读服务日志), 但无删除/写入 => 用户无法
+        ///      删掉 Vault 子目录本身来绕过保护。
+        /// 失败不阻断服务 (仅记录), 下一轮继续重试。
+        /// </summary>
+        private static void EnsureVaultSecured()
+        {
+            try
+            {
+                string vault = VaultDirPath();
+                if (string.IsNullOrEmpty(vault)) return;
+                string parent = Path.GetDirectoryName(vault);
+                if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
+                if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
+
+                System.Security.Principal.SecurityIdentifier sidSystem =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+                System.Security.Principal.SecurityIdentifier sidAdmins =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+                System.Security.Principal.SecurityIdentifier sidUsers =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
+                System.Security.AccessControl.InheritanceFlags inh =
+                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                    System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+
+                // ── 父目录: 用户只读 (可读日志, 不可写不可删) ──
+                System.Security.AccessControl.DirectorySecurity psec = Directory.GetAccessControl(parent);
+                psec.SetAccessRuleProtection(true, false);
+                ClearExplicitRules(psec);
+                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidUsers, System.Security.AccessControl.FileSystemRights.ReadAndExecute, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                psec.SetOwner(sidSystem);
+                Directory.SetAccessControl(parent, psec);
+
+                // ── 保管库本体: 用户完全无权限 (不可读/不可写/不可删) ──
+                System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(vault);
+                sec.SetAccessRuleProtection(true, false);
+                ClearExplicitRules(sec);
+                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                sec.SetOwner(sidSystem);   // 关键: 属主不是用户, 用户无法夺回
+                Directory.SetAccessControl(vault, sec);
+
+                if (!_vaultAclOk)
+                {
+                    _vaultAclOk = true;
+                    ServiceLog.Write("[Vault] protected store secured (owner=SYSTEM): " + vault +
+                                     " -- users cannot read, write or delete; administrators can export.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ServiceLog.Write("[Vault] ACL setup FAILED (will retry): " + ex.Message +
+                                 " -- users may still be able to touch vault files until this succeeds");
+            }
+        }
+
+        /// <summary>清空对象的显式 ACE (先收集再删, 避免边枚举边改)。</summary>
+        private static void ClearExplicitRules(System.Security.AccessControl.DirectorySecurity sec)
+        {
+            System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule> old =
+                new System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule>();
+            foreach (System.Security.AccessControl.FileSystemAccessRule r in
+                     sec.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
+                old.Add(r);
+            foreach (System.Security.AccessControl.FileSystemAccessRule r in old)
+                sec.RemoveAccessRule(r);
+        }
+
+        /// <summary>
+        /// v2.19 把暂存目录 (用户可写) 里的 .ngs 搬入受保护保管库, 保持 年\月\日
+        /// 结构。搬入后文件属主即 SYSTEM 且位于 Users 无权限的目录 —— 从此刻起
+        /// 普通用户无法删除或查看。暂存期只是几秒的过渡窗口。
+        /// </summary>
+        private static void MoveStagedShots()
+        {
+            try
+            {
+                string staging = StagingDirPath();
+                if (!Directory.Exists(staging)) return;
+                string[] files = Directory.GetFiles(staging, "*.ngs", SearchOption.AllDirectories);
+                if (files.Length == 0) return;
+                string vault = VaultDirPath();
+                if (string.IsNullOrEmpty(vault)) return;
+
+                int moved = 0;
+                string root = staging.TrimEnd('\\', '/');
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try
+                    {
+                        string rel = files[i].Substring(root.Length).TrimStart('\\', '/');
+                        string dest = Path.Combine(vault, rel);
+                        string destDir = Path.GetDirectoryName(dest);
+                        if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
+                            Directory.CreateDirectory(destDir);
+                        if (File.Exists(dest)) { try { File.Delete(dest); } catch { } }
+                        File.Move(files[i], dest);   // 同卷 (C:) 原子搬移
+                        moved++;
+                    }
+                    catch
+                    {
+                        // 单文件失败 (偶发占用): 留待下一轮, 不影响其它文件
+                    }
+                }
+                if (moved > 0)
+                {
+                    ServiceLog.Write("[Vault] moved " + moved + " encrypted screenshot(s) from staging into protected store.");
+                    CleanEmptyDirs(staging);
+                }
+            }
+            catch (Exception ex) { ServiceLog.Write("[Vault] move failed: " + ex.Message); }
+        }
+
+        /// <summary>删除空目录 (暂存区搬空后残留的 年/月/日 结构)。</summary>
+        private static void CleanEmptyDirs(string root)
+        {
+            try
+            {
+                string[] dirs = Directory.GetDirectories(root, "*", SearchOption.AllDirectories);
+                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                for (int i = dirs.Length - 1; i >= 0; i--)   // 深的先删
+                {
+                    try
+                    {
+                        if (Directory.GetFiles(dirs[i]).Length == 0 && Directory.GetDirectories(dirs[i]).Length == 0)
+                            Directory.Delete(dirs[i]);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>v2.19 保管库配额清理: 超限按日期从旧到新删 (SYSTEM 有权限, 用户没有)。</summary>
+        private static void PruneVault()
+        {
+            try
+            {
+                string vault = VaultDirPath();
+                if (string.IsNullOrEmpty(vault) || !Directory.Exists(vault)) return;
+                long budget = (long)_vaultMaxMb * 1024 * 1024;
+                if (budget <= 0) return;
+                string[] files = Directory.GetFiles(vault, "*.ngs", SearchOption.AllDirectories);
+
+                // v2.21 先按保留期删除超期存证 (默认 90 天; 0 = 关闭按时间删)
+                int aged = 0;
+                if (_vaultRetainDays > 0)
+                {
+                    DateTime cutoff = DateTime.Now.AddDays(-_vaultRetainDays);
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            if (File.GetLastWriteTime(files[i]) < cutoff) { File.Delete(files[i]); aged++; }
+                        }
+                        catch { }
+                    }
+                    if (aged > 0)
+                    {
+                        ServiceLog.Write("[Vault] retention " + _vaultRetainDays + "d: removed " + aged + " expired screenshot(s).");
+                        files = Directory.GetFiles(vault, "*.ngs", SearchOption.AllDirectories);
+                        CleanEmptyDirs(vault);
+                    }
+                }
+
+                long total = 0;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try { total += new FileInfo(files[i]).Length; } catch { }
+                }
+                if (total <= budget) return;
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase); // yyyy\MM\dd = 时间序
+                int removed = 0;
+                for (int i = 0; i < files.Length && total > budget; i++)
+                {
+                    try
+                    {
+                        long sz = new FileInfo(files[i]).Length;
+                        File.Delete(files[i]);
+                        total -= sz;
+                        removed++;
+                    }
+                    catch { }
+                }
+                if (removed > 0)
+                {
+                    ServiceLog.Write("[Vault] quota " + _vaultMaxMb + "MB exceeded: pruned " + removed + " oldest screenshot(s).");
+                    CleanEmptyDirs(vault);
+                }
+            }
+            catch { }
+        }
+
+        // ==============================================================
+        // v2.22 存证"一键解密": 服务端在控制台点一下 -> 这里把密文回传 ->
+        //   服务端用同源烘焙密钥解密 -> 浏览器直接下载 PNG。
+        //   全程走本机【出站】HTTP, 不需要给客户端开任何入站端口或防火墙规则。
+        // ==============================================================
+        private void ForensicFetchTick()
+        {
+            try
+            {
+                if (!_forensicFetchOn) return;
+                if ((DateTime.Now - _lastFetchPoll).TotalSeconds < 15) return;
+                _lastFetchPoll = DateTime.Now;
+
+                string baseUrl = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) +
+                                 ":" + BakedConfig.ServerPort;
+                string me = Environment.MachineName;
+                string resp = HttpGetString(baseUrl + "/api/forensic/pending?device=" + Uri.EscapeDataString(me), 5000);
+                if (string.IsNullOrEmpty(resp) || resp.IndexOf("\"path\"", StringComparison.Ordinal) < 0) return;
+
+                string want = ExtractJsonStringLocal(resp, "path");
+                if (string.IsNullOrEmpty(want)) return;
+
+                string rel = want.Replace('/', '\\').TrimStart('\\');
+                if (rel.StartsWith("Vault\\", StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(6);
+                // FIX SVC-04: 拒绝盘符/UNC 等 rooted 路径 (Path.Combine 遇到 rooted 第二参数会丢弃保管库前缀)
+                if (Path.IsPathRooted(rel)) { ServiceLog.Write("[Fetch] rejected rooted path: " + want); return; }
+                if (rel.IndexOf("..", StringComparison.Ordinal) >= 0) { ServiceLog.Write("[Fetch] rejected suspicious path: " + want); return; }
+                if (!rel.ToLowerInvariant().EndsWith(".ngs")) { ServiceLog.Write("[Fetch] rejected non-.ngs: " + want); return; }
+
+                // FIX SVC-04: 规范化后必须仍位于保管库根目录之内
+                string vaultRoot = VaultDirPath();
+                if (string.IsNullOrEmpty(vaultRoot)) { ServiceLog.Write("[Fetch] vault path unavailable, skipped."); return; }
+                string rootFull = Path.GetFullPath(vaultRoot);
+                string rootWithSep = rootFull.EndsWith("\\", StringComparison.Ordinal) ? rootFull : rootFull + "\\";
+                string full = Path.GetFullPath(Path.Combine(rootFull, rel));
+                if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                {
+                    ServiceLog.Write("[Fetch] rejected outside vault: " + want);
+                    return;
+                }
+                if (!File.Exists(full)) { ServiceLog.Write("[Fetch] file not found: " + full); return; }
+
+                byte[] blob = File.ReadAllBytes(full);
+                if (blob.Length == 0 || blob.Length > 8 * 1024 * 1024) { ServiceLog.Write("[Fetch] abnormal size, skipped."); return; }
+
+                string sha;
+                using (System.Security.Cryptography.SHA256 sh = System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] hb = sh.ComputeHash(blob);
+                    StringBuilder ssb = new StringBuilder(hb.Length * 2);
+                    foreach (byte b in hb) ssb.Append(b.ToString("x2"));
+                    sha = ssb.ToString();
+                }
+
+                string body = "{\"deviceId\":\"" + JsonEscLocal(me) +
+                              "\",\"path\":\"" + JsonEscLocal(want) +
+                              "\",\"sha256\":\"" + sha +
+                              "\",\"data\":\"" + Convert.ToBase64String(blob) + "\"}";
+
+                string up = HttpPostJson(baseUrl + "/api/forensic/upload", body, 20000);
+                ServiceLog.Write("[Fetch] uploaded " + rel + " (" + blob.Length + "B) -> server said: " +
+                                 (string.IsNullOrEmpty(up) ? "(no response)" : up));
+            }
+            catch (Exception ex) { ServiceLog.Write("[Fetch] exception: " + ex.Message); }
+        }
+
+        private static string JsonEscLocal(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return "";
+            return v.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        private static string ExtractJsonStringLocal(string json, string key)
+        {
+            try
+            {
+                int i = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+                if (i < 0) return "";
+                i = json.IndexOf('"', i + key.Length + 3);
+                if (i < 0) return "";
+                int j = json.IndexOf('"', i + 1);
+                if (j < 0) return "";
+                return json.Substring(i + 1, j - i - 1);
+            }
+            catch { return ""; }
+        }
+
+        private static string HttpPostJson(string url, string json, int timeoutMs)
+        {
+            try
+            {
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.KeepAlive = false;
+                byte[] data = Encoding.UTF8.GetBytes(json == null ? "" : json);
+                req.ContentLength = data.Length;
+                using (Stream st = req.GetRequestStream()) st.Write(data, 0, data.Length);
+                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+            catch (Exception ex) { return "ERR:" + ex.Message; }
+        }
+
+        // ==============================================================
+        // v2.22 安装目录自愈: 普通用户已无权改安装目录, 但若文件被删/被替换
+        //   (管理员误删、杀软误杀、磁盘错误), 服务会从 SYSTEM 独占的备份目录
+        //   把缺失或被改动的 exe/config 自动还原, 水印因此不会因缺文件而失效。
+        // ==============================================================
+        private static string BackupDirPath()
+        {
+            try
+            {
+                // v2.28: 自愈备份放在安装目录下 (D: 非系统盘优先),
+                // 不再写 C:\ProgramData\NetGuard\backup。
+                string b = NgStorage.BackupDir();
+                if (!string.IsNullOrEmpty(b)) return b;
+            }
+            catch { }
+            try
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                return Path.Combine(Path.Combine(appData, "NetGuard"), "backup");
+            }
+            catch { return ""; }
+        }
+
+        private static string Sha256OfFile(string path)
+        {
+            try
+            {
+                byte[] blob = File.ReadAllBytes(path);
+                using (System.Security.Cryptography.SHA256 sh = System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] hb = sh.ComputeHash(blob);
+                    StringBuilder sb = new StringBuilder(hb.Length * 2);
+                    foreach (byte b in hb) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        private void SelfHealTick()
+        {
+            try
+            {
+                if ((DateTime.Now - _lastSelfHeal).TotalMinutes < 10) return;
+                _lastSelfHeal = DateTime.Now;
+
+                string appDir = AppDomain.CurrentDomain.BaseDirectory;
+                string bak = BackupDirPath();
+                if (string.IsNullOrEmpty(bak)) return;
+                if (!Directory.Exists(bak)) Directory.CreateDirectory(bak);
+                if (!_backupAclOk) SecureBackupDir(bak);
+
+                string[] files = new string[] {
+                    OverlayExeName(), GuardExeName(), ServiceExeName(),
+                    OverlayExeName() + ".config", GuardExeName() + ".config", ServiceExeName() + ".config"
+                };
+                // v2.28: 服务自身也纳入备份/恢复 —— 旧版注释担心"改名部署时
+                // 覆盖成旧名", 但安装器支持自定义 exe 名且 BakedConfig 已固化,
+                // 备份清单按当前名保存; 服务停止/被杀后文件被删时可由 repair 任务还原。
+                // FIX SVC-03: 升级安全 —— 备份带版本清单 manifest.txt, 版本/内容变化时以 live 为准
+                // 重新播种, 只有 live 缺失或 0 字节才从备份恢复, 绝不覆盖新版本。
+                string version = InstalledVersionText();
+                bool reseed = false;
+                string manifestVersion;
+                System.Collections.Generic.Dictionary<string, string> manifest = ReadBackupManifest(bak, out manifestVersion);
+                if (manifest == null) reseed = true;
+                else if (!string.Equals(manifestVersion, version, StringComparison.OrdinalIgnoreCase)) reseed = true;
+                else
+                {
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string live = Path.Combine(appDir, files[i]);
+                        string copy = Path.Combine(bak, files[i]);
+                        bool liveUsable = File.Exists(live) && new FileInfo(live).Length > 0;
+                        string entry;
+                        if (!manifest.TryGetValue(files[i], out entry))
+                        {
+                            // 清单无条目: 只有 live/备份至少一侧存在时才需要重新播种 (两侧都缺则不反复播种)
+                            if (liveUsable || File.Exists(copy)) { reseed = true; break; }
+                            continue;
+                        }
+                        if (liveUsable && !string.Equals(Sha256OfFile(live), entry, StringComparison.OrdinalIgnoreCase)) { reseed = true; break; }
+                        if (File.Exists(copy))
+                        {
+                            if (new FileInfo(copy).Length == 0) { reseed = true; break; }
+                            if (!string.Equals(Sha256OfFile(copy), entry, StringComparison.OrdinalIgnoreCase)) { reseed = true; break; }
+                        }
+                        else if (liveUsable) { reseed = true; break; }   // 备份丢失但 live 正常 → 重新播种
+                    }
+                }
+                if (reseed)
+                {
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            string live = Path.Combine(appDir, files[i]);
+                            string copy = Path.Combine(bak, files[i]);
+                            // 只以"存在且非空"的 live 播种; live 缺失时保留旧备份供恢复
+                            if (File.Exists(live) && new FileInfo(live).Length > 0) File.Copy(live, copy, true);
+                        }
+                        catch (Exception rx) { ServiceLog.Write("[SelfHeal] reseed copy FAILED for " + files[i] + ": " + rx.Message); }
+                    }
+                    WriteBackupManifest(bak, version, files);
+                    ServiceLog.Write("[SelfHeal] reseeded backup (version " + version + ")");
+                    return;   // 本轮不恢复
+                }
+
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string live = Path.Combine(appDir, files[i]);
+                    string copy = Path.Combine(bak, files[i]);
+                    if (!File.Exists(copy)) continue;
+                    bool liveMissing = !File.Exists(live) || new FileInfo(live).Length == 0;
+                    if (liveMissing)
+                    {
+                        if (new FileInfo(copy).Length == 0) continue;
+                        try
+                        {
+                            File.Copy(copy, live, true);
+                            ServiceLog.Write("[SelfHeal] restored " + files[i] + " from protected backup.");
+                        }
+                        catch (Exception rx) { ServiceLog.Write("[SelfHeal] restore FAILED for " + files[i] + ": " + rx.Message); }
+                        continue;
+                    }
+                    // FIX SVC-03: live 非空但内容与备份不同 —— 说明 live 被升级/替换过,
+                    // 用 live 重新播种备份, 绝不拿旧备份覆盖新版本。
+                    if (!string.Equals(Sha256OfFile(live), Sha256OfFile(copy), StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            File.Copy(live, copy, true);
+                            WriteBackupManifest(bak, version, files);
+                            ServiceLog.Write("[SelfHeal] live hash differs, reseeded " + files[i] + " (never overwrite a newer live file)");
+                        }
+                        catch (Exception rx) { ServiceLog.Write("[SelfHeal] reseed FAILED for " + files[i] + ": " + rx.Message); }
+                    }
+                }
+            }
+            catch (Exception ex) { ServiceLog.Write("[SelfHeal] exception: " + ex.Message); }
+        }
+
+        /// <summary>FIX SVC-03: 备份清单路径 (backup\manifest.txt)。</summary>
+        private static string BackupManifestPath(string bak)
+        {
+            return Path.Combine(bak, "manifest.txt");
+        }
+
+        /// <summary>FIX SVC-03: 当前安装版本, 优先 HKLM\SOFTWARE\NetGuard\Version (install.cmd 写入), 缺失为 unknown。</summary>
+        private static string InstalledVersionText()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("Version");
+                        if (v != null)
+                        {
+                            string s = v.ToString().Trim();
+                            if (s.Length > 0) return s;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "unknown";
+        }
+
+        /// <summary>
+        /// FIX SVC-03: 读备份清单 —— 首行 "#version=版本", 其余每行 "文件名|sha256|version|seededAt"。
+        /// 清单不存在/读取失败返回 null (调用方据此重新播种)。
+        /// </summary>
+        private static System.Collections.Generic.Dictionary<string, string> ReadBackupManifest(string bak, out string version)
+        {
+            version = "";
+            try
+            {
+                string p = BackupManifestPath(bak);
+                if (!File.Exists(p)) return null;
+                System.Collections.Generic.Dictionary<string, string> map =
+                    new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string[] lines = File.ReadAllLines(p, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string t = lines[i] == null ? "" : lines[i].Trim();
+                    if (t.Length == 0) continue;
+                    if (t.StartsWith("#version=", StringComparison.OrdinalIgnoreCase)) { version = t.Substring(9).Trim(); continue; }
+                    string[] parts = t.Split('|');
+                    if (parts.Length < 2) continue;
+                    string name = parts[0].Trim();
+                    string sha = parts[1].Trim().ToLowerInvariant();
+                    if (name.Length > 0 && sha.Length > 0) map[name] = sha;
+                }
+                return map;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>FIX SVC-03: 按当前备份目录内容重写清单 (sha256 取备份文件真实值)。</summary>
+        private static void WriteBackupManifest(string bak, string version, string[] names)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("#version=" + version);
+                string seededAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                for (int i = 0; i < names.Length; i++)
+                {
+                    string copy = Path.Combine(bak, names[i]);
+                    if (!File.Exists(copy) || new FileInfo(copy).Length == 0) continue;
+                    sb.AppendLine(names[i] + "|" + Sha256OfFile(copy) + "|" + version + "|" + seededAt);
+                }
+                File.WriteAllText(BackupManifestPath(bak), sb.ToString(), Encoding.UTF8);
+            }
+            catch (Exception ex) { ServiceLog.Write("[SelfHeal] manifest write failed: " + ex.Message); }
+        }
+
+        /// <summary>备份目录同样设为 SYSTEM/管理员独占, 防止普通用户连备份一起删掉。</summary>
+        private static void SecureBackupDir(string bak)
+        {
+            try
+            {
+                System.Security.Principal.SecurityIdentifier sidSystem =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+                System.Security.Principal.SecurityIdentifier sidAdmins =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+                System.Security.AccessControl.InheritanceFlags inh =
+                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                    System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+
+                System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(bak);
+                sec.SetAccessRuleProtection(true, false);
+                System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule> old =
+                    new System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule>();
+                foreach (System.Security.AccessControl.FileSystemAccessRule r in
+                         sec.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
+                    old.Add(r);
+                foreach (System.Security.AccessControl.FileSystemAccessRule r in old) sec.RemoveAccessRule(r);
+
+                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
+                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                sec.SetOwner(sidSystem);
+                Directory.SetAccessControl(bak, sec);
+                _backupAclOk = true;
+                ServiceLog.Write("[SelfHeal] backup dir secured: " + bak);
+            }
+            catch (Exception ex) { ServiceLog.Write("[SelfHeal] backup ACL failed (retry later): " + ex.Message); }
+        }
+
+        private void VaultMaintenance()
+        {
+            try
+            {
+                if (!_vaultAclOk) EnsureVaultSecured();
+                if ((DateTime.Now - _lastVaultMove).TotalSeconds >= 3)
+                {
+                    _lastVaultMove = DateTime.Now;
+                    MoveStagedShots();
+                }
+                if ((DateTime.Now - _lastVaultPrune).TotalMinutes >= 5)
+                {
+                    _lastVaultPrune = DateTime.Now;
+                    PruneVault();
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>v2.19 从服务端策略 KV 文本提取保管库配额 (shot_vault_max_mb)。</summary>
+        private static void ParseVaultPolicy(string kv)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(kv)) return;
+                string[] lines = kv.Replace("\r\n", "\n").Split('\n');
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string t = lines[i].Trim();
+                    int eq = t.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = t.Substring(0, eq).Trim().ToLower();
+                    string v = t.Substring(eq + 1).Trim();
+                    if (k == "shot_vault_max_mb")
+                    {
+                        int mb;
+                        if (int.TryParse(v, out mb) && mb >= 50 && mb <= 10240)
+                            _vaultMaxMb = mb;
+                    }
+                    else if (k == "forensic_fetch")
+                    {
+                        // v2.22 是否允许服务端"一键解密"取回存证 (默认开; off 可完全关闭该通道)
+                        _forensicFetchOn = !(v == "off" || v == "0" || v == "false");
+                    }
+                    else if (k == "shot_vault_days")
+                    {
+                        // v2.21 保留天数 (0 = 只按容量配额, 不按时间删)
+                        int d;
+                        if (int.TryParse(v, out d) && d >= 0 && d <= 3650)
+                            _vaultRetainDays = d;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void WorkerLoop()
+        {            // v2.14b: 服务循环外壳 —— 任何异常不逃逸线程 (服务崩溃会导致
+            // sc failure 反复重启, Win7 下表现为服务抖动); 记录后继续巡检
+            while (true)
+            {
+                try
+                {
+                    WorkerLoopInner();
+                }
+                catch (Exception ex)
+                {
+                    try { ServiceLog.Write("[v2.14b] WorkerLoop exception: " + ex.ToString()); } catch { }
+                    try { System.Threading.Thread.Sleep(3000); } catch { }
+                }
+                if (!_isRunning) break; // 服务已停止: 不再重入 (OnStop 后立即归位)
+            }
+        }
+
+        /// <summary>
+        /// v2.26 维护线程: 策略拉取 (HTTP 5s)、保管库搬移/清理、安装目录自愈、
+        /// 一键解密取件回传 (HTTP 20s) 全部放这里。旧实现把这些同步 I/O 放在
+        /// 巡检线程里, 服务端不可达时会把"2 秒复活"拖到几十秒。
+        /// </summary>
+        private void MaintenanceLoop()
+        {
+            while (_isRunning)
+            {
+                try
+                {
+                    MigrateLegacyDataOnce();
+                    PromotePolicyCache();
+                    PolicyPullTick();
+                    VaultMaintenance();
+                    SelfHealTick();
+                    ForensicFetchTick();
+                }
+                catch (Exception ex)
+                {
+                    try { ServiceLog.Write("[v2.26] MaintenanceLoop: " + ex.Message); } catch { }
+                }
+                try { Thread.Sleep(2000); } catch { }
+            }
+        }
+
+        // ── FIX SVC-02: 拉活指数退避状态 (按 sessionId) ──
+        private sealed class LaunchFailState
+        {
+            public int Fail;
+            public DateTime NextTry;
+        }
+
+        /// <summary>
+        /// FIX SVC-02: 判定本轮是否应尝试拉起 (指数退避), 返回 true 表示应尝试。
+        /// 间隔 = min(2 &lt;&lt; 已失败次数, 300) 秒; 日志只在首次失败/达到上限时写,
+        /// 恢复由 ResetLaunchBackoff 记录 (状态变化才写, 避免每 2 秒刷屏)。
+        /// </summary>
+        private static bool BeginLaunchAttempt(System.Collections.Generic.Dictionary<uint, LaunchFailState> map,
+            uint sessionId, string what, out int attemptNo)
+        {
+            attemptNo = 0;
+            try
+            {
+                LaunchFailState st;
+                if (!map.TryGetValue(sessionId, out st)) { st = new LaunchFailState(); map[sessionId] = st; }
+                DateTime now = DateTime.Now;
+                if (now < st.NextTry) return false;
+                st.Fail++;
+                if (st.Fail > 20) st.Fail = 20;   // 防止长跑后移位溢出, 300s 上限已足够
+                attemptNo = st.Fail;
+                int delay = 2 << st.Fail;
+                if (delay > 300) delay = 300;
+                st.NextTry = now.AddSeconds(delay);
+                if (st.Fail == 1)
+                    ServiceLog.Write("[" + what + "] session " + sessionId + " missing, relaunching (backoff start, next try <= " + delay + "s)");
+                else if (st.Fail == 8)
+                    ServiceLog.Write("[" + what + "] session " + sessionId + " still missing after " + (st.Fail - 1) + " attempt(s), backing off to 300s");
+                return true;
+            }
+            catch { return true; }
+        }
+
+        /// <summary>FIX SVC-02: 进程恢复正常 —— 复位退避, 只在曾经失败时写一条恢复日志。</summary>
+        private static void ResetLaunchBackoff(System.Collections.Generic.Dictionary<uint, LaunchFailState> map,
+            uint sessionId, string what)
+        {
+            try
+            {
+                LaunchFailState st;
+                if (map.TryGetValue(sessionId, out st) && st.Fail > 0)
+                {
+                    ServiceLog.Write("[" + what + "] session " + sessionId + " running again after " + st.Fail + " relaunch attempt(s).");
+                    st.Fail = 0;
+                    st.NextTry = DateTime.MinValue;
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>FIX SVC-02: 会话消失时清理退避状态, 避免 sessionId 复用后新会话被旧退避压住。</summary>
+        private static void PruneLaunchStates(System.Collections.Generic.Dictionary<uint, LaunchFailState> map, uint[] sessions)
+        {
+            try
+            {
+                if (map.Count == 0) return;
+                System.Collections.Generic.List<uint> dead = new System.Collections.Generic.List<uint>();
+                foreach (uint k in map.Keys)
+                {
+                    if (Array.IndexOf(sessions, k) < 0) dead.Add(k);
+                }
+                for (int i = 0; i < dead.Count; i++) map.Remove(dead[i]);
+            }
+            catch { }
+        }
+
+        // ── FIX-B B-5: 每轮一次进程快照 + (ProcessName, SessionId) 索引 ──
+        // 旧实现每个会话都调用 Process.GetProcessesByName, N 个会话就要重复 N 次全进程枚举;
+        // 现在每轮只做一次 Process.GetProcesses(), 按 (进程名, 会话ID) 建索引后各会话复用。
+        private sealed class ProcSnapshotIndex
+        {
+            private readonly System.Collections.Generic.Dictionary<string,
+                System.Collections.Generic.Dictionary<uint, System.Collections.Generic.List<Process>>> _byName =
+                new System.Collections.Generic.Dictionary<string,
+                    System.Collections.Generic.Dictionary<uint, System.Collections.Generic.List<Process>>>(StringComparer.OrdinalIgnoreCase);
+
+            public void Add(string procName, uint sessionId, Process p)
+            {
+                System.Collections.Generic.Dictionary<uint, System.Collections.Generic.List<Process>> bySession;
+                if (!_byName.TryGetValue(procName, out bySession))
+                {
+                    bySession = new System.Collections.Generic.Dictionary<uint, System.Collections.Generic.List<Process>>();
+                    _byName[procName] = bySession;
+                }
+                System.Collections.Generic.List<Process> list;
+                if (!bySession.TryGetValue(sessionId, out list))
+                {
+                    list = new System.Collections.Generic.List<Process>();
+                    bySession[sessionId] = list;
+                }
+                list.Add(p);
+            }
+
+            public System.Collections.Generic.List<Process> Get(string procName, uint sessionId)
+            {
+                System.Collections.Generic.Dictionary<uint, System.Collections.Generic.List<Process>> bySession;
+                if (!_byName.TryGetValue(procName, out bySession)) return null;
+                System.Collections.Generic.List<Process> list;
+                return bySession.TryGetValue(sessionId, out list) ? list : null;
+            }
+        }
+
+        /// <summary>
+        /// FIX-B B-5: 构建进程索引 —— Process.GetProcesses() 返回的 ProcessInfo 已带进程名,
+        /// 读 ProcessName 不会为每个进程额外开句柄; 只有名字命中 Overlay/Guard 的进程才取
+        /// SessionId 并入库, 其余进程直接跳过 (典型 1~2 个目标)。
+        /// </summary>
+        private static ProcSnapshotIndex BuildProcSnapshotIndex(Process[] procs)
+        {
+            ProcSnapshotIndex index = new ProcSnapshotIndex();
+            if (procs == null) return index;
+            string ovName = OverlayProcName();
+            string gdName = GuardProcName();
+            for (int i = 0; i < procs.Length; i++)
+            {
+                Process p = procs[i];
+                try
+                {
+                    string pn = p.ProcessName;
+                    if (string.IsNullOrEmpty(pn)) continue;
+                    bool isOverlay = string.Equals(pn, ovName, StringComparison.OrdinalIgnoreCase);
+                    bool isGuard = !isOverlay && string.Equals(pn, gdName, StringComparison.OrdinalIgnoreCase);
+                    if (!isOverlay && !isGuard) continue;
+                    uint sid = (uint)p.SessionId;
+                    index.Add(isOverlay ? ovName : gdName, sid, p);
+                }
+                catch { }
+            }
+            return index;
+        }
+
+        /// <summary>FIX-B B-5: 一轮巡检结束释放快照中的所有 Process 句柄 (索引随快照一起丢弃)。</summary>
+        private static void DisposeProcSnapshot(Process[] procs)
+        {
+            if (procs == null) return;
+            for (int i = 0; i < procs.Length; i++) { try { procs[i].Dispose(); } catch { } }
+        }
+
+        private void WorkerLoopInner()
+        {
+            string appDir = AppDomain.CurrentDomain.BaseDirectory;
+            string clientExe = Path.Combine(appDir, OverlayExeName());
+            string guardExe = Path.Combine(appDir, GuardExeName());
+            // v2.18: 每个会话独立的"曾经见过"标记 (多用户/快速用户切换场景下
+            // 不能共用一个 bool, 否则 A 会话的 overlay 会让 B 会话被误判为已见过)
+            System.Collections.Generic.Dictionary<uint, bool> overlaySeen =
+                new System.Collections.Generic.Dictionary<uint, bool>();
+            System.Collections.Generic.Dictionary<uint, bool> guardSeen =
+                new System.Collections.Generic.Dictionary<uint, bool>();
+            // FIX SVC-02: 每会话独立拉活退避状态 (Overlay/Guard 分开记账)
+            System.Collections.Generic.Dictionary<uint, LaunchFailState> overlayFails =
+                new System.Collections.Generic.Dictionary<uint, LaunchFailState>();
+            System.Collections.Generic.Dictionary<uint, LaunchFailState> guardFails =
+                new System.Collections.Generic.Dictionary<uint, LaunchFailState>();
+
+            while (_isRunning)
+            {
+                Process[] procSnapshot = null;   // FIX-B B-5: 每轮只取一次全量进程快照
+                try
+                {
+                    // FIX SVC-02: 会话/电源事件后清空退避 —— 登录/解锁/唤醒必须立即拉起, 不能被预登录阶段的退避压住
+                    if (_forceRetry)
+                    {
+                        _forceRetry = false;
+                        overlayFails.Clear();
+                        guardFails.Clear();
+                    }
+                    // v2.18: 遍历所有"有登录用户"的会话 —— 旧实现只盯活动控制台会话,
+                    // 快速用户切换 / 多用户共用机上, 非活动会话里的 overlay/guard 被
+                    // 杀掉后永不复活 (水印在那台机器上就消失了)。此处枚举全部
+                    // 活动/已连接/已断开(仍有用户)会话, 逐个补齐; 枚举失败时回退到
+                    // 单活动会话的旧行为, 保证任何环境都不会"一个都不巡检"。
+                    uint[] sessions = EnumerateUserSessions();
+                    if (sessions.Length == 0)
+                    {
+                        uint active = SessionHelper.WTSGetActiveConsoleSessionId();
+                        if (active != 0xFFFFFFFF) sessions = new uint[] { active };
+                    }
+
+                    // FIX-B B-5: 一次全量快照 + (ProcessName, SessionId) 索引, 所有会话复用;
+                    // 只有命中目标名的进程才读 SessionId / MainModule, 不再按会话重复枚举全进程。
+                    ProcSnapshotIndex procIndex = null;
+                    if (sessions.Length > 0)
+                    {
+                        procSnapshot = Process.GetProcesses();
+                        procIndex = BuildProcSnapshotIndex(procSnapshot);
+                    }
+
+                    for (int si = 0; si < sessions.Length; si++)
+                    {
+                        uint sid = sessions[si];
+                        bool ovSeen = overlaySeen.ContainsKey(sid) && overlaySeen[sid];
+                        bool gdSeen = guardSeen.ContainsKey(sid) && guardSeen[sid];
+
+                        // ── Overlay 守护 ──
+                        bool overlayRunning = IsProcessRunningInIndex(procIndex, OverlayProcName(), sid, clientExe, ref ovSeen);
+                        overlaySeen[sid] = ovSeen;
+                        if (overlayRunning)
+                        {
+                            ResetLaunchBackoff(overlayFails, sid, "Overlay");   // FIX SVC-02
+                            if (ovSeen && _overlayVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
+                            {
+                                ServiceLog.Write("[VERIFY] Overlay started SUCCESSFULLY - confirmed running after " + _overlayVerify + " relaunch attempt(s).");
+                                _overlayVerify = -1;
+                            }
+                        }
+                        else if (File.Exists(clientExe))
+                        {
+                            int oAttempt;   // FIX SVC-02: 指数退避, 未到 nextTry 时本轮不尝试拉起
+                            if (BeginLaunchAttempt(overlayFails, sid, "Overlay", out oAttempt))
+                            {
+                                if (sid == SessionHelper.WTSGetActiveConsoleSessionId())
+                                {
+                                    if (_overlayVerify < 0) _overlayVerify = 0;
+                                    _overlayVerify++;
+                                }
+                                string oarg = ovSeen ? "--respawn" : "";
+                                bool ok = SessionHelper.LaunchProcessInSession(clientExe, sid, oarg);
+                                // FIX SVC-02: 只有首次尝试才输出拉起结果, 后续失败由退避日志承载
+                                if (oAttempt == 1)
+                                    ServiceLog.Write(ok ? "[OK] Overlay relaunched in session " + sid + (oarg.Length > 0 ? " (tamper respawn)" : "") + "."
+                                                         : "[FAIL] Overlay relaunch FAILED for session " + sid + " (details above; retries back off).");
+                            }
+                        }
+
+                        // ── Guard 守护 ──
+                        bool guardRunning = IsProcessRunningInIndex(procIndex, GuardProcName(), sid, guardExe, ref gdSeen);
+                        guardSeen[sid] = gdSeen;
+                        if (guardRunning)
+                        {
+                            ResetLaunchBackoff(guardFails, sid, "Guard");   // FIX SVC-02
+                            if (gdSeen && _guardVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
+                            {
+                                ServiceLog.Write("[VERIFY] Guard started SUCCESSFULLY - confirmed running after " + _guardVerify + " relaunch attempt(s).");
+                                _guardVerify = -1;
+                            }
+                        }
+                        else if (File.Exists(guardExe))
+                        {
+                            int gAttempt;   // FIX SVC-02: 指数退避, 未到 nextTry 时本轮不尝试拉起
+                            if (BeginLaunchAttempt(guardFails, sid, "Guard", out gAttempt))
+                            {
+                                if (sid == SessionHelper.WTSGetActiveConsoleSessionId())
+                                {
+                                    if (_guardVerify < 0) _guardVerify = 0;
+                                    _guardVerify++;
+                                }
+                                string garg = gdSeen ? "--respawn" : "";
+                                bool ok2 = SessionHelper.LaunchProcessInSession(guardExe, sid, garg);
+                                if (gAttempt == 1)
+                                    ServiceLog.Write(ok2 ? "[OK] Guard relaunched in session " + sid + (garg.Length > 0 ? " (tamper respawn)" : "") + "."
+                                                          : "[FAIL] Guard relaunch FAILED for session " + sid + " (details above; retries back off).");
+                            }
+                        }
+                    }
+                    // FIX SVC-02: 会话消失后清理退避状态 (sessionId 会被复用)
+                    PruneLaunchStates(overlayFails, sessions);
+                    PruneLaunchStates(guardFails, sessions);
+                }
+                catch (Exception exLoop)
+                {
+                    ServiceLog.Write("WorkerLoop exception: " + exLoop.Message);
+                }
+                finally
+                {
+                    DisposeProcSnapshot(procSnapshot);   // FIX-B B-5: 释放本轮快照的 Process 句柄
+                }
+
+                // v2.17: 2 秒轮询 + 事件唤醒双驱动 —— 登录/解锁/唤醒事件立即触发巡检,
+                // 平时仍按 2 秒兜底; WaitOne 超时返回 false 即普通轮询, Set() 即事件驱动
+                try { _wakeSignal.WaitOne(2000); } catch { try { Thread.Sleep(2000); } catch { } }
+            }
+        }
+
+        /// <summary>
+        /// v2.18 枚举所有需要守护的用户会话 (活动/已连接/已断开会话; 断开但仍有
+        /// 登录用户的会话, 其 overlay 被杀后在旧实现下永不复活)。会话 0 在 XP 上
+        /// 就是控制台会话, 因此不做 sessionId 过滤, 只按连接状态过滤。
+        /// 任何失败返回空数组, 调用方回退到活动控制台会话。
+        /// </summary>
+        private static uint[] EnumerateUserSessions()
+        {
+            System.Collections.Generic.List<uint> list = new System.Collections.Generic.List<uint>();
+            IntPtr ppSessionInfo = IntPtr.Zero;
+            int count = 0;
+            try
+            {
+                if (!SessionHelper.WTSEnumerateSessions(IntPtr.Zero, 0, 1, out ppSessionInfo, out count))
+                    return new uint[0];
+                int structSize = Marshal.SizeOf(typeof(SessionHelper.WTS_SESSION_INFO));
+                IntPtr cur = ppSessionInfo;
+                for (int i = 0; i < count; i++)
+                {
+                    SessionHelper.WTS_SESSION_INFO info =
+                        (SessionHelper.WTS_SESSION_INFO)Marshal.PtrToStructure(cur, typeof(SessionHelper.WTS_SESSION_INFO));
+                    cur = new IntPtr(cur.ToInt64() + structSize); // v2.26: x64 指针不能用 (int) 截断
+                    // WTSActive=0, WTSConnected=1, WTSDisconnected=4 (仍有登录用户)
+                    int st = (int)info.State;
+                    if (st != 0 && st != 1 && st != 4) continue;
+                    // v2.26: Vista/Win7+ 的 Session 0 是服务会话(无交互桌面),
+                    // WTSQueryUserToken(0) 永远失败, 旧代码每 2 秒刷一条 FAIL:
+                    // "Overlay missing in session 0 ... Win32Error=1008".
+                    // XP 的 Session 0 才是控制台会话, 必须保留。
+                    if (info.SessionID == 0 && Environment.OSVersion.Version.Major >= 6) continue;
+                    list.Add((uint)info.SessionID);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (ppSessionInfo != IntPtr.Zero)
+                {
+                    try { SessionHelper.WTSFreeMemory(ppSessionInfo); } catch { }
+                }
+            }
+            return list.ToArray();
+        }
+
+        // 检查指定进程是否运行在目标会话; seenOnce 记录"曾经存在"用于区分首次拉起与篡改复活。
+        // v2.18: 增加可执行文件路径校验 —— 旧实现只看进程名, 普通用户放一个同名的空
+        // 壳进程 (WatermarkOverlay.exe) 就能骗过服务, 真水印被杀后永不复活。
+        // FIX SVC-01: 校验改为 fail-closed —— 必须读到完整路径且与安装目录一致才算"运行中";
+        // 读不到/异常/无法校验一律视为"未运行", 交给 SVC-02 的拉活退避重新拉起 (Overlay/Guard
+        // 的 Local\ 互斥体会阻止双开, 不会产生双图层)。路径不可读日志限流 1 次/10 分钟。
+        // FIX-B B-5: 改为在"每轮一次进程快照"的 (ProcessName, SessionId) 索引上查找,
+        // 只有命中的目标进程才读 MainModule, 不再按会话重复 Process.GetProcessesByName。
+        private static bool IsProcessRunningInIndex(ProcSnapshotIndex index, string name, uint sessionId,
+            string expectedExePath, ref bool seenOnce)
+        {
+            bool running = false;
+            try
+            {
+                System.Collections.Generic.List<Process> list = index == null ? null : index.Get(name, sessionId);
+                if (list == null || list.Count == 0) return false;
+                string want = null;
+                try { want = Path.GetFullPath(expectedExePath); } catch { }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    Process p = list[i];
+                    try
+                    {
+                        // FIX SVC-01: fail-closed —— 只有读到完整路径且与安装目录一致才算运行中;
+                        // 读不到/异常/无法校验一律按"未运行"处理 (SVC-02 退避负责重拉)。
+                        bool pathOk = false;
+                        if (want == null)
+                        {
+                            LogPathRejectOnce(name, sessionId, "expected path unresolved");
+                        }
+                        else
+                        {
+                            try
+                            {
+                                string actual = p.MainModule == null ? null : p.MainModule.FileName;
+                                if (string.IsNullOrEmpty(actual))
+                                    LogPathRejectOnce(name, sessionId, "MainModule unreadable (cross-bitness?)");
+                                else
+                                    pathOk = string.Equals(Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase);
+                            }
+                            catch { LogPathRejectOnce(name, sessionId, "MainModule read failed"); }
+                        }
+                        if (pathOk)
+                        {
+                            running = true;
+                            seenOnce = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return running;
+        }
+
+        // FIX SVC-01: 路径不可读/无法校验的拒绝日志限流 (1 次/10 分钟, 避免每 2 秒刷屏)
+        private static DateTime _lastPathRejectLog = DateTime.MinValue;
+        private static readonly object _pathRejectLogSync = new object();
+        private static void LogPathRejectOnce(string name, uint sessionId, string reason)
+        {
+            try
+            {
+                bool write = false;
+                lock (_pathRejectLogSync)
+                {
+                    if ((DateTime.Now - _lastPathRejectLog).TotalMinutes >= 10)
+                    {
+                        _lastPathRejectLog = DateTime.Now;
+                        write = true;
+                    }
+                }
+                if (write)
+                {
+                    ServiceLog.Write("[WATCHDOG] " + name + " in session " + sessionId + " path not verifiable (" +
+                        reason + ") -> treated as NOT running (fail-closed). Further messages suppressed 10 min.");
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ── v2.7b 服务端诊断日志: 过去所有静默失败改为落盘可见, 这是"水印消失却查不到原因"的根因之一 ──
+    // v2.28 位置: <安装目录>\data\logs\service_log.txt (超 128KB 自动轮转, ASCII 英文避免编码问题);
+    //            安装目录优先在 D: 非系统盘, 不再默认写 C:\ProgramData。
+    // 诊断口诀: 日志里 OnStart 出现但没有 relaunch 记录 = 服务起来但没巡检到缺口;
+    //           出现 [FAIL] = 按上一行 Win32Error 定位; 日志只有 stop 没有 start = 服务没被拉起(查 sc qfailure)。
+    public static class ServiceLog
+    {
+        private static object _sync = new object();
+        public static void Write(string msg)
+        {
+            try
+            {
+                lock (_sync)
+                {
+                    // v2.28: 服务日志随安装目录下沉到 <安装目录>\data\logs,
+                    // 与截图/保管库一起离开 C:; 旧 C:\ProgramData 日志仅作历史保留。
+                    string dir = NgStorage.LogDir();
+                    if (string.IsNullOrEmpty(dir))
+                        dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "NetGuard");
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    string file = Path.Combine(dir, "service_log.txt");
+                    FileInfo fi = new FileInfo(file);
+                    // v2.18: 轮转改为改名备份 (.1), 不再直接删除 —— 排查"昨天还好好的,
+                    // 今天水印没了"时最需要的恰恰是上一段历史, 全删等于断案无据。
+                    if (fi.Exists && fi.Length > 131072)
+                    {
+                        try
+                        {
+                            string bak = file + ".1";
+                            if (File.Exists(bak)) File.Delete(bak);
+                            File.Move(file, bak);
+                        }
+                        catch { }
+                    }
+                    File.AppendAllText(file, string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}\r\n", DateTime.Now, msg), System.Text.Encoding.ASCII);
+                }
+            }
+            catch { }
+        }
+    }
+
+    public static class SessionHelper
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WTSGetActiveConsoleSessionId();
+
+        // v2.18: 多会话枚举 (XP SP3 起 wtsapi32 提供), 用于守护所有登录用户的会话
+        [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern bool WTSEnumerateSessions(IntPtr hServer, int Reserved, int Version,
+            out IntPtr ppSessionInfo, out int pCount);
+
+        // FIX C4: 查询指定会话的用户名等会话信息 (wtsInfoClass: 5 = WTSUserName)
+        [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern bool WTSQuerySessionInformation(IntPtr hServer, uint sessionId, int wtsInfoClass,
+            out IntPtr ppBuffer, out int pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        public static extern void WTSFreeMemory(IntPtr pMemory);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WTS_SESSION_INFO
+        {
+            public int SessionID;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string pWinStationName;
+            public int State; // WTS_CONNECTSTATE_CLASS: 0=Active 1=Connected 4=Disconnected
+        }
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        public static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern bool CreateProcessAsUser(
+            IntPtr hToken,
+            string lpApplicationName,
+            string lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool DuplicateTokenEx(
+            IntPtr hExistingToken,
+            uint dwDesiredAccess,
+            IntPtr lpTokenAttributes,
+            int ImpersonationLevel,
+            int TokenType,
+            out IntPtr phNewToken);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        public static bool LaunchProcessInSession(string appPath, uint sessionId, string arguments)
+        {
+            IntPtr userToken = IntPtr.Zero;
+            IntPtr primaryToken = IntPtr.Zero;
+            try
+            {
+                if (!WTSQueryUserToken(sessionId, out userToken))
+                {
+                    ServiceLog.Write("Launch: WTSQueryUserToken(session=" + sessionId + ") failed, Win32Error=" + Marshal.GetLastWin32Error() + " (no logged-on user in this session?)");
+                    return false;
+                }
+
+                if (!DuplicateTokenEx(userToken, 0x10000000 /* MAXIMUM_ALLOWED */, IntPtr.Zero, 2, 1, out primaryToken))
+                {
+                    ServiceLog.Write("Launch: DuplicateTokenEx failed, Win32Error=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(si);
+                si.lpDesktop = @"winsta0\default"; // 关键：指向交互式桌面
+
+                PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+                string workDir = Path.GetDirectoryName(appPath);
+
+                // v2.7b: 始终显式传入完整命令行 —— lpCommandLine=null 在部分 Windows 版本上会直接导致启动失败,
+                //         且旧代码失败后完全静默, 这正是"水印消失却查不到原因"的第二个根因。
+                string cmdline = "\"" + appPath + "\"" + (string.IsNullOrEmpty(arguments) ? "" : (" " + arguments));
+                bool success = CreateProcessAsUser(
+                    primaryToken,
+                    appPath,
+                    cmdline,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    0x00000020 /* NORMAL_PRIORITY_CLASS */,
+                    IntPtr.Zero,
+                    workDir,
+                    ref si,
+                    out pi);
+
+                if (success)
+                {
+                    ServiceLog.Write("Launch: " + Path.GetFileName(appPath) + " started in session " + sessionId + ", PID=" + pi.dwProcessId);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                }
+                else
+                {
+                    ServiceLog.Write("Launch: CreateProcessAsUser FAILED for " + Path.GetFileName(appPath) + ", Win32Error=" + Marshal.GetLastWin32Error());
+                }
+                return success;
+            }
+            catch (Exception exLaunch)
+            {
+                ServiceLog.Write("Launch exception: " + exLaunch.Message);
+                return false;
+            }
+            finally
+            {
+                if (userToken != IntPtr.Zero) CloseHandle(userToken);
+                if (primaryToken != IntPtr.Zero) CloseHandle(primaryToken);
+            }
+        }
+    }
+
+    static class ServiceRunner
+    {
+        static void Main(string[] args)
+        {
+            ServiceBase[] ServicesToRun = new ServiceBase[]
+            {
+                new WatermarkWindowsService()
+            };
+            ServiceBase.Run(ServicesToRun);
+        }
+    }
+}

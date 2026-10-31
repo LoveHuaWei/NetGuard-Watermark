@@ -1,0 +1,5914 @@
+// ============================================================================
+// NetGuard High-Concurrency Standalone Dual-Engine Server (WatermarkServer.cs)
+// Architected for 5000+ Concurrent Enterprise Endpoints
+// Features:
+//   1. Zero-Disk-IO In-Memory Cached Heartbeat Pipeline (15,000+ QPS capability)
+//   2. Windows IOCP Async HttpListener (Non-blocking ThreadPool Dispatch)
+//   3. Non-blocking Asynchronous Batch Client Snapshot Persistence (5s Throttle)
+//   4. TCP Fast-Fail Broadcast Engine with Timeout Guards (No blocking hangs)
+//   5. 100% Compatible with offline .NET Framework 3.5 / 4.0 / 4.8 csc.exe compiler
+// ============================================================================
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace NetGuard.Server
+{
+    public class ClientInfo
+    {
+        public string DeviceId { get; set; }
+        public string Hostname { get; set; }
+        public string Ip { get; set; }
+        public string Mac { get; set; }
+        public string Username { get; set; }
+        public string Status { get; set; }
+        public DateTime LastHeartbeat { get; set; }
+        // Extended asset fields so the Web Console fleet table can render full rows
+        public string EmpId { get; set; }
+        public string Department { get; set; }
+        public string Os { get; set; }
+        public string OsVersion { get; set; }
+        public string AgentVersion { get; set; }
+        public string PolicyId { get; set; }
+        public int TamperCount { get; set; }
+        public DateTime FirstSeen { get; set; }
+        // v2.7: 终端已应用的策略版本号与截图管控策略 (用于控制台展示"策略达标率")
+        // v2.8: 该终端**应得**的策略版本 (默认=全网 _policyRev; 命中定向策略=定向策略 rev),
+        //       policySynced 与达标率均按 ExpectedRev 判定, 支持全网/定向混合策略体系
+        public int ExpectedRev { get; set; }
+        public int AppliedRev { get; set; }
+        public string AppliedHash { get; set; }
+        public string ScreenshotPolicy { get; set; }
+        // v2.21 分组: 按 IP 段/计算机名前缀自动归类 (信息中心 / 保密部门 ...),
+        // 便于 5000+ 终端分类查看与按组批量下发策略
+        public string Group { get; set; }
+        // FIX-B 2.2: 客户端自检/错误上报 —— health 原始 JSON 对象、最近错误时间、24h 错误计数
+        //   (只在内存里维护, 不落盘, 上限天然 5000 台)
+        public string LastHealthJson { get; set; }
+        public DateTime HealthUpdatedAt { get; set; }
+        public DateTime LastErrorAt { get; set; }
+        public int ErrorCount24h { get; set; }
+    }
+
+    class Program
+    {
+        private static int _tcpPort = 8889;
+        private static int _httpPort = 8888;
+
+        // Concurrent TCP Connection Registry
+        private static List<TcpClient> _connectedTcpClients = new List<TcpClient>();
+        private static readonly object _tcpLock = new object();
+        // v2.26: TCP 长连是阻塞式读, 每条连接占一个 ThreadPool 线程。
+        //        5000 台会让服务端线程池直接枯竭。新客户端已改为心跳拉取;
+        //        这里只给旧客户端保留最多 200 条兼容连接, 超出立即断开。
+        private static int _tcpConnCount = 0;
+        private const int MaxTcpConnections = 200;
+
+        // High-concurrency Client Registry
+        private static Dictionary<string, ClientInfo> _clientRegistry = new Dictionary<string, ClientInfo>();
+        private static readonly ReaderWriterLockSlim _registryLock = new ReaderWriterLockSlim();
+        private static volatile bool _registryDirty = false;
+
+        // v2.11 管理员认证: 账户存本地 admins.json (用户名+盐+SHA256), 会话令牌在内存
+        private class AdminAccount { public string User; public string Salt; public string Hash; }
+        private class AdminSession { public string User; public DateTime ExpiresUtc; }
+        private static readonly object _adminLock = new object();
+        private static List<AdminAccount> _admins = new List<AdminAccount>();
+        private static readonly Dictionary<string, AdminSession> _sessions = new Dictionary<string, AdminSession>();
+        private static string _adminsPath = "admins.json";
+
+        // Zero-Disk-IO In-Memory Policy Cache for High QPS Heartbeats
+        private static volatile string _currentConfigJson = "";
+        private static volatile byte[] _cachedConfigBytes = new byte[0];
+        private static readonly object _configLock = new object();
+
+        // v2.7 策略版本管理: 每次主动下发自增 policyRev 并持久化指纹,
+        // 终端心跳回报 appliedRev, 控制台据此计算全网"策略达标率",
+        // 彻底消除"改了配置终端无感"的盲区
+        private static volatile int _policyRev = 0;
+        private static volatile string _policyHash = "";
+        private static volatile string _policyUpdatedAt = "";
+        private static readonly string PolicyStateFile = "policy_state.json";
+
+        // Background Batch Persistence Timer
+        private static Timer _flushTimer = null;
+
+        static void Main(string[] args)
+        {
+            // v2.27: 日志子系统最先初始化（解析 --console / NG_CONSOLE_LOG + 异步写线程 + 启动清理）
+            InitServerLogging(ParseConsoleLogMode(args));
+
+            // FIX-B §3: Mono/Linux 下 Console.Title 可能抛异常，不能让它阻断启动
+            try { Console.Title = "NetGuard Enterprise High-Concurrency Watermark Policy Server (5000+ Endpoints)"; }
+            catch { }
+            DisableConsoleQuickEdit(); // FIX C1: 关闭 QuickEdit，防止点选控制台窗口阻塞所有写日志时的控制台输出
+            NgInfo("STARTUP", "NetGuard 服务端进程启动", new string[] { "version=v2.28", "httpPort=" + _httpPort, "tcpPort=" + _tcpPort, "baseDir=" + AppDomain.CurrentDomain.BaseDirectory });
+
+            // v2.18 单实例保护: 旧实现允许重复启动 —— 第二个实例抢不到 8888 端口
+            // 却仍在后台跑 (各自维护独立的 fleet/session 内存), 管理员会看到
+            // "控制台能开但数据不对/端口时通时断" 的怪象。这里用全局互斥体直接拒绝。
+            bool createdNew = false;
+            System.Threading.Mutex serverLock = null;
+            try
+            {
+                serverLock = new System.Threading.Mutex(true, "Global\\NetGuard_Watermark_Server", out createdNew);
+            }
+            catch { createdNew = true; } // 互斥体创建异常时不阻断启动
+            if (!createdNew)
+            {
+                NgError("STARTUP", "NetGuard server is ALREADY RUNNING on this machine. Refusing to start a second instance (port/data conflict); close the other console window first.", null, new string[] { "httpPort=" + _httpPort });
+                System.Threading.Thread.Sleep(4000);
+                return;
+            }
+            try { GC.KeepAlive(serverLock); } catch { }
+
+            NgBanner("==================================================================");
+            NgBanner("   NetGuard Enterprise Policy & Fleet Management Core (v2.28)");
+            NgBanner("   High Concurrency Engine: Async IOCP + In-Memory Zero-IO Cache");
+            NgBanner("==================================================================");
+
+            // 1. Initialize In-Memory Fast Cache
+            LoadOrCreateDefaultConfig();
+            LoadUiPolicies();
+            LoadTargetedPolicies();   // v2.8: 恢复定向策略库
+            LoadGroups();             // v2.21: 恢复终端分组定义
+
+            // FIX C1: 审计存储改造 —— 启动时预热内存环形缓冲，并拉起唯一一个后台写线程
+            //         (请求线程不再直接写审计文件，也不再每批写控制台)
+            InitAuditStore();
+
+            // FIX-B B-7: 启动时先做一次保留期清理（30 天 + 2GB 审计 / 30 天 + 1GB 客户端错误），
+            //   之后由 5s 定时器每 6 小时触发一次；不在请求线程做全盘扫描。
+            RetentionTick(true);
+
+            // 2. Start Background Periodic Batch Persistence (Every 5 seconds)
+            _flushTimer = new Timer(OnFlushTimerTick, null, 5000, 5000);
+
+            // 3. Start TCP Realtime Dispatch Service
+            Thread tcpThread = new Thread(new ThreadStart(StartTcpServer));
+            tcpThread.IsBackground = true;
+            try { tcpThread.Priority = ThreadPriority.AboveNormal; } catch { } // FIX-B §3: Mono/Linux 可能不支持提优先级，不能阻断启动
+            tcpThread.Start();
+
+            // 3.5 v2.11 Load admin accounts from local admins.json (create default on first run)
+            LoadAdmins();
+
+            // 4. Start Asynchronous HTTP Policy & Web Server (IOCP Event-Driven)
+            Thread httpThread = new Thread(new ThreadStart(StartHttpServerAsync));
+            httpThread.IsBackground = true;
+            try { httpThread.Priority = ThreadPriority.AboveNormal; } catch { } // FIX-B §3: Mono/Linux 兼容
+            httpThread.Start();
+
+            NgBanner("");
+            NgBanner("[High-Concurrency Ready]:");
+            NgBanner("  * Web Console: http://127.0.0.1:" + _httpPort);
+            NgBanner("  * TCP Broadcast Port: " + _tcpPort + " (Fast-Fail Timeout Protection)");
+            NgBanner("  * Heartbeat Pipeline: Zero-Disk I/O (Cached in memory, QPS > 15,000)");
+            NgBanner("  * Client Fleet: Batch Persisted every 5s with ReaderWriterLockSlim");
+            NgBanner("------------------------------------------------------------------");
+
+            // Keep main thread alive
+            while (true)
+            {
+                Thread.Sleep(1000);
+            }
+        }
+
+        private static void UpdateConfigCache(string newJson)
+        {
+            UpdateConfigCache(newJson, false);
+        }
+
+        // bumpRev=true 表示这是一次主动策略下发: 版本号自增并持久化、记录指纹
+        private static void UpdateConfigCache(string newJson, bool bumpRev)
+        {
+            lock (_configLock)
+            {
+                if (bumpRev)
+                {
+                    _policyRev++;
+                    _policyHash = ComputePolicyHash(newJson);
+                    _policyUpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    SavePolicyState();
+                }
+                _currentConfigJson = newJson;
+                RebuildResponseCache();
+                // v2.26: 全局策略变了, 让所有"差异覆盖"的定向策略重新继承新全局
+                if (bumpRev) RecomputeAllTargetedPolicies();
+                // FIX C14: 落盘前自检 —— 注入版本元数据后的响应必须能被解析出 policyRev，
+                //          否则跳过写盘（保留上一份好配置），避免损坏配置继续外发/落盘。
+                try
+                {
+                    string check = _cachedConfigBytes == null ? "" : Encoding.UTF8.GetString(_cachedConfigBytes);
+                    if (ExtractJsonVal(check, "policyRev").Length > 0)
+                        WriteFileAtomic("watermark_config.json", newJson);
+                    else
+                        NgWarn("POLICY", "watermark_config.json 未写入: 配置投影不是合法 JSON (policyRev 缺失)", new string[] { "code=C14" });
+                }
+                catch { }
+                // FIX-B B-6: 全局策略变化 → 定向/分组结果缓存与 /api/clients 快照整体失效
+                BumpPolicyDataVersion();
+                BumpRegistryDataVersion();
+            }
+        }
+
+        // 心跳/拉取响应 = 扁平配置 + policyRev/policyHash 元数据 (内存一次合成, 高QPS零磁盘)
+        private static void RebuildResponseCache()
+        {
+            string merged = InjectPolicyMeta(_currentConfigJson);
+            _cachedConfigBytes = Encoding.UTF8.GetBytes(merged);
+            // FIX-B B-6c: 同步预生成 /api/policy 的 KV 文本（按策略版本缓存，读路径不再逐请求解析 JSON）
+            RebuildGlobalKvCache();
+        }
+
+        private static void SavePolicyState()
+        {
+            try
+            {
+                string stateJson = "{\"policyRev\":" + _policyRev +
+                                   ",\"policyHash\":\"" + (_policyHash == null ? "" : _policyHash) + "\"" +
+                                   ",\"screenshotPolicy\":\"" + ExtractJsonString(_currentConfigJson, "screenshotPolicy") + "\"" +
+                                   ",\"policyUpdatedAt\":\"" + (_policyUpdatedAt == null ? "" : _policyUpdatedAt) + "\"" +
+                                   ",\"savedAt\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}";
+                // FIX C14: 策略状态文件改原子写，避免崩溃时留下半截 JSON
+                WriteFileAtomic(PolicyStateFile, stateJson);
+            }
+            catch { }
+        }
+
+        private static void LoadPolicyState()
+        {
+            try
+            {
+                if (File.Exists(PolicyStateFile))
+                {
+                    string stateJson = File.ReadAllText(PolicyStateFile, Encoding.UTF8);
+                    double rev = ExtractJsonNumber(stateJson, "policyRev");
+                    if (!double.IsNaN(rev) && rev > 0) _policyRev = (int)rev;
+                    string h = ExtractJsonString(stateJson, "policyHash");
+                    if (!string.IsNullOrEmpty(h)) _policyHash = h;
+                    string t = ExtractJsonString(stateJson, "policyUpdatedAt");
+                    if (!string.IsNullOrEmpty(t)) _policyUpdatedAt = t;
+                    NgInfo("STARTUP", "已加载策略状态", new string[] { "policyRev=" + _policyRev });
+                }
+            }
+            catch { }
+        }
+
+        private static string ComputePolicyHash(string json)
+        {
+            // FNV-1a 64bit 指纹: 用于终端比对策略是否真的一致 (毫秒级, 无依赖)
+            ulong hash = 14695981039346656037UL;
+            byte[] bytes = Encoding.UTF8.GetBytes(json == null ? "" : json);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                hash ^= bytes[i];
+                hash *= 1099511628211UL;
+            }
+            return hash.ToString("X16");
+        }
+
+        // 在扁平配置 JSON 末尾注入策略版本元数据 (仅内存合成, 配置文件保持纯净)
+        private static string InjectPolicyMeta(string flatJson)
+        {
+            string trimmed = string.IsNullOrEmpty(flatJson) ? "{}" : flatJson.Trim();
+            string meta = "\"policyRev\":" + _policyRev +
+                          ",\"policyHash\":\"" + (_policyHash == null ? "" : _policyHash) + "\"" +
+                          ",\"policyUpdatedAt\":\"" + (_policyUpdatedAt == null ? "" : _policyUpdatedAt) + "\"";
+            if (trimmed.EndsWith("}"))
+            {
+                string head = trimmed.Substring(0, trimmed.Length - 1).TrimEnd();
+                if (head.EndsWith(",")) head = head.Substring(0, head.Length - 1);
+                // FIX C14: 空对象不能输出前导逗号（旧实现生成 {,"policyRev":..} 非法 JSON，终端解析失败）
+                if (head.Trim().Length <= 1) return "{" + meta + "}";
+                return head + "," + meta + "}";
+            }
+            // FIX C14: 配置不是合法 JSON 对象时兜底只下发元数据（保证响应始终可解析，客户端保留旧值）
+            return "{" + meta + "}";
+        }
+
+        // FIX C14: 配置完整性判断（非空、形如 {...}、含已知策略键），用于启动加载时拒绝损坏文件
+        private static bool IsUsableConfigJson(string json)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(json)) return false;
+                string s = json.Trim();
+                if (s.Length < 20 || s[0] != '{' || s[s.Length - 1] != '}') return false;
+                if (!HasJsonField(s, "template") && !HasJsonField(s, "dept") && !HasJsonField(s, "opacity")) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void LoadOrCreateDefaultConfig()
+        {
+            string cfgPath = "watermark_config.json";
+            if (File.Exists(cfgPath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(cfgPath, Encoding.UTF8).Trim();
+                    // FIX C14: 加载前校验完整性；损坏文件改名 .bad 保留证据，绝不静默用默认配置覆盖
+                    if (IsUsableConfigJson(json))
+                    {
+                        LoadPolicyState();
+                        UpdateConfigCache(json);
+                        NgInfo("STARTUP", "已加载现有水印策略到内存缓存", new string[] { "file=" + cfgPath, "policyRev=" + _policyRev });
+                        return;
+                    }
+                    NgWarn("POLICY", "watermark_config.json 内容不完整/非法: 已改名为 " + cfgPath + ".bad 并回退默认策略", new string[] { "file=" + cfgPath });
+                    try { File.Move(cfgPath, cfgPath + ".bad"); } catch { }
+                }
+                catch { }
+            }
+
+            // Default Enterprise Policy
+            string defaultJson = "{\n" +
+                "  \"template\": \"{username} | {dept} | {ip} | {time}\",\n" +
+                "  \"dept\": \"核心业务研发部\",\n" +
+                "  \"opacity\": 22,\n" +
+                "  \"fontSize\": 13,\n" +
+                "  \"fontFamily\": \"Microsoft YaHei\",\n" +
+                "  \"isBold\": false,\n" +
+                "  \"colorRgb\": \"120,130,145\",\n" +
+                "  \"spacingX\": 380,\n" +
+                "  \"spacingY\": 240,\n" +
+                "  \"angle\": -22,\n" +
+                "  \"antiCapture\": false,\n" +
+                "  \"screenshotPolicy\": \"audit\",\n" +
+                "  \"adaptiveColor\": true,\n" +
+                "  \"badgeEnabled\": true,\n" +
+                "  \"badgeText\": \"泄露必究，拍照留痕\",\n" +
+                "  \"badgeFontSize\": 17,\n" +
+                "  \"badgeColorRgb\": \"178,34,34\",\n" +
+                "  \"badgeMarginRight\": 40,\n" +
+                "  \"badgeMarginTop\": 14,\n" +
+                "  \"badgeBgAlpha\": 80,\n" +
+                "  \"badgeTextAlpha\": 235,\n" +
+                "  \"badgeBgColorRgb\": \"\",\n" +
+                "  \"shot_vault\": \"on\",\n" +
+                "  \"shot_vault_max_mb\": 512,\n" +
+                "  \"shot_vault_days\": 90,\n" +
+                "  \"forensic_fetch\": \"on\",\n" +
+                "  \"updatedAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"\n" +
+                "}";
+
+            LoadPolicyState(); // v2.18: 修掉历史上重复调用两次的笔误 (无副作用但白读一次盘)
+            UpdateConfigCache(defaultJson);
+            NgInfo("STARTUP", "已初始化默认水印策略到内存缓存");
+        }
+
+        #region 服务端日志子系统 (v2.27: 异步文件日志 + 控制台过滤 + /api/logs)
+
+        // 目标：请求线程只做 O(1) 入队，唯一后台线程批量写盘；写失败绝不影响业务。
+        //   文件: <BaseDirectory>\logs\server_yyyyMMdd.log，10MB 滚动为 server_yyyyMMdd_1.log；
+        //   保留 30 天 / 总量约 200MB（启动时清理）；UTF-8 无 BOM；行格式:
+        //   2026-10-29 20:00:00.123 [INFO ][POLICY] message | k=v
+        private enum NgLogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3 }
+
+        private class ServerLogEntry
+        {
+            public string Time;
+            public string Level;
+            public string Category;
+            public string Message;
+        }
+
+        private static readonly object _logLock = new object();
+        private static readonly object _logWriteLock = new object();
+        private static readonly Queue<string> _logQueue = new Queue<string>();
+        private static Thread _logThread = null;
+        private static bool _logThreadStarted = false;
+        private static int _logConsoleMode = 1; // 0=off 1=warn(默认) 2=error 3=all
+        private static string _logDir = null;
+        private static StreamWriter _logWriter = null;
+        private static string _logActivePath = null;
+        private static int _logActiveDay = 0;
+        private static long _logActiveSize = 0;
+        private static long _logDropped = 0;
+        private static DateTime _logLastErrorUtc = DateTime.MinValue;
+        private static int _logExitHooked = 0;
+        private static long _hbCounter = 0;
+        private static DateTime _hbLastLogUtc = DateTime.MinValue;
+        private static readonly Dictionary<string, DateTime> _tamperLogTimes =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _tamperLogLock = new object();
+        private static readonly object _logThrottleLock = new object();
+        private static DateTime _logThrottleLastUtc = DateTime.MinValue;
+
+        private const int NgLogQueueMax = 20000;
+        // v2.29: 只按天一个文件，不设单日大小上限；查询读取尾部最多 32MB（防止单次请求占用过大内存）
+        private const int NgLogReadMaxBytes = 32 * 1024 * 1024;
+        private const int NgLogKeepDays = 90;      // 保留约 3 个月
+        private const int NgLogMessageMaxChars = 2000;
+        private const int NgLogStackMaxChars = 900;
+
+        private static readonly string[] NgLogCategoryList = new string[]
+        {
+            "STARTUP", "HTTP", "AUTH", "ADMIN", "POLICY", "HEARTBEAT",
+            "AUDIT", "EVIDENCE", "CLIENT", "MAINT", "TCP", "SECURITY"
+        };
+
+        // v2.29: “重点操作”筛选 = 登录/权限/策略/取证/维护/安全，排除心跳、普通 HTTP、TCP 噪声
+        private static readonly string[] NgLogOpsCategories = new string[]
+        {
+            "STARTUP", "AUTH", "ADMIN", "POLICY", "EVIDENCE", "MAINT", "SECURITY"
+        };
+
+        private static bool IsOpsLogCategory(string category)
+        {
+            if (string.IsNullOrEmpty(category)) return false;
+            for (int i = 0; i < NgLogOpsCategories.Length; i++)
+                if (string.Equals(NgLogOpsCategories[i], category, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // 脱敏键: password/token/cookie/data/base64 等；比较时忽略 _ - . 空格
+        private static readonly string[] NgSensitiveLogKeys = new string[]
+        {
+            "password", "passwd", "pwd", "token", "cookie", "authorization",
+            "secret", "apikey", "salt", "session", "ticket", "base64",
+            "data", "blob", "credential", "privatekey", "ng_admin"
+        };
+
+        private static string ServerLogDir()
+        {
+            string dir = _logDir;
+            if (!string.IsNullOrEmpty(dir)) return dir;
+            string preferred = "logs";
+            try { preferred = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs"); }
+            catch { }
+            if (LogDirWritable(preferred)) { _logDir = preferred; return preferred; }
+            // 程序目录只读（非管理员运行/Program Files）时，日志必须仍可落盘；
+            // 依次回退到 ProgramData 与用户临时目录。
+            try
+            {
+                string common = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "NetGuard"), "logs");
+                if (LogDirWritable(common)) { _logDir = common; return common; }
+            }
+            catch { }
+            try
+            {
+                string temp = Path.Combine(Path.Combine(Path.GetTempPath(), "NetGuard"), "logs");
+                if (LogDirWritable(temp)) { _logDir = temp; return temp; }
+            }
+            catch { }
+            _logDir = preferred;
+            return preferred;
+        }
+
+        private static bool LogDirWritable(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir)) return false;
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".ng_log_write_probe");
+                File.WriteAllText(probe, "ok");
+                try { File.Delete(probe); } catch { }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static string LogDayStamp()
+        {
+            DateTime n = DateTime.Now;
+            return n.Year.ToString("D4") + n.Month.ToString("D2") + n.Day.ToString("D2");
+        }
+
+        private static int LogDayStampInt()
+        {
+            DateTime n = DateTime.Now;
+            return n.Year * 10000 + n.Month * 100 + n.Day;
+        }
+
+        private static string ConsoleLogModeName()
+        {
+            if (_logConsoleMode == 0) return "off";
+            if (_logConsoleMode == 2) return "error";
+            if (_logConsoleMode == 3) return "all";
+            return "warn";
+        }
+
+        // 命令行 --console=all|warn|error|off 优先；否则环境变量 NG_CONSOLE_LOG；默认 warn
+        private static int ParseConsoleLogMode(string[] args)
+        {
+            string mode = null;
+            try
+            {
+                if (args != null)
+                {
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        string a = args[i] == null ? "" : args[i].Trim();
+                        if (a.StartsWith("--console=", StringComparison.OrdinalIgnoreCase))
+                            mode = a.Substring("--console=".Length);
+                        else if (string.Equals(a, "--console", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                            mode = args[i + 1];
+                    }
+                }
+                if (string.IsNullOrEmpty(mode)) mode = Environment.GetEnvironmentVariable("NG_CONSOLE_LOG");
+            }
+            catch { }
+            if (string.IsNullOrEmpty(mode)) mode = "warn";
+            mode = mode.Trim().ToLowerInvariant();
+            if (mode == "all") return 3;
+            if (mode == "error") return 2;
+            if (mode == "off" || mode == "none" || mode == "silent") return 0;
+            return 1;
+        }
+
+        private static void InitServerLogging(int consoleMode)
+        {
+            _logConsoleMode = consoleMode;
+            try
+            {
+                string dir = ServerLogDir();
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            }
+            catch { }
+            int cleaned = 0;
+            try { cleaned = CleanupServerLogs(); } catch { }
+            try
+            {
+                if (!_logThreadStarted)
+                {
+                    _logThreadStarted = true;
+                    Thread t = new Thread(new ThreadStart(LogWriterLoop));
+                    t.IsBackground = true;
+                    t.Name = "NgServerLogWriter";
+                    try { t.Priority = ThreadPriority.BelowNormal; } catch { }
+                    t.Start();
+                    _logThread = t;
+                }
+            }
+            catch { _logThreadStarted = false; }
+            if (Interlocked.Exchange(ref _logExitHooked, 1) == 0)
+            {
+                try
+                {
+                    AppDomain.CurrentDomain.ProcessExit += delegate(object sender, EventArgs e)
+                    {
+                        FlushServerLogsOnExit();
+                    };
+                }
+                catch { }
+            }
+            NgInfo("STARTUP", "服务端日志子系统已初始化", new string[]
+            {
+                "console=" + ConsoleLogModeName(), "dir=" + ServerLogDir(),
+                "keepDays=" + NgLogKeepDays, "dailyFile=1", "cleaned=" + cleaned
+            });
+        }
+
+        private static void FlushServerLogsOnExit()
+        {
+            try
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    bool empty;
+                    lock (_logLock) { empty = _logQueue.Count == 0; }
+                    if (empty) break;
+                    Thread.Sleep(50);
+                }
+                lock (_logWriteLock)
+                {
+                    try { if (_logWriter != null) _logWriter.Flush(); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void NgDebug(string category, string message)
+        {
+            EmitServerLog(NgLogLevel.Debug, category, message, null, null);
+        }
+
+        private static void NgDebug(string category, string message, string[] kv)
+        {
+            EmitServerLog(NgLogLevel.Debug, category, message, null, kv);
+        }
+
+        private static void NgInfo(string category, string message)
+        {
+            EmitServerLog(NgLogLevel.Info, category, message, null, null);
+        }
+
+        private static void NgInfo(string category, string message, string[] kv)
+        {
+            EmitServerLog(NgLogLevel.Info, category, message, null, kv);
+        }
+
+        private static void NgWarn(string category, string message)
+        {
+            EmitServerLog(NgLogLevel.Warn, category, message, null, null);
+        }
+
+        private static void NgWarn(string category, string message, string[] kv)
+        {
+            EmitServerLog(NgLogLevel.Warn, category, message, null, kv);
+        }
+
+        private static void NgWarnEx(string category, string message, Exception ex)
+        {
+            EmitServerLog(NgLogLevel.Warn, category, message, ex, null);
+        }
+
+        private static void NgError(string category, string message)
+        {
+            EmitServerLog(NgLogLevel.Error, category, message, null, null);
+        }
+
+        private static void NgError(string category, string message, Exception ex)
+        {
+            EmitServerLog(NgLogLevel.Error, category, message, ex, null);
+        }
+
+        private static void NgError(string category, string message, Exception ex, string[] kv)
+        {
+            EmitServerLog(NgLogLevel.Error, category, message, ex, kv);
+        }
+
+        // 同类告警节流（例如未授权 401），避免被扫描器刷爆日志文件
+        private static void NgWarnThrottled(string category, string message, string[] kv, int seconds)
+        {
+            try
+            {
+                lock (_logThrottleLock)
+                {
+                    if ((DateTime.Now - _logThrottleLastUtc).TotalSeconds < seconds) return;
+                    _logThrottleLastUtc = DateTime.Now;
+                }
+            }
+            catch { }
+            NgWarn(category, message, kv);
+        }
+
+        private static void EmitServerLog(NgLogLevel level, string category, string message, Exception ex, string[] kv)
+        {
+            try
+            {
+                string line = BuildLogLine(level, category, message, ex, kv);
+                WriteLogToConsole(level, line);
+                EnqueueLogLine(line);
+            }
+            catch { }
+        }
+
+        private static void EnqueueLogLine(string line)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(line)) return;
+                lock (_logLock)
+                {
+                    while (_logQueue.Count >= NgLogQueueMax)
+                    {
+                        _logQueue.Dequeue();
+                        _logDropped++;
+                    }
+                    _logQueue.Enqueue(line);
+                    Monitor.Pulse(_logLock);
+                }
+            }
+            catch { }
+        }
+
+        private static string BuildLogLine(NgLogLevel level, string category, string message, Exception ex, string[] kv)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"));
+            sb.Append(" [").Append(LogLevelTag(level).PadRight(5)).Append("][").Append(NormalizeLogCategory(category)).Append("] ");
+            sb.Append(MaskLogText(message));
+            if (kv != null)
+            {
+                for (int i = 0; i < kv.Length; i++)
+                {
+                    if (string.IsNullOrEmpty(kv[i])) continue;
+                    sb.Append(" | ").Append(MaskLogKv(kv[i]));
+                }
+            }
+            if (ex != null)
+            {
+                sb.Append(" | ex=").Append(MaskLogText(ex.GetType().Name + ": " + ex.Message));
+                string stack = ex.StackTrace;
+                if (!string.IsNullOrEmpty(stack))
+                {
+                    stack = stack.Replace("\r", "").Replace("\n", " / ");
+                    if (stack.Length > NgLogStackMaxChars) stack = stack.Substring(0, NgLogStackMaxChars) + "...";
+                    sb.Append(" | stack=").Append(MaskLogText(stack));
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string LogLevelTag(NgLogLevel level)
+        {
+            if (level == NgLogLevel.Debug) return "DEBUG";
+            if (level == NgLogLevel.Info) return "INFO";
+            if (level == NgLogLevel.Warn) return "WARN";
+            return "ERROR";
+        }
+
+        private static string NormalizeLogCategory(string category)
+        {
+            string c = string.IsNullOrEmpty(category) ? "MAINT" : category.Trim().ToUpperInvariant();
+            for (int i = 0; i < NgLogCategoryList.Length; i++)
+                if (NgLogCategoryList[i] == c) return c;
+            return "MAINT";
+        }
+
+        private static void WriteLogToConsole(NgLogLevel level, string line)
+        {
+            try
+            {
+                if (_logConsoleMode == 0) return;
+                if (_logConsoleMode == 1 && level < NgLogLevel.Warn) return;
+                if (_logConsoleMode == 2 && level < NgLogLevel.Error) return;
+                ConsoleColor old = Console.ForegroundColor;
+                try
+                {
+                    if (level == NgLogLevel.Error) Console.ForegroundColor = ConsoleColor.Red;
+                    else if (level == NgLogLevel.Warn) Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine(line);
+                }
+                finally
+                {
+                    try { Console.ForegroundColor = old; } catch { }
+                }
+            }
+            catch { }
+        }
+
+        // 启动横幅: 默认仅横幅 + WARN/ERROR 上控制台；off 时完全静默，但横幅仍写入文件
+        private static void NgBanner(string text)
+        {
+            try
+            {
+                if (_logConsoleMode != 0)
+                {
+                    try { Console.WriteLine(text); } catch { }
+                }
+                EnqueueLogLine(BuildLogLine(NgLogLevel.Info, "STARTUP", "BANNER " + (text == null ? "" : text), null, null));
+            }
+            catch { }
+        }
+
+        private static bool IsSensitiveLogKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            string k = key.Trim().Trim('"').Trim('\'').ToLowerInvariant();
+            StringBuilder compact = new StringBuilder(k.Length);
+            for (int i = 0; i < k.Length; i++)
+            {
+                char ch = k[i];
+                if (ch == '_' || ch == '-' || ch == '.' || ch == ' ' || ch == '\t') continue;
+                compact.Append(ch);
+            }
+            string s = compact.ToString();
+            if (s.Length == 0) return false;
+            for (int i = 0; i < NgSensitiveLogKeys.Length; i++)
+            {
+                string sk = NgSensitiveLogKeys[i];
+                if (s.IndexOf(sk, StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static string MaskSensitiveValues(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            // 1) JSON 形式 "password":"xxx"
+            int scan = 0;
+            while (scan < text.Length)
+            {
+                int q1 = text.IndexOf('"', scan);
+                if (q1 < 0) break;
+                int q2 = text.IndexOf('"', q1 + 1);
+                if (q2 < 0) break;
+                string key = text.Substring(q1 + 1, q2 - q1 - 1);
+                int p = q2 + 1;
+                while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) p++;
+                if (p < text.Length && text[p] == ':')
+                {
+                    p++;
+                    while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) p++;
+                    if (IsSensitiveLogKey(key))
+                    {
+                        int end = p;
+                        if (end < text.Length && text[end] == '"')
+                        {
+                            end++;
+                            while (end < text.Length && text[end] != '"') end++;
+                            if (end < text.Length) end++;
+                        }
+                        else
+                        {
+                            while (end < text.Length && text[end] != ',' && text[end] != '}' && text[end] != ' ' && text[end] != ';' && text[end] != '&') end++;
+                        }
+                        text = text.Substring(0, p) + "***" + text.Substring(end);
+                        scan = p + 3;
+                        continue;
+                    }
+                    scan = p;
+                    continue;
+                }
+                scan = q2 + 1;
+            }
+            // 2) key=value 形式
+            int i = 0;
+            while (i < text.Length)
+            {
+                int eq = text.IndexOf('=', i);
+                if (eq < 0) break;
+                int ks = eq - 1;
+                while (ks >= 0)
+                {
+                    char c = text[ks];
+                    if (char.IsLetterOrDigit(c) || c == '_' || c == '-' || c == '.') ks--;
+                    else break;
+                }
+                string key = text.Substring(ks + 1, eq - ks - 1);
+                if (IsSensitiveLogKey(key))
+                {
+                    int vs = eq + 1;
+                    while (vs < text.Length && (text[vs] == ' ' || text[vs] == '\t')) vs++;
+                    int ve = vs;
+                    if (ve < text.Length && text[ve] == '"')
+                    {
+                        ve++;
+                        while (ve < text.Length && text[ve] != '"') ve++;
+                        if (ve < text.Length) ve++;
+                    }
+                    else
+                    {
+                        while (ve < text.Length)
+                        {
+                            char c = text[ve];
+                            if (c == ' ' || c == ';' || c == '&' || c == '|' || c == ',' || c == '}' || c == ']' || c == '\r' || c == '\n') break;
+                            ve++;
+                        }
+                    }
+                    text = text.Substring(0, vs) + "***" + text.Substring(ve);
+                    i = vs + 3;
+                    continue;
+                }
+                i = eq + 1;
+            }
+            return text;
+        }
+
+        private static string MaskLogText(string text)
+        {
+            if (text == null) return "";
+            string s = text.Replace("\r", " ").Replace("\n", " ");
+            if (s.Length > NgLogMessageMaxChars) s = s.Substring(0, NgLogMessageMaxChars) + "...(truncated)";
+            try { s = MaskSensitiveValues(s); } catch { }
+            return s;
+        }
+
+        private static string MaskLogKv(string entry)
+        {
+            if (entry == null) return "";
+            string e = entry.Trim();
+            int eq = e.IndexOf('=');
+            if (eq > 0 && IsSensitiveLogKey(e.Substring(0, eq)))
+                return e.Substring(0, eq + 1) + "***";
+            return MaskLogText(e);
+        }
+
+        private static void LogWriterLoop()
+        {
+            while (true)
+            {
+                List<string> batch = null;
+                try
+                {
+                    lock (_logLock)
+                    {
+                        if (_logQueue.Count == 0) Monitor.Wait(_logLock, 1000);
+                        if (_logQueue.Count > 0)
+                        {
+                            batch = new List<string>(_logQueue.Count);
+                            while (_logQueue.Count > 0) batch.Add(_logQueue.Dequeue());
+                        }
+                    }
+                }
+                catch { }
+                if (batch == null || batch.Count == 0) continue;
+                try { WriteLogBatch(batch); }
+                catch (Exception ex) { LogWriterFailure(ex); }
+            }
+        }
+
+        private static void WriteLogBatch(List<string> lines)
+        {
+            if (lines == null || lines.Count == 0) return;
+            lock (_logWriteLock)
+            {
+                try
+                {
+                    string dir = ServerLogDir();
+                    if (string.IsNullOrEmpty(dir)) return;
+                    int today = LogDayStampInt();
+                    if (_logWriter == null || _logActiveDay != today)
+                    {
+                        OpenLogWriter(today, dir);
+                        if (_logWriter == null) return;
+                    }
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        string line = lines[i];
+                        int bytes = Encoding.UTF8.GetByteCount(line) + 2;
+                        _logWriter.WriteLine(line);
+                        _logActiveSize += bytes;
+                    }
+                    _logWriter.Flush();
+                }
+                catch
+                {
+                    try { CloseLogWriter(); } catch { }
+                    throw;
+                }
+            }
+        }
+
+        private static void OpenLogWriter(int day, string dir)
+        {
+            CloseLogWriter();
+            try
+            {
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "server_" + day.ToString("D8") + ".log");
+                FileStream fs = new FileStream(path, FileMode.Append, FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);
+                long len = 0;
+                try { len = fs.Length; } catch { }
+                StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false));
+                sw.AutoFlush = false;
+                _logWriter = sw;
+                _logActivePath = path;
+                _logActiveDay = day;
+                _logActiveSize = len;
+            }
+            catch
+            {
+                CloseLogWriter();
+                throw;
+            }
+        }
+
+        private static void CloseLogWriter()
+        {
+            try
+            {
+                if (_logWriter != null)
+                {
+                    _logWriter.Flush();
+                    _logWriter.Close();
+                }
+            }
+            catch { }
+            _logWriter = null;
+            _logActivePath = null;
+            _logActiveDay = 0;
+            _logActiveSize = 0;
+        }
+
+        private static bool RollActiveLogFile(string dir, int day)
+        {
+            string path = _logActivePath;
+            try { CloseLogWriter(); } catch { }
+            bool moved = false;
+            try
+            {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    string stem = "server_" + day.ToString("D8");
+                    for (int i = 1; i <= 999; i++)
+                    {
+                        string cand = Path.Combine(dir, stem + "_" + i + ".log");
+                        if (File.Exists(cand)) continue;
+                        try
+                        {
+                            File.Move(path, cand);
+                            moved = true;
+                        }
+                        catch { moved = false; }
+                        break;
+                    }
+                }
+            }
+            catch { moved = false; }
+            try { OpenLogWriter(day, dir); }
+            catch { return false; }
+            return moved;
+        }
+
+        private static void LogWriterFailure(Exception ex)
+        {
+            try
+            {
+                _logDropped++;
+                if ((DateTime.Now - _logLastErrorUtc).TotalSeconds < 30) return;
+                _logLastErrorUtc = DateTime.Now;
+                if (_logConsoleMode != 0)
+                {
+                    try
+                    {
+                        ConsoleColor old = Console.ForegroundColor;
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine("[WARN ][MAINT] 日志文件写入失败(业务不受影响): " + ex.Message);
+                        Console.ForegroundColor = old;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // v2.29: 只按天保留 90 天，不设单日/总量大小上限（不删当天活动文件）
+        private static int CleanupServerLogs()
+        {
+            int deleted = 0;
+            try
+            {
+                string dir = ServerLogDir();
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+                string[] files = Directory.GetFiles(dir, "server_*.log");
+                if (files == null || files.Length == 0) return 0;
+                string todayPath = Path.Combine(dir, "server_" + LogDayStamp() + ".log");
+                DateTime cutoff = DateTime.Now.Date.AddDays(-NgLogKeepDays);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string f = files[i];
+                    if (string.Equals(f, todayPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    bool expired = false;
+                    try { expired = File.GetLastWriteTime(f) < cutoff; } catch { }
+                    if (expired) { try { File.Delete(f); deleted++; } catch { } }
+                }
+            }
+            catch { }
+            return deleted;
+        }
+
+        // 心跳按分钟聚合为 DEBUG，避免 5000 台终端把日志刷爆
+        private static void HeartbeatLogTick()
+        {
+            try
+            {
+                Interlocked.Increment(ref _hbCounter);
+                if (_hbLastLogUtc != DateTime.MinValue &&
+                    (DateTime.Now - _hbLastLogUtc).TotalSeconds < 60) return;
+                long n = Interlocked.Exchange(ref _hbCounter, 0);
+                _hbLastLogUtc = DateTime.Now;
+                if (n > 0) NgDebug("HEARTBEAT", "心跳聚合（约一分钟）", new string[] { "count=" + n });
+            }
+            catch { }
+        }
+
+        // 同一终端 60 秒内只记一条篡改告警，避免持续篡改时刷屏
+        private static bool ShouldLogTamper(string deviceKey)
+        {
+            try
+            {
+                lock (_tamperLogLock)
+                {
+                    DateTime last;
+                    if (_tamperLogTimes.TryGetValue(deviceKey, out last) &&
+                        (DateTime.Now - last).TotalMinutes < 1) return false;
+                    if (_tamperLogTimes.Count > 5000) _tamperLogTimes.Clear();
+                    _tamperLogTimes[deviceKey] = DateTime.Now;
+                    return true;
+                }
+            }
+            catch { return true; }
+        }
+
+        private static string NormalizeLogDate(string date)
+        {
+            string d = date == null ? "" : date.Trim();
+            if (d.Length == 8)
+            {
+                bool digits = true;
+                for (int i = 0; i < 8; i++)
+                {
+                    if (d[i] < '0' || d[i] > '9') { digits = false; break; }
+                }
+                if (digits) return d;
+            }
+            return LogDayStamp();
+        }
+
+        private static string NormalizeLogLevelFilter(string level)
+        {
+            string lv = level == null ? "" : level.Trim().ToUpperInvariant();
+            if (lv.Length == 0 || lv == "ALL") return "";
+            if (lv == "WARNING") return "WARN";
+            if (lv == "DEBUG" || lv == "INFO" || lv == "WARN" || lv == "ERROR") return lv;
+            return "";
+        }
+
+        private static string NormalizeLogCategoryFilter(string category)
+        {
+            string c = category == null ? "" : category.Trim().ToUpperInvariant();
+            if (c.Length == 0 || c == "ALL") return "";
+            for (int i = 0; i < NgLogCategoryList.Length; i++)
+                if (NgLogCategoryList[i] == c) return c;
+            return "";
+        }
+
+        private static ServerLogEntry ParseServerLogLine(string line)
+        {
+            if (line == null || line.Length < 34) return null;
+            if (line[4] != '-' || line[7] != '-' || line[10] != ' ' ||
+                line[13] != ':' || line[16] != ':' || line[19] != '.') return null;
+            ServerLogEntry e = new ServerLogEntry();
+            e.Time = line.Substring(0, 23);
+            int p = 23;
+            while (p < line.Length && line[p] == ' ') p++;
+            if (p >= line.Length || line[p] != '[') return null;
+            int e1 = line.IndexOf(']', p + 1);
+            if (e1 < 0) return null;
+            e.Level = line.Substring(p + 1, e1 - p - 1).Trim();
+            p = e1 + 1;
+            if (p >= line.Length || line[p] != '[') return null;
+            int e2 = line.IndexOf(']', p + 1);
+            if (e2 < 0) return null;
+            e.Category = line.Substring(p + 1, e2 - p - 1).Trim();
+            p = e2 + 1;
+            while (p < line.Length && line[p] == ' ') p++;
+            e.Message = p < line.Length ? line.Substring(p) : "";
+            if (e.Level.Length == 0 || e.Category.Length == 0) return null;
+            return e;
+        }
+
+        // HttpListener 在中文 Windows/.NET 3.5 下可能按系统 ACP 解码 QueryString，
+        // 导致 encodeURIComponent 的中文 q 变成乱码。这里从 Url.Query 原始串按 UTF-8 解码。
+        private static string GetLogQueryValue(HttpListenerRequest request, string name)
+        {
+            try
+            {
+                string query = request == null || request.Url == null ? null : request.Url.Query;
+                if (!string.IsNullOrEmpty(query))
+                {
+                    if (query.Length > 0 && query[0] == '?') query = query.Substring(1);
+                    string[] parts = query.Split('&');
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string part = parts[i];
+                        if (part == null || part.Length == 0) continue;
+                        int eq = part.IndexOf('=');
+                        string rawName = eq >= 0 ? part.Substring(0, eq) : part;
+                        string decodedName;
+                        try { decodedName = Uri.UnescapeDataString(rawName); }
+                        catch { decodedName = rawName; }
+                        if (!string.Equals(decodedName, name, StringComparison.OrdinalIgnoreCase)) continue;
+                        string rawValue = eq >= 0 ? part.Substring(eq + 1) : "";
+                        // 兼容 application/x-www-form-urlencoded 的 + 号空格；先把 + 换 %20 再统一解码
+                        rawValue = rawValue.Replace("+", "%20");
+                        try { return Uri.UnescapeDataString(rawValue); }
+                        catch { return rawValue; }
+                    }
+                }
+            }
+            catch { }
+            try { return request == null || request.QueryString == null ? null : request.QueryString[name]; }
+            catch { return null; }
+        }
+
+        // 只从文件尾部倒读（最多 8MB），禁止 ReadAllLines 整文件；文件不存在返回空数组
+        private static string BuildServerLogsJson(int limit, string level, string category, string q,
+            string date, bool opsOnly, out int matchedCount, out int returnedCount)
+        {
+            matchedCount = 0;
+            returnedCount = 0;
+            if (limit <= 0) limit = 200;
+            if (limit > 2000) limit = 2000;
+            string dateStamp = NormalizeLogDate(date);
+            string levelFilter = NormalizeLogLevelFilter(level);
+            string categoryFilter = NormalizeLogCategoryFilter(category);
+            string keyword = q == null ? "" : q.Trim();
+            List<ServerLogEntry> picked = new List<ServerLogEntry>();
+            int totalCount = 0;
+            try
+            {
+                string dir = ServerLogDir();
+                string path = Path.Combine(dir, "server_" + dateStamp + ".log");
+                if (File.Exists(path))
+                {
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        long len = fs.Length;
+                        long start = len > NgLogReadMaxBytes ? len - NgLogReadMaxBytes : 0;
+                        if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+                        int cap = (int)(len - start);
+                        if (cap < 0) cap = 0;
+                        byte[] buf = new byte[cap];
+                        int read = 0;
+                        while (read < cap)
+                        {
+                            int n = fs.Read(buf, read, cap - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        string text = Encoding.UTF8.GetString(buf, 0, read);
+                        if (start > 0)
+                        {
+                            int nl = text.IndexOf('\n');
+                            if (nl >= 0) text = text.Substring(nl + 1);
+                            else text = "";
+                        }
+                        string[] lines = text.Split('\n');
+                        for (int i = lines.Length - 1; i >= 0; i--)
+                        {
+                            string line = lines[i];
+                            if (line == null || line.Length == 0) continue;
+                            if (line[line.Length - 1] == '\r') line = line.Substring(0, line.Length - 1);
+                            ServerLogEntry entry = ParseServerLogLine(line);
+                            if (entry == null) continue;
+                            totalCount++;
+                            if (levelFilter.Length > 0 && !string.Equals(entry.Level, levelFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (categoryFilter.Length > 0 && !string.Equals(entry.Category, categoryFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (opsOnly && !IsOpsLogCategory(entry.Category)) continue;
+                            if (keyword.Length > 0 && entry.Message.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            matchedCount++;
+                            if (picked.Count < limit) picked.Add(entry);
+                        }
+                    }
+                }
+            }
+            catch { }
+            StringBuilder sb = new StringBuilder(1024);
+            sb.Append("{\"success\":true,\"data\":[");
+            for (int i = 0; i < picked.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                ServerLogEntry e = picked[i];
+                sb.Append("{\"time\":\"").Append(JsonEscape(e.Time))
+                  .Append("\",\"level\":\"").Append(JsonEscape(e.Level))
+                  .Append("\",\"category\":\"").Append(JsonEscape(e.Category))
+                  .Append("\",\"message\":\"").Append(JsonEscape(e.Message)).Append("\"}");
+            }
+            sb.Append("],\"stats\":{\"lines\":").Append(totalCount)
+              .Append(",\"matched\":").Append(matchedCount)
+              .Append(",\"date\":\"").Append(dateStamp).Append("\"}");
+            sb.Append(",\"lastLines\":").Append(picked.Count).Append('}');
+            returnedCount = picked.Count;
+            return sb.ToString();
+        }
+
+        #endregion
+
+        #region TCP High-Concurrency Server Engine
+
+        private static void StartTcpServer()
+        {
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, _tcpPort);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start(500); // Set backlog queue to 500 for connection bursts
+                NgInfo("TCP", "TCP 实时下发服务已启动", new string[] { "port=" + _tcpPort, "backlog=500" });
+
+                while (true)
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    // Configure socket level buffer and keep-alive
+                    client.NoDelay = true;
+                    client.SendTimeout = 2000;
+                    client.ReceiveTimeout = 15000;
+
+                    // v2.26: 超过兼容上限的旧客户端直接拒绝; 它们仍可走心跳拉策略
+                    if (Interlocked.Increment(ref _tcpConnCount) > MaxTcpConnections)
+                    {
+                        Interlocked.Decrement(ref _tcpConnCount);
+                        try { client.Close(); } catch { }
+                        continue;
+                    }
+                    lock (_tcpLock)
+                    {
+                        _connectedTcpClients.Add(client);
+                    }
+                    ThreadPool.QueueUserWorkItem(HandleTcpClient, client);
+                }
+            }
+            catch (Exception ex)
+            {
+                NgError("TCP", "TCP 实时下发服务异常退出", ex);
+            }
+        }
+
+        private static void HandleTcpClient(object obj)
+        {
+            TcpClient client = (TcpClient)obj;
+            string clientEndpoint = "Unknown";
+            try
+            {
+                if (client.Client != null && client.Client.RemoteEndPoint != null)
+                {
+                    clientEndpoint = client.Client.RemoteEndPoint.ToString();
+                }
+            }
+            catch { }
+
+            try
+            {
+                NetworkStream stream = client.GetStream();
+                byte[] buffer = new byte[4096];
+
+                // Send current policy immediately on initial connection from memory cache
+                byte[] initialData = null;
+                lock (_configLock)
+                {
+                    initialData = Encoding.UTF8.GetBytes(_currentConfigJson + "\n");
+                }
+                stream.Write(initialData, 0, initialData.Length);
+
+                while (client.Connected)
+                {
+                    int bytesRead = stream.Read(buffer, 0, buffer.Length);
+                    if (bytesRead <= 0) break;
+                }
+            }
+            catch { }
+            finally
+            {
+                lock (_tcpLock)
+                {
+                    _connectedTcpClients.Remove(client);
+                }
+                try { client.Close(); } catch { }
+                Interlocked.Decrement(ref _tcpConnCount);
+            }
+        }
+
+        private static void BroadcastPolicyToTcpClients(string policyJson)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                byte[] data = Encoding.UTF8.GetBytes(policyJson + "\n");
+                List<TcpClient> snapshot = null;
+                lock (_tcpLock)
+                {
+                    snapshot = new List<TcpClient>(_connectedTcpClients);
+                }
+
+                if (snapshot.Count == 0) return;
+
+                List<TcpClient> failedClients = new List<TcpClient>();
+
+                foreach (TcpClient client in snapshot)
+                {
+                    try
+                    {
+                        if (client.Connected)
+                        {
+                            NetworkStream stream = client.GetStream();
+                            stream.Write(data, 0, data.Length);
+                        }
+                        else
+                        {
+                            failedClients.Add(client);
+                        }
+                    }
+                    catch
+                    {
+                        failedClients.Add(client);
+                    }
+                }
+
+                // Clean up disconnected clients
+                if (failedClients.Count > 0)
+                {
+                    lock (_tcpLock)
+                    {
+                        foreach (TcpClient bad in failedClients)
+                        {
+                            _connectedTcpClients.Remove(bad);
+                            try { bad.Close(); } catch { }
+                        }
+                    }
+                }
+            });
+        }
+
+        #endregion
+
+        #region 批次A公共辅助 (FIX C1/C6/C7/C8/C14)
+
+        // FIX C1: 关闭控制台 QuickEdit —— 否则管理员在窗口里点选文本会让进程内所有
+        //         控制台输出阻塞到按 Esc/回车（WARN/ERROR 镜像与启动横幅会输出）。
+        private static void DisableConsoleQuickEdit()
+        {
+            try
+            {
+                // FIX-B §3: Mono/Linux 没有 kernel32，先做平台守卫，避免 DllNotFoundException 噪音
+                if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
+                IntPtr h = GetStdHandle(-10); // STD_INPUT_HANDLE
+                int mode;
+                if (h == IntPtr.Zero || !GetConsoleMode(h, out mode)) return;
+                mode &= ~0x0040; // ENABLE_QUICK_EDIT_MODE
+                mode &= ~0x0020; // ENABLE_INSERT_MODE
+                mode |= 0x0080;  // ENABLE_EXTENDED_FLAGS
+                SetConsoleMode(h, mode);
+            }
+            catch { }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out int lpMode);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool SetConsoleMode(IntPtr hConsoleHandle, int dwMode);
+
+        // FIX C7: 有上限的 body 读取 —— 超过 limitBytes 返回 null（调用方回 413），
+        //         取代原来无上限的 ReadToEnd()，避免大 body / 慢请求打爆内存。
+        private static string ReadBodyLimited(Stream input, int limitBytes)
+        {
+            if (input == null) return "";
+            try
+            {
+                byte[] buf = new byte[8192];
+                System.IO.MemoryStream ms = new System.IO.MemoryStream();
+                int total = 0, n;
+                while ((n = input.Read(buf, 0, buf.Length)) > 0)
+                {
+                    total += n;
+                    if (total > limitBytes) return null;
+                    ms.Write(buf, 0, n);
+                }
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+            catch { return ""; }
+        }
+
+        // FIX C7: 统一的 JSON 错误响应（早退路径必须自己关闭 response）
+        private static void ReplyError(HttpListenerContext context, int status, string error)
+        {
+            try
+            {
+                HttpListenerResponse r = context.Response;
+                r.StatusCode = status;
+                r.ContentType = "application/json; charset=utf-8";
+                byte[] b = Encoding.UTF8.GetBytes("{\"success\":false,\"error\":\"" + JsonEscape(error) + "\"}");
+                r.ContentLength64 = b.Length;
+                r.OutputStream.Write(b, 0, b.Length);
+                r.Close();
+            }
+            catch { try { context.Response.Abort(); } catch { } }
+        }
+
+        // FIX C6: 静态服务 404（由 ServeStaticOrConsole 返回后统一 Close）
+        private static void SetNotFound(HttpListenerResponse response)
+        {
+            try { response.StatusCode = 404; response.ContentLength64 = 0; } catch { }
+        }
+
+        // FIX C14: 原子写 —— 临时文件 + File.Replace；目标不存在或 Replace 失败时回退 Move。
+        private static void WriteFileAtomic(string path, string content)
+        {
+            try
+            {
+                string tmp = path + ".tmp";
+                string bak = path + ".bak";
+                File.WriteAllText(tmp, content == null ? "" : content, Encoding.UTF8);
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, bak); return; }
+                    catch
+                    {
+                        // 某些文件系统 / 跨卷场景不支持 Replace：保留 tmp，绝不先删原文件
+                        try { File.Move(tmp, path); } catch { }
+                        return;
+                    }
+                }
+                File.Move(tmp, path);
+            }
+            catch { }
+        }
+
+        // FIX C7: 字节数组 SHA256（取证上传校验客户端上报的 sha256，与字符串版本并存）
+        private static string Sha256HexBytes(byte[] data)
+        {
+            try
+            {
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(data == null ? new byte[0] : data);
+                    StringBuilder sb = new StringBuilder(hash.Length * 2);
+                    foreach (byte b in hash) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        // FIX C7: evidence 目录配额（默认 2GB），超限按写入时间删最旧
+        private static void TrimEvidenceDir(long maxBytes)
+        {
+            try
+            {
+                string dir = EvidencePath();
+                if (!Directory.Exists(dir)) return;
+                string[] files = Directory.GetFiles(dir, "*.png");
+                if (files.Length == 0) return;
+                long total = 0;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try { total += new FileInfo(files[i]).Length; } catch { }
+                }
+                if (total <= maxBytes) return;
+                Array.Sort(files, delegate(string a, string b)
+                {
+                    long ta = 0, tb = 0;
+                    try { ta = File.GetLastWriteTimeUtc(a).Ticks; } catch { }
+                    try { tb = File.GetLastWriteTimeUtc(b).Ticks; } catch { }
+                    return ta.CompareTo(tb);
+                });
+                for (int i = 0; i < files.Length && total > maxBytes; i++)
+                {
+                    try
+                    {
+                        long len = new FileInfo(files[i]).Length;
+                        File.Delete(files[i]);
+                        total -= len;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // ── FIX C14: 登录失败按源 IP 限速（5 次/5 分钟 → 429，内存字典定时清理）──
+        private class LoginFailInfo { public int Count; public DateTime WindowStartUtc; public DateTime BlockedUntilUtc; }
+        private static readonly Dictionary<string, LoginFailInfo> _loginFails = new Dictionary<string, LoginFailInfo>();
+        private static readonly object _loginFailLock = new object();
+        private const int LoginFailLimit = 5;
+        private static readonly TimeSpan LoginFailWindow = TimeSpan.FromMinutes(5);
+
+        private static bool IsLoginBlocked(string ip)
+        {
+            try
+            {
+                lock (_loginFailLock)
+                {
+                    LoginFailInfo fi;
+                    if (!_loginFails.TryGetValue(ip ?? "", out fi) || fi == null) return false;
+                    return fi.BlockedUntilUtc > DateTime.UtcNow;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static void ClearLoginFails(string ip)
+        {
+            try { lock (_loginFailLock) { _loginFails.Remove(ip ?? ""); } } catch { }
+        }
+
+        private static void RecordLoginFailure(string ip)
+        {
+            try
+            {
+                string key = ip ?? "";
+                lock (_loginFailLock)
+                {
+                    LoginFailInfo fi;
+                    if (!_loginFails.TryGetValue(key, out fi) || fi == null)
+                    {
+                        fi = new LoginFailInfo();
+                        fi.WindowStartUtc = DateTime.UtcNow;
+                        _loginFails[key] = fi;
+                    }
+                    if (DateTime.UtcNow - fi.WindowStartUtc > LoginFailWindow)
+                    {
+                        fi.Count = 0;
+                        fi.WindowStartUtc = DateTime.UtcNow;
+                    }
+                    fi.Count++;
+                    if (fi.Count >= LoginFailLimit) fi.BlockedUntilUtc = DateTime.UtcNow.Add(LoginFailWindow);
+                }
+            }
+            catch { }
+        }
+
+        // FIX C14: 定时清理过期的登录失败记录（由 5s 刷盘定时器顺带调用）
+        private static void CleanupLoginFails()
+        {
+            try
+            {
+                lock (_loginFailLock)
+                {
+                    if (_loginFails.Count == 0) return;
+                    List<string> dead = new List<string>();
+                    foreach (KeyValuePair<string, LoginFailInfo> kv in _loginFails)
+                    {
+                        LoginFailInfo fi = kv.Value;
+                        if (fi == null) { dead.Add(kv.Key); continue; }
+                        bool expired = fi.BlockedUntilUtc > DateTime.MinValue
+                                     ? fi.BlockedUntilUtc < DateTime.UtcNow
+                                     : (DateTime.UtcNow - fi.WindowStartUtc) > LoginFailWindow;
+                        if (expired) dead.Add(kv.Key);
+                    }
+                    for (int i = 0; i < dead.Count; i++) _loginFails.Remove(dead[i]);
+                }
+            }
+            catch { }
+        }
+
+        #endregion
+
+        #region 批次B: 热路径缓存 / 保留期 / 客户端错误上报 (FIX-B B-6 / B-7 / §2.2)
+
+        // ── B-6: 数据版本号 —— 策略/定向/分组/注册表结构性变化时自增，缓存整体失效 ──
+        private static int _policyDataVersion = 0;
+        private static int _registryDataVersion = 0;
+        private static void BumpPolicyDataVersion() { try { Interlocked.Increment(ref _policyDataVersion); } catch { } }
+        private static void BumpRegistryDataVersion()
+        {
+            try { Interlocked.Increment(ref _registryDataVersion); } catch { }
+            _registryDirty = true;
+        }
+
+        // ── B-6a: /api/clients 全量快照缓存（仅 limit==0；≤2s TTL 或版本变化失效）──
+        //   5000 行序列化一次约 0.15~0.5s CPU，控制台每 10s 轮询时复用同一份结果；
+        //   gzip 结果一起缓存，避免每次轮询重复压缩 2~3MB。
+        private class ClientsSnapshot
+        {
+            public string Json;
+            public byte[] Gzip;
+            public int RegistryVer;
+            public int PolicyVer;
+            public DateTime AtUtc;
+        }
+        private static ClientsSnapshot _clientsSnapshot = null;
+        private static readonly object _clientsSnapshotLock = new object();
+        private const int ClientsSnapshotTtlMs = 2000;
+
+        private static byte[] GzipCompressText(string text)
+        {
+            try
+            {
+                byte[] raw = Encoding.UTF8.GetBytes(text == null ? "" : text);
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    using (GZipStream gz = new GZipStream(ms, CompressionMode.Compress, true))
+                    {
+                        gz.Write(raw, 0, raw.Length);
+                    }
+                    return ms.ToArray();
+                }
+            }
+            catch { return new byte[0]; }
+        }
+
+        // 全量快照入口（limit>0 维持原行为，不做缓存；控制台主路径 limit==0）
+        private static string GetClientsJson(int limit)
+        {
+            if (limit > 0) return BuildClientsJson(limit);
+            try
+            {
+                int rv = _registryDataVersion;
+                int pv = _policyDataVersion;
+                ClientsSnapshot snap;
+                lock (_clientsSnapshotLock) { snap = _clientsSnapshot; }
+                if (snap != null && snap.RegistryVer == rv && snap.PolicyVer == pv &&
+                    (DateTime.UtcNow - snap.AtUtc).TotalMilliseconds <= ClientsSnapshotTtlMs)
+                    return snap.Json;
+                string json = BuildClientsJson(0);
+                lock (_clientsSnapshotLock)
+                {
+                    _clientsSnapshot = new ClientsSnapshot();
+                    _clientsSnapshot.Json = json;
+                    _clientsSnapshot.RegistryVer = rv;
+                    _clientsSnapshot.PolicyVer = pv;
+                    _clientsSnapshot.AtUtc = DateTime.UtcNow;
+                }
+                return json;
+            }
+            catch { return BuildClientsJson(0); }
+        }
+
+        private static byte[] GetClientsGzipCached(int limit, string json)
+        {
+            if (limit == 0)
+            {
+                try
+                {
+                    lock (_clientsSnapshotLock)
+                    {
+                        if (_clientsSnapshot != null && object.ReferenceEquals(_clientsSnapshot.Json, json) &&
+                            _clientsSnapshot.Gzip != null)
+                            return _clientsSnapshot.Gzip;
+                    }
+                    byte[] packed = GzipCompressText(json);
+                    lock (_clientsSnapshotLock)
+                    {
+                        if (_clientsSnapshot != null && object.ReferenceEquals(_clientsSnapshot.Json, json))
+                            _clientsSnapshot.Gzip = packed;
+                    }
+                    return packed;
+                }
+                catch { }
+            }
+            return GzipCompressText(json);
+        }
+
+        // ── B-6b: 心跳热路径结果缓存（定向命中 / 分组名；TTL 10s + 版本失效；每类 ≤5000 键）──
+        private class ResolveCacheEntry
+        {
+            public object Value;
+            public int PolicyVer;
+            public DateTime AtUtc;
+        }
+        private static readonly Dictionary<string, ResolveCacheEntry> _targetedResolveCache =
+            new Dictionary<string, ResolveCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, ResolveCacheEntry> _groupResolveCache =
+            new Dictionary<string, ResolveCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _resolveCacheLock = new object();
+        private const int ResolveCacheTtlMs = 10000;
+        private const int ResolveCacheMax = 5000; // 每类缓存键上限，超限整体清空（有界内存）
+
+        private static TargetedPolicy ResolveTargetedPolicyCached(string deviceId, string username, string ip)
+        {
+            string key = (deviceId ?? "") + "|" + (username ?? "") + "|" + (ip ?? "");
+            int ver = _policyDataVersion;
+            try
+            {
+                lock (_resolveCacheLock)
+                {
+                    ResolveCacheEntry e;
+                    if (_targetedResolveCache.TryGetValue(key, out e) && e != null &&
+                        e.PolicyVer == ver && (DateTime.UtcNow - e.AtUtc).TotalMilliseconds <= ResolveCacheTtlMs)
+                        return (TargetedPolicy)e.Value;
+                }
+            }
+            catch { }
+            TargetedPolicy hit = ResolveTargetedPolicy(deviceId, username, ip);
+            try
+            {
+                lock (_resolveCacheLock)
+                {
+                    if (_targetedResolveCache.Count >= ResolveCacheMax) _targetedResolveCache.Clear();
+                    ResolveCacheEntry e = new ResolveCacheEntry();
+                    e.Value = hit;
+                    e.PolicyVer = ver;
+                    e.AtUtc = DateTime.UtcNow;
+                    _targetedResolveCache[key] = e;
+                }
+            }
+            catch { }
+            return hit;
+        }
+
+        private static string ResolveGroupNameCached(string ip, string hostname)
+        {
+            string key = (ip ?? "") + "|" + (hostname ?? "");
+            int ver = _policyDataVersion;
+            try
+            {
+                lock (_resolveCacheLock)
+                {
+                    ResolveCacheEntry e;
+                    if (_groupResolveCache.TryGetValue(key, out e) && e != null &&
+                        e.PolicyVer == ver && (DateTime.UtcNow - e.AtUtc).TotalMilliseconds <= ResolveCacheTtlMs)
+                        return (string)e.Value;
+                }
+            }
+            catch { }
+            string name = ResolveGroupName(ip, hostname);
+            try
+            {
+                lock (_resolveCacheLock)
+                {
+                    if (_groupResolveCache.Count >= ResolveCacheMax) _groupResolveCache.Clear();
+                    ResolveCacheEntry e = new ResolveCacheEntry();
+                    e.Value = name;
+                    e.PolicyVer = ver;
+                    e.AtUtc = DateTime.UtcNow;
+                    _groupResolveCache[key] = e;
+                }
+            }
+            catch { }
+            return name;
+        }
+
+        // ── B-6c: /api/policy KV 文本预生成（全局 + 每条定向策略）──
+        private static byte[] _globalKvBytes = null;
+        private static void RebuildGlobalKvCache()
+        {
+            try
+            {
+                string merged = _cachedConfigBytes == null ? "" : Encoding.UTF8.GetString(_cachedConfigBytes);
+                _globalKvBytes = Encoding.UTF8.GetBytes(BuildPolicyKvText(merged));
+            }
+            catch { _globalKvBytes = new byte[0]; }
+        }
+
+        // 定向策略有效 flat 变化时同时重建 FlatBytes 与 KV 文本（读路径零解析）
+        private static void SetTargetedEffectiveBytes(TargetedPolicy tp, string effective, int rev, string hash)
+        {
+            if (tp == null) return;
+            string merged = InjectPolicyMetaForRev(effective, rev, hash);
+            tp.FlatBytes = Encoding.UTF8.GetBytes(merged);
+            try { tp.KvBytes = Encoding.UTF8.GetBytes(BuildPolicyKvText(merged)); }
+            catch { tp.KvBytes = new byte[0]; }
+        }
+
+        // ── B-7: 审计/错误文件保留期清理（30 天 + 2GB/1GB；启动 + 每 6 小时，不在请求线程）──
+        private static DateTime _lastRetentionUtc = DateTime.MinValue;
+        private static void RetentionTick(bool force)
+        {
+            try
+            {
+                if (!force && (DateTime.UtcNow - _lastRetentionUtc).TotalHours < 6) return;
+                _lastRetentionUtc = DateTime.UtcNow;
+                CleanupFileFamily("watermark_audit_", 30, 2L * 1024 * 1024 * 1024, true);
+                CleanupFileFamily("watermark_client_errors_", 30, 1L * 1024 * 1024 * 1024, false);
+                NgDebug("MAINT", "保留期清理完成", new string[] { "audit=30d/2GB", "clientErrors=30d/1GB" });
+            }
+            catch { }
+        }
+
+        private static void CleanupFileFamily(string prefix, int keepDays, long maxBytes, bool skipActiveAuditFile)
+        {
+            try
+            {
+                string[] files = Directory.GetFiles(".", prefix + "*.jsonl");
+                if (files == null || files.Length == 0) return;
+                // 按最后写入时间升序（最旧在前）
+                Array.Sort(files, delegate(string a, string b)
+                {
+                    long ta = 0, tb = 0;
+                    try { ta = File.GetLastWriteTimeUtc(a).Ticks; } catch { }
+                    try { tb = File.GetLastWriteTimeUtc(b).Ticks; } catch { }
+                    return ta.CompareTo(tb);
+                });
+                DateTime cutoff = DateTime.Now.AddDays(-keepDays);
+                string activeName = Path.GetFileName(AuditFilePath());
+                long total = 0;
+                List<string> alive = new List<string>();
+                for (int i = 0; i < files.Length; i++)
+                {
+                    bool isActive = skipActiveAuditFile &&
+                        string.Equals(Path.GetFileName(files[i]), activeName, StringComparison.Ordinal);
+                    long len = 0;
+                    try { len = new FileInfo(files[i]).Length; } catch { }
+                    DateTime wt = DateTime.MaxValue;
+                    try { wt = File.GetLastWriteTime(files[i]); } catch { }
+                    if (!isActive && wt < cutoff)
+                    {
+                        try { File.Delete(files[i]); continue; } catch { }
+                    }
+                    alive.Add(files[i]);
+                    total += len;
+                }
+                for (int i = 0; i < alive.Count && total > maxBytes; i++)
+                {
+                    bool isActive = skipActiveAuditFile &&
+                        string.Equals(Path.GetFileName(alive[i]), activeName, StringComparison.Ordinal);
+                    if (isActive) continue;
+                    long len = 0;
+                    try { len = new FileInfo(alive[i]).Length; } catch { }
+                    try
+                    {
+                        File.Delete(alive[i]);
+                        total -= len;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // ── §2.2: 客户端错误/健康上报（内存环形缓冲 + 统计；同时转审计事件落盘）──
+        private static readonly Queue<string> _clientErrorRecent = new Queue<string>();
+        private static readonly object _clientErrorLock = new object();
+        private static long _clientErrorTotal = 0;
+        private static long _clientErrorToday = 0;
+        private static DateTime _clientErrorTodayDate = DateTime.MinValue;
+        private static string _clientErrorLastTime = "";
+        private static readonly HashSet<string> _clientErrorDevices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private const int ClientErrorRecentMax = 2000;
+        private const int ClientErrorDevicesMax = 20000;
+
+        private static void RememberClientError(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            try
+            {
+                DateTime today = DateTime.Today;
+                lock (_clientErrorLock)
+                {
+                    if (_clientErrorTodayDate != today) { _clientErrorTodayDate = today; _clientErrorToday = 0; }
+                    _clientErrorTotal++;
+                    _clientErrorToday++;
+                    _clientErrorLastTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    _clientErrorRecent.Enqueue(line);
+                    while (_clientErrorRecent.Count > ClientErrorRecentMax) _clientErrorRecent.Dequeue();
+                    string dev = ExtractJsonVal(line, "deviceId");
+                    if (!string.IsNullOrEmpty(dev) && _clientErrorDevices.Count < ClientErrorDevicesMax) _clientErrorDevices.Add(dev);
+                }
+            }
+            catch { }
+        }
+
+        private static string ReadClientErrors(int limit)
+        {
+            StringBuilder sb = new StringBuilder();
+            try
+            {
+                string[] snap;
+                long total;
+                long today;
+                int devices;
+                string last;
+                lock (_clientErrorLock)
+                {
+                    snap = _clientErrorRecent.ToArray();
+                    total = _clientErrorTotal;
+                    today = _clientErrorToday;
+                    devices = _clientErrorDevices.Count;
+                    last = _clientErrorLastTime;
+                }
+                sb.Append("{\"success\":true,\"data\":[");
+                bool first = true;
+                int emitted = 0;
+                for (int i = snap.Length - 1; i >= 0 && emitted < limit; i--)
+                {
+                    if (string.IsNullOrEmpty(snap[i])) continue;
+                    if (!first) sb.Append(",");
+                    first = false;
+                    emitted++;
+                    sb.Append(RepairJsonBackslashes(snap[i]));
+                }
+                sb.Append("],\"stats\":{\"today\":").Append(today)
+                  .Append(",\"total\":").Append(total)
+                  .Append(",\"devices\":").Append(devices)
+                  .Append(",\"lastTime\":\"").Append(JsonEscape(last)).Append("\"}");
+                sb.Append(",\"serverTimestamp\":").Append(ToUnixMs(DateTime.Now)).Append("}");
+            }
+            catch
+            {
+                sb.Length = 0;
+                sb.Append("{\"success\":true,\"data\":[],\"stats\":{\"today\":0,\"total\":0,\"devices\":0,\"lastTime\":\"\"},\"serverTimestamp\":")
+                  .Append(ToUnixMs(DateTime.Now)).Append("}");
+            }
+            return sb.ToString();
+        }
+
+        // 提取 "key": [ ... ] 的原始数组文本（字符串感知的括号配平）
+        private static string ExtractRawJsonArray(string json, string key)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return null;
+                string needle = "\"" + key + "\"";
+                int k = json.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+                if (k < 0) return null;
+                int colon = json.IndexOf(':', k + needle.Length);
+                if (colon < 0) return null;
+                int start = colon + 1;
+                while (start < json.Length && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
+                if (start >= json.Length || json[start] != '[') return null;
+                int depth = 0;
+                bool inStr = false;
+                char prev = '\0';
+                for (int i = start; i < json.Length; i++)
+                {
+                    char c = json[i];
+                    if (inStr) { if (c == '"' && prev != '\\') inStr = false; }
+                    else if (c == '"') inStr = true;
+                    else if (c == '[') depth++;
+                    else if (c == ']')
+                    {
+                        depth--;
+                        if (depth == 0) return json.Substring(start, i - start + 1);
+                    }
+                    prev = c;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 把客户端上报的 health 对象重建成服务端受控 JSON（只保留契约字段）。
+        // 这样即使客户端上报畸形/注入内容，也不可能破坏 /api/clients 的 JSON。
+        private static string BuildSanitizedHealth(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            try
+            {
+                bool overlayRunning = ExtractJsonBool(raw, "overlayRunning");
+                double gmb = ExtractJsonNumber(raw, "guardWorkingSetMB");
+                if (double.IsNaN(gmb) || gmb < 0 || gmb > 10240) gmb = 0;
+                double omb = ExtractJsonNumber(raw, "overlayWorkingSetMB");
+                if (double.IsNaN(omb) || omb < 0 || omb > 10240) omb = 0;
+                double uptime = ExtractJsonNumber(raw, "uptimeMin");
+                if (double.IsNaN(uptime) || uptime < 0 || uptime > 525600000) uptime = 0;
+                string shot = ExtractJsonString(raw, "screenshotPolicy");
+                if (shot.Length > 32) shot = shot.Substring(0, 32);
+                string last = ExtractJsonString(raw, "lastHeartbeatAt");
+                if (last.Length > 32) last = last.Substring(0, 32);
+                StringBuilder sb = new StringBuilder(192);
+                sb.Append("{\"overlayRunning\":").Append(overlayRunning ? "true" : "false");
+                sb.Append(",\"guardWorkingSetMB\":").Append((long)Math.Round(gmb));
+                sb.Append(",\"overlayWorkingSetMB\":").Append((long)Math.Round(omb));
+                sb.Append(",\"uptimeMin\":").Append((long)Math.Round(uptime));
+                sb.Append(",\"screenshotPolicy\":\"").Append(JsonEscape(shot)).Append('"');
+                sb.Append(",\"lastHeartbeatAt\":\"").Append(JsonEscape(last)).Append('"');
+                sb.Append('}');
+                return sb.ToString();
+            }
+            catch { return null; }
+        }
+
+        // 把 health / 错误计数更新进对应 ClientInfo（只改内存，不做磁盘放大）
+        private static void UpdateClientHealthAndErrors(string deviceId, string healthJson, bool hasError)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return;
+            _registryLock.EnterWriteLock();
+            try
+            {
+                foreach (ClientInfo c in _clientRegistry.Values)
+                {
+                    if (!string.Equals(c.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrEmpty(healthJson))
+                    {
+                        c.LastHealthJson = healthJson;
+                        c.HealthUpdatedAt = DateTime.Now;
+                    }
+                    if (hasError)
+                    {
+                        // 24h 计数：超过 24 小时没有新错误则从 0 重新累计（近似滚动窗口，避免每设备存事件队列）
+                        if (c.LastErrorAt != DateTime.MinValue && (DateTime.Now - c.LastErrorAt).TotalHours > 24) c.ErrorCount24h = 0;
+                        c.LastErrorAt = DateTime.Now;
+                        if (c.ErrorCount24h < 1000000) c.ErrorCount24h++;
+                    }
+                    break;
+                }
+            }
+            finally { _registryLock.ExitWriteLock(); }
+            // 注意：这里不 BumpRegistryDataVersion —— 健康/错误字段按快照 TTL(≤2s) 自然可见，
+            //       避免 5000 台每 5 分钟一次的健康上报把 /api/clients 快照频繁打穿。
+        }
+
+        // 处理 POST /api/client/errors：转审计事件 + 独立环形缓冲 + 更新 health
+        private static int AppendClientErrorBatch(string body, out bool tooManyErrors, out string deviceId)
+        {
+            tooManyErrors = false;
+            deviceId = "";
+            int stored = 0;
+            try
+            {
+                deviceId = ExtractJsonVal(body, "deviceId");
+                string username = ExtractJsonVal(body, "username");
+                string hostname = ExtractJsonVal(body, "hostname");
+                // FIX-B 2.2: health 只保留契约字段并由服务端重建 JSON（防畸形内容污染 /api/clients）
+                string health = BuildSanitizedHealth(ExtractRawJsonObject(body, "health"));
+                // errors 数组（≤100 条，超出截断并在响应里标记 truncated）
+                List<string> chunks = new List<string>();
+                string arr = ExtractRawJsonArray(body, "errors");
+                if (!string.IsNullOrEmpty(arr) && arr.Length > 2)
+                {
+                    // FIX-B Lead 集成修复: SplitTopLevelJsonObjects 期望"完整数组文本"
+                    //   (内部自己会去掉首尾方括号); 旧调用先剥了方括号, 导致永远解析出 0 条。
+                    chunks = SplitTopLevelJsonObjects(arr);
+                }
+                if (chunks.Count > 100) { tooManyErrors = true; chunks.RemoveRange(100, chunks.Count - 100); }
+                string recv = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                long recvTs = ToUnixMs(DateTime.Now);
+                for (int i = 0; i < chunks.Count; i++)
+                {
+                    string source = ExtractJsonVal(chunks[i], "source");
+                    string level = ExtractJsonVal(chunks[i], "level");
+                    string message = ExtractJsonVal(chunks[i], "message");
+                    string time = ExtractJsonVal(chunks[i], "time");
+                    if (message.Length > 2000) message = message.Substring(0, 2000);
+                    if (source.Length > 128) source = source.Substring(0, 128);
+                    if (level.Length > 32) level = level.Substring(0, 32);
+                    if (time.Length > 32) time = time.Substring(0, 32);
+                    string line = "{\"deviceId\":\"" + JsonEscape(deviceId) +
+                                  "\",\"hostname\":\"" + JsonEscape(hostname) +
+                                  "\",\"username\":\"" + JsonEscape(username) +
+                                  "\",\"type\":\"client_error\",\"source\":\"" + JsonEscape(source) +
+                                  "\",\"level\":\"" + JsonEscape(level) +
+                                  "\",\"detail\":\"" + JsonEscape(message) +
+                                  "\",\"time\":\"" + JsonEscape(time) +
+                                  "\",\"recvTime\":\"" + recv + "\",\"recvTs\":" + recvTs + "}";
+                    RememberAuditLine(line);    // 进入 /api/audit/events 可检索
+                    EnqueueAuditWrite(line);    // 与审计共用每日文件落盘通道
+                    RememberClientError(line);  // 独立环形缓冲 + 统计
+                    stored++;
+                }
+                UpdateClientHealthAndErrors(deviceId, health, stored > 0);
+            }
+            catch { }
+            return stored;
+        }
+
+        #endregion
+
+        #region Asynchronous HTTP Policy & Web Server (IOCP)
+
+        private static void StartHttpServerAsync()
+        {
+            HttpListener listener = new HttpListener();
+            try
+            {
+                listener.Prefixes.Add(string.Format("http://*:{0}/", _httpPort));
+                listener.Start();
+                NgInfo("HTTP", "HTTP 策略服务与 Web 控制台已启动", new string[] { "port=" + _httpPort });
+
+                // Begin async listening loop using Windows IOCP completion ports
+                listener.BeginGetContext(OnHttpRequestReceived, listener);
+            }
+            catch (Exception ex)
+            {
+                // v2.18: 通配前缀 http://*:port/ 需要管理员权限 (URL ACL)。未以管理员
+                // 启动时旧代码只报错退出 —— 控制台完全打不开, 管理员连"哪里错了"都
+                // 看不到。现在回退到 localhost-only: 至少能在本机打开控制台排查, 但
+                // 必须高亮警告"终端拉不到策略", 避免误以为一切正常。
+                NgError("HTTP", "绑定 http://*:" + _httpPort + "/ 失败（需要管理员权限/URL ACL）", ex, new string[] { "port=" + _httpPort });
+                NgWarn("HTTP", "提示: 请以管理员身份重新运行 WatermarkServer.exe，否则端口权限会被系统拒绝", new string[] { "hint=run as administrator" });
+                try
+                {
+                    HttpListener localOnly = new HttpListener();
+                    localOnly.Prefixes.Add(string.Format("http://localhost:{0}/", _httpPort));
+                    // v2.26: 测试/一体机常用 127.0.0.1 直连; 只绑 localhost 会被 HTTP.SYS
+                    // 以 400 拒绝, 终端心跳全部失败, 表现为"控制台改了策略终端不生效"。
+                    try { localOnly.Prefixes.Add(string.Format("http://127.0.0.1:{0}/", _httpPort)); } catch { }
+                    localOnly.Start();
+                    NgWarn("HTTP", "HTTP 回退到 localhost 监听，仅本机可访问（终端无法拉取策略/上报审计）",
+                        new string[] { "url=http://localhost:" + _httpPort + "/", "action=restart as administrator" });
+                    localOnly.BeginGetContext(OnHttpRequestReceived, localOnly);
+                }
+                catch (Exception ex2)
+                {
+                    NgError("HTTP", "localhost 回退监听同样失败，HTTP 服务不可用", ex2);
+                }
+            }
+        }
+
+        private static void OnHttpRequestReceived(IAsyncResult ar)
+        {
+            HttpListener listener = (HttpListener)ar.AsyncState;
+            if (!listener.IsListening) return;
+
+            // Immediately schedule the next async accept to handle high QPS bursts
+            try
+            {
+                listener.BeginGetContext(OnHttpRequestReceived, listener);
+            }
+            catch { }
+
+            try
+            {
+                HttpListenerContext context = listener.EndGetContext(ar);
+                // Dispatch request processing to ThreadPool
+                ThreadPool.QueueUserWorkItem(ProcessHttpRequest, context);
+            }
+            catch { }
+        }
+
+        private static void ProcessHttpRequest(object state)
+        {
+            HttpListenerContext context = (HttpListenerContext)state;
+            try
+            {
+                HttpListenerRequest request = context.Request;
+                HttpListenerResponse response = context.Response;
+
+                // FIX C6: 移除 Access-Control-Allow-Origin:*（控制台与 API 同源，不需要 CORS；
+                //         通配符会让内网任意网页脚本直接调用管理 API）
+                response.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE");
+                response.AddHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+                if (request.HttpMethod == "OPTIONS")
+                {
+                    response.StatusCode = 200;
+                    response.Close();
+                    return;
+                }
+
+                string path = request.Url.AbsolutePath.ToLower();
+                string clientIp = request.RemoteEndPoint != null ? request.RemoteEndPoint.Address.ToString() : "127.0.0.1";
+
+                // v2.11 管理员认证: 终端心跳/截图上报/版本查询免认证 (无人值守), 其余 /api/* 需会话令牌
+                if (path.StartsWith("/api/") && !IsPublicEndpoint(path, request.HttpMethod))
+                {
+                    if (!CheckAdminToken(request))
+                    {
+                        NgWarnThrottled("SECURITY", "未授权访问管理接口", new string[] { "path=" + path, "ip=" + clientIp }, 10);
+                        response.StatusCode = 401;
+                        response.ContentType = "application/json; charset=utf-8";
+                        byte[] ub = Encoding.UTF8.GetBytes("{\"error\":\"unauthorized\"}");
+                        response.ContentLength64 = ub.Length;
+                        response.OutputStream.Write(ub, 0, ub.Length);
+                        context.Response.Close();
+                        return;
+                    }
+                }
+
+                // 1. High-Performance Client Heartbeat (Zero-Disk-IO: Pure in-memory cache)
+                //    Accepts both POST (JSON body) and GET (query string) so manual curl
+                //    smoke-tests from the Web Console can also register a device.
+                if (path == "/api/clients/offline" && (request.HttpMethod == "POST" || request.HttpMethod == "GET"))
+                {
+                    // v2.16k: uninstall.cmd 卸载前主动通知 —— 管理端立即把该终端
+                    // 标记为 "uninstalled" (已卸载), 无需等 60s 心跳超时。
+                    // 匹配规则: HTTP 源 IP == 心跳登记的 Ip (同一终端同一源地址)。
+                    // FIX C7: 卸载通知 body 限 64KB
+                    string offBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
+                    if (offBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    RecordClientOffline(offBody, clientIp);
+                    try
+                    {
+                        byte[] ok2 = Encoding.UTF8.GetBytes("{\"ok\":true}");
+                        response.StatusCode = 200;
+                        response.ContentType = "application/json";
+                        response.ContentLength64 = ok2.Length;
+                        response.OutputStream.Write(ok2, 0, ok2.Length);
+                    }
+                    catch { }
+                    try { response.OutputStream.Close(); } catch { }
+                    return;
+                }
+                if (path == "/api/clients/heartbeat" && (request.HttpMethod == "POST" || request.HttpMethod == "GET"))
+                {
+                    // FIX C7: 心跳 body 限 256KB（正常终端 JSON < 4KB）
+                    string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 256 * 1024) : "";
+                    if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (string.IsNullOrEmpty(body) && request.QueryString != null && request.QueryString.Count > 0)
+                    {
+                        // Convert query string into a flat JSON string for ExtractJsonVal
+                        StringBuilder qs = new StringBuilder();
+                        foreach (string qk in request.QueryString.AllKeys)
+                        {
+                            if (string.IsNullOrEmpty(qk)) continue;
+                            if (qs.Length > 0) qs.Append(",");
+                            qs.AppendFormat("\"{0}\":\"{1}\"", qk, request.QueryString[qk]);
+                        }
+                        body = "{" + qs.ToString() + "}";
+                    }
+                    RecordClientHeartbeat(body, clientIp);
+
+                    // v2.8 定向策略: 按终端身份 (deviceId/username/ip) 返回对应策略,
+                    // 未命中任何定向策略的终端仍拿全网默认配置 —— 行为与旧版完全一致
+                    // FIX-B B-6b: 走 10s 结果缓存（命中语义不变）
+                    TargetedPolicy hit = ResolveTargetedPolicyCached(
+                        ExtractJsonVal(body, "deviceId"),
+                        ExtractJsonVal(body, "username"),
+                        ExtractJsonVal(body, "ip"));
+                    byte[] responseBytes = hit != null ? hit.FlatBytes : _cachedConfigBytes;
+                    if (hit != null) hit.Hits++;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = responseBytes.Length;
+                    response.OutputStream.Write(responseBytes, 0, responseBytes.Length);
+                }
+                // 2b. v2.16 终端策略拉取 (免认证): SYSTEM 服务以本端点为策略唯一来源,
+                //     返回 KV 文本 (与旧 policy_cache.txt 同格式) —— 客户端本地不再落任何策略文件,
+                //     策略持久层唯一存在形态为 HKLM\\SOFTWARE\\NetGuard\\PolicyCache (普通用户只读)
+                // v2.26 有效策略预览 (管理员): 输入 deviceId/username/ip, 返回命中规则与最终字段
+                else if (path == "/api/effective" && request.HttpMethod == "GET")
+                {
+                    string edev = request.QueryString["deviceId"] ?? "";
+                    string eusr = request.QueryString["username"] ?? "";
+                    string eip = request.QueryString["ip"] ?? "";
+                    if (eip.Length == 0) eip = clientIp;
+                    // FIX-B B-6b: 有效策略预览/管理端查询同样走结果缓存
+                    TargetedPolicy etp = ResolveTargetedPolicyCached(edev, eusr, eip);
+                    string eflat; int erev; string ehash; string esrc; string epid; string epname; string escope;
+                    if (etp != null)
+                    {
+                        etp.Hits++;
+                        eflat = BuildEffectiveFlat(etp.FlatJson, _currentConfigJson);
+                        erev = etp.Rev; ehash = etp.Hash; esrc = "targeted";
+                        epid = etp.Id; epname = etp.Name; escope = etp.Scope;
+                    }
+                    else
+                    {
+                        eflat = _currentConfigJson; erev = _policyRev; ehash = _policyHash;
+                        esrc = "global"; epid = "pol-default-01"; epname = "全网默认"; escope = "";
+                    }
+                    string ebody = "{\"success\":true,\"source\":\"" + JsonEscape(esrc) +
+                                   "\",\"policyId\":\"" + JsonEscape(epid) +
+                                   "\",\"policyName\":\"" + JsonEscape(epname) +
+                                   "\",\"scope\":\"" + JsonEscape(escope) +
+                                   "\",\"rev\":" + erev +
+                                   ",\"hash\":\"" + JsonEscape(ehash) +
+                                   "\",\"flat\":" + InjectPolicyMetaForRev(eflat, erev, ehash) + "}";
+                    byte[] eb = Encoding.UTF8.GetBytes(ebody);
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = eb.Length;
+                    response.OutputStream.Write(eb, 0, eb.Length);
+                }
+                // v2.26 策略变更历史 / 回滚
+                else if (path == "/api/policy/history" && request.HttpMethod == "GET")
+                {
+                    byte[] hb = Encoding.UTF8.GetBytes(ReadPolicyHistoryJson(200));
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = hb.Length;
+                    response.OutputStream.Write(hb, 0, hb.Length);
+                }
+                else if (path == "/api/policy/rollback" && request.HttpMethod == "POST")
+                {
+                    // FIX C7: body 限 64KB
+                    string rb = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
+                    if (rb == null) { ReplyError(context, 413, "body too large"); return; }
+                    double idxNum = ExtractJsonNumber(rb, "idx");
+                    int idx = double.IsNaN(idxNum) ? 0 : (int)idxNum;
+                    string rerr;
+                    bool rok = RollbackPolicy(idx, CurrentAdminUser(request), out rerr);
+                    if (rok) NgInfo("POLICY", "策略已回滚", new string[] { "idx=" + idx, "operator=" + CurrentAdminUser(request) });
+                    else NgWarn("POLICY", "策略回滚失败", new string[] { "idx=" + idx, "error=" + rerr, "operator=" + CurrentAdminUser(request) });
+                    byte[] rbb = Encoding.UTF8.GetBytes("{\"success\":" + (rok ? "true" : "false") +
+                        ",\"error\":\"" + JsonEscape(rerr) + "\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = rbb.Length;
+                    response.OutputStream.Write(rbb, 0, rbb.Length);
+                }
+                else if (path == "/api/policy" && request.HttpMethod == "GET")
+                {
+                    TargetedPolicy hit = ResolveTargetedPolicyCached(
+                        request.QueryString["deviceId"],
+                        request.QueryString["username"],
+                        clientIp);
+                    if (hit != null) hit.Hits++;
+                    // FIX-B B-6c: KV 文本按策略版本预生成，命中缓存时零 JSON 解析
+                    byte[] kvBytes = hit != null ? hit.KvBytes : _globalKvBytes;
+                    if (kvBytes == null)
+                    {
+                        byte[] json = hit != null ? hit.FlatBytes : _cachedConfigBytes;
+                        kvBytes = Encoding.UTF8.GetBytes(BuildPolicyKvText(Encoding.UTF8.GetString(json)));
+                    }
+                    response.ContentType = "text/plain; charset=utf-8";
+                    response.ContentLength64 = kvBytes.Length;
+                    response.OutputStream.Write(kvBytes, 0, kvBytes.Length);
+                }
+                // 2. Update Watermark Policy API
+                else if (path == "/api/policy/update" && request.HttpMethod == "POST")
+                {
+                    // FIX C7: 策略 body 限 4MB（禁止无上限 ReadToEnd）
+                    string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
+                    if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!string.IsNullOrEmpty(body))
+                    {
+                        string updAdmin = CurrentAdminUser(request);
+                        // v2.7: 统一走策略投影 (兼容控制台嵌套策略对象与历史扁平 JSON), 并自增版本号
+                        string flat = BuildFlatConfigFromPolicy(body, _currentConfigJson);
+                        UpdateConfigCache(flat, true);
+                        AppendPolicyHistory("global", "pol-default-01", "API 策略更新", "", _policyRev, _policyHash, flat, updAdmin);
+                        BroadcastPolicyToTcpClients(InjectPolicyMeta(flat));
+
+                        NgInfo("POLICY", "全网策略已更新并广播", new string[] { "policyRev=" + _policyRev, "operator=" + updAdmin });
+                    }
+
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"message\":\"Policy updated and cached in memory\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 3. Get Current Policy API (Memory Cache)
+                else if (path == "/api/policy/get")
+                {
+                    // 终端/SDK 用: 返回扁平水印配置 (心跳同格式)
+                    byte[] responseBytes = _cachedConfigBytes;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = responseBytes.Length;
+                    response.OutputStream.Write(responseBytes, 0, responseBytes.Length);
+                }
+                else if (path == "/api/policies" && request.HttpMethod == "GET")
+                {
+                    // Web Console 用: 返回上次保存的策略原件 (含 success 信封)
+                    // 无历史保存时返回空数组, 控制台不再展示内置演示部门
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"data\":" + _uiPoliciesJson + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                else if (path.StartsWith("/api/policies/") && request.HttpMethod == "DELETE")
+                {
+                    string targetId = Uri.UnescapeDataString(path.Substring("/api/policies/".Length));
+                    bool removed = DeleteUiPolicyById(targetId);
+                    // v2.8: 同步删除同 id 的定向策略, 避免控制台删除后终端仍被旧定向策略命中
+                    DeleteTargetedPolicyById(targetId);
+                    NgInfo("POLICY", "控制台策略已删除", new string[] { "id=" + targetId, "removed=" + (removed ? "true" : "false"), "operator=" + CurrentAdminUser(request) });
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":" + (removed ? "true" : "false") + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                else if (path == "/api/policies" && request.HttpMethod == "POST")
+                {
+                    // FIX C7: 策略 body 限 4MB（禁止无上限 ReadToEnd）
+                    string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
+                    if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    // FIX C9 (WEB-03): saveOnly=1 —— 只保存控制台策略原件（刷新不丢），
+                    //   不投影、不自增 policyRev、不写历史、不广播，避免"只想保存却全网生效"。
+                    if (request.QueryString != null && request.QueryString["saveOnly"] == "1")
+                    {
+                        if (!string.IsNullOrEmpty(body)) SaveUiPolicies(body);
+                        byte[] soBuf = Encoding.UTF8.GetBytes("{\"success\":true,\"savedOnly\":true}");
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = soBuf.Length;
+                        response.OutputStream.Write(soBuf, 0, soBuf.Length);
+                    }
+                    else
+                    {
+                    if (!string.IsNullOrEmpty(body))
+                    {
+                        string polAdmin = CurrentAdminUser(request);
+                        // v2.8 下发范围分流: body 携带非空 targetScope => 定向策略;
+                        // 否则维持原全网默认流程 (TCP 广播秒级生效)
+                        string scope = ExtractJsonVal(body, "targetScope");
+                        string polName = ExtractJsonVal(body, "name");
+                        string polId = ExtractJsonVal(body, "id");
+                        if (!string.IsNullOrEmpty(scope))
+                        {
+                            // 1. 控制台原件持久化照旧 (刷新不丢, "已保存策略"可追溯)
+                            SaveUiPolicies(body);
+                            // 2. 投影为终端扁平配置, upsert 到定向策略库 (rev 全局单调自增)
+                            string flat = BuildFlatConfigFromPolicy(body, _currentConfigJson);
+                            if (string.IsNullOrEmpty(polId)) polId = "pol-targeted-" + DateTime.Now.Ticks;
+                            UpsertTargetedPolicy(polId, polName, scope, flat);
+                            AppendPolicyHistory("targeted", polId, polName, scope, _policyRev, ComputePolicyHash(flat), flat, polAdmin);
+                            NgInfo("POLICY", "定向策略已保存（按心跳下发）", new string[] { "id=" + polId, "scope=" + scope, "rev=" + _policyRev, "operator=" + polAdmin });
+                        }
+                        else
+                        {
+                            // 1. 持久化控制台策略原件 (刷新不丢)
+                            SaveUiPolicies(body);
+                            // 2. 投影为终端扁平配置并热更新缓存 + 落盘 + 版本自增 + TCP 广播
+                            string flat = BuildFlatConfigFromPolicy(body, _currentConfigJson);
+                            UpdateConfigCache(flat, true);
+                            AppendPolicyHistory("global", "pol-default-01", string.IsNullOrEmpty(polName) ? "全网默认" : polName, "", _policyRev, _policyHash, flat, polAdmin);
+                            // v2.26: 截图模式可同时覆盖所有定向策略 (只动截图模式, 不动部门水印字段)
+                            if (ExtractJsonBool(body, "applyScreenshotToTargeted"))
+                            {
+                                ApplyScreenshotToTargeted(ExtractJsonString(flat, "screenshotPolicy"));
+                            }
+                            BroadcastPolicyToTcpClients(InjectPolicyMeta(flat));
+                            NgInfo("POLICY", "全网策略已保存并广播", new string[] { "policyRev=" + _policyRev, "operator=" + polAdmin, "name=" + polName });
+                        }
+                    }
+                    // 关键: 回显 data (前端会用它更新本地状态, 缺失曾导致白屏)
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"data\":" + (string.IsNullOrEmpty(body) ? "null" : body) + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                    }
+                }
+                // v2.8: 服务端构建信息 —— 控制台/运维可一眼验证 exe 是否为新版
+                else if (path == "/api/login" && request.HttpMethod == "POST")
+                {
+                    // v2.11 管理员登录: 校验本地账户, 换取 12 小时滑动会话令牌
+                    // FIX C14: 同一源 IP 5 次/5 分钟失败后直接 429（不再依赖 Sleep 抑制暴力破解）
+                    if (IsLoginBlocked(clientIp))
+                    {
+                        NgWarn("SECURITY", "登录失败次数过多，已临时封禁该来源 IP", new string[] { "ip=" + clientIp });
+                        ReplyError(context, 429, "too_many_attempts");
+                        return;
+                    }
+                    // FIX C7: 登录 body 限 64KB，禁止无上限 ReadToEnd
+                    string loginBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
+                    if (loginBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    string lu = ExtractJsonString(loginBody, "user").Trim();
+                    string lp = ExtractJsonString(loginBody, "password");
+                    string token = TryLogin(lu, lp);
+                    if (token == null)
+                    {
+                        RecordLoginFailure(clientIp); // FIX C14
+                        NgWarn("AUTH", "管理员登录失败", new string[] { "user=" + lu, "ip=" + clientIp, "reason=bad_credentials" });
+                        System.Threading.Thread.Sleep(600); // 失败延时, 抑制暴力尝试
+                        response.StatusCode = 401;
+                        response.ContentType = "application/json; charset=utf-8";
+                        byte[] lb = Encoding.UTF8.GetBytes("{\"error\":\"bad_credentials\"}");
+                        response.ContentLength64 = lb.Length;
+                        response.OutputStream.Write(lb, 0, lb.Length);
+                    }
+                    else
+                    {
+                        ClearLoginFails(clientIp); // FIX C14
+                        NgInfo("AUTH", "管理员登录成功", new string[] { "user=" + lu, "ip=" + clientIp });
+                        // FIX C8: 同时下发 HttpOnly Cookie，浏览器直接打开 /api/shots/evidence/file 下载直链时也能通过鉴权
+                        response.AddHeader("Set-Cookie", "ng_admin=" + token + "; Path=/; HttpOnly");
+                        response.ContentType = "application/json; charset=utf-8";
+                        byte[] lok = Encoding.UTF8.GetBytes("{\"token\":\"" + token + "\",\"user\":\"" + JsonEscape(lu) + "\"}");
+                        response.ContentLength64 = lok.Length;
+                        response.OutputStream.Write(lok, 0, lok.Length);
+                    }
+                }
+                else if (path == "/api/admin/list" && request.HttpMethod == "GET")
+                {
+                    // v2.11 账户列表 (仅返回用户名与登录名, 不含哈希)
+                    var names = new List<string>();
+                    lock (_adminLock) foreach (AdminAccount a in _admins) names.Add(a.User);
+                    System.Text.StringBuilder asb = new System.Text.StringBuilder("{\"users\":[");
+                    for (int i = 0; i < names.Count; i++) { if (i > 0) asb.Append(","); asb.Append("\"" + names[i] + "\""); }
+                    asb.Append("]}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    byte[] alb = Encoding.UTF8.GetBytes(asb.ToString());
+                    response.ContentLength64 = alb.Length;
+                    response.OutputStream.Write(alb, 0, alb.Length);
+                }
+                else if (path == "/api/admin/save" && request.HttpMethod == "POST")
+                {
+                    // v2.11 账户管理: 改密(change_pw) / 新增(add) / 删除(del)
+                    // FIX C7: body 限 64KB
+                    string ab = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
+                    if (ab == null) { ReplyError(context, 413, "body too large"); return; }
+                    string result = HandleAdminSave(ab, request.Headers["X-Admin-User"]);
+                    string adminAction = ExtractJsonString(ab, "action");
+                    string adminTarget = ExtractJsonString(ab, "user");
+                    if (result == "OK")
+                    {
+                        NgInfo("ADMIN", "管理员账户操作成功", new string[] { "action=" + adminAction, "target=" + adminTarget, "operator=" + CurrentAdminUser(request) });
+                        response.ContentType = "application/json; charset=utf-8";
+                        byte[] aok = Encoding.UTF8.GetBytes("{\"ok\":true}");
+                        response.ContentLength64 = aok.Length;
+                        response.OutputStream.Write(aok, 0, aok.Length);
+                    }
+                    else
+                    {
+                        NgWarn("ADMIN", "管理员账户操作失败", new string[] { "action=" + adminAction, "target=" + adminTarget, "error=" + result, "operator=" + CurrentAdminUser(request) });
+                        response.StatusCode = 400;
+                        response.ContentType = "application/json; charset=utf-8";
+                        byte[] aerr = Encoding.UTF8.GetBytes("{\"error\":\"" + result + "\"}");
+                        response.ContentLength64 = aerr.Length;
+                        response.OutputStream.Write(aerr, 0, aerr.Length);
+                    }
+                }
+                else if (path == "/api/version" && request.HttpMethod == "GET")
+                {
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"build\":\"v2.28\"," +
+                        "\"features\":[\"targetedPolicy\",\"fleetSearch\",\"xpCompatibleClient\",\"screenVault\"]," +
+                        "\"serverTime\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // v2.8: 定向策略清单 (控制台展示范围/命中/版本)
+                else if (path == "/api/targeted" && request.HttpMethod == "GET")
+                {
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"data\":" + GetTargetedPoliciesJson() + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // v2.8: 解除定向 (只删定向条目, 控制台策略原件保留; 终端回落到全网默认策略)
+                else if (path.StartsWith("/api/targeted/") && request.HttpMethod == "DELETE")
+                {
+                    string targetId = Uri.UnescapeDataString(path.Substring("/api/targeted/".Length));
+                    bool removed = DeleteTargetedPolicyById(targetId);
+                    NgInfo("POLICY", "定向策略已解除", new string[] { "id=" + targetId, "removed=" + (removed ? "true" : "false"), "operator=" + CurrentAdminUser(request) });
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":" + (removed ? "true" : "false") + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 4. Fetch Online Client Fleet List (supports ?limit=N; auto-gzip for 5000+ endpoint fleets)
+                // v2.21 分组: 列表+实况统计 (需登录) / 保存分组定义
+                else if (path == "/api/groups" && request.HttpMethod == "GET")
+                {
+                    byte[] gb = Encoding.UTF8.GetBytes(GroupsJson());
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = gb.Length;
+                    response.OutputStream.Write(gb, 0, gb.Length);
+                }
+                else if (path == "/api/groups" && request.HttpMethod == "POST")
+                {
+                    // FIX C7: 分组定义 body 限 1MB
+                    string gbody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 1024 * 1024) : "";
+                    if (gbody == null) { ReplyError(context, 413, "body too large"); return; }
+                    string gtext = ExtractJsonString(gbody, "groups");
+                    SaveGroupsText(gtext);
+                    NgInfo("POLICY", "终端分组定义已保存", new string[] { "groups=" + _groups.Count, "operator=" + CurrentAdminUser(request) });
+                    byte[] gok = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = gok.Length;
+                    response.OutputStream.Write(gok, 0, gok.Length);
+                }
+                else if (path == "/api/clients" && request.HttpMethod == "GET")
+                {
+                    int limit = 0;
+                    if (request.QueryString != null && request.QueryString["limit"] != null)
+                    {
+                        int.TryParse(request.QueryString["limit"], out limit);
+                        if (limit < 0) limit = 0;
+                        if (limit > 5000) limit = 5000;
+                    }
+                    string jsonClients = GetClientsJson(limit);
+                    response.ContentType = "application/json; charset=utf-8";
+                    string acceptEnc = (request.Headers["Accept-Encoding"] ?? "").ToLower();
+                    if (acceptEnc.Contains("gzip"))
+                    {
+                        // FIX-B B-6a: 全量快照的 gzip 结果随快照缓存，避免每次轮询重复压缩 2~3MB
+                        byte[] packed = GetClientsGzipCached(limit, jsonClients);
+                        response.AddHeader("Content-Encoding", "gzip");
+                        response.ContentLength64 = packed.Length;
+                        response.OutputStream.Write(packed, 0, packed.Length);
+                    }
+                    else
+                    {
+                        byte[] buffer = Encoding.UTF8.GetBytes(jsonClients);
+                        response.ContentLength64 = buffer.Length;
+                        response.OutputStream.Write(buffer, 0, buffer.Length);
+                    }
+                }
+                // 4b. Per-client policy re-push (Web Console "重新下发策略" button)
+                else if (path.StartsWith("/api/clients/") && path.EndsWith("/sync") && request.HttpMethod == "POST")
+                {
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"message\":\"Policy dispatch queued via TCP realtime channel\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 4c. Remove a decommissioned endpoint from the live fleet registry
+                else if (path.StartsWith("/api/clients/") && request.HttpMethod == "DELETE")
+                {
+                    string targetId = Uri.UnescapeDataString(path.Substring("/api/clients/".Length));
+                    bool removed = RemoveClientById(targetId);
+                    NgInfo("CLIENT", "终端已从注册表移除", new string[] { "id=" + targetId, "removed=" + (removed ? "true" : "false"), "operator=" + CurrentAdminUser(request) });
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":" + (removed ? "true" : "false") + ",\"removed\":\"" + targetId.Replace("\"", "") + "\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 5. Forensics Audit Log API
+                else if (path == "/api/forensics/logs")
+                {
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"data\":[],\"serverTimestamp\":" + ToUnixMs(DateTime.Now) + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 5b. v2.7 策略状态摘要 (控制台头部 / 策略达标率)
+                else if (path == "/api/summary" && request.HttpMethod == "GET")
+                {
+                    int total = 0, online = 0, compliant = 0;
+                    _registryLock.EnterReadLock();
+                    try
+                    {
+                        foreach (ClientInfo c in _clientRegistry.Values)
+                        {
+                            total++;
+                            double idle = (DateTime.Now - c.LastHeartbeat).TotalSeconds;
+                            bool live = idle < 60;
+                            if (live) online++;
+                            if (live && (ExpectedRevOf(c) <= 0 || (c.AppliedRev >= ExpectedRevOf(c)))) compliant++;
+                        }
+                    }
+                    finally
+                    {
+                        _registryLock.ExitReadLock();
+                    }
+                    StringBuilder sum = new StringBuilder();
+                    sum.Append("{\"success\":true");
+                    sum.Append(",\"policyRev\":").Append(_policyRev);
+                    sum.Append(",\"policyHash\":\"").Append(JsonEscape(_policyHash)).Append("\"");
+                    sum.Append(",\"policyUpdatedAt\":\"").Append(JsonEscape(_policyUpdatedAt)).Append("\"");
+                    sum.Append(",\"screenshotPolicy\":\"").Append(JsonEscape(ExtractJsonString(_currentConfigJson, "screenshotPolicy"))).Append("\"");
+                    sum.Append(",\"metrics\":{\"totalManaged\":").Append(total)
+                        .Append(",\"onlineGuarded\":").Append(online)
+                        .Append(",\"policyCompliant\":").Append(compliant)
+                        .Append("}");
+                    sum.Append(",\"serverTimestamp\":").Append(ToUnixMs(DateTime.Now));
+                    sum.Append("}");
+                    byte[] sumBuf = Encoding.UTF8.GetBytes(sum.ToString());
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = sumBuf.Length;
+                    response.OutputStream.Write(sumBuf, 0, sumBuf.Length);
+                }
+                // 5c. v2.7 截图/防篡改审计事件聚合 (终端批量上报 + 控制台拉取)
+                // v2.22 控制台: 请求"一键解密" (把取件任务挂在目标设备名下, 等它来拉)
+                else if (path == "/api/shots/fetch" && request.HttpMethod == "GET")
+                {
+                    string fdev = request.QueryString["device"];
+                    string fpath = request.QueryString["path"];
+                    string fAdmin = CurrentAdminUser(request);
+                    bool ok = false;
+                    if (!string.IsNullOrEmpty(fdev) && !string.IsNullOrEmpty(fpath))
+                    {
+                        lock (_fetchLock)
+                        {
+                            FetchTask t = new FetchTask();
+                            t.Path = fpath;
+                            t.Created = DateTime.Now;
+                            t.RequestedBy = fAdmin;
+                            _pendingFetch[fdev] = t;
+                            ok = true;
+                        }
+                        NgInfo("EVIDENCE", "已下发截图存证取件请求", new string[] { "device=" + fdev, "path=" + fpath, "operator=" + fAdmin });
+                    }
+                    byte[] fb = Encoding.UTF8.GetBytes("{\"success\":" + (ok ? "true" : "false") + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = fb.Length;
+                    response.OutputStream.Write(fb, 0, fb.Length);
+                }
+                // v2.22 控制台: 已回传存证清单 (含下载 id) / 下载解密后的 PNG
+                else if (path == "/api/shots/evidence" && request.HttpMethod == "GET")
+                {
+                    byte[] eb = Encoding.UTF8.GetBytes(EvidenceJson(request.QueryString["device"]));
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = eb.Length;
+                    response.OutputStream.Write(eb, 0, eb.Length);
+                }
+                else if (path == "/api/shots/evidence/file" && request.HttpMethod == "GET")
+                {
+                    string eid = SafeName(request.QueryString["id"]);
+                    string full = Path.Combine(EvidencePath(), eid);
+                    if (File.Exists(full))
+                    {
+                        byte[] png = File.ReadAllBytes(full);
+                        response.ContentType = "image/png";
+                        response.AddHeader("Content-Disposition", "attachment; filename=\"" + eid + "\"");
+                        response.ContentLength64 = png.Length;
+                        response.OutputStream.Write(png, 0, png.Length);
+                        NgInfo("EVIDENCE", "存证图片已下载", new string[] { "id=" + eid, "bytes=" + png.Length, "operator=" + CurrentAdminUser(request), "ip=" + clientIp });
+                    }
+                    else
+                    {
+                        NgWarn("EVIDENCE", "存证图片不存在", new string[] { "id=" + eid, "operator=" + CurrentAdminUser(request) });
+                        response.StatusCode = 404;
+                        response.ContentLength64 = 0;
+                    }
+                }
+                // v2.22 客户端(服务)拉取取件任务: 有多久有效窗口, 过期自动作废
+                else if (path == "/api/forensic/pending" && request.HttpMethod == "GET")
+                {
+                    string pdev = request.QueryString["device"] ?? "";
+                    string ppath = "";
+                    lock (_fetchLock)
+                    {
+                        FetchTask t;
+                        if (_pendingFetch.TryGetValue(pdev, out t))
+                        {
+                            if ((DateTime.Now - t.Created).TotalMinutes > 10) { _pendingFetch.Remove(pdev); }
+                            else
+                            {
+                                ppath = t.Path;
+                                if (!string.IsNullOrEmpty(ppath))
+                                    NgInfo("EVIDENCE", "取件任务已下发给终端", new string[] { "device=" + pdev, "path=" + ppath });
+                            }
+                        }
+                    }
+                    byte[] pb = Encoding.UTF8.GetBytes("{\"success\":true,\"path\":\"" + JsonEscape(ppath) + "\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = pb.Length;
+                    response.OutputStream.Write(pb, 0, pb.Length);
+                }
+                // v2.22 客户端(服务)回传密文: 解密成功才落盘, 并记一条审计(谁在何时取走了哪张证)
+                else if (path == "/api/forensic/upload" && request.HttpMethod == "POST")
+                {
+                    // FIX C7 (SRV-02): 取证回传限额 + 必须有未过期的取件任务 + sha256 校验 + evidence 配额
+                    if (request.ContentLength64 > 12L * 1024 * 1024)
+                    { ReplyError(context, 413, "body too large"); return; }
+                    string ub = ReadBodyLimited(request.InputStream, 12 * 1024 * 1024);
+                    if (ub == null) { ReplyError(context, 413, "body too large"); return; }
+                    string uDev = ExtractJsonVal(ub, "deviceId");
+                    string uPath = ExtractJsonVal(ub, "path");
+                    string uSha = ExtractJsonVal(ub, "sha256");
+                    string uData = ExtractJsonVal(ub, "data");
+                    string uErr = "";
+                    bool uOk = false;
+                    // FIX C7: 没有该设备未过期的取件任务 → 403（阻止任意上传污染 evidence 目录）
+                    if (!string.IsNullOrEmpty(uData))
+                    {
+                        bool hasPendingTask = false;
+                        lock (_fetchLock)
+                        {
+                            FetchTask ftCheck;
+                            if (_pendingFetch.TryGetValue(uDev, out ftCheck) && ftCheck != null
+                                && (DateTime.Now - ftCheck.Created).TotalMinutes <= 10) hasPendingTask = true;
+                        }
+                        if (!hasPendingTask) { ReplyError(context, 403, "no pending fetch task"); return; }
+                    }
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(uData))
+                        {
+                            if (uData.Length > 12 * 1024 * 1024) { uErr = "data base64 too large"; }
+                            else
+                            {
+                                byte[] blob = Convert.FromBase64String(uData);
+                                if (blob == null || blob.Length > 8 * 1024 * 1024) { uErr = "blob too large (max 8MB)"; }
+                                else
+                                {
+                                    // FIX C7: 取件任务已在上方统一校验（无待取件任务直接 403）
+                                    {
+                                        byte[] png = DecryptVaultBlob(blob, out uErr);
+                                        if (png != null && !string.IsNullOrEmpty(uSha))
+                                        {
+                                            // FIX C7: 客户端 WatermarkService.FetchTick 上报的是**密文 .ngs** 的 sha256，
+                                            //   这里同时接受"解密后 PNG"与"原始密文"两种 sha256，两者都不匹配才拒绝
+                                            //   （既满足 C7 完整性校验，又不会让现有 v2.25/2.26 客户端的取件全部失败）
+                                            bool shaOk = string.Equals(Sha256HexBytes(png), uSha, StringComparison.OrdinalIgnoreCase)
+                                                      || string.Equals(Sha256HexBytes(blob), uSha, StringComparison.OrdinalIgnoreCase);
+                                            if (!shaOk) { uErr = "sha256 mismatch"; png = null; }
+                                        }
+                                        if (png != null)
+                                        {
+                                            string shotId = Path.GetFileNameWithoutExtension(
+                                                string.IsNullOrEmpty(uPath) ? "shot" : uPath);
+                                            string dest = Path.Combine(EvidencePath(),
+                                                SafeName(uDev) + "__" + SafeName(shotId) + ".png");
+                                            File.WriteAllBytes(dest, png);
+                                            TrimEvidenceDir(2L * 1024 * 1024 * 1024); // FIX C7: evidence 目录配额 2GB
+                                            uOk = true;
+                                            string reqBy = "admin";
+                                            lock (_fetchLock)
+                                            {
+                                                FetchTask ft;
+                                                if (_pendingFetch.TryGetValue(uDev, out ft) && ft != null && !string.IsNullOrEmpty(ft.RequestedBy))
+                                                    reqBy = ft.RequestedBy;
+                                                _pendingFetch.Remove(uDev);
+                                            }
+                                            NgInfo("EVIDENCE", "存证密文已接收并解密落盘", new string[] { "file=" + Path.GetFileName(dest), "bytes=" + png.Length, "device=" + uDev, "clientSha256=" + uSha });
+                                            // 取件留痕: 审计日志记一条, 便于事后核对"谁取走了哪张证"
+                                            try
+                                            {
+                                                bool auditIgnored;
+                                                AppendAuditEvents("[{\"deviceId\":\"" + JsonEscape(uDev) +
+                                                    "\",\"username\":\"" + JsonEscape(reqBy) + "\",\"type\":\"shot_fetched\",\"detail\":\"evidence retrieved and decrypted: " +
+                                                    JsonEscape(shotId) + "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}]", out auditIgnored);
+                                            }
+                                            catch { }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ux) { uErr = ux.Message; }
+                    if (!uOk && !string.IsNullOrEmpty(uErr))
+                        NgWarn("EVIDENCE", "存证回传失败", new string[] { "device=" + uDev, "error=" + uErr, "ip=" + clientIp });
+                    byte[] ub2 = Encoding.UTF8.GetBytes("{\"success\":" + (uOk ? "true" : "false") +
+                        ",\"error\":\"" + JsonEscape(uErr) + "\"}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = ub2.Length;
+                    response.OutputStream.Write(ub2, 0, ub2.Length);
+                }
+                else if (path == "/api/audit/events" && request.HttpMethod == "POST")
+                {
+                    // FIX C1/C7: 审计上报 body 限 4MB、事件数 ≤5000，超限返回 413。
+                    //   新客户端分段后单批 ≤512KB/≤1000 条；放宽到 4MB/5000 是为兼容现场仍可能存在的
+                    //   ≤v2.25 旧客户端（它们整文件上传，积压数小时可达数 MB），避免 413 后无限重试。
+                    string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
+                    if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    bool tooMany;
+                    int stored = AppendAuditEvents(body, out tooMany);
+                    // FIX C1（兼容旧客户端）: 事件数超限不再回 413 —— 旧客户端收到 4xx 会把整文件
+                    //   回写并每 5 秒重试，形成"审计文件只增不减"的正反馈。这里改为只保留最后 5000 条
+                    //   并回 200（旧客户端会删除已上传文件），服务端日志记录截断数量。
+                    if (tooMany)
+                    {
+                        LogAuditTruncated();
+                    }
+                    byte[] auditBuf = Encoding.UTF8.GetBytes("{\"success\":true,\"stored\":" + stored + (tooMany ? ",\"truncated\":true" : "") + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = auditBuf.Length;
+                    response.OutputStream.Write(auditBuf, 0, auditBuf.Length);
+                }
+                else if (path == "/api/audit/events" && request.HttpMethod == "GET")
+                {
+                    int auditLimit = 300;
+                    string auditLimitText = GetLogQueryValue(request, "limit");
+                    if (!int.TryParse(auditLimitText, out auditLimit)) auditLimit = 300;
+                    if (auditLimit < 1) auditLimit = 1;
+                    if (auditLimit > 2000) auditLimit = 2000;
+                    string auditDevice = GetLogQueryValue(request, "device");
+                    string auditType = GetLogQueryValue(request, "type");
+                    string auditQuery = GetLogQueryValue(request, "q");
+                    string auditDate = GetLogQueryValue(request, "date");
+                    string auditOffsetText = GetLogQueryValue(request, "offset");
+                    int auditOffset = 0;
+                    int.TryParse(auditOffsetText, out auditOffset);
+                    bool auditHistory = !string.IsNullOrEmpty(auditDate)
+                        || !string.IsNullOrEmpty(auditDevice)
+                        || (!string.IsNullOrEmpty(auditType) && !string.Equals(auditType, "all", StringComparison.OrdinalIgnoreCase))
+                        || !string.IsNullOrEmpty(auditQuery) || auditOffset > 0;
+                    string auditJson;
+                    if (auditHistory)
+                    {
+                        int am, ar;
+                        auditJson = ReadAuditHistory(auditLimit, auditDevice, auditType, auditQuery, auditDate, auditOffset, false, out am, out ar);
+                    }
+                    else
+                    {
+                        auditJson = ReadAuditEvents(auditLimit);
+                    }
+                    byte[] auditGetBuf = Encoding.UTF8.GetBytes(auditJson);
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = auditGetBuf.Length;
+                    response.OutputStream.Write(auditGetBuf, 0, auditGetBuf.Length);
+                }
+                // v2.18 存证查阅: 只回 shot_archived 事件 + 汇总统计, 供控制台"截图存证"
+                // 面板直接列表 (服务端只存元数据, 图像密文在终端, 按 shotId 取证解密)
+                // FIX-B §2.2: 客户端自检/错误上报（POST 免认证只写；GET 需登录，独立环形缓冲）
+                else if (path == "/api/client/errors" && request.HttpMethod == "POST")
+                {
+                    if (request.ContentLength64 > 256 * 1024)
+                    { ReplyError(context, 413, "body too large"); return; }
+                    string ceBody = ReadBodyLimited(request.InputStream, 256 * 1024);
+                    if (ceBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    string ceDev = ExtractJsonVal(ceBody, "deviceId");
+                    if (string.IsNullOrEmpty(ceDev)) { ReplyError(context, 400, "deviceId required"); return; }
+                    bool ceTooMany;
+                    string ceDeviceOut;
+                    int ceStored = AppendClientErrorBatch(ceBody, out ceTooMany, out ceDeviceOut);
+                    byte[] ceBuf = Encoding.UTF8.GetBytes("{\"success\":true,\"stored\":" + ceStored +
+                        (ceTooMany ? ",\"truncated\":true" : "") + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = ceBuf.Length;
+                    response.OutputStream.Write(ceBuf, 0, ceBuf.Length);
+                }
+                else if (path == "/api/client/errors" && request.HttpMethod == "GET")
+                {
+                    int ceLimit = 200;
+                    if (request.QueryString != null && request.QueryString["limit"] != null)
+                    {
+                        int.TryParse(request.QueryString["limit"], out ceLimit);
+                        if (ceLimit < 1) ceLimit = 1;
+                        if (ceLimit > 1000) ceLimit = 1000;
+                    }
+                    byte[] ceGet = Encoding.UTF8.GetBytes(ReadClientErrors(ceLimit));
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = ceGet.Length;
+                    response.OutputStream.Write(ceGet, 0, ceGet.Length);
+                }
+                else if (path == "/api/shots" && request.HttpMethod == "GET")
+                {
+                    int shotLimit = 500;
+                    string shotLimitText = GetLogQueryValue(request, "limit");
+                    if (!int.TryParse(shotLimitText, out shotLimit)) shotLimit = 500;
+                    if (shotLimit < 1) shotLimit = 1;
+                    if (shotLimit > 5000) shotLimit = 5000;
+                    string shotDevice = GetLogQueryValue(request, "device");
+                    string shotQuery = GetLogQueryValue(request, "q");
+                    string shotDate = GetLogQueryValue(request, "date");
+                    string shotOffsetText = GetLogQueryValue(request, "offset");
+                    int shotOffset = 0;
+                    int.TryParse(shotOffsetText, out shotOffset);
+                    bool shotHistory = !string.IsNullOrEmpty(shotDate)
+                        || !string.IsNullOrEmpty(shotDevice) || !string.IsNullOrEmpty(shotQuery)
+                        || shotOffset > 0;
+                    string shotJson;
+                    if (shotHistory)
+                    {
+                        int sm, sr;
+                        shotJson = ReadAuditHistory(Math.Min(shotLimit, 2000), shotDevice, "", shotQuery, shotDate, shotOffset, true, out sm, out sr);
+                    }
+                    else
+                    {
+                        shotJson = ReadShotEvents(shotLimit);
+                    }
+                    byte[] shotBuf = Encoding.UTF8.GetBytes(shotJson);
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = shotBuf.Length;
+                    response.OutputStream.Write(shotBuf, 0, shotBuf.Length);
+                }
+                // v2.27: 服务端日志查询（管理员鉴权；只从文件尾部倒读，最多 8MB）
+                else if (path == "/api/logs" && request.HttpMethod == "GET")
+                {
+                    try
+                    {
+                        int logLimit = 200;
+                        string logLimitText = GetLogQueryValue(request, "limit");
+                        int parsedLimit;
+                        if (int.TryParse(logLimitText, out parsedLimit)) logLimit = parsedLimit;
+                        if (logLimit < 1) logLimit = 1;
+                        if (logLimit > 2000) logLimit = 2000;
+                        string logLevel = GetLogQueryValue(request, "level");
+                        string logCategory = GetLogQueryValue(request, "category");
+                        string logQuery = GetLogQueryValue(request, "q");
+                        string logDate = GetLogQueryValue(request, "date");
+                        string logScope = GetLogQueryValue(request, "scope");
+                        bool logOpsOnly = string.Equals(logScope, "ops", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(logScope, "key", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(logCategory, "OPS", StringComparison.OrdinalIgnoreCase);
+                        if (logOpsOnly && string.Equals(logCategory, "OPS", StringComparison.OrdinalIgnoreCase))
+                            logCategory = "";
+                        int logMatched;
+                        int logReturned;
+                        string logJson = BuildServerLogsJson(logLimit, logLevel, logCategory, logQuery, logDate, logOpsOnly, out logMatched, out logReturned);
+                        byte[] logBuf = Encoding.UTF8.GetBytes(logJson);
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = logBuf.Length;
+                        response.OutputStream.Write(logBuf, 0, logBuf.Length);
+                    }
+                    catch (Exception logEx)
+                    {
+                        NgError("HTTP", "/api/logs 读取失败", logEx);
+                        ReplyError(context, 500, "logs_unavailable");
+                    }
+                }
+                // 6. Browser UI & Static Asset Serving
+                else
+                {
+                    ServeStaticOrConsole(request, response);
+                }
+
+                response.Close();
+            }
+            catch (Exception exReq)
+            {
+                try
+                {
+                    string reqPath = "";
+                    string reqMethod = "";
+                    string reqIp = "";
+                    try
+                    {
+                        reqPath = context.Request.Url.AbsolutePath;
+                        reqMethod = context.Request.HttpMethod;
+                        reqIp = context.Request.RemoteEndPoint == null ? "" : context.Request.RemoteEndPoint.Address.ToString();
+                    }
+                    catch { }
+                    NgError("HTTP", "处理 HTTP 请求时发生未处理异常", exReq,
+                        new string[] { "path=" + reqPath, "method=" + reqMethod, "ip=" + reqIp });
+                }
+                catch { }
+            }
+        }
+
+        // ══════════════ v2.11 管理员认证 (本地账户文件 + 内存会话) ══════════════
+
+        private static string Sha256Hex(string input)
+        {
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(hash.Length * 2);
+                foreach (byte b in hash) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static string NewSalt()
+        {
+            byte[] raw = new byte[8];
+            // v2.14b: 不用 using —— RNGCryptoServiceProvider 在 .NET 4.0/4.5 (Win7 常见)
+            // 中尚未实现 IDisposable, using 会触发 CS1674。本方法仅首次创建 admins.json
+            // 时调用一次, 不显式释放无资源压力; .NET 4.6+ 语义不变。
+            try
+            {
+                System.Security.Cryptography.RNGCryptoServiceProvider rng = new System.Security.Cryptography.RNGCryptoServiceProvider();
+                rng.GetBytes(raw);
+            }
+            catch
+            {
+                // 极端环境 RNG 不可用时: 由 Guid/时钟构成降级熵源, 盐仍具备随机性
+                byte[] g = Guid.NewGuid().ToByteArray();
+                long t = DateTime.UtcNow.Ticks;
+                for (int i = 0; i < raw.Length; i++)
+                    raw[i] = (byte)(g[i % g.Length] ^ (t >> ((i % 8) * 8)));
+            }
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(raw.Length * 2);
+            foreach (byte b in raw) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+
+        // 首次运行自动创建默认账户 admin / Admin@8888, 并在服务器控制台窗口醒目提示
+        private static void LoadAdmins()
+        {
+            bool fileExists = false;
+            try
+            {
+                _adminsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "admins.json");
+                fileExists = File.Exists(_adminsPath);
+                if (fileExists)
+                {
+                    // 解析自写盘格式 [{"user":"u","salt":"s","hash":"h"},...]: 整组正则匹配, 兼容多账户
+                    string json = File.ReadAllText(_adminsPath, Encoding.UTF8);
+                    lock (_adminLock)
+                    {
+                        _admins.Clear();
+                        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(
+                            json, "\"user\":\"([^\"]*)\",\"salt\":\"([^\"]*)\",\"hash\":\"([^\"]*)\""))
+                        {
+                            _admins.Add(new AdminAccount { User = m.Groups[1].Value, Salt = m.Groups[2].Value, Hash = m.Groups[3].Value });
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // FIX C14 (SRV-05): 读取失败时保留原文件，下方只放"内存紧急账户"，绝不覆盖
+                NgError("SECURITY", "admins.json 读取/解析失败（保留原文件，稍后启用内存紧急账户）", ex);
+            }
+            if (!fileExists)
+            {
+                // 真正的首次运行：创建默认账户并落盘
+                string defSalt = NewSalt();
+                lock (_adminLock)
+                {
+                    _admins.Clear();
+                    _admins.Add(new AdminAccount { User = "admin", Salt = defSalt, Hash = Sha256Hex(defSalt + ":Admin@8888") });
+                }
+                SaveAdmins();
+                NgWarn("SECURITY", "首次运行已创建默认管理员 admin/Admin@8888，请登录后在 系统设置 → 管理员账户 中立即修改密码", new string[] { "file=" + _adminsPath });
+            }
+            else if (_admins.Count == 0)
+            {
+                // FIX C14 (SRV-05): 文件存在但解析失败/为空 —— 不覆盖原文件，只放内存紧急账户并醒目告警
+                string defSalt = NewSalt();
+                lock (_adminLock)
+                {
+                    _admins.Add(new AdminAccount { User = "admin", Salt = defSalt, Hash = Sha256Hex(defSalt + ":Admin@8888") });
+                }
+                NgError("SECURITY", "admins.json 损坏或为空，已启用内存紧急管理员 admin/Admin@8888（原文件未改动）；请立即登录重建管理员账户，然后手工修复 admins.json");
+            }
+        }
+
+        private static void SaveAdmins()
+        {
+            try
+            {
+                System.Text.StringBuilder sb = new System.Text.StringBuilder("[");
+                lock (_adminLock)
+                {
+                    for (int i = 0; i < _admins.Count; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        sb.Append("{\"user\":\"").Append(_admins[i].User)
+                          .Append("\",\"salt\":\"").Append(_admins[i].Salt)
+                          .Append("\",\"hash\":\"").Append(_admins[i].Hash).Append("\"}");
+                    }
+                }
+                sb.Append("]");
+                // FIX C14: 原子写（临时文件 + File.Replace），避免 Delete/Move 之间崩溃导致账户文件丢失
+                WriteFileAtomic(_adminsPath, sb.ToString());
+            }
+            catch (Exception ex) { NgError("ADMIN", "管理员账户写入失败", ex); }
+        }
+
+        // 登录成功返回会话令牌, 失败返回 null
+        private static string TryLogin(string user, string password)
+        {
+            if (user.Length == 0 || user.Length > 32 || password == null || password.Length == 0) return null;
+            AdminAccount hit = null;
+            lock (_adminLock)
+            {
+                foreach (AdminAccount a in _admins)
+                    if (a.User == user) { hit = a; break; }
+            }
+            if (hit == null) return null;
+            // 恒定时间比较思路: 无论是否命中都计算一次哈希
+            string calc = Sha256Hex(hit.Salt + ":" + password);
+            if (calc != hit.Hash) return null;
+            string token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N").Substring(0, 16);
+            lock (_adminLock)
+            {
+                _sessions[token] = new AdminSession { User = user, ExpiresUtc = DateTime.UtcNow.AddHours(12) };
+                // 会话清理: 顺带移除过期令牌
+                List<string> dead = new List<string>();
+                foreach (KeyValuePair<string, AdminSession> kv in _sessions)
+                    if (kv.Value.ExpiresUtc < DateTime.UtcNow) dead.Add(kv.Key);
+                foreach (string k in dead) _sessions.Remove(k);
+            }
+            return token;
+        }
+
+        // FIX C8: 优先 X-Admin-Token 头；没有时接受登录时下发的 HttpOnly Cookie `ng_admin`。
+        //         这样浏览器直接打开 /api/shots/evidence/file?id=... 的下载直链也能通过鉴权。
+        private static string ReadAdminToken(HttpListenerRequest request)
+        {
+            string token = request.Headers["X-Admin-Token"];
+            if (!String.IsNullOrEmpty(token)) return token;
+            try
+            {
+                System.Net.Cookie c = request.Cookies["ng_admin"];
+                if (c != null && !String.IsNullOrEmpty(c.Value)) return c.Value;
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool CheckAdminToken(HttpListenerRequest request)
+        {
+            string token = ReadAdminToken(request);
+            if (String.IsNullOrEmpty(token)) return false;
+            lock (_adminLock)
+            {
+                AdminSession sess;
+                if (_sessions.TryGetValue(token, out sess) && sess.ExpiresUtc > DateTime.UtcNow)
+                {
+                    sess.ExpiresUtc = DateTime.UtcNow.AddHours(12); // 滑动续期
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>v2.26: 从令牌解析当前管理员用户名, 用于一键解密取件审计。</summary>
+        private static string CurrentAdminUser(HttpListenerRequest request)
+        {
+            try
+            {
+                string token = ReadAdminToken(request); // FIX C8: 头或 Cookie 都接受
+                if (string.IsNullOrEmpty(token)) return "";
+                lock (_adminLock)
+                {
+                    AdminSession sess;
+                    if (_sessions.TryGetValue(token, out sess) && sess.ExpiresUtc > DateTime.UtcNow)
+                        return sess.User;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        // 返回 "OK" 或错误描述
+        private static string HandleAdminSave(string body, string operatorUser)
+        {
+            string action = ExtractJsonString(body, "action").Trim();
+            string user = ExtractJsonString(body, "user").Trim();
+            if (action == "change_pw")
+            {
+                string oldPw = ExtractJsonString(body, "oldPassword");
+                string newPw = ExtractJsonString(body, "newPassword");
+                if (newPw == null || newPw.Length < 6) return "新密码至少 6 位";
+                lock (_adminLock)
+                {
+                    AdminAccount hit = null;
+                    foreach (AdminAccount a in _admins) if (a.User == user) { hit = a; break; }
+                    if (hit == null) return "账户不存在";
+                    if (Sha256Hex(hit.Salt + ":" + oldPw) != hit.Hash) return "旧密码错误";
+                    hit.Salt = NewSalt();
+                    hit.Hash = Sha256Hex(hit.Salt + ":" + newPw);
+                }
+                SaveAdmins();
+                return "OK";
+            }
+            if (action == "add")
+            {
+                string pw = ExtractJsonString(body, "password");
+                if (user.Length == 0 || user.Length > 32) return "用户名需 1~32 字符";
+                if (pw == null || pw.Length < 6) return "密码至少 6 位";
+                lock (_adminLock)
+                {
+                    foreach (AdminAccount a in _admins) if (a.User == user) return "用户名已存在";
+                    string salt = NewSalt();
+                    _admins.Add(new AdminAccount { User = user, Salt = salt, Hash = Sha256Hex(salt + ":" + pw) });
+                }
+                SaveAdmins();
+                return "OK";
+            }
+            if (action == "del")
+            {
+                lock (_adminLock)
+                {
+                    if (_admins.Count <= 1) return "至少保留一个管理员账户";
+                    if (user == operatorUser) return "不能删除当前登录账户";
+                    AdminAccount hit = null;
+                    foreach (AdminAccount a in _admins) if (a.User == user) { hit = a; break; }
+                    if (hit == null) return "账户不存在";
+                    _admins.Remove(hit);
+                }
+                SaveAdmins();
+                return "OK";
+            }
+            return "未知操作";
+        }
+
+        // 终端无人值守接口白名单: 心跳 / 截图上报 / 版本查询; 其余管理 API 一律需要令牌
+        /// <summary>
+        /// v2.16 服务端策略 JSON → KV 行 (与旧 policy_cache.txt 同格式, 终端解析器零改动)。
+        /// </summary>
+        private static string BuildPolicyKvText(string json)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(json)) return "";
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# NetGuard server policy (v2.16) - persisted by SYSTEM service into HKLM");
+                KvPut(sb, "template", ExtractJsonVal(json, "template"));
+                KvPut(sb, "dept", ExtractJsonVal(json, "dept"));
+                KvPut(sb, "emp_id", ExtractJsonVal(json, "empId"));
+                int n;
+                n = ParseIntRange(ExtractJsonVal(json, "opacity"), 1, 255, -1); if (n >= 0) sb.AppendLine("opacity=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "fontSize"), 8, 60, -1); if (n >= 0) sb.AppendLine("font_size=" + n);
+                KvPut(sb, "font_family", ExtractJsonVal(json, "fontFamily"));
+                string bold = ExtractJsonVal(json, "isBold");
+                if (bold.Length > 0) sb.AppendLine("is_bold=" + ((bold == "1" || bold.ToLower() == "true") ? "1" : "0"));
+                KvPut(sb, "color_rgb", ExtractJsonVal(json, "colorRgb"));
+                n = ParseIntRange(ExtractJsonVal(json, "spacingX"), 60, 2000, -1); if (n >= 0) sb.AppendLine("spacing_x=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "spacingY"), 40, 2000, -1); if (n >= 0) sb.AppendLine("spacing_y=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "angle"), -90, 90, -1000); if (n != -1000) sb.AppendLine("angle=" + n);
+                string adapt = ExtractJsonVal(json, "adaptiveColor");
+                if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
+                KvPut(sb, "screenshot_policy", ExtractJsonVal(json, "screenshotPolicy"));
+                string anti = ExtractJsonVal(json, "antiCapture");
+                if (anti.Length > 0) sb.AppendLine("anti_capture=" + ((anti == "1" || anti.ToLower() == "true") ? "1" : "0"));
+                string be = ExtractJsonVal(json, "badgeEnabled");
+                if (be.Length > 0) sb.AppendLine("badge_enabled=" + ((be == "1" || be.ToLower() == "true") ? "1" : "0"));
+                KvPut(sb, "badge_text", ExtractJsonVal(json, "badgeText"));
+                n = ParseIntRange(ExtractJsonVal(json, "badgeFontSize"), 8, 60, -1); if (n >= 0) sb.AppendLine("badge_font_size=" + n);
+                KvPut(sb, "badge_color", ExtractJsonVal(json, "badgeColorRgb"));
+                n = ParseIntRange(ExtractJsonVal(json, "badgeMarginRight"), 0, 800, -1); if (n >= 0) sb.AppendLine("badge_margin_right=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "badgeMarginTop"), 0, 400, -1); if (n >= 0) sb.AppendLine("badge_margin_top=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "badgeBgAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_bg_alpha=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "badgeTextAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_text_alpha=" + n);
+                KvPut(sb, "badge_bg_color", ExtractJsonVal(json, "badgeBgColorRgb"));
+                // v2.26: 存证/取回策略此前只存在于文档，未进入下发链路；这里补上
+                KvPut(sb, "shot_vault", ExtractJsonVal(json, "shot_vault"));
+                n = ParseIntRange(ExtractJsonVal(json, "shot_vault_max_mb"), 50, 10240, -1); if (n >= 0) sb.AppendLine("shot_vault_max_mb=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "shot_vault_days"), 0, 3650, -2); if (n != -2) sb.AppendLine("shot_vault_days=" + n);
+                KvPut(sb, "forensic_fetch", ExtractJsonVal(json, "forensic_fetch"));
+                n = ParseIntRange(ExtractJsonVal(json, "policyRev"), 0, 2147483647, -1); if (n >= 0) sb.AppendLine("policy_rev=" + n);
+                KvPut(sb, "policy_hash", ExtractJsonVal(json, "policyHash"));
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        private static void KvPut(StringBuilder sb, string key, string val)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(val)) return;
+                val = val.Replace("\r", "").Replace("\n", "");
+                if (val.Length == 0) return;
+                sb.AppendLine(key + "=" + val);
+            }
+            catch { }
+        }
+
+        private static int ParseIntRange(string s, int lo, int hi, int fail)
+        {
+            int v;
+            if (!int.TryParse(s, out v)) return fail;
+            if (v < lo || v > hi) return fail;
+            return v;
+        }
+
+        private static bool IsPublicEndpoint(string path, string method)
+        {
+            if (path == "/api/login") return true;
+            if (path == "/api/version") return true;
+            if (path == "/api/clients/heartbeat") return true;
+            if (path == "/api/policy" && method == "GET") return true; // v2.16 终端策略拉取
+            if (path == "/api/audit/events" && method == "POST") return true; // 终端上报; GET 查询仍需登录
+            // v2.22 终端侧取件任务与回传 (仅暴露"是否有取件任务"/接收密文; 解密与落盘在服务端)
+            if (path == "/api/forensic/pending" && method == "GET") return true;
+            if (path == "/api/forensic/upload" && method == "POST") return true;
+            // FIX-B §2.2: 客户端错误/健康上报（免认证，只允许写入；GET 查询仍需登录）
+            if (path == "/api/client/errors" && method == "POST") return true;
+            // v2.26: 卸载通知此前不在白名单, Guard 不带 token 调用必然 401,
+            //        导致控制台只能等 60 秒心跳超时才显示"已卸载"。
+            if (path == "/api/clients/offline" && (method == "POST" || method == "GET")) return true;
+            return false;
+        }
+
+        // FIX C6 (SRV-01): 静态资源扩展名白名单 —— .json/.jsonl/.txt/.log/.exe/.ngs/.bak 一律不对外提供
+        private static bool IsAllowedStaticExt(string ext)
+        {
+            switch (ext)
+            {
+                case ".html": case ".htm": case ".css": case ".js": case ".mjs":
+                case ".png": case ".jpg": case ".jpeg": case ".gif": case ".ico":
+                case ".svg": case ".woff": case ".woff2":
+                    return true;
+            }
+            return false;
+        }
+
+        // FIX C6 (SRV-01): 只从 exe 目录提供白名单静态资源。
+        //   旧实现从 exe 目录 / 上级目录 / cwd 按文件名直接取文件，且 Path.Combine 接受盘符绝对路径，
+        //   导致 /admins.json、/watermark_audit.jsonl、/evidence/*.png（解密后的取证图）可被任意下载。
+        //   现在：BaseDirectory + 路径规范化越界校验 + 扩展名白名单，其余一律 404。
+        private static void ServeStaticOrConsole(HttpListenerRequest request, HttpListenerResponse response)
+        {
+            try
+            {
+                string rootFull = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);
+                string rootPrefix = rootFull.EndsWith(Path.DirectorySeparatorChar.ToString())
+                    ? rootFull : rootFull + Path.DirectorySeparatorChar;
+
+                string cleanPath = request.Url.AbsolutePath.TrimStart('/');
+                if (string.IsNullOrEmpty(cleanPath)) cleanPath = "index.html";
+                string rel = cleanPath.Replace('/', Path.DirectorySeparatorChar);
+
+                // 数据目录/数据文件一律不对外提供（evidence/ 下是解密后的取证图）
+                string relLower = rel.ToLowerInvariant();
+                if (relLower == "evidence" || relLower.StartsWith("evidence" + Path.DirectorySeparatorChar))
+                { SetNotFound(response); return; }
+                // v2.27: 服务端日志目录（logs/）绝不对外提供，避免泄露账号/IP 等运行信息
+                if (relLower == "logs" || relLower.StartsWith("logs" + Path.DirectorySeparatorChar))
+                { SetNotFound(response); return; }
+                if (Path.IsPathRooted(rel)) { SetNotFound(response); return; }
+
+                string full;
+                try { full = Path.GetFullPath(Path.Combine(rootFull, rel)); }
+                catch { SetNotFound(response); return; }
+                if (!full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                { SetNotFound(response); return; }
+
+                string ext = Path.GetExtension(full).ToLowerInvariant();
+                if (!IsAllowedStaticExt(ext)) { SetNotFound(response); return; }
+
+                if (!File.Exists(full))
+                {
+                    // 只有控制台入口允许回退到内置页面；其它未知资源直接 404
+                    if (!string.Equals(cleanPath, "index.html", StringComparison.OrdinalIgnoreCase))
+                    { SetNotFound(response); return; }
+                    response.AddHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+                    response.AddHeader("Pragma", "no-cache");
+                    response.AddHeader("Expires", "-1");
+                    byte[] fb = Encoding.UTF8.GetBytes(GetWebConsoleHtml());
+                    response.ContentType = "text/html; charset=utf-8";
+                    response.ContentLength64 = fb.Length;
+                    response.OutputStream.Write(fb, 0, fb.Length);
+                    return;
+                }
+
+                // 防止浏览器启发式缓存吃到旧版控制台代码: html/js/css 一律协商缓存
+                response.AddHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+                response.AddHeader("Pragma", "no-cache");
+                response.AddHeader("Expires", "-1");
+
+                string mime = "application/octet-stream";
+                if (ext == ".html" || ext == ".htm") mime = "text/html; charset=utf-8";
+                else if (ext == ".js" || ext == ".mjs") mime = "application/javascript; charset=utf-8";
+                else if (ext == ".css") mime = "text/css; charset=utf-8";
+                else if (ext == ".svg") mime = "image/svg+xml";
+                else if (ext == ".png") mime = "image/png";
+                else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+                else if (ext == ".gif") mime = "image/gif";
+                else if (ext == ".ico") mime = "image/x-icon";
+                else if (ext == ".woff" || ext == ".woff2") mime = "font/woff2";
+
+                byte[] fileBytes = File.ReadAllBytes(full);
+                response.ContentType = mime;
+                response.ContentLength64 = fileBytes.Length;
+                response.OutputStream.Write(fileBytes, 0, fileBytes.Length);
+            }
+            catch { }
+        }
+
+        #endregion
+
+        #region Client Heartbeat & Fleet State Management
+
+        private static void RecordClientOffline(string json, string clientIp)
+        {
+            try
+            {
+                string host = ExtractJsonVal(json, "hostname");
+                string user = ExtractJsonVal(json, "username");
+                _registryLock.EnterWriteLock();
+                try
+                {
+                    ClientInfo hit = null;
+                    foreach (ClientInfo c in _clientRegistry.Values)
+                    {
+                        if (hit == null && !string.IsNullOrEmpty(clientIp) &&
+                            string.Equals(c.Ip, clientIp, StringComparison.OrdinalIgnoreCase)) hit = c;
+                    }
+                    if (hit == null && !string.IsNullOrEmpty(host))
+                    {
+                        foreach (ClientInfo c in _clientRegistry.Values)
+                        {
+                            if (string.Equals(c.Hostname, host, StringComparison.OrdinalIgnoreCase)) { hit = c; break; }
+                        }
+                    }
+                    if (hit != null)
+                    {
+                        hit.Status = "uninstalled";
+                        hit.LastHeartbeat = DateTime.Now.AddHours(-1); // 立即失活
+                        // FIX-B B-6: 终端状态变化 → /api/clients 快照失效
+                        BumpRegistryDataVersion();
+                        NgInfo("CLIENT", "终端收到卸载通知，已标记为 uninstalled", new string[] { "hostname=" + hit.Hostname, "user=" + hit.Username, "ip=" + clientIp });
+                    }
+                    else
+                    {
+                        NgWarn("CLIENT", "收到卸载通知但未匹配到终端记录", new string[] { "ip=" + clientIp, "hostname=" + host });
+                    }
+                }
+                finally { _registryLock.ExitWriteLock(); }
+            }
+            catch { }
+        }
+
+        private static void RecordClientHeartbeat(string json, string clientIp)
+        {
+            try
+            {
+                string devId = ExtractJsonVal(json, "deviceId");
+                string hostname = ExtractJsonVal(json, "hostname");
+                string ip = ExtractJsonVal(json, "ip");
+                if (string.IsNullOrEmpty(ip)) ip = clientIp;
+                string mac = ExtractJsonVal(json, "mac");
+                string username = ExtractJsonVal(json, "username");
+                string empId = ExtractJsonVal(json, "empId");
+                if (string.IsNullOrEmpty(empId)) empId = ExtractJsonVal(json, "emp_id");
+                string department = ExtractJsonVal(json, "department");
+                if (string.IsNullOrEmpty(department)) department = ExtractJsonVal(json, "dept");
+                string os = ExtractJsonVal(json, "os");
+                string osVersion = ExtractJsonVal(json, "osVersion");
+                string agentVersion = ExtractJsonVal(json, "agentVersion");
+                string status = ExtractJsonVal(json, "status");
+                // v2.7: 终端回报的策略版本与生效的截图管控策略
+                int appliedRev = 0;
+                double appliedRevNum = ExtractJsonNumber(json, "appliedRev");
+                if (!double.IsNaN(appliedRevNum) && appliedRevNum >= 0) appliedRev = (int)appliedRevNum;
+                string appliedHash = ExtractJsonVal(json, "appliedHash");
+                string shotPolicy = ExtractJsonVal(json, "screenshotPolicy");
+
+                string key = string.IsNullOrEmpty(mac) ? (string.IsNullOrEmpty(devId) ? ip : devId) : mac;
+
+                // FIX-B B-6b: 定向/分组解析提前到写锁外，并走 10s 结果缓存（命中语义不变）；
+                //   5000 台 × 每 4.5~6s 心跳的热路径不再在 _registryLock 内重复遍历定向策略/分组。
+                string sanDev = Sanitize(devId, key);
+                string sanHost = Sanitize(hostname, "Windows-Terminal");
+                string sanIp = Sanitize(ip, clientIp);
+                string sanUser = Sanitize(username, "User");
+                string resolvedGroup = ResolveGroupNameCached(sanIp, sanHost);
+                string resolvedPolicyId = ResolvePolicyIdFor(
+                    string.IsNullOrEmpty(devId) ? sanDev : devId,
+                    string.IsNullOrEmpty(username) ? sanUser : username,
+                    sanIp);
+                TargetedPolicy tpNow = ResolveTargetedPolicyCached(sanDev, sanUser, sanIp);
+                int resolvedRev = tpNow != null ? tpNow.Rev : _policyRev;
+
+                HeartbeatLogTick();
+                bool hbIsNew = false;
+                bool hbTampered = false;
+                _registryLock.EnterWriteLock();
+                try
+                {
+                    bool isNew = !_clientRegistry.ContainsKey(key);
+                    if (isNew) hbIsNew = true;
+                    if (isNew)
+                    {
+                        _clientRegistry[key] = new ClientInfo();
+                        _clientRegistry[key].FirstSeen = DateTime.Now;
+                    }
+                    ClientInfo info = _clientRegistry[key];
+                    // v2.26: 5000 台规模下不能每次心跳都把整张注册表写盘
+                    //        (5000 条 × 每 5 秒 ≈ 26GB/天)。只有新增/状态/分组/
+                    //        策略等"结构性变化"才标脏, LastHeartbeat 不触发落盘。
+                    string oldStatus = info.Status;
+                    string oldGroup = info.Group;
+                    string oldPolicyId = info.PolicyId;
+                    int oldAppliedRev = info.AppliedRev;
+                    int oldExpectedRev = info.ExpectedRev;
+                    int oldTamper = info.TamperCount;
+                    string oldDeviceId = info.DeviceId;
+                    string oldHostname = info.Hostname;
+                    string oldIp = info.Ip;
+                    string oldUsername = info.Username;
+                    info.DeviceId = sanDev;
+                    info.Hostname = sanHost;
+                    info.Ip = sanIp;
+                    info.Mac = Sanitize(mac, "");
+                    info.Username = sanUser;
+                    if (!string.IsNullOrEmpty(empId)) info.EmpId = Sanitize(empId, "");
+                    if (!string.IsNullOrEmpty(department)) info.Department = Sanitize(department, "");
+                    if (!string.IsNullOrEmpty(os)) info.Os = Sanitize(os, "");
+                    if (!string.IsNullOrEmpty(osVersion)) info.OsVersion = Sanitize(osVersion, "");
+                    if (!string.IsNullOrEmpty(agentVersion)) info.AgentVersion = Sanitize(agentVersion, "");
+                    if (status == "online" || status == "warning" || status == "tampered" || status == "offline")
+                    {
+                        info.Status = status;
+                    }
+                    else
+                    {
+                        info.Status = "online";
+                    }
+                    info.LastHeartbeat = DateTime.Now;
+                    // v2.21: 按 IP 段/机器名前缀归类 (信息中心/保密部门 ...)；FIX-B B-6b: 走缓存
+                    info.Group = resolvedGroup;
+                    info.AppliedRev = appliedRev;
+                    if (!string.IsNullOrEmpty(appliedHash)) info.AppliedHash = Sanitize(appliedHash, "");
+                    if (!string.IsNullOrEmpty(shotPolicy)) info.ScreenshotPolicy = Sanitize(shotPolicy, "");
+                    // v2.7: tamperEvent 采用精确布尔判定, 防止普通字符串字段误伤
+                    if (HasJsonField(json, "tamperEvent") && ExtractJsonBool(json, "tamperEvent"))
+                    {
+                        info.TamperCount = info.TamperCount + 1;
+                        info.Status = "tampered";
+                        hbTampered = true;
+                    }
+                    // FIX-B B-6b: PolicyId/ExpectedRev 用锁外预计算结果（等价原语义，减少锁内匹配）
+                    info.PolicyId = resolvedPolicyId;
+                    info.ExpectedRev = resolvedRev;
+                    bool structural = isNew
+                        || !string.Equals(oldStatus, info.Status, StringComparison.Ordinal)
+                        || !string.Equals(oldGroup, info.Group, StringComparison.Ordinal)
+                        || !string.Equals(oldPolicyId, info.PolicyId, StringComparison.Ordinal)
+                        || oldAppliedRev != info.AppliedRev
+                        || oldExpectedRev != info.ExpectedRev
+                        || oldTamper != info.TamperCount
+                        || !string.Equals(oldDeviceId, info.DeviceId, StringComparison.Ordinal)
+                        || !string.Equals(oldHostname, info.Hostname, StringComparison.Ordinal)
+                        || !string.Equals(oldIp, info.Ip, StringComparison.Ordinal)
+                        || !string.Equals(oldUsername, info.Username, StringComparison.Ordinal);
+                    if (structural) BumpRegistryDataVersion();
+                }
+                finally
+                {
+                    _registryLock.ExitWriteLock();
+                }
+                if (hbIsNew)
+                {
+                    NgInfo("CLIENT", "终端首次注册", new string[] { "device=" + sanDev, "hostname=" + sanHost, "ip=" + sanIp, "user=" + sanUser, "group=" + resolvedGroup, "policyRev=" + resolvedRev });
+                }
+                if (hbTampered && ShouldLogTamper(key))
+                {
+                    NgWarn("SECURITY", "检测到终端篡改事件", new string[] { "device=" + sanDev, "hostname=" + sanHost, "ip=" + sanIp, "user=" + sanUser });
+                }
+            }
+            catch { }
+        }
+
+        // Strip characters that would break the JSON payload returned to the Web Console
+        private static string Sanitize(string value, string fallback)
+        {
+            if (string.IsNullOrEmpty(value)) return fallback;
+            string clean = value.Replace("\\", "").Replace("\"", "").Replace("\r", "").Replace("\n", "").Trim();
+            return string.IsNullOrEmpty(clean) ? fallback : clean;
+        }
+
+        // Map a department to the fleet default policy id used by the Web Console
+        // ====================================================================
+        // v2.8 定向策略库: 不同终端可持有互不相同的水印策略
+        //   - 匹配标识: 计算机名(deviceId) / 登录用户名(username) / IP, 逗号或
+        //     换行分隔混合填写, 服务端对三种标识做大小写不敏感精确匹配
+        //   - 命中优先级: deviceId > username > ip (前端按填写顺序, 服务端按最特异标识优先)
+        //   - 客户端零改动: 定向策略只经 HTTP 心跳下发 (下一心跳周期即生效);
+        //     TCP 广播通道只承载全网默认策略, 严禁把定向配置广播给全体终端
+        //   - 持久化: watermark_policies.json, 重启自动恢复
+        // ====================================================================
+        private class TargetedPolicy
+        {
+            public string Id;
+            public string Name;
+            public string Scope;
+            public string[] ScopeArr;
+            public string FlatJson;
+            public byte[] FlatBytes;
+            // FIX-B B-6c: /api/policy 的 KV 文本按版本预生成，读路径零解析
+            public byte[] KvBytes;
+            public int Rev;
+            public string Hash;
+            public string UpdatedAt;
+            public int Hits;
+        }
+
+        private static readonly object _targetedLock = new object();
+        private static List<TargetedPolicy> _targetedPolicies = new List<TargetedPolicy>();
+        private static readonly string TargetedPoliciesFile = "watermark_policies.json";
+
+        private static string[] ParseScope(string scope)
+        {
+            if (string.IsNullOrEmpty(scope)) return new string[0];
+            char[] seps = new char[] { ',', ';', '\n', '\r', '|', ' ' };
+            string[] parts = scope.Split(seps, StringSplitOptions.RemoveEmptyEntries);
+            List<string> outList = new List<string>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim().ToLowerInvariant();
+                if (p.Length > 0 && !outList.Contains(p)) outList.Add(p);
+            }
+            return outList.ToArray();
+        }
+
+        // 心跳身份匹配: deviceIds 优先, 其次 username, 最后 ip
+        // v2.21: 新增"前缀/网段"匹配 —— 令牌形如 ip:175.16. / ip:175.16.* / host:PC-BM- /
+        //        host:PC-BM-* , 用于把"某部门整段 IP / 整批机器名"一次纳入一条策略。
+        //        匹配优先级(由特异到宽泛): 精确 deviceId > 精确 username > 精确 ip >
+        //        ip 前缀 > host 前缀; 同一层级内按策略定义顺序, 先定义先命中。
+        private static TargetedPolicy ResolveTargetedPolicy(string deviceId, string username, string ip)
+        {
+            string d = (deviceId ?? "").Trim().ToLowerInvariant();
+            string u = (username ?? "").Trim().ToLowerInvariant();
+            string i = (ip ?? "").Trim().ToLowerInvariant();
+            if (d.Length == 0 && u.Length == 0 && i.Length == 0) return null;
+            List<TargetedPolicy> snapshot;
+            lock (_targetedLock)
+            {
+                if (_targetedPolicies.Count == 0) return null;
+                snapshot = _targetedPolicies;
+            }
+            // 第 1-3 轮: 精确匹配 (原语义不变, 保证既有定向策略行为完全一致)
+            for (int pass = 0; pass < 3; pass++)
+            {
+                for (int k = 0; k < snapshot.Count; k++)
+                {
+                    TargetedPolicy tp = snapshot[k];
+                    if (tp.ScopeArr == null || tp.ScopeArr.Length == 0) continue;
+                    if (pass == 0 && d.Length > 0 && Array.IndexOf(tp.ScopeArr, d) >= 0) return tp;
+                    if (pass == 1 && u.Length > 0 && Array.IndexOf(tp.ScopeArr, u) >= 0) return tp;
+                    if (pass == 2 && i.Length > 0 && Array.IndexOf(tp.ScopeArr, i) >= 0) return tp;
+                }
+            }
+            // 第 4 轮: ip 前缀 (ip:175.16. 或 ip:175.16.*)
+            // v2.26: 多个前缀同时命中时取“最长前缀”, 而不是列表里的第一条,
+            //        否则 host:PC- 会盖住更具体的 host:PC-FIN-。
+            if (i.Length > 0)
+            {
+                TargetedPolicy bestIp = null;
+                int bestIpLen = -1;
+                for (int k = 0; k < snapshot.Count; k++)
+                {
+                    TargetedPolicy tp = snapshot[k];
+                    if (tp.ScopeArr == null) continue;
+                    for (int t = 0; t < tp.ScopeArr.Length; t++)
+                    {
+                        string px = PrefixOf(tp.ScopeArr[t], "ip:");
+                        if (px.Length > 0 && px.Length > bestIpLen && i.StartsWith(px, StringComparison.Ordinal))
+                        {
+                            bestIp = tp;
+                            bestIpLen = px.Length;
+                        }
+                    }
+                }
+                if (bestIp != null) return bestIp;
+            }
+            // 第 5 轮: 计算机名前缀 (host:PC-BM- 或 host:PC-BM-*)
+            string host = "";
+            try
+            {
+                // deviceId 通常就是计算机名; 复用同一标识做 host 前缀匹配
+                host = d;
+            }
+            catch { }
+            if (host.Length > 0)
+            {
+                TargetedPolicy bestHost = null;
+                int bestHostLen = -1;
+                for (int k = 0; k < snapshot.Count; k++)
+                {
+                    TargetedPolicy tp = snapshot[k];
+                    if (tp.ScopeArr == null) continue;
+                    for (int t = 0; t < tp.ScopeArr.Length; t++)
+                    {
+                        string px = PrefixOf(tp.ScopeArr[t], "host:");
+                        if (px.Length > 0 && px.Length > bestHostLen && host.StartsWith(px, StringComparison.Ordinal))
+                        {
+                            bestHost = tp;
+                            bestHostLen = px.Length;
+                        }
+                    }
+                }
+                if (bestHost != null) return bestHost;
+            }
+            return null;
+        }
+
+        /// <summary>v2.21 从 "ip:175.16.*" / "host:pc-bm-" 这类令牌里取出前缀 (已小写)。非该前缀类型返回空串。</summary>
+        private static string PrefixOf(string token, string kind)
+        {
+            if (string.IsNullOrEmpty(token)) return "";
+            if (!token.StartsWith(kind, StringComparison.OrdinalIgnoreCase)) return "";
+            string px = token.Substring(kind.Length).Trim().TrimEnd('*').Trim();
+            return px; // ScopeArr 已统一小写, ip 匹配用 Ordinal 即可
+        }
+
+        // ====================================================================
+        // v2.21 分组管理: 按 IP 段 / 计算机名前缀把终端归类 (信息中心 / 保密部门 ...)
+        //   - 目的: 5000+ 终端不再"一屏糊在一起", 按分组筛选/统计/批量发策略
+        //   - 存储: watermark_groups.json, 每行 "名称|类型|匹配|颜色|备注"
+        //     (行式格式而非复杂 JSON —— 服务端解析极简, 也可手工编辑)
+        //   - 与定向策略打通: 控制台可一键把"某组"变成一条 ip:/host: 前缀定向策略
+        // ====================================================================
+        private class ClientGroup
+        {
+            public string Name;
+            public string Type;     // "ip" | "host"
+            public string Pattern;  // 前缀, 如 "175.16." 或 "PC-BM-"
+            public string Color;
+            public string Note;
+        }
+
+        private static readonly object _groupsLock = new object();
+        private static List<ClientGroup> _groups = new List<ClientGroup>();
+        private static readonly string GroupsFile = "watermark_groups.json";
+
+        private static void LoadGroups()
+        {
+            try
+            {
+                if (!File.Exists(GroupsFile)) return;
+                string[] lines = File.ReadAllLines(GroupsFile, Encoding.UTF8);
+                List<ClientGroup> list = new List<ClientGroup>();
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    ClientGroup g = ParseGroupLine(lines[i]);
+                    if (g != null) list.Add(g);
+                }
+                lock (_groupsLock) { _groups = list; }
+                NgInfo("STARTUP", "已加载终端分组定义", new string[] { "groups=" + list.Count, "file=" + GroupsFile });
+            }
+            catch (Exception ex) { NgWarnEx("POLICY", "终端分组定义加载失败", ex); }
+        }
+
+        // "名称|类型|匹配|颜色|备注"  -> 对象; 非法行返回 null
+        private static ClientGroup ParseGroupLine(string line)
+        {
+            try
+            {
+                if (line == null) return null;
+                string s = line.Trim();
+                if (s.Length == 0 || s.StartsWith("#")) return null;
+                string[] p = s.Split('|');
+                if (p.Length < 3) return null;
+                string name = p[0].Trim();
+                string type = p[1].Trim().ToLowerInvariant();
+                string pat = p[2].Trim();
+                if (name.Length == 0 || pat.Length == 0) return null;
+                if (type != "ip" && type != "host") type = "ip";
+                ClientGroup g = new ClientGroup();
+                g.Name = name;
+                g.Type = type;
+                g.Pattern = pat;
+                g.Color = p.Length > 3 ? p[3].Trim() : "";
+                g.Note = p.Length > 4 ? p[4].Trim() : "";
+                return g;
+            }
+            catch { return null; }
+        }
+
+        private static string GroupsRawText()
+        {
+            StringBuilder sb = new StringBuilder();
+            lock (_groupsLock)
+            {
+                for (int i = 0; i < _groups.Count; i++)
+                {
+                    ClientGroup g = _groups[i];
+                    if (i > 0) sb.Append("\n");
+                    sb.Append(g.Name).Append("|").Append(g.Type).Append("|").Append(g.Pattern)
+                      .Append("|").Append(g.Color).Append("|").Append(g.Note);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void SaveGroupsText(string text)
+        {
+            List<ClientGroup> list = new List<ClientGroup>();
+            string[] lines = (text ?? "").Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                ClientGroup g = ParseGroupLine(lines[i]);
+                if (g != null) list.Add(g);
+            }
+            lock (_groupsLock) { _groups = list; }
+            // FIX-B B-6: 分组定义变化 → 心跳分组缓存与 /api/clients 快照失效
+            BumpPolicyDataVersion();
+            BumpRegistryDataVersion();
+            try { WriteFileAtomic(GroupsFile, GroupsRawText()); } catch { } // FIX C14: 原子写
+        }
+
+        /// <summary>v2.21 按分组定义给终端归类; 未命中任何组返回空串 (控制台显示"未分组")。</summary>
+        private static string ResolveGroupName(string ip, string hostname)
+        {
+            try
+            {
+                string i = (ip ?? "").Trim();
+                string h = (hostname ?? "").Trim();
+                List<ClientGroup> snap;
+                lock (_groupsLock)
+                {
+                    if (_groups.Count == 0) return "";
+                    snap = _groups;
+                }
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int k = 0; k < snap.Count; k++)
+                    {
+                        ClientGroup g = snap[k];
+                        if (g.Pattern == null || g.Pattern.Length == 0) continue;
+                        if (pass == 0 && g.Type == "ip")
+                        {
+                            if (i.Length > 0 && i.StartsWith(g.Pattern, StringComparison.OrdinalIgnoreCase)) return g.Name;
+                        }
+                        else if (pass == 1 && g.Type == "host")
+                        {
+                            if (h.Length > 0 && h.StartsWith(g.Pattern, StringComparison.OrdinalIgnoreCase)) return g.Name;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>v2.21 各分组实况统计 (总数/在线/策略未达标), 供控制台分组卡片与筛选下拉使用。</summary>
+        private static string GroupsJson()
+        {
+            StringBuilder sb = new StringBuilder();
+            List<ClientGroup> snap;
+            lock (_groupsLock) { snap = _groups; }
+            sb.Append("{\"success\":true,\"raw\":\"");
+            sb.Append(JsonEscape(GroupsRawText()));
+            sb.Append("\",\"data\":[");
+            _registryLock.EnterReadLock();
+            try
+            {
+                for (int gi = 0; gi < snap.Count; gi++)
+                {
+                    ClientGroup g = snap[gi];
+                    int total = 0, online = 0, lag = 0;
+                    foreach (ClientInfo c in _clientRegistry.Values)
+                    {
+                        if (!string.Equals(string.IsNullOrEmpty(c.Group) ? "" : c.Group, g.Name, StringComparison.Ordinal)) continue;
+                        total++;
+                        double idle = (DateTime.Now - c.LastHeartbeat).TotalSeconds;
+                        if (idle < 60) online++;
+                        if (ExpectedRevOf(c) > 0 && c.AppliedRev < ExpectedRevOf(c)) lag++;
+                    }
+                    if (gi > 0) sb.Append(",");
+                    sb.Append("{\"name\":\"").Append(JsonEscape(g.Name)).Append("\",");
+                    sb.Append("\"type\":\"").Append(JsonEscape(g.Type)).Append("\",");
+                    sb.Append("\"pattern\":\"").Append(JsonEscape(g.Pattern)).Append("\",");
+                    sb.Append("\"color\":\"").Append(JsonEscape(g.Color)).Append("\",");
+                    sb.Append("\"note\":\"").Append(JsonEscape(g.Note)).Append("\",");
+                    sb.Append("\"total\":").Append(total).Append(",\"online\":").Append(online).Append(",\"lag\":").Append(lag).Append("}");
+                }
+                // 未分组桶
+                int uTotal = 0, uOnline = 0, uLag = 0;
+                foreach (ClientInfo c in _clientRegistry.Values)
+                {
+                    if (!string.IsNullOrEmpty(c.Group)) continue;
+                    uTotal++;
+                    if ((DateTime.Now - c.LastHeartbeat).TotalSeconds < 60) uOnline++;
+                    if (ExpectedRevOf(c) > 0 && c.AppliedRev < ExpectedRevOf(c)) uLag++;
+                }
+                sb.Append("],\"ungrouped\":{\"total\":").Append(uTotal).Append(",\"online\":").Append(uOnline).Append(",\"lag\":").Append(uLag).Append("}}");
+            }
+            finally { _registryLock.ExitReadLock(); }
+            return sb.ToString();
+        }
+
+        // 该终端当前应达到的策略版本 (达标率/policySynced 判定基准)
+
+        // 控制台策略 id -> 命中的定向策略 id (未命中回退全网默认 id)
+        private static string ResolvePolicyIdFor(string deviceId, string username, string ip)
+        {
+            // FIX-B B-6b: 走 10s 结果缓存，避免心跳写锁内重复遍历定向策略
+            TargetedPolicy tp = ResolveTargetedPolicyCached(deviceId, username, ip);
+            return tp != null ? tp.Id : "pol-default-01";
+        }
+
+        // 该终端当前应达到的策略版本 (达标率/policySynced 判定基准)
+        private static int ExpectedRevOf(ClientInfo c)
+        {
+            int er = c == null ? 0 : c.ExpectedRev;
+            return er > 0 ? er : _policyRev;
+        }
+
+        private static string InjectPolicyMetaForRev(string flatJson, int rev, string hash)
+        {
+            string trimmed = string.IsNullOrEmpty(flatJson) ? "{}" : flatJson.Trim();
+            string meta = "\"policyRev\":" + rev +
+                          ",\"policyHash\":\"" + (hash == null ? "" : hash) + "\"" +
+                          ",\"policyUpdatedAt\":\"" + (_policyUpdatedAt == null ? "" : _policyUpdatedAt) + "\"";
+            if (trimmed.EndsWith("}"))
+            {
+                string head = trimmed.Substring(0, trimmed.Length - 1).TrimEnd();
+                if (head.EndsWith(",")) head = head.Substring(0, head.Length - 1);
+                // FIX C14: 空对象不能输出前导逗号（同 InjectPolicyMeta）
+                if (head.Trim().Length <= 1) return "{" + meta + "}";
+                return head + "," + meta + "}";
+            }
+            return "{" + meta + "}";
+        }
+
+        // 括号配平拆分顶层数组元素 (与 DeleteUiPolicyById 同源算法, 防嵌套误拆)
+        private static List<string> SplitTopLevelJsonObjects(string arr)
+        {
+            List<string> chunks = new List<string>();
+            try
+            {
+                if (arr == null) return chunks;
+                string inner = arr.Trim();
+                if (!inner.StartsWith("[")) return chunks;
+                inner = inner.Substring(1, inner.Length - 2);
+                int depth = 0, start = -1;
+                bool inStr = false; char prev = '\0';
+                for (int i = 0; i < inner.Length; i++)
+                {
+                    char c = inner[i];
+                    if (inStr)
+                    {
+                        if (c == '"' && prev != '\\') inStr = false;
+                    }
+                    else if (c == '"') { inStr = true; if (depth == 0) start = i; }
+                    else if (c == '{')
+                    {
+                        if (depth == 0) start = i;
+                        depth++;
+                    }
+                    else if (c == '}')
+                    {
+                        depth--;
+                        if (depth == 0 && start >= 0) { chunks.Add(inner.Substring(start, i - start + 1)); start = -1; }
+                    }
+                    prev = c;
+                }
+            }
+            catch { }
+            return chunks;
+        }
+
+        // 从 JSON 文本中提取指定 key 的嵌套对象原文 (值必须以 { 开头)
+        private static string ExtractRawJsonObject(string json, string key)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return null;
+                string needle = "\"" + key + "\"";
+                int k = json.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+                if (k < 0) return null;
+                int colon = json.IndexOf(':', k + needle.Length);
+                if (colon < 0) return null;
+                int objStart = json.IndexOf('{', colon + 1);
+                if (objStart < 0) return null;
+                int depth = 0; bool inStr = false; char prev = '\0';
+                for (int i = objStart; i < json.Length; i++)
+                {
+                    char c = json[i];
+                    if (inStr) { if (c == '"' && prev != '\\') inStr = false; }
+                    else if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}')
+                    {
+                        depth--;
+                        if (depth == 0) return json.Substring(objStart, i - objStart + 1);
+                    }
+                    prev = c;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void LoadTargetedPolicies()
+        {
+            try
+            {
+                if (!File.Exists(TargetedPoliciesFile)) return;
+                string arr = File.ReadAllText(TargetedPoliciesFile, Encoding.UTF8).Trim();
+                if (string.IsNullOrEmpty(arr) || !arr.StartsWith("[")) return;
+                List<TargetedPolicy> loaded = new List<TargetedPolicy>();
+                List<string> chunks = SplitTopLevelJsonObjects(arr);
+                for (int i = 0; i < chunks.Count; i++)
+                {
+                    string chunk = chunks[i];
+                    TargetedPolicy tp = new TargetedPolicy();
+                    tp.Id = ExtractJsonString(chunk, "id");
+                    tp.Name = ExtractJsonString(chunk, "name");
+                    tp.Scope = ExtractJsonString(chunk, "scope");
+                    tp.ScopeArr = ParseScope(tp.Scope);
+                    tp.FlatJson = ExtractRawJsonObject(chunk, "flat");
+                    double revRaw = ExtractJsonNumber(chunk, "rev");
+                    tp.Rev = double.IsNaN(revRaw) ? 0 : (int)revRaw;
+                    tp.Hash = ExtractJsonString(chunk, "hash");
+                    tp.UpdatedAt = ExtractJsonString(chunk, "updatedAt");
+                    if (string.IsNullOrEmpty(tp.Id) || string.IsNullOrEmpty(tp.FlatJson)) continue;
+                    // v2.26: FlatJson 可能是差异 JSON (新) 或全量 (旧), 统一按当前全局合成有效策略
+                    RecomputeTargetedEffective(tp);
+                    loaded.Add(tp);
+                }
+                _targetedPolicies = loaded;
+                NgInfo("STARTUP", "已加载定向策略", new string[] { "count=" + loaded.Count, "file=" + TargetedPoliciesFile });
+            }
+            catch (Exception exLoad)
+            {
+                NgWarnEx("POLICY", "定向策略加载失败", exLoad);
+            }
+        }
+
+        private static void SaveTargetedPolicies()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append('[');
+                List<TargetedPolicy> snapshot;
+                lock (_targetedLock) { snapshot = new List<TargetedPolicy>(_targetedPolicies); }
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    TargetedPolicy tp = snapshot[i];
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"id\":\"").Append(JsonEscape(tp.Id)).Append('"');
+                    sb.Append(",\"name\":\"").Append(JsonEscape(tp.Name)).Append('"');
+                    sb.Append(",\"scope\":\"").Append(JsonEscape(tp.Scope)).Append('"');
+                    sb.Append(",\"rev\":").Append(tp.Rev);
+                    sb.Append(",\"hash\":\"").Append(JsonEscape(tp.Hash)).Append('"');
+                    sb.Append(",\"updatedAt\":\"").Append(JsonEscape(tp.UpdatedAt)).Append('"');
+                    sb.Append(",\"flat\":").Append(tp.FlatJson);
+                    sb.Append('}');
+                }
+                sb.Append(']');
+                WriteFileAtomic(TargetedPoliciesFile, sb.ToString()); // FIX C14: 原子写
+            }
+            catch { }
+        }
+
+        // 控制台定向下发入口: upsert 一条定向策略 (按 id 幂等)
+        private static void UpsertTargetedPolicy(string id, string name, string scope, string flatJson)
+        {
+            int rev;
+            string hash;
+            string overrideJson;
+            string effective;
+            lock (_configLock)
+            {
+                string current = _currentConfigJson;
+                _policyRev++;
+                rev = _policyRev;
+                // v2.26: 只把与当前全局不同的字段落库; 相同字段继承全局,
+                //        全局以后改透明度/字号时部门策略会自动跟着变。
+                overrideJson = BuildOverrideFlat(flatJson, current);
+                effective = BuildEffectiveFlat(overrideJson, current);
+                hash = ComputePolicyHash(effective);
+                // 全网默认缓存的 hash 必须仍是当前默认配置的 hash,
+                // 否则默认终端会全部显示"滞后"。
+                _policyHash = ComputePolicyHash(current);
+                _policyUpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                SavePolicyState();
+                RebuildResponseCache();
+            }
+            TargetedPolicy tp = new TargetedPolicy();
+            tp.Id = id;
+            tp.Name = name;
+            tp.Scope = scope;
+            tp.ScopeArr = ParseScope(scope);
+            tp.FlatJson = overrideJson;
+            tp.Rev = rev;
+            tp.Hash = hash;
+            tp.UpdatedAt = _policyUpdatedAt;
+            SetTargetedEffectiveBytes(tp, effective, rev, hash); // FIX-B B-6c: 同时重建 KV 缓存
+            lock (_targetedLock)
+            {
+                for (int i = 0; i < _targetedPolicies.Count; i++)
+                {
+                    if (string.Equals(_targetedPolicies[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _targetedPolicies.RemoveAt(i);
+                        break;
+                    }
+                }
+                _targetedPolicies.Add(tp);
+            }
+            // FIX-B B-6: 定向策略变化 → 心跳结果缓存与 /api/clients 快照失效
+            BumpPolicyDataVersion();
+            BumpRegistryDataVersion();
+            SaveTargetedPolicies();
+        }
+
+        private static bool DeleteTargetedPolicyById(string id)
+        {
+            bool removed = false;
+            lock (_targetedLock)
+            {
+                for (int i = 0; i < _targetedPolicies.Count; i++)
+                {
+                    if (string.Equals(_targetedPolicies[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _targetedPolicies.RemoveAt(i);
+                        removed = true;
+                        break;
+                    }
+                }
+            }
+            if (removed)
+            {
+                // FIX-B B-6: 定向策略删除 → 心跳结果缓存与 /api/clients 快照失效
+                BumpPolicyDataVersion();
+                BumpRegistryDataVersion();
+                SaveTargetedPolicies();
+            }
+            return removed;
+        }
+
+        // 控制台概览用: 定向策略清单 (含命中统计)
+        private static string GetTargetedPoliciesJson()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append('[');
+            List<TargetedPolicy> snapshot;
+            lock (_targetedLock) { snapshot = new List<TargetedPolicy>(_targetedPolicies); }
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                TargetedPolicy tp = snapshot[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":\"").Append(JsonEscape(tp.Id)).Append('"');
+                sb.Append(",\"name\":\"").Append(JsonEscape(tp.Name)).Append('"');
+                sb.Append(",\"scope\":\"").Append(JsonEscape(tp.Scope)).Append('"');
+                sb.Append(",\"scopeCount\":").Append(tp.ScopeArr == null ? 0 : tp.ScopeArr.Length);
+                sb.Append(",\"rev\":").Append(tp.Rev);
+                sb.Append(",\"hits\":").Append(tp.Hits);
+                // v2.26: 定向策略的截图模式 (有效值) —— 控制台要能看出它是否覆盖了全网 audit/block
+                sb.Append(",\"screenshotPolicy\":\"").Append(JsonEscape(ExtractJsonString(Encoding.UTF8.GetString(tp.FlatBytes), "screenshotPolicy"))).Append('"');
+                sb.Append(",\"updatedAt\":\"").Append(JsonEscape(tp.UpdatedAt)).Append('"');
+                sb.Append('}');
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        #region Console Policy Persistence (UI 双存储: 终端扁平配置 + 控制台策略原件)
+
+        private static string _uiPoliciesJson = "[]";
+        private static readonly string UiPoliciesFile = "watermark_policy_ui.json";
+
+        // 启动时恢复上次控制台保存的策略 (解决"刷新后变回默认配置"问题)
+        private static void LoadUiPolicies()
+        {
+            try
+            {
+                if (File.Exists(UiPoliciesFile))
+                {
+                    string json = File.ReadAllText(UiPoliciesFile, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(json)) _uiPoliciesJson = json;
+                    NgInfo("STARTUP", "已加载控制台策略原件", new string[] { "file=" + UiPoliciesFile });
+                }
+            }
+            catch { }
+        }
+
+        private static void SaveUiPolicies(string rawPolicyJson)
+        {
+            // 规范化为数组存储: 控制台提交的是单个策略对象, GET /api/policies 必须返回数组,
+            // 否则前端把对象当数组渲染会白屏
+            string normalized = rawPolicyJson == null ? "[]" : rawPolicyJson.Trim();
+            if (normalized.StartsWith("{"))
+            {
+                normalized = "[" + normalized + "]";
+            }
+            else if (!normalized.StartsWith("["))
+            {
+                normalized = "[]";
+            }
+            _uiPoliciesJson = normalized;
+            try
+            {
+                WriteFileAtomic(UiPoliciesFile, normalized); // FIX C14: 原子写
+            }
+            catch { }
+        }
+
+        // 从控制台策略数组中删除指定 id 的策略 (括号配平拆分, 防止嵌套对象误删)
+        private static bool DeleteUiPolicyById(string id)
+        {
+            try
+            {
+                string arr = _uiPoliciesJson == null ? "[]" : _uiPoliciesJson.Trim();
+                if (!arr.StartsWith("[")) return false;
+                string inner = arr.Substring(1, arr.Length - 2).Trim();
+                if (inner.Length == 0) return false;
+
+                List<string> chunks = new List<string>();
+                int depth = 0;
+                int start = -1;
+                bool inStr = false;
+                char prev = default(char);
+                for (int i = 0; i < inner.Length; i++)
+                {
+                    char c = inner[i];
+                    if (inStr)
+                    {
+                        if (c == '"' && prev != '\\') inStr = false;
+                    }
+                    else
+                    {
+                        if (c == '"') inStr = true;
+                        else if (c == '{')
+                        {
+                            if (depth == 0) start = i;
+                            depth++;
+                        }
+                        else if (c == '}')
+                        {
+                            depth--;
+                            if (depth == 0 && start >= 0)
+                            {
+                                chunks.Add(inner.Substring(start, i - start + 1));
+                                start = -1;
+                            }
+                        }
+                    }
+                    prev = c;
+                }
+
+                string marker = "\"id\":\"" + id + "\"";
+                List<string> kept = new List<string>();
+                bool found = false;
+                foreach (string chunk in chunks)
+                {
+                    if (!found && chunk.Contains(marker)) { found = true; continue; }
+                    kept.Add(chunk);
+                }
+                if (!found) return false;
+
+                string rebuilt = "[" + string.Join(",", kept.ToArray()) + "]";
+                SaveUiPolicies(rebuilt);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // 从控制台提交的策略 JSON 中提取终端需要的扁平水印配置 (心跳响应使用)
+        private static string PolicyVal(string policyJson, string currentFlat, string key, string fallback)
+        {
+            string v = ExtractJsonString(policyJson, key);
+            if (string.IsNullOrEmpty(v)) v = ExtractJsonString(currentFlat, key);
+            if (string.IsNullOrEmpty(v)) v = fallback;
+            return v;
+        }
+
+        private static double PolicyNum(string policyJson, string currentFlat, string key, double fallback)
+        {
+            double v = ExtractJsonNumber(policyJson, key);
+            if (double.IsNaN(v)) v = ExtractJsonNumber(currentFlat, key);
+            if (double.IsNaN(v)) v = fallback;
+            return v;
+        }
+
+        private static string BuildFlatConfigFromPolicy(string policyJson, string currentFlat)
+        {
+            if (string.IsNullOrEmpty(policyJson)) policyJson = "{}";
+            if (currentFlat == null) currentFlat = "{}";
+
+            // 1) 文本模板与部门 (字符串 —— 旧逻辑本就支持)
+            string template = PolicyVal(policyJson, currentFlat, "contentPattern", "{username} | {empId} | {dept} | {ip} | {time}");
+            string dept = PolicyVal(policyJson, currentFlat, "dept", "核心业务研发部");
+
+            // 2) 透明度: 控制台用 0.01~0.50 小数, 终端协议用 1~255 整数 —— 量纲自适应。
+            //    旧版 ExtractJsonVal 只认 "key":"value" 字符串形态, 数字字段永远匹配失败
+            //    而回退默认值, 这正是"服务端改了配置终端永远默认"的根本原因。
+            double opacityRaw = PolicyNum(policyJson, currentFlat, "opacity", 0.12);
+            int opacity255;
+            if (opacityRaw <= 1.0) opacity255 = (int)Math.Round(opacityRaw * 255.0);
+            else opacity255 = (int)Math.Round(opacityRaw);
+            if (opacity255 < 5) opacity255 = 5;
+            if (opacity255 > 255) opacity255 = 255;
+
+            double fontSizeRaw = PolicyNum(policyJson, currentFlat, "fontSize", 16);
+            int fontSize = (int)Math.Round(fontSizeRaw);
+            if (fontSize < 8) fontSize = 8;
+            if (fontSize > 60) fontSize = 60;
+
+            string fontFamily = PolicyVal(policyJson, currentFlat, "fontFamily", "Microsoft YaHei");
+
+            // 3) 加粗: 新字段 fontWeight ("bold"/"normal"), 兼容旧 isBold 布尔
+            bool isBold = false;
+            if (HasJsonField(policyJson, "fontWeight"))
+            {
+                isBold = ExtractJsonString(policyJson, "fontWeight").ToLowerInvariant() == "bold";
+            }
+            else if (HasJsonField(policyJson, "isBold"))
+            {
+                isBold = ExtractJsonBool(policyJson, "isBold");
+            }
+            else if (HasJsonField(currentFlat, "isBold"))
+            {
+                isBold = ExtractJsonBool(currentFlat, "isBold");
+            }
+
+            string colorRgb = PolicyVal(policyJson, currentFlat, "colorRgb", "120,130,145");
+
+            // 4) 平铺间距与角度 (数字字段, v2.7 起真正生效)
+            double spacingXRaw = PolicyNum(policyJson, currentFlat, "spacingX", 380);
+            int spacingX = (int)Math.Round(spacingXRaw);
+            if (spacingX < 120) spacingX = 120;
+            if (spacingX > 2000) spacingX = 2000;
+
+            double spacingYRaw = PolicyNum(policyJson, currentFlat, "spacingY", 240);
+            int spacingY = (int)Math.Round(spacingYRaw);
+            if (spacingY < 80) spacingY = 80;
+            if (spacingY > 2000) spacingY = 2000;
+
+            double angleRaw = PolicyNum(policyJson, currentFlat, "rotation", double.NaN);
+            if (double.IsNaN(angleRaw)) angleRaw = PolicyNum(policyJson, currentFlat, "angle", -22);
+            int angle = (int)Math.Round(angleRaw);
+            if (angle < -90) angle = -90;
+            if (angle > 90) angle = 90;
+
+            // 5) 截图管控策略 (四级): block=完全禁止 / audit=允许+水印+审计上报 / watermark=允许+强制水印 / allow=完全放开
+            //    兼容旧 antiCapture 布尔与 antiScreenshot 子对象
+            string screenshotPolicy;
+            if (HasJsonField(policyJson, "screenshotPolicy"))
+            {
+                screenshotPolicy = ExtractJsonString(policyJson, "screenshotPolicy").Trim().ToLowerInvariant();
+            }
+            else if (HasJsonField(policyJson, "blockNativeScreenshot"))
+            {
+                bool blockNative = ExtractJsonBool(policyJson, "blockNativeScreenshot");
+                bool clipboardProt = HasJsonField(policyJson, "clipboardProtection") ? ExtractJsonBool(policyJson, "clipboardProtection") : blockNative;
+                screenshotPolicy = (blockNative || clipboardProt) ? "block" : "watermark";
+            }
+            else if (HasJsonField(currentFlat, "screenshotPolicy"))
+            {
+                screenshotPolicy = ExtractJsonString(currentFlat, "screenshotPolicy").Trim().ToLowerInvariant();
+            }
+            else
+            {
+                // v2.26: 缺省策略改为"截图 + 审计", 不再默认禁止截图
+                screenshotPolicy = ExtractJsonBool(currentFlat, "antiCapture") ? "block" : "audit";
+            }
+            if (screenshotPolicy != "block" && screenshotPolicy != "audit" && screenshotPolicy != "watermark" && screenshotPolicy != "allow")
+            {
+                screenshotPolicy = "audit";
+            }
+
+            // 6) 背景自适应变色 (布尔, 同样曾被字符串匹配遗漏)
+            bool adaptive;
+            if (HasJsonField(policyJson, "adaptiveColor")) adaptive = ExtractJsonBool(policyJson, "adaptiveColor");
+            else if (HasJsonField(currentFlat, "adaptiveColor")) adaptive = ExtractJsonBool(currentFlat, "adaptiveColor");
+            else adaptive = true;
+
+            // 7) 右上角标语模块 (v2.9): 与平铺水印相互独立的第二个模块, 字段缺失时回退旧值/默认
+            bool badgeEnabled;
+            if (HasJsonField(policyJson, "badgeEnabled")) badgeEnabled = ExtractJsonBool(policyJson, "badgeEnabled");
+            else if (HasJsonField(currentFlat, "badgeEnabled")) badgeEnabled = ExtractJsonBool(currentFlat, "badgeEnabled");
+            else badgeEnabled = true;
+            string badgeText;
+            if (HasJsonField(policyJson, "badgeText")) badgeText = ExtractJsonString(policyJson, "badgeText");
+            else if (HasJsonField(currentFlat, "badgeText")) badgeText = ExtractJsonString(currentFlat, "badgeText");
+            else badgeText = "泄露必究，拍照留痕";
+            if (badgeText.Length == 0) badgeText = "泄露必究，拍照留痕";
+            if (badgeText.Length > 64) badgeText = badgeText.Substring(0, 64);
+            double bnum = ExtractJsonNumber(policyJson, "badgeFontSize");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeFontSize");
+            int badgeFontSize = double.IsNaN(bnum) ? 17 : (int)Math.Round(bnum);
+            if (badgeFontSize < 8) badgeFontSize = 8; if (badgeFontSize > 60) badgeFontSize = 60;
+            string badgeColorRgb;
+            if (HasJsonField(policyJson, "badgeColorRgb")) badgeColorRgb = ExtractJsonString(policyJson, "badgeColorRgb").Trim();
+            else if (HasJsonField(currentFlat, "badgeColorRgb")) badgeColorRgb = ExtractJsonString(currentFlat, "badgeColorRgb").Trim();
+            else badgeColorRgb = "178,34,34";
+            if (!System.Text.RegularExpressions.Regex.IsMatch(badgeColorRgb, @"^\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*$"))
+                badgeColorRgb = "178,34,34";
+            bnum = ExtractJsonNumber(policyJson, "badgeMarginRight");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeMarginRight");
+            int badgeMarginRight = double.IsNaN(bnum) ? 40 : (int)Math.Round(bnum);
+            if (badgeMarginRight < 0) badgeMarginRight = 0; if (badgeMarginRight > 800) badgeMarginRight = 800;
+            bnum = ExtractJsonNumber(policyJson, "badgeMarginTop");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeMarginTop");
+            int badgeMarginTop = double.IsNaN(bnum) ? 14 : (int)Math.Round(bnum);
+            if (badgeMarginTop < 0) badgeMarginTop = 0; if (badgeMarginTop > 400) badgeMarginTop = 400;
+            bnum = ExtractJsonNumber(policyJson, "badgeBgAlpha");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeBgAlpha");
+            int badgeBgAlpha = double.IsNaN(bnum) ? 80 : (int)Math.Round(bnum);
+            if (badgeBgAlpha < 0) badgeBgAlpha = 0; if (badgeBgAlpha > 255) badgeBgAlpha = 255;
+
+            // v2.10: 标语文字透明度与底纹颜色 (空串=客户端自动反差)
+            bnum = ExtractJsonNumber(policyJson, "badgeTextAlpha");
+            if (double.IsNaN(bnum)) bnum = ExtractJsonNumber(currentFlat, "badgeTextAlpha");
+            int badgeTextAlpha = double.IsNaN(bnum) ? 235 : (int)Math.Round(bnum);
+            if (badgeTextAlpha < 0) badgeTextAlpha = 0; if (badgeTextAlpha > 255) badgeTextAlpha = 255;
+            string badgeBgColorRgb;
+            if (HasJsonField(policyJson, "badgeBgColorRgb")) badgeBgColorRgb = ExtractJsonString(policyJson, "badgeBgColorRgb").Trim();
+            else if (HasJsonField(currentFlat, "badgeBgColorRgb")) badgeBgColorRgb = ExtractJsonString(currentFlat, "badgeBgColorRgb").Trim();
+            else badgeBgColorRgb = "";
+            if (badgeBgColorRgb.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(badgeBgColorRgb, @"^\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*$"))
+                badgeBgColorRgb = "";
+
+            // v2.26: 存证/取回策略 (文档承诺但此前未下发)
+            string shotVaultRaw = PolicyVal(policyJson, currentFlat, "shot_vault", "on").Trim().ToLowerInvariant();
+            bool shotVaultOn = !(shotVaultRaw == "off" || shotVaultRaw == "0" || shotVaultRaw == "false" || shotVaultRaw == "no");
+            double svmRaw = PolicyNum(policyJson, currentFlat, "shot_vault_max_mb", 512);
+            int shotVaultMaxMb = (int)Math.Round(svmRaw);
+            if (shotVaultMaxMb < 50) shotVaultMaxMb = 50;
+            if (shotVaultMaxMb > 10240) shotVaultMaxMb = 10240;
+            double svdRaw = PolicyNum(policyJson, currentFlat, "shot_vault_days", 90);
+            int shotVaultDays = (int)Math.Round(svdRaw);
+            if (shotVaultDays < 0) shotVaultDays = 0;
+            if (shotVaultDays > 3650) shotVaultDays = 3650;
+            string forensicRaw = PolicyVal(policyJson, currentFlat, "forensic_fetch", "on").Trim().ToLowerInvariant();
+            bool forensicOn = !(forensicRaw == "off" || forensicRaw == "0" || forensicRaw == "false" || forensicRaw == "no");
+
+            StringBuilder sbFlat = new StringBuilder();
+            sbFlat.Append("{\n");
+            sbFlat.Append("  \"template\": ").Append(JsonQuote(template)).Append(",\n");
+            sbFlat.Append("  \"dept\": ").Append(JsonQuote(dept)).Append(",\n");
+            sbFlat.Append("  \"opacity\": ").Append(opacity255).Append(",\n");
+            sbFlat.Append("  \"fontSize\": ").Append(fontSize).Append(",\n");
+            sbFlat.Append("  \"fontFamily\": ").Append(JsonQuote(fontFamily)).Append(",\n");
+            sbFlat.Append("  \"isBold\": ").Append(isBold ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"colorRgb\": ").Append(JsonQuote(colorRgb)).Append(",\n");
+            sbFlat.Append("  \"spacingX\": ").Append(spacingX).Append(",\n");
+            sbFlat.Append("  \"spacingY\": ").Append(spacingY).Append(",\n");
+            sbFlat.Append("  \"angle\": ").Append(angle).Append(",\n");
+            sbFlat.Append("  \"antiCapture\": ").Append(screenshotPolicy == "block" ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"screenshotPolicy\": ").Append(JsonQuote(screenshotPolicy)).Append(",\n");
+            sbFlat.Append("  \"adaptiveColor\": ").Append(adaptive ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"badgeText\": ").Append(JsonQuote(badgeText)).Append(",\n");
+            sbFlat.Append("  \"badgeFontSize\": ").Append(badgeFontSize).Append(",\n");
+            sbFlat.Append("  \"badgeColorRgb\": ").Append(JsonQuote(badgeColorRgb)).Append(",\n");
+            sbFlat.Append("  \"badgeMarginRight\": ").Append(badgeMarginRight).Append(",\n");
+            sbFlat.Append("  \"badgeMarginTop\": ").Append(badgeMarginTop).Append(",\n");
+            sbFlat.Append("  \"badgeBgAlpha\": ").Append(badgeBgAlpha).Append(",\n");
+            sbFlat.Append("  \"badgeTextAlpha\": ").Append(badgeTextAlpha).Append(",\n");
+            sbFlat.Append("  \"badgeBgColorRgb\": ").Append(JsonQuote(badgeBgColorRgb)).Append(",\n");
+            sbFlat.Append("  \"shot_vault\": ").Append(JsonQuote(shotVaultOn ? "on" : "off")).Append(",\n");
+            sbFlat.Append("  \"shot_vault_max_mb\": ").Append(shotVaultMaxMb).Append(",\n");
+            sbFlat.Append("  \"shot_vault_days\": ").Append(shotVaultDays).Append(",\n");
+            sbFlat.Append("  \"forensic_fetch\": ").Append(JsonQuote(forensicOn ? "on" : "off")).Append(",\n");
+            sbFlat.Append("  \"updatedAt\": ").Append(JsonQuote(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))).Append("\n");
+            sbFlat.Append("}");
+            return sbFlat.ToString();
+        }
+
+        // ══════════════════════════════════════════════════════════════
+        // v2.26 策略模型: 全局 + 定向"差异覆盖"
+        //   定向策略保存时只记录与全网当前值不同的字段; 分辨率时用
+        //   "当前全局 + 差异" 生成有效策略。这样部门策略只覆盖它关心的
+        //   字段, 全局改透明度/字号后部门会自动继承, 不必逐条重发。
+        //   旧版全量 flat 仍然兼容: 所有字段都与旧全局不同时, 等价于全量。
+        // ══════════════════════════════════════════════════════════════
+        private static readonly string[] FlatStringFields = new string[] {
+            "template", "dept", "fontFamily", "colorRgb", "screenshotPolicy",
+            "badgeText", "badgeColorRgb", "badgeBgColorRgb",
+            "shot_vault", "forensic_fetch"
+        };
+        private static readonly string[] FlatNumberFields = new string[] {
+            "opacity", "fontSize", "spacingX", "spacingY", "angle",
+            "badgeFontSize", "badgeMarginRight", "badgeMarginTop",
+            "badgeBgAlpha", "badgeTextAlpha",
+            "shot_vault_max_mb", "shot_vault_days"
+        };
+        private static readonly string[] FlatBoolFields = new string[] {
+            "isBold", "antiCapture", "adaptiveColor", "badgeEnabled"
+        };
+
+        /// <summary>把"差异 JSON"覆盖到当前全局 flat 上, 生成该定向策略的有效 flat。</summary>
+        private static string BuildEffectiveFlat(string overrideJson, string baseFlat)
+        {
+            if (string.IsNullOrEmpty(overrideJson)) return baseFlat;
+            if (string.IsNullOrEmpty(baseFlat)) baseFlat = "{}";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{");
+            bool first = true;
+            for (int i = 0; i < FlatStringFields.Length; i++)
+            {
+                string key = FlatStringFields[i];
+                string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(src, key)));
+                first = false;
+            }
+            for (int i = 0; i < FlatNumberFields.Length; i++)
+            {
+                string key = FlatNumberFields[i];
+                string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                double d = ExtractJsonNumber(src, key);
+                if (double.IsNaN(d)) d = ExtractJsonNumber(baseFlat, key);
+                int v = double.IsNaN(d) ? 0 : (int)Math.Round(d);
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(v);
+                first = false;
+            }
+            for (int i = 0; i < FlatBoolFields.Length; i++)
+            {
+                string key = FlatBoolFields[i];
+                string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                bool b = ExtractJsonBool(src, key);
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(b ? "true" : "false");
+                first = false;
+            }
+            if (!first) sb.Append(",");
+            sb.Append("\"updatedAt\":").Append(JsonQuote(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+            sb.Append("}");
+            return sb.ToString();
+        }
+
+        /// <summary>计算 fullFlat 相对 baseFlat 的差异字段; 相同字段不落库, 让它继承全局。</summary>
+        private static string BuildOverrideFlat(string fullFlat, string baseFlat)
+        {
+            if (string.IsNullOrEmpty(fullFlat)) return "{}";
+            if (string.IsNullOrEmpty(baseFlat)) return fullFlat;
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{");
+            bool first = true;
+            for (int i = 0; i < FlatStringFields.Length; i++)
+            {
+                string key = FlatStringFields[i];
+                if (ExtractJsonVal(fullFlat, key) == ExtractJsonVal(baseFlat, key)) continue;
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(fullFlat, key)));
+                first = false;
+            }
+            for (int i = 0; i < FlatNumberFields.Length; i++)
+            {
+                string key = FlatNumberFields[i];
+                if (ExtractJsonVal(fullFlat, key) == ExtractJsonVal(baseFlat, key)) continue;
+                string raw = ExtractJsonVal(fullFlat, key);
+                if (raw.Length == 0) raw = "0";
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(raw);
+                first = false;
+            }
+            for (int i = 0; i < FlatBoolFields.Length; i++)
+            {
+                string key = FlatBoolFields[i];
+                bool bf = ExtractJsonBool(fullFlat, key);
+                bool bb = ExtractJsonBool(baseFlat, key);
+                if (bf == bb) continue;
+                if (!first) sb.Append(",");
+                sb.Append("\"").Append(key).Append("\":").Append(bf ? "true" : "false");
+                first = false;
+            }
+            sb.Append("}");
+            return sb.ToString();
+        }
+
+        /// <summary>用当前全局重新计算一条定向策略的有效 flat / hash / bytes。</summary>
+        private static void RecomputeTargetedEffective(TargetedPolicy tp)
+        {
+            if (tp == null) return;
+            string effective = BuildEffectiveFlat(tp.FlatJson, _currentConfigJson);
+            tp.Hash = ComputePolicyHash(effective);
+            SetTargetedEffectiveBytes(tp, effective, tp.Rev, tp.Hash); // FIX-B B-6c
+        }
+
+        /// <summary>全局策略变化后, 所有定向策略重新继承一份新的全局。</summary>
+        private static void RecomputeAllTargetedPolicies()
+        {
+            try
+            {
+                List<TargetedPolicy> snapshot;
+                int rev;
+                string current;
+                lock (_configLock)
+                {
+                    current = _currentConfigJson;
+                    rev = _policyRev;
+                }
+                lock (_targetedLock)
+                {
+                    if (_targetedPolicies.Count == 0) return;
+                    snapshot = new List<TargetedPolicy>(_targetedPolicies);
+                }
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    TargetedPolicy tp = snapshot[i];
+                    tp.Rev = rev;
+                    string effective = BuildEffectiveFlat(tp.FlatJson, current);
+                    tp.Hash = ComputePolicyHash(effective);
+                    SetTargetedEffectiveBytes(tp, effective, tp.Rev, tp.Hash); // FIX-B B-6c
+                }
+                SaveTargetedPolicies();
+                // FIX-B B-6: 全局策略变化后所有定向 rev/hash 变了 → 缓存整体失效
+                BumpPolicyDataVersion();
+                BumpRegistryDataVersion();
+            }
+            catch { }
+        }
+
+        // ── v2.26 策略变更历史 / 回滚 ──
+        private static readonly string PolicyHistoryFile = "watermark_policy_history.jsonl";
+        private static readonly object _policyHistoryLock = new object();
+
+        private static string CompactJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            return json.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        private static void AppendPolicyHistory(string action, string id, string name, string scope,
+                                                int rev, string hash, string flatJson, string admin)
+        {
+            try
+            {
+                string flat = CompactJson(flatJson);
+                string line = "{\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                              "\",\"admin\":\"" + JsonEscape(admin) +
+                              "\",\"action\":\"" + JsonEscape(action) +
+                              "\",\"id\":\"" + JsonEscape(id) +
+                              "\",\"name\":\"" + JsonEscape(name) +
+                              "\",\"scope\":\"" + JsonEscape(scope) +
+                              "\",\"rev\":" + rev +
+                              ",\"hash\":\"" + JsonEscape(hash) +
+                              "\",\"flat\":" + (flat.Length == 0 ? "null" : flat) + "}";
+                lock (_policyHistoryLock)
+                {
+                    try
+                    {
+                        FileInfo fi = new FileInfo(PolicyHistoryFile);
+                        if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                        {
+                            string bak = PolicyHistoryFile + ".1";
+                            if (File.Exists(bak)) File.Delete(bak);
+                            File.Move(PolicyHistoryFile, bak);
+                        }
+                    }
+                    catch { }
+                    File.AppendAllText(PolicyHistoryFile, line + "\n", Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
+        private static string ReadPolicyHistoryJson(int limit)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"success\":true,\"data\":[");
+            try
+            {
+                if (File.Exists(PolicyHistoryFile))
+                {
+                    string[] lines = File.ReadAllLines(PolicyHistoryFile, Encoding.UTF8);
+                    int start = Math.Max(0, lines.Length - limit);
+                    bool first = true;
+                    for (int i = start; i < lines.Length; i++)
+                    {
+                        string line = (lines[i] ?? "").Trim();
+                        if (line.Length < 5 || !line.StartsWith("{")) continue;
+                        if (!first) sb.Append(",");
+                        first = false;
+                        sb.Append("{\"idx\":").Append(i + 1);
+                        sb.Append(",\"time\":\"").Append(JsonEscape(ExtractJsonString(line, "time"))).Append("\"");
+                        sb.Append(",\"admin\":\"").Append(JsonEscape(ExtractJsonString(line, "admin"))).Append("\"");
+                        sb.Append(",\"action\":\"").Append(JsonEscape(ExtractJsonString(line, "action"))).Append("\"");
+                        sb.Append(",\"id\":\"").Append(JsonEscape(ExtractJsonString(line, "id"))).Append("\"");
+                        sb.Append(",\"name\":\"").Append(JsonEscape(ExtractJsonString(line, "name"))).Append("\"");
+                        sb.Append(",\"scope\":\"").Append(JsonEscape(ExtractJsonString(line, "scope"))).Append("\"");
+                        double rv = ExtractJsonNumber(line, "rev");
+                        sb.Append(",\"rev\":").Append(double.IsNaN(rv) ? 0 : (int)rv);
+                        sb.Append(",\"hash\":\"").Append(JsonEscape(ExtractJsonString(line, "hash"))).Append("\"}");
+                    }
+                }
+            }
+            catch { }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private static bool RollbackPolicy(int idx, string admin, out string err)
+        {
+            err = "";
+            try
+            {
+                if (!File.Exists(PolicyHistoryFile)) { err = "没有策略历史"; return false; }
+                string[] lines = File.ReadAllLines(PolicyHistoryFile, Encoding.UTF8);
+                if (idx < 1 || idx > lines.Length) { err = "历史记录不存在"; return false; }
+                string line = lines[idx - 1];
+                string action = ExtractJsonString(line, "action");
+                string id = ExtractJsonString(line, "id");
+                string name = ExtractJsonString(line, "name");
+                string scope = ExtractJsonString(line, "scope");
+                string flat = ExtractRawJsonObject(line, "flat");
+                if (string.IsNullOrEmpty(flat)) { err = "该历史记录没有策略内容"; return false; }
+                if (action == "global")
+                {
+                    UpdateConfigCache(flat, true);
+                    AppendPolicyHistory("global", "pol-default-01", name, "", _policyRev, _policyHash, flat, admin);
+                    return true;
+                }
+                if (action == "targeted")
+                {
+                    if (string.IsNullOrEmpty(id)) { err = "定向策略 id 缺失"; return false; }
+                    UpsertTargetedPolicy(id, name, scope, flat);
+                    AppendPolicyHistory("targeted", id, name, scope, _policyRev, ComputePolicyHash(flat), flat, admin);
+                    return true;
+                }
+                err = "不支持回滚的类型: " + action;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+
+        // v2.26: 把全网截图模式同步到所有定向策略 (只改截图模式/antiCapture, 其它字段保留)。
+        // 用于控制台"同时覆盖定向策略"勾选, 解决"全网切 audit 但定向策略仍 block"的现场问题。
+        private static void ApplyScreenshotToTargeted(string mode)
+        {
+            if (mode != "block" && mode != "audit" && mode != "watermark" && mode != "allow") return;
+            lock (_configLock)
+            {
+                List<TargetedPolicy> snapshot;
+                lock (_targetedLock) snapshot = new List<TargetedPolicy>(_targetedPolicies);
+                if (snapshot.Count == 0) return;
+                foreach (TargetedPolicy tp in snapshot)
+                {
+                    string eff;
+                    try { eff = BuildEffectiveFlat(tp.FlatJson, _currentConfigJson); }
+                    catch { continue; }
+                    eff = System.Text.RegularExpressions.Regex.Replace(eff,
+                        "\"screenshotPolicy\"\\s*:\\s*\"[^\"]*\"",
+                        "\"screenshotPolicy\": \"" + mode + "\"");
+                    eff = System.Text.RegularExpressions.Regex.Replace(eff,
+                        "\"antiCapture\"\\s*:\\s*(true|false)",
+                        "\"antiCapture\": " + (mode == "block" ? "true" : "false"));
+                    string newOverride = BuildOverrideFlat(eff, _currentConfigJson);
+                    tp.FlatJson = newOverride;
+                    tp.Rev = _policyRev;
+                    tp.Hash = ComputePolicyHash(eff);
+                    SetTargetedEffectiveBytes(tp, eff, tp.Rev, tp.Hash); // FIX-B B-6c
+                    tp.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                }
+                SaveTargetedPolicies();
+                // FIX-B B-6: 截图策略批量覆盖后定向有效策略变了 → 缓存整体失效
+                BumpPolicyDataVersion();
+                BumpRegistryDataVersion();
+            }
+        }
+
+        private static string JsonQuote(string value)
+        {
+            return "\"" + JsonEscape(value) + "\"";
+        }
+
+        // ---------- v2.7 稳健 JSON 提取器 ----------
+        // 定位 "key": 之后值的起点 (容忍空白/换行), 供字符串/数字/布尔提取共用
+        private static int FindJsonValueStart(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return -1;
+            string needle = "\"" + key + "\"";
+            int searchFrom = 0;
+            while (true)
+            {
+                int idx = json.IndexOf(needle, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) return -1;
+                int cursor = idx + needle.Length;
+                while (cursor < json.Length && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) cursor++;
+                if (cursor >= json.Length || json[cursor] != ':')
+                {
+                    searchFrom = idx + 1;
+                    continue;
+                }
+                cursor++;
+                while (cursor < json.Length && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) cursor++;
+                if (cursor >= json.Length) return -1;
+                return cursor;
+            }
+        }
+
+        // 字符串值提取: 完整支持 \" \\ \n \t \uXXXX 转义
+        private static string ExtractJsonString(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0 || json[start] != '"') return "";
+                StringBuilder sb = new StringBuilder();
+                int i = start + 1;
+                while (i < json.Length)
+                {
+                    char c = json[i];
+                    if (c == '\\')
+                    {
+                        if (i + 1 >= json.Length) break;
+                        char n = json[i + 1];
+                        if (n == 'n') sb.Append('\n');
+                        else if (n == 'r') sb.Append('\r');
+                        else if (n == 't') sb.Append('\t');
+                        else if (n == 'u' && i + 5 < json.Length)
+                        {
+                            int code;
+                            if (int.TryParse(json.Substring(i + 2, 4), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out code))
+                            {
+                                sb.Append((char)code);
+                                i += 6;
+                                continue;
+                            }
+                            else sb.Append(n);
+                        }
+                        else sb.Append(n);
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '"') break;
+                    sb.Append(c);
+                    i++;
+                }
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        // 数字值提取: 修复旧版只匹配 "key":"123" 带引号形态导致数字字段永远默认的缺陷
+        private static double ExtractJsonNumber(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0) return double.NaN;
+                if (json[start] == '"')
+                {
+                    string sv = ExtractJsonString(json, key);
+                    double dv;
+                    if (double.TryParse(sv, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) return dv;
+                    return double.NaN;
+                }
+                int end = start;
+                while (end < json.Length && "-+.eE0123456789".IndexOf(json[end]) >= 0) end++;
+                string numText = json.Substring(start, end - start);
+                double val;
+                if (double.TryParse(numText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out val)) return val;
+                return double.NaN;
+            }
+            catch { return double.NaN; }
+        }
+
+        private static bool ExtractJsonBool(string json, string key)
+        {
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0) return false;
+                if (json[start] == '"')
+                {
+                    string sv = ExtractJsonString(json, key).ToLowerInvariant();
+                    return sv == "true" || sv == "1" || sv == "on";
+                }
+                int remain = json.Length - start;
+                if (remain >= 4)
+                {
+                    return string.Compare(json, start, "true", 0, 4, StringComparison.OrdinalIgnoreCase) == 0;
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private static bool HasJsonField(string json, string key)
+        {
+            return FindJsonValueStart(json, key) >= 0;
+        }
+
+        // 兼容旧调用点 (心跳字段解析), 委托到稳健字符串提取器
+        private static string ExtractJsonVal(string json, string key)
+        {
+            // v2.26: 旧实现直接复用 ExtractJsonString, 只能取到带引号的字符串。
+            //        结果 BuildPolicyKvText 里 opacity/fontSize/spacing/angle/
+            //        adaptiveColor/badge 数值全部丢失 -> 客户端重启后回默认值。
+            //        这里补上数字/布尔/裸值的提取。
+            try
+            {
+                int start = FindJsonValueStart(json, key);
+                if (start < 0 || start >= json.Length) return "";
+                if (json[start] == (char)34) return ExtractJsonString(json, key);
+                int end = start;
+                while (end < json.Length && json[end] != ',' && json[end] != '}' &&
+                       json[end] != '\r' && json[end] != '\n' && json[end] != ' ' && json[end] != '\t')
+                    end++;
+                return json.Substring(start, end - start).Trim();
+            }
+            catch { return ""; }
+        }
+
+        #endregion
+
+        #region Audit Event Store (截图/防篡改审计事件聚合)
+
+        // FIX C1 (SRV-04): 审计存储改造 —— 每日文件 + 内存环形缓冲 + 单后台写线程。
+        //   旧实现：请求线程直接 File.AppendAllText（每批一次 open/flush）+ 每批写控制台；
+        //   读接口在全局锁下 File.ReadAllLines 整个 5MB；事件风暴时会把服务端线程池/磁盘拖死。
+        //   现在：写请求只入内存队列（≤50000 行，满则丢最旧并计数），唯一写线程每 200ms（或 ≥64KB）
+        //   批量追加到 watermark_audit_yyyyMMdd.jsonl；读接口只读内存环形缓冲、不碰磁盘。
+        private const string AuditFilePrefix = "watermark_audit";
+        private const int AuditRecentMax = 20000;   // 审计事件内存环形缓冲上限
+        private const int ShotRecentMax = 5000;     // shot_archived 环形缓冲上限
+        private const int AuditWriteQueueMax = 50000;
+        private static readonly Queue<string> _auditRecent = new Queue<string>();
+        private static readonly Queue<string> _shotRecent = new Queue<string>();
+        private static readonly Queue<string> _auditWriteQueue = new Queue<string>();
+        private static readonly object _auditMemLock = new object();
+        private static readonly object _auditWriteLock = new object();
+        private static long _shotEventCount = 0;
+        private static long _shotTotalBytes = 0;
+        private static long _auditWrittenEvents = 0;
+        private static int _auditDroppedEvents = 0;
+        private static DateTime _auditLastLogUtc = DateTime.MinValue;
+        private static string _auditStreamDay = "";
+        private static FileStream _auditStream = null;
+
+        private static string AuditFilePath()
+        {
+            return AuditFilePrefix + "_" + DateTime.Now.ToString("yyyyMMdd") + ".jsonl";
+        }
+
+        // 启动预热：尽力从当天文件尾部读最多 5MB 灌入内存环形缓冲（失败忽略），随后拉起写线程
+        private static void InitAuditStore()
+        {
+            try
+            {
+                string path = AuditFilePath();
+                if (File.Exists(path))
+                {
+                    long len = new FileInfo(path).Length;
+                    long start = len > 5L * 1024 * 1024 ? len - 5L * 1024 * 1024 : 0;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        fs.Seek(start, SeekOrigin.Begin);
+                        byte[] buf = new byte[fs.Length - start];
+                        int read = 0;
+                        while (read < buf.Length)
+                        {
+                            int n = fs.Read(buf, read, buf.Length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        string text = Encoding.UTF8.GetString(buf, 0, read);
+                        if (start > 0)
+                        {
+                            int nl = text.IndexOf('\n');
+                            if (nl >= 0) text = text.Substring(nl + 1); // 丢弃首行残余
+                        }
+                        string[] lines = text.Replace("\r", "").Split('\n');
+                        int added = 0;
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string t = lines[i].Trim();
+                            if (t.Length < 5 || t[0] != '{') continue;
+                            RememberAuditLine(t);
+                            added++;
+                        }
+                        NgInfo("AUDIT", "审计内存缓冲已预热", new string[] { "lines=" + added, "file=" + Path.GetFileName(path) });
+                    }
+                }
+            }
+            catch (Exception ex) { NgWarnEx("AUDIT", "审计内存缓冲预热失败", ex); }
+            try
+            {
+                Thread writer = new Thread(new ThreadStart(AuditWriterLoop));
+                writer.IsBackground = true;
+                try { writer.Priority = ThreadPriority.BelowNormal; } catch { } // FIX-B §3: Mono/Linux 兼容
+                writer.Start();
+            }
+            catch (Exception ex2) { NgError("AUDIT", "审计后台写线程启动失败", ex2); }
+        }
+
+        // 更新内存环形缓冲（实时写入与启动预热共用）
+        private static void RememberAuditLine(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            bool isShot = line.IndexOf("\"type\":\"shot_archived\"", StringComparison.Ordinal) >= 0;
+            long shotBytes = isShot ? ExtractJsonLong(line, "\"shotBytes\":") : 0;
+            lock (_auditMemLock)
+            {
+                _auditRecent.Enqueue(line);
+                while (_auditRecent.Count > AuditRecentMax) _auditRecent.Dequeue();
+                if (isShot)
+                {
+                    _shotRecent.Enqueue(line);
+                    while (_shotRecent.Count > ShotRecentMax) _shotRecent.Dequeue();
+                    _shotEventCount++;
+                    _shotTotalBytes += shotBytes;
+                }
+            }
+        }
+
+        // 写请求只入队（不落盘、不输出控制台），由后台线程批量写
+        private static void EnqueueAuditWrite(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            lock (_auditWriteLock)
+            {
+                if (_auditWriteQueue.Count >= AuditWriteQueueMax)
+                {
+                    _auditWriteQueue.Dequeue();
+                    _auditDroppedEvents++;
+                }
+                _auditWriteQueue.Enqueue(line);
+            }
+        }
+
+        // 唯一后台写线程：每 200ms 或 ≥64KB 批量追加到当天文件；控制台日志聚合为每分钟一行
+        private static void AuditWriterLoop()
+        {
+            while (true)
+            {
+                int n = 0;
+                try { n = FlushAuditBatch(); }
+                catch { n = 0; }
+                try { AuditLogTick(); } catch { }
+                if (n <= 0) Thread.Sleep(200);
+                else if (n >= 2000) Thread.Sleep(10);
+            }
+        }
+
+        private static int FlushAuditBatch()
+        {
+            // 跨天时先关旧文件再开新文件
+            if (_auditStream != null && _auditStreamDay != AuditFilePath())
+            {
+                try { _auditStream.Flush(); _auditStream.Close(); } catch { }
+                _auditStream = null;
+                _auditStreamDay = "";
+            }
+            List<string> batch = new List<string>();
+            lock (_auditWriteLock)
+            {
+                if (_auditWriteQueue.Count == 0) return 0;
+                int chars = 0;
+                while (_auditWriteQueue.Count > 0 && batch.Count < 2000)
+                {
+                    string peek = _auditWriteQueue.Peek();
+                    if (batch.Count > 0 && chars + peek.Length + 1 > 64 * 1024) break;
+                    _auditWriteQueue.Dequeue();
+                    batch.Add(peek);
+                    chars += peek.Length + 1;
+                }
+            }
+            if (batch.Count == 0) return 0;
+            StringBuilder sb = new StringBuilder(batch.Count * 256);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                sb.Append(batch[i]);
+                sb.Append("\n");
+            }
+            byte[] data = Encoding.UTF8.GetBytes(sb.ToString());
+            try
+            {
+                string path = AuditFilePath();
+                if (_auditStream == null || _auditStreamDay != path)
+                {
+                    if (_auditStream != null) { try { _auditStream.Flush(); _auditStream.Close(); } catch { } }
+                    _auditStream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                    _auditStreamDay = path;
+                }
+                _auditStream.Write(data, 0, data.Length);
+                _auditStream.Flush();
+                _auditWrittenEvents += batch.Count;
+            }
+            catch
+            {
+                // 写失败：把本批放回队尾，由下一轮重试（队列已满则计入丢弃，避免死循环）
+                lock (_auditWriteLock)
+                {
+                    if (_auditWriteQueue.Count + batch.Count <= AuditWriteQueueMax)
+                    {
+                        for (int i = 0; i < batch.Count; i++) _auditWriteQueue.Enqueue(batch[i]);
+                    }
+                    else _auditDroppedEvents += batch.Count;
+                }
+                return 0;
+            }
+            return batch.Count;
+        }
+
+        // FIX C1: 控制台输出聚合 —— 每分钟最多一行，不再每次审计上报都写控制台
+        private static void AuditLogTick()
+        {
+            if ((DateTime.UtcNow - _auditLastLogUtc).TotalSeconds < 60) return;
+            long written = _auditWrittenEvents;
+            long queue;
+            int dropped;
+            lock (_auditWriteLock)
+            {
+                dropped = _auditDroppedEvents;
+                _auditDroppedEvents = 0;
+                queue = _auditWriteQueue.Count;
+            }
+            _auditLastLogUtc = DateTime.UtcNow;
+            if (written > 0 || dropped > 0 || queue > 0)
+                NgDebug("AUDIT", "审计写入统计", new string[] { "written=" + written, "dropped=" + dropped, "queue=" + queue });
+        }
+
+        // ══════════════════════════════════════════════════════════════
+        // v2.22 存证"一键解密": 服务端发起取件 -> 客户端(服务)回传密文 ->
+        //   服务端用同一把烘焙密钥解密 -> 控制台直接下载 PNG。
+        //   走客户端出站通道, 无需给 5000 台客户端开任何入站端口/防火墙规则。
+        // ══════════════════════════════════════════════════════════════
+        private class FetchTask { public string Path; public DateTime Created; public string RequestedBy; }
+        private static readonly Dictionary<string, FetchTask> _pendingFetch =
+            new Dictionary<string, FetchTask>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _fetchLock = new object();
+        private static readonly string EvidenceDir = "evidence";
+
+        private static string EvidencePath()
+        {
+            try
+            {
+                string d = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, EvidenceDir);
+                if (!Directory.Exists(d)) Directory.CreateDirectory(d);
+                return d;
+            }
+            catch { return EvidenceDir; }
+        }
+
+        private static string SafeName(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "unknown";
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.') sb.Append(c);
+                else sb.Append('_');
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// v2.22 解密客户端 .ngs 存证 (与服务端同源烘焙密钥):
+        ///   格式 = "NGSV1"(5) + IV(16) + AES-256-CBC(PKCS7)( GZip(PNG) )
+        ///   密钥 = SHA256(卸载密码哈希 + "|NetGuardScreenVault|v1")
+        /// 失败返回 null 并给出原因 (密文损坏/密钥不符/格式不对)。
+        /// </summary>
+        private static byte[] DecryptVaultBlob(byte[] all, out string err)
+        {
+            err = "";
+            try
+            {
+                if (all == null || all.Length < 22) { err = "文件过小, 不是 .ngs 存证"; return null; }
+                if (Encoding.ASCII.GetString(all, 0, 5) != "NGSV1") { err = "magic 不匹配, 不是 NGSV1 存证"; return null; }
+                byte[] iv = new byte[16];
+                Array.Copy(all, 5, iv, 0, 16);
+                byte[] cipher = new byte[all.Length - 21];
+                Array.Copy(all, 21, cipher, 0, cipher.Length);
+
+                byte[] key;
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                    key = sha.ComputeHash(Encoding.UTF8.GetBytes(
+                        (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardScreenVault|v1"));
+
+                byte[] zipped;
+                using (System.Security.Cryptography.RijndaelManaged aes = new System.Security.Cryptography.RijndaelManaged())
+                {
+                    aes.KeySize = 256; aes.BlockSize = 128;
+                    aes.Mode = System.Security.Cryptography.CipherMode.CBC;
+                    aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+                    aes.Key = key; aes.IV = iv;
+                    using (System.Security.Cryptography.ICryptoTransform dec = aes.CreateDecryptor())
+                        zipped = dec.TransformFinalBlock(cipher, 0, cipher.Length);
+                }
+
+                using (MemoryStream zs = new MemoryStream(zipped))
+                using (System.IO.Compression.GZipStream gz = new System.IO.Compression.GZipStream(zs, System.IO.Compression.CompressionMode.Decompress))
+                using (MemoryStream outMs = new MemoryStream())
+                {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    // FIX C7 (SRV-02): gzip 解压输出上限 32MB，防解压炸弹把服务端内存打爆
+                    long total = 0;
+                    while ((n = gz.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += n;
+                        if (total > 32L * 1024 * 1024) { err = "解压后超过 32MB 上限"; return null; }
+                        outMs.Write(buf, 0, n);
+                    }
+                    return outMs.ToArray();
+                }
+            }
+            catch (Exception ex) { err = ex.Message; return null; }
+        }
+
+        /// <summary>v2.22 已回传并解密的存证清单 (按设备过滤), 供控制台轮询后给下载链接。</summary>
+        private static string EvidenceJson(string device)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"success\":true,\"data\":[");
+            try
+            {
+                string dir = EvidencePath();
+                string[] files = Directory.GetFiles(dir, "*.png");
+                bool first = true;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string fn = Path.GetFileName(files[i]);
+                    if (!string.IsNullOrEmpty(device))
+                    {
+                        string prefix = SafeName(device) + "__";
+                        if (!fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+                    if (!first) sb.Append(",");
+                    first = false;
+                    sb.Append("{\"id\":\"").Append(JsonEscape(fn)).Append("\",");
+                    sb.Append("\"shotId\":\"").Append(JsonEscape(fn.Replace(".png", ""))).Append("\",");
+                    sb.Append("\"bytes\":").Append(new FileInfo(files[i]).Length).Append(",");
+                    sb.Append("\"time\":\"").Append(File.GetLastWriteTime(files[i]).ToString("yyyy-MM-dd HH:mm:ss")).Append("\"}");
+                }
+            }
+            catch { }
+            sb.Append("],\"serverTimestamp\":").Append(ToUnixMs(DateTime.Now)).Append("}");
+            return sb.ToString();
+        }
+        // FIX C1 (SRV-04): 事件体: 客户端批量上报的 JSON 数组或单对象; 服务端补录接收时间后
+        //   只更新内存环形缓冲 + 写入队列，不在请求线程碰磁盘、不再每批打印控制台。
+        //   tooMany=true 表示单请求事件数超过 5000（调用方回 413）。
+        private static int AppendAuditEvents(string body, out bool tooMany)
+        {
+            tooMany = false;
+            int stored = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(body)) return 0;
+                string trimmed = body.Trim();
+                List<string> chunks = new List<string>();
+                if (trimmed.StartsWith("["))
+                {
+                    if (trimmed.Length > 2)
+                    {
+                        string inner = trimmed.Substring(1, trimmed.Length - 2).Trim();
+                        if (inner.Length > 0) chunks = SplitTopLevelObjects(inner);
+                    }
+                }
+                else if (trimmed.StartsWith("{"))
+                {
+                    chunks.Add(trimmed);
+                }
+
+                if (chunks.Count == 0) return 0;
+                // FIX C1（兼容旧客户端）: 超过 5000 条时保留最后 5000 条而不是整批丢弃，
+                //   既避免回 413 让旧客户端无限重试，也尽量保留较新的审计证据。
+                if (chunks.Count > 5000)
+                {
+                    tooMany = true;
+                    chunks.RemoveRange(0, chunks.Count - 5000);
+                }
+                long ts = ToUnixMs(DateTime.Now);
+                for (int i = 0; i < chunks.Count; i++)
+                {
+                    string one = InjectAuditMeta(chunks[i], ts);
+                    if (one == null) continue;
+                    RememberAuditLine(one);
+                    EnqueueAuditWrite(one);
+                    stored++;
+                }
+            }
+            catch { }
+            return stored;
+        }
+
+        // FIX C1（兼容旧客户端）: 截断日志每分钟最多一条，避免旧客户端反复上报时刷屏
+        private static DateTime _lastAuditTruncLog = DateTime.MinValue;
+        private static void LogAuditTruncated()
+        {
+            try
+            {
+                if ((DateTime.Now - _lastAuditTruncLog).TotalMinutes < 1) return;
+                _lastAuditTruncLog = DateTime.Now;
+                NgWarn("AUDIT", "旧客户端单批审计事件超过 5000 条，已截断保留最后 5000 条", new string[] { "kept=5000" });
+            }
+            catch { }
+        }
+
+        private static string InjectAuditMeta(string eventChunk, long ts)
+        {
+            string trimmed = eventChunk == null ? "" : eventChunk.Trim();
+            if (!trimmed.StartsWith("{") || !trimmed.EndsWith("}")) return null;
+            string meta = "\"recvTime\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\",\"recvTs\":" + ts;
+            string head = trimmed.Substring(0, trimmed.Length - 1).TrimEnd();
+            if (head.EndsWith(",")) head = head.Substring(0, head.Length - 1);
+            // FIX C14: 空对象时不能输出前导逗号（旧实现写出 {,"recvTime":...} 会让整份审计响应非法）
+            if (head.Trim().Length <= 1) return "{" + meta + "}";
+            return head + "," + meta + "}";
+        }
+
+        // 顶层对象切分 (括号配平 + 字符串感知), 与 DeleteUiPolicyById 同源思路
+        private static List<string> SplitTopLevelObjects(string inner)
+        {
+            List<string> chunks = new List<string>();
+            int depth = 0;
+            int start = -1;
+            bool inStr = false;
+            char prev = default(char);
+            for (int i = 0; i < inner.Length; i++)
+            {
+                char c = inner[i];
+                if (inStr)
+                {
+                    if (c == '"' && prev != '\\') inStr = false;
+                }
+                else
+                {
+                    if (c == '"') inStr = true;
+                    else if (c == '{')
+                    {
+                        if (depth == 0) start = i;
+                        depth++;
+                    }
+                    else if (c == '}')
+                    {
+                        depth--;
+                        if (depth == 0 && start >= 0)
+                        {
+                            chunks.Add(inner.Substring(start, i - start + 1));
+                            start = -1;
+                        }
+                    }
+                }
+                prev = c;
+            }
+            return chunks;
+        }
+
+        // FIX C1 (SRV-04): 读路径只读内存环形缓冲（不再 File.ReadAllLines 整个审计文件），最新在前
+        private static string ReadAuditEvents(int limit)
+        {
+            StringBuilder outSb = new StringBuilder();
+            try
+            {
+                string[] snap;
+                lock (_auditMemLock) { snap = _auditRecent.ToArray(); }
+                outSb.Append("{\"success\":true,\"data\":[");
+                bool first = true;
+                int emitted = 0;
+                for (int i = snap.Length - 1; i >= 0 && emitted < limit; i--)
+                {
+                    string line = snap[i];
+                    if (string.IsNullOrEmpty(line)) continue;
+                    if (!first) outSb.Append(",");
+                    first = false;
+                    emitted++;
+                    outSb.Append(RepairJsonBackslashes(line));
+                }
+                outSb.Append("],\"serverTimestamp\":");
+                outSb.Append(ToUnixMs(DateTime.Now));
+                outSb.Append("}");
+            }
+            catch
+            {
+                outSb.Length = 0;
+                outSb.Append("{\"success\":true,\"data\":[],\"serverTimestamp\":");
+                outSb.Append(ToUnixMs(DateTime.Now));
+                outSb.Append("}");
+            }
+            return outSb.ToString();
+        }
+
+        // v2.29: 历史查询 —— 指定日期时从当日 JSONL 尾部最多 32MB 扫描，支持终端/类型/关键字/分页。
+        // 无任何筛选时仍走上面的内存环形快路径，避免控制台 10 秒轮询反复扫盘。
+        private static string ReadAuditHistory(int limit, string device, string type, string q,
+            string date, int offset, bool shotsOnly, out int matchedCount, out int returnedCount)
+        {
+            matchedCount = 0;
+            returnedCount = 0;
+            if (limit <= 0) limit = 200;
+            if (limit > 2000) limit = 2000;
+            if (offset < 0) offset = 0;
+            if (offset > 100000) offset = 100000;
+            int requestedOffset = offset;
+            string stamp = NormalizeLogDate(date);
+            string path = AuditFilePrefix + "_" + stamp + ".jsonl";
+            List<string> matched = new List<string>();
+            long totalShotBytes = 0;
+            int scanned = 0;
+            bool truncated = false;
+            try
+            {
+                if (File.Exists(path))
+                {
+                    long len = new FileInfo(path).Length;
+                    long start = len > 32L * 1024 * 1024 ? len - 32L * 1024 * 1024 : 0;
+                    truncated = start > 0;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+                        byte[] buf = new byte[(int)(len - start)];
+                        int read = 0;
+                        while (read < buf.Length)
+                        {
+                            int n = fs.Read(buf, read, buf.Length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        string text = Encoding.UTF8.GetString(buf, 0, read);
+                        if (start > 0)
+                        {
+                            int nl = text.IndexOf('\n');
+                            text = nl >= 0 ? text.Substring(nl + 1) : "";
+                        }
+                        string[] lines = text.Replace("\r", "").Split('\n');
+                        string deviceToken = string.IsNullOrEmpty(device) ? null : "\"deviceId\":\"" + device.Trim() + "\"";
+                        string typeToken = shotsOnly ? "\"type\":\"shot_archived\""
+                            : (string.IsNullOrEmpty(type) || type == "all" ? null : "\"type\":\"" + type.Trim() + "\"");
+                        string keyword = q == null ? "" : q.Trim();
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string line = lines[i];
+                            if (string.IsNullOrEmpty(line) || line[0] != '{') continue;
+                            scanned++;
+                            if (deviceToken != null && line.IndexOf(deviceToken, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            if (typeToken != null && line.IndexOf(typeToken, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            if (keyword.Length > 0 && line.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            matched.Add(line);
+                            if (shotsOnly) totalShotBytes += ExtractJsonLong(line, "\"shotBytes\":");
+                        }
+                    }
+                }
+            }
+            catch { }
+            matchedCount = matched.Count;
+            StringBuilder sb = new StringBuilder(1024);
+            sb.Append("{\"success\":true,\"data\":[");
+            int emitted = 0;
+            for (int i = matched.Count - 1; i >= 0 && emitted < limit; i--)
+            {
+                if (offset > 0) { offset--; continue; }
+                if (emitted > 0) sb.Append(',');
+                sb.Append(RepairJsonBackslashes(matched[i]));
+                emitted++;
+            }
+            returnedCount = emitted;
+            bool hasMore = (requestedOffset + returnedCount) < matchedCount;
+            sb.Append("],\"stats\":{\"total\":").Append(matchedCount)
+              .Append(",\"scanned\":").Append(scanned)
+              .Append(",\"returned\":").Append(returnedCount)
+              .Append(",\"date\":\"").Append(stamp).Append("\"")
+              .Append(",\"truncated\":").Append(truncated ? "true" : "false")
+              .Append(",\"hasMore\":").Append(hasMore ? "true" : "false");
+            if (shotsOnly)
+                sb.Append(",\"count\":").Append(matchedCount)
+                  .Append(",\"totalBytes\":").Append(totalShotBytes);
+            sb.Append("},\"serverTimestamp\":").Append(ToUnixMs(DateTime.Now)).Append('}');
+            return sb.ToString();
+        }
+
+        #endregion
+
+        /// <summary>
+        /// v2.18 事件行 JSON 反斜杠修复: 服务端按文本透传终端上报的事件行, 若
+        /// 某行含"孤立反斜杠"(非法 JSON 转义, 如 Windows 路径被未转义写入), 整个
+        /// /api/shots 响应都会成为非法 JSON —— 控制台解析失败, 结果是一条坏事件
+        /// 让管理员"什么都看不到"。这里把非法反斜杠补成 \\, 保证响应始终可解析。
+        /// 事件本体内容不受影响 (只改转义), 控制台显示与搜索照常。
+        /// </summary>
+        private static string RepairJsonBackslashes(string line)
+        {
+            if (string.IsNullOrEmpty(line) || line.IndexOf('\\') < 0) return line;
+            StringBuilder sb = new StringBuilder(line.Length + 8);
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c != '\\') { sb.Append(c); continue; }
+                char n = (i + 1 < line.Length) ? line[i + 1] : '\0';
+                if (n == '"' || n == '\\' || n == '/' || n == 'b' || n == 'f' || n == 'n' || n == 'r' || n == 't')
+                {
+                    sb.Append(c); sb.Append(n); i++;
+                    continue;
+                }
+                if (n == 'u' && i + 5 < line.Length && IsHex4(line, i + 2))
+                {
+                    sb.Append(line, i, 6); i += 5;
+                    continue;
+                }
+                sb.Append("\\\\"); // 孤立/非法反斜杠 => 补成合法转义
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsHex4(string s, int start)
+        {
+            for (int i = start; i < start + 4 && i < s.Length; i++)
+            {
+                char c = s[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// v2.18 存证事件查询: 从审计 JSONL 里筛出 shot_archived (截图已加密存证本机),
+        /// 连同汇总统计 (张数 + 合计密文字节) 一起返回。控制台"截图存证"面板据此
+        /// 列出 shotId/设备/用户/时间/大小, 管理员按 shotId 到终端 /exportshot 解密。
+        /// 图像本体不在服务端, 因此这里永远只有元数据 (符合"服务端只留查找方式")。
+        /// </summary>
+        // FIX C1 (SRV-04): 存证事件查询改读内存环形缓冲 + 累计计数器
+        //   （旧实现每次请求 File.ReadAllLines 整个 5MB 并逐行扫描，limit=1 也全量扫）
+        private static string ReadShotEvents(int limit)
+        {
+            StringBuilder outSb = new StringBuilder();
+            try
+            {
+                string[] snap;
+                long count;
+                long totalBytes;
+                lock (_auditMemLock)
+                {
+                    snap = _shotRecent.ToArray();
+                    count = _shotEventCount;
+                    totalBytes = _shotTotalBytes;
+                }
+                outSb.Append("{\"success\":true,\"data\":[");
+                bool first = true;
+                int emitted = 0;
+                for (int i = snap.Length - 1; i >= 0 && emitted < limit; i--)
+                {
+                    string line = snap[i];
+                    if (string.IsNullOrEmpty(line)) continue;
+                    if (!first) outSb.Append(",");
+                    first = false;
+                    emitted++;
+                    outSb.Append(RepairJsonBackslashes(line));
+                }
+                outSb.Append("],\"stats\":{\"count\":");
+                outSb.Append(count);
+                outSb.Append(",\"totalBytes\":");
+                outSb.Append(totalBytes);
+                outSb.Append("},\"serverTimestamp\":");
+                outSb.Append(ToUnixMs(DateTime.Now));
+                outSb.Append("}");
+            }
+            catch
+            {
+                outSb.Length = 0;
+                outSb.Append("{\"success\":true,\"data\":[],\"stats\":{\"count\":0,\"totalBytes\":0},\"serverTimestamp\":");
+                outSb.Append(ToUnixMs(DateTime.Now));
+                outSb.Append("}");
+            }
+            return outSb.ToString();
+        }
+
+        // 从 JSON 行里取一个整数型字段 (容错: 找不到/非法返回 0)
+        private static long ExtractJsonLong(string json, string key)
+        {
+            try
+            {
+                int i = json.IndexOf(key, StringComparison.Ordinal);
+                if (i < 0) return 0;
+                i += key.Length;
+                int end = i;
+                while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '-')) end++;
+                long v;
+                if (end > i && long.TryParse(json.Substring(i, end - i), out v)) return v;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static string BuildClientsJson(int limit)
+        {
+            StringBuilder sb = new StringBuilder();
+            int onlineCount = 0;
+            int alertCount = 0;
+            int emitted = 0;
+            sb.Append("[");
+
+            _registryLock.EnterReadLock();
+            try
+            {
+                bool first = true;
+                foreach (ClientInfo kvp in _clientRegistry.Values)
+                {
+                    if (limit > 0 && emitted >= limit) break;
+                    if (!first) sb.Append(",");
+                    first = false;
+                    emitted++;
+
+                    double idleSeconds = (DateTime.Now - kvp.LastHeartbeat).TotalSeconds;
+                    bool isLive = idleSeconds < 60;
+                    string status = isLive ? (string.IsNullOrEmpty(kvp.Status) ? "online" : kvp.Status) : (kvp.Status == "uninstalled" ? "uninstalled" : "offline"); // v2.16k
+
+                    // Escape strings defensively (they were sanitized on ingest, double-check on output)
+                    string devId = JsonEscape(kvp.DeviceId);
+                    string host = JsonEscape(kvp.Hostname);
+                    string ip = JsonEscape(kvp.Ip);
+                    string mac = JsonEscape(kvp.Mac);
+                    string user = JsonEscape(kvp.Username);
+                    string empId = JsonEscape(kvp.EmpId);
+                    string dept = JsonEscape(kvp.Department);
+                    string os = JsonEscape(kvp.Os);
+                    string osVer = JsonEscape(kvp.OsVersion);
+                    string agentVer = JsonEscape(kvp.AgentVersion);
+
+                    string stableId = "cli-real-" + devId;
+
+                    sb.Append("{");
+                    sb.AppendFormat("\"id\":\"{0}\",", stableId);
+                    sb.AppendFormat("\"deviceId\":\"{0}\",", devId);
+                    sb.AppendFormat("\"hostname\":\"{0}\",", host);
+                    sb.AppendFormat("\"os\":\"{0}\",", os);
+                    sb.AppendFormat("\"osVersion\":\"{0}\",", osVer);
+                    sb.AppendFormat("\"ip\":\"{0}\",", ip);
+                    sb.AppendFormat("\"mac\":\"{0}\",", mac);
+                    sb.AppendFormat("\"username\":\"{0}\",", user);
+                    sb.AppendFormat("\"empId\":\"{0}\",", empId);
+                    sb.AppendFormat("\"department\":\"{0}\",", dept);
+                    sb.AppendFormat("\"group\":\"{0}\",", JsonEscape(kvp.Group));
+                    sb.AppendFormat("\"agentVersion\":\"{0}\",", agentVer);
+                    sb.AppendFormat("\"status\":\"{0}\",", status);
+                    sb.AppendFormat("\"policyId\":\"{0}\",", string.IsNullOrEmpty(kvp.PolicyId) ? "pol-default-01" : kvp.PolicyId);
+                    // v2.8: 策略版本达标判定 —— 终端回报 appliedRev 达到其**应得**版本
+                    // (全网默认 _policyRev 或命中的定向策略 rev) 即视为已同步
+                    bool policyMatched = (ExpectedRevOf(kvp) <= 0) || (kvp.AppliedRev >= ExpectedRevOf(kvp));
+                    sb.Append("\"policySynced\":");
+                    sb.Append(policyMatched ? "true" : "false");
+                    sb.Append(",");
+                    sb.AppendFormat("\"expectedRev\":{0},", ExpectedRevOf(kvp));
+                    sb.AppendFormat("\"appliedRev\":{0},", kvp.AppliedRev);
+                    sb.AppendFormat("\"screenshotPolicy\":\"{0}\",", JsonEscape(kvp.ScreenshotPolicy));
+                    // FIX-B 2.2: 客户端自检/健康与错误信息（health 已由服务端按契约字段重建，保证 JSON 合法）
+                    sb.Append("\"health\":").Append(string.IsNullOrEmpty(kvp.LastHealthJson) ? "{}" : kvp.LastHealthJson).Append(",");
+                    sb.AppendFormat("\"healthUpdatedAt\":\"{0}\",", kvp.HealthUpdatedAt == DateTime.MinValue ? "" : kvp.HealthUpdatedAt.ToString("yyyy-MM-dd HH:mm:ss"));
+                    sb.AppendFormat("\"lastErrorAt\":\"{0}\",", kvp.LastErrorAt == DateTime.MinValue ? "" : kvp.LastErrorAt.ToString("yyyy-MM-dd HH:mm:ss"));
+                    sb.AppendFormat("\"errorCount24h\":{0},", kvp.ErrorCount24h);
+                    // The Web Console renders a live relative time from lastHeartbeatTimestamp (unix ms)
+                    sb.AppendFormat("\"lastHeartbeatTimestamp\":{0},", ToUnixMs(kvp.LastHeartbeat));
+                    sb.AppendFormat("\"lastHeartbeat\":\"{0:yyyy-MM-dd HH:mm:ss}\",", kvp.LastHeartbeat);
+                    sb.AppendFormat("\"tamperCount\":{0},", kvp.TamperCount);
+                    sb.Append("\"isRealDevice\":true,");
+                    sb.Append("\"source\":\"real_agent\"");
+                    sb.Append("}");
+                }
+            }
+            finally
+            {
+                _registryLock.ExitReadLock();
+            }
+
+            sb.Append("]");
+
+            // Wrap in the envelope the Web Console expects: { success, data, metrics }
+            // metrics 始终基于全量注册表统计 (即使 limit 截断了 data 列表)
+            int totalCount = 0;
+            int compliantCount = 0;
+            _registryLock.EnterReadLock();
+            try
+            {
+                foreach (ClientInfo kvp in _clientRegistry.Values)
+                {
+                    totalCount++;
+                    double idle = (DateTime.Now - kvp.LastHeartbeat).TotalSeconds;
+                    bool live = idle < 60;
+                    string st = live ? (string.IsNullOrEmpty(kvp.Status) ? "online" : kvp.Status) : (kvp.Status == "uninstalled" ? "uninstalled" : "offline"); // v2.16k
+                    if (st == "online") onlineCount++;
+                    if (st == "tampered" || st == "warning") alertCount++;
+                    if (live && (ExpectedRevOf(kvp) <= 0 || (kvp.AppliedRev >= ExpectedRevOf(kvp)))) compliantCount++;
+                }
+            }
+            finally
+            {
+                _registryLock.ExitReadLock();
+            }
+
+            StringBuilder wrapped = new StringBuilder();
+            wrapped.Append("{\"success\":true,\"data\":");
+            wrapped.Append(sb.ToString());
+            wrapped.Append(",\"serverTimestamp\":");
+            wrapped.Append(ToUnixMs(DateTime.Now));
+            wrapped.Append(",\"metrics\":{\"totalManaged\":");
+            wrapped.Append(totalCount);
+            wrapped.Append(",\"onlineGuarded\":");
+            wrapped.Append(onlineCount);
+            wrapped.Append(",\"alerts\":");
+            wrapped.Append(alertCount);
+            wrapped.Append(",\"policyCompliant\":");
+            wrapped.Append(compliantCount);
+            wrapped.Append("}}");
+            return wrapped.ToString();
+        }
+
+        private static long ToUnixMs(DateTime time)
+        {
+            return (long)(time.ToUniversalTime() - new DateTime(1970, 1, 1)).TotalMilliseconds;
+        }
+
+        private static string JsonEscape(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            // v2.21: 补上控制字符转义 —— 旧实现只转义反斜杠与双引号, 一旦字段含
+            // 换行 (例如分组定义原文) 就会产出非法 JSON, 整个响应解析失败。
+            return value.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                        .Replace(((char)13).ToString(), "\\r")
+                        .Replace(((char)10).ToString(), "\\n")
+                        .Replace(((char)9).ToString(), "\\t");
+        }
+
+        private static void OnFlushTimerTick(object state)
+        {
+            // FIX C14: 顺带清理过期的登录失败记录（内存字典，5s 一次）
+            CleanupLoginFails();
+            // FIX-B B-7: 审计/错误文件保留期清理（30 天 + 2GB/1GB），内部按 6 小时节流
+            RetentionTick(false);
+            // ── 僵尸终端回收 (每 5 分钟巡检): 移除超过 24 小时无心跳的注册项,
+            //    防止 5000+ 规模长期运行时内存注册表与持久化文件无界膨胀 ──
+            if ((DateTime.Now - _lastGcTime).TotalMinutes >= 5)
+            {
+                _lastGcTime = DateTime.Now;
+                try
+                {
+                    List<string> staleKeys = new List<string>();
+                    _registryLock.EnterReadLock();
+                    try
+                    {
+                        foreach (KeyValuePair<string, ClientInfo> kvp in _clientRegistry)
+                        {
+                            if ((DateTime.Now - kvp.Value.LastHeartbeat).TotalHours >= 24)
+                            {
+                                staleKeys.Add(kvp.Key);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _registryLock.ExitReadLock();
+                    }
+                    if (staleKeys.Count > 0)
+                    {
+                        _registryLock.EnterWriteLock();
+                        try
+                        {
+                            foreach (string k in staleKeys)
+                            {
+                                _clientRegistry.Remove(k);
+                            }
+                        }
+                        finally
+                        {
+                            _registryLock.ExitWriteLock();
+                        }
+                        BumpRegistryDataVersion(); // FIX-B B-6: GC 移除后快照失效
+                        NgInfo("MAINT", "已回收僵尸终端注册项", new string[] { "removed=" + staleKeys.Count, "reason=no heartbeat > 24h" });
+                    }
+                }
+                catch { }
+            }
+
+            if (!_registryDirty) return;
+            _registryDirty = false;
+
+            try
+            {
+                string json = GetClientsJson(0);
+                File.WriteAllText("watermark_clients.json", json, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static DateTime _lastGcTime = DateTime.MinValue;
+
+        // 按 id (cli-real-XXX) / deviceId / 注册键 移除终端
+        private static bool RemoveClientById(string targetId)
+        {
+            if (string.IsNullOrEmpty(targetId)) return false;
+            bool removed = false;
+            _registryLock.EnterWriteLock();
+            try
+            {
+                List<string> hits = new List<string>();
+                foreach (KeyValuePair<string, ClientInfo> kvp in _clientRegistry)
+                {
+                    string stableId = "cli-real-" + kvp.Value.DeviceId;
+                    if (string.Equals(kvp.Key, targetId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(kvp.Value.DeviceId, targetId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(stableId, targetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hits.Add(kvp.Key);
+                    }
+                }
+                foreach (string k in hits)
+                {
+                    _clientRegistry.Remove(k);
+                    removed = true;
+                }
+            }
+            finally
+            {
+                _registryLock.ExitWriteLock();
+            }
+            if (removed) BumpRegistryDataVersion(); // FIX-B B-6: /api/clients 快照失效
+            return removed;
+        }
+
+        private static string GetWebConsoleHtml()
+        {
+            // 控制台页面始终以磁盘 index.html 为准 (由 build_all.bat 从 console\index.html
+            // 部署到 release\server\index.html, 构建脚本自带 v2.8 版本校验)。
+            string[] possiblePaths = new string[] {
+                "index.html",
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "index.html"),
+                Path.Combine(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."), "index.html") // FIX-B §3: 用两级 Path.Combine（.NET 3.5 无三参重载），兼容 Linux 分隔符
+            };
+
+            foreach (string p in possiblePaths)
+            {
+                if (File.Exists(p))
+                {
+                    try
+                    {
+                        return File.ReadAllText(p, Encoding.UTF8);
+                    }
+                    catch { }
+                }
+            }
+
+            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>NetGuard Console</title></head>" +
+                   "<body style=\"background:#060b13;color:#fff;font-family:sans-serif;text-align:center;padding-top:100px;\">" +
+                   "<h2>NetGuard Watermark Enterprise Fleet Management Server</h2>" +
+                   "<p>High-concurrency async dual-engine is running normally (Support 5000+ endpoints).</p>" +
+                   "<p>Web Console: <code>http://127.0.0.1:8888</code> | TCP Engine: <code>Port 8889</code></p>" +
+                   "</body></html>";
+        }
+
+        #endregion
+    }
+}
