@@ -7,6 +7,7 @@
 // ============================================================================
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -796,6 +797,46 @@ namespace NetGuard.Service
 
         // Background auto-sync: one encrypted vault item per interval, always off the
         // clipboard/Guard path. Per-device jitter spreads fleet reconnects over minutes.
+        // Avoid Directory.GetFiles(..., AllDirectories) here: that materializes every
+        // vault path and sorts it even though this worker uploads at most one image.
+        // Walk one directory at a time and stop as soon as an eligible item is found.
+        private static string FindNextUnsyncedShot(string vault, string stateDir)
+        {
+            try
+            {
+                Stack<string> pending = new Stack<string>();
+                pending.Push(vault);
+                while (pending.Count > 0)
+                {
+                    string dir = pending.Pop();
+                    string[] files = new string[0];
+                    try { files = Directory.GetFiles(dir, "*.ngs", SearchOption.TopDirectoryOnly); }
+                    catch { }
+                    Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string shotId = Path.GetFileNameWithoutExtension(files[i]);
+                        if (File.Exists(Path.Combine(stateDir, shotId + ".sent"))) continue;
+                        try
+                        {
+                            long length = new FileInfo(files[i]).Length;
+                            if (length > 0 && length <= 8L * 1024 * 1024) return files[i];
+                        }
+                        catch { }
+                    }
+
+                    string[] dirs = new string[0];
+                    try { dirs = Directory.GetDirectories(dir); }
+                    catch { }
+                    Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                    // Stack is LIFO; reverse push preserves the prior ordinal path order.
+                    for (int i = dirs.Length - 1; i >= 0; i--) pending.Push(dirs[i]);
+                }
+            }
+            catch { }
+            return null;
+        }
+
         private void AutoShotSyncTick()
         {
             try
@@ -815,31 +856,28 @@ namespace NetGuard.Service
                 if (string.IsNullOrEmpty(vault) || !Directory.Exists(vault)) return;
                 string stateDir = Path.Combine(NgStorage.DataRoot(), "syncstate");
                 Directory.CreateDirectory(stateDir);
-                string[] files = Directory.GetFiles(vault, "*.ngs", SearchOption.AllDirectories);
-                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < files.Length; i++)
+                string shotFile = FindNextUnsyncedShot(vault, stateDir);
+                if (!string.IsNullOrEmpty(shotFile))
                 {
-                    string shotId = Path.GetFileNameWithoutExtension(files[i]);
+                    string shotId = Path.GetFileNameWithoutExtension(shotFile);
                     string marker = Path.Combine(stateDir, shotId + ".sent");
-                    if (File.Exists(marker)) continue;
-                    FileInfo fi = new FileInfo(files[i]);
-                    if (fi.Length <= 0 || fi.Length > 8L * 1024 * 1024) continue;
+                    FileInfo fi = new FileInfo(shotFile);
                     string sha;
                     byte[] hash;
                     using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create())
-                    using (FileStream hashStream = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (FileStream hashStream = new FileStream(shotFile, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
                         hash = h.ComputeHash(hashStream);
                         StringBuilder hs = new StringBuilder(hash.Length * 2);
                         for (int j = 0; j < hash.Length; j++) hs.Append(hash[j].ToString("x2"));
                         sha = hs.ToString();
                     }
-                    string rel = files[i].Substring(vault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length)
+                    string rel = shotFile.Substring(vault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length)
                         .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
                     string url = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) +
                         ":" + BakedConfig.ServerPort + "/api/forensic/sync?device=" + Uri.EscapeDataString(Environment.MachineName) +
                         "&path=" + Uri.EscapeDataString(rel) + "&sha256=" + Uri.EscapeDataString(sha);
-                    string response = HttpPostFile(url, files[i], 30000);
+                    string response = HttpPostFile(url, shotFile, 30000);
                     if (!string.IsNullOrEmpty(response) && response.IndexOf("\"success\":true", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         File.WriteAllText(marker, DateTime.UtcNow.ToString("o"), Encoding.UTF8);
