@@ -5306,16 +5306,118 @@ namespace NetGuard.Server
         private static readonly object _fetchLock = new object();
         private static readonly Semaphore _forensicUploadGate = new Semaphore(2, 2);
         private static readonly string EvidenceDir = "evidence";
+        private static readonly object _evidencePermissionLock = new object();
+        private static bool _evidencePermissionsApplied = false;
+        private static bool _evidencePermissionWarned = false;
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "chmod", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Ansi)]
+        private static extern int ChmodUnix(string path, uint mode);
 
         private static string EvidencePath()
         {
-            try
+            string d = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, EvidenceDir);
+            if (!Directory.Exists(d)) Directory.CreateDirectory(d);
+            if (!EnsureEvidencePermissions(d))
+                throw new UnauthorizedAccessException("Screenshot evidence directory could not be restricted to administrators");
+            return d;
+        }
+
+        private static bool EnsureEvidencePermissions(string dir)
+        {
+            lock (_evidencePermissionLock)
             {
-                string d = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, EvidenceDir);
-                if (!Directory.Exists(d)) Directory.CreateDirectory(d);
-                return d;
+                if (_evidencePermissionsApplied) return true;
+                try
+                {
+                    if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                    {
+                        System.Security.Principal.SecurityIdentifier sidSystem =
+                            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+                        System.Security.Principal.SecurityIdentifier sidAdmins =
+                            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+                        System.Security.AccessControl.InheritanceFlags inherit =
+                            System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                            System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+
+                        System.Security.AccessControl.DirectorySecurity directorySecurity = Directory.GetAccessControl(dir);
+                        directorySecurity.SetAccessRuleProtection(true, false);
+                        ClearEvidenceRules(directorySecurity);
+                        directorySecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                            sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inherit,
+                            System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                        directorySecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                            sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inherit,
+                            System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                        directorySecurity.SetOwner(sidAdmins);
+                        Directory.SetAccessControl(dir, directorySecurity);
+
+                        string[] existing = Directory.GetFiles(dir);
+                        for (int i = 0; i < existing.Length; i++)
+                        {
+                            System.Security.AccessControl.FileSecurity fileSecurity = File.GetAccessControl(existing[i]);
+                            fileSecurity.SetAccessRuleProtection(true, false);
+                            ClearEvidenceRules(fileSecurity);
+                            fileSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                                sidSystem, System.Security.AccessControl.FileSystemRights.FullControl,
+                                System.Security.AccessControl.AccessControlType.Allow));
+                            fileSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                                sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl,
+                                System.Security.AccessControl.AccessControlType.Allow));
+                            fileSecurity.SetOwner(sidAdmins);
+                            File.SetAccessControl(existing[i], fileSecurity);
+                        }
+                    }
+                    else if (Environment.OSVersion.Platform == PlatformID.Unix ||
+                             Environment.OSVersion.Platform == PlatformID.MacOSX)
+                    {
+                        // Evidence is plaintext after server-side decryption. Keep the directory
+                        // private and also tighten any files already present from older runs.
+                        if (ChmodUnix(dir, 448U) != 0) // 0700
+                            throw new IOException("chmod evidence directory failed, errno=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                        string[] existing = Directory.GetFiles(dir);
+                        for (int i = 0; i < existing.Length; i++)
+                        {
+                            if (ChmodUnix(existing[i], 384U) != 0) // 0600
+                                throw new IOException("chmod evidence file failed, errno=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                        }
+                    }
+                    else
+                    {
+                        throw new PlatformNotSupportedException("Unsupported evidence filesystem platform");
+                    }
+
+                    _evidencePermissionsApplied = true;
+                    NgInfo("EVIDENCE", "截图原图目录已限制为系统/管理员可访问", new string[] { "path=" + dir });
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    if (!_evidencePermissionWarned)
+                    {
+                        _evidencePermissionWarned = true;
+                        NgError("EVIDENCE", "无法限制截图原图目录权限，已拒绝读写存证", ex, new string[] { "path=" + dir });
+                    }
+                    return false;
+                }
             }
-            catch { return EvidenceDir; }
+        }
+
+        private static void ClearEvidenceRules(System.Security.AccessControl.DirectorySecurity security)
+        {
+            System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule> old =
+                new System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule>();
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in
+                     security.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier))) old.Add(rule);
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in old) security.RemoveAccessRule(rule);
+        }
+
+        private static void ClearEvidenceRules(System.Security.AccessControl.FileSecurity security)
+        {
+            System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule> old =
+                new System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule>();
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in
+                     security.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier))) old.Add(rule);
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in old) security.RemoveAccessRule(rule);
         }
 
         private static void AppendEvidenceIndex(string fileName, string device, string ip, string category, int bytes, string sha)

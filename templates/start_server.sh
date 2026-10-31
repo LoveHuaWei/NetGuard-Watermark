@@ -6,6 +6,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$SCRIPT_DIR"
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
+umask 077
 if ! command -v mono >/dev/null 2>&1; then
   echo "[ERROR] Mono runtime not found. Install mono-runtime/mono-complete from approved offline packages."
   exit 1
