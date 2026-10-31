@@ -47,6 +47,7 @@ namespace NetGuard.Guard
         private const int VK_RWIN = 0x5C;
         private static IntPtr _hookId = IntPtr.Zero;
         private static long _messagePumpBeatTicks = DateTime.UtcNow.Ticks;
+        private static int _messagePumpLastMessage = 0;
         // v2.16i: 低级键盘钩子的委托实例必须由静态字段全程保活!
         // SetWindowsHookEx 返回后系统长期持有裸函数指针, CLR 不自动保活;
         // 委托一旦被 GC 回收, 任意按键触发回调即跳野指针 -> native 崩溃,
@@ -390,6 +391,7 @@ namespace NetGuard.Guard
                 {
                     int gm = GetMessage(out msg, IntPtr.Zero, 0, 0);
                     if (gm <= 0) break;
+                    Interlocked.Exchange(ref _messagePumpLastMessage, unchecked((int)msg.message));
                     TranslateMessage(ref msg);
                     DispatchMessage(ref msg);
                     Interlocked.Exchange(ref _messagePumpBeatTicks, DateTime.UtcNow.Ticks);
@@ -406,10 +408,22 @@ namespace NetGuard.Guard
                 {
                     Thread.Sleep(500);
                     long beat = Interlocked.Read(ref _messagePumpBeatTicks);
-                    if (DateTime.UtcNow.Ticks - beat > TimeSpan.FromMilliseconds(4500).Ticks)
+                    long stalledTicks = DateTime.UtcNow.Ticks - beat;
+                    if (stalledTicks > TimeSpan.FromMilliseconds(4500).Ticks)
                     {
+                        int lastMessage = Interlocked.CompareExchange(ref _messagePumpLastMessage, 0, 0);
+                        try
+                        {
+                            File.AppendAllText(AuditPath("guard_error.log"),
+                                "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [Hang] messagePumpStall=" +
+                                TimeSpan.FromTicks(stalledTicks).TotalMilliseconds.ToString("0") +
+                                "ms lastMessage=0x" + lastMessage.ToString("X4") +
+                                " policy=" + _screenshotPolicy + " os=" + Environment.OSVersion.VersionString +
+                                "\r\n", Encoding.UTF8);
+                        }
+                        catch { }
                         // Let the existing SYSTEM service observe a clean process exit and relaunch
-                        // Guard. This avoids leaving a hung low-level keyboard hook installed.
+                        // Guard. The diagnostic above records the message active when the pump stalled.
                         Environment.Exit(73);
                     }
                 }

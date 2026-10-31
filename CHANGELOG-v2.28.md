@@ -11,6 +11,7 @@
 - 控制台证据原图预览改为 64KB 缓冲流式传输，并设置禁止缓存与 MIME 嗅探响应头，避免管理员并发预览时按图片总量分配服务端内存。
 - Guard 增加消息泵卡死监测，连续 4.5 秒无心跳时退出，由 SYSTEM 服务重启。
 - 看门狗计时在启动消息泵前重新起算，避免慢速 Windows/XP 机器初始化较久时误判卡死。
+- Guard 消息泵卡顿退出前在 `audit\\guard_error.log` 写入卡顿时长、最后处理的消息编号、策略和 Windows 版本，便于 XP/Win7 现场定位；不把单一消息泵监测当作根因修复。
 
 ## 1. 单文件安装包
 - 新增 `setup/NetGuardSetup.cs`（WinForms，.NET 3.5）与 `build_setup.bat`。
