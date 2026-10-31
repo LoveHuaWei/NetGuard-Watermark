@@ -1,5 +1,11 @@
 # NetGuard v2.28 — D 批：单安装包 + 日志/审计历史查询
 
+## 后续维护改动
+- 标语及底纹位置支持虚拟屏幕范围内按比例调节；策略字段 `badgePosX/badgePosY` 范围为 0~1000。
+- 截图自动同步策略 `shot_auto_sync` 默认关闭。启用后 SYSTEM 服务在后台错峰流式上传加密存证；服务端限并发/单图大小/证据目录配额，保存来源/IP索引，控制台支持按需预览。
+- Linux 服务端增补 Mono 启动检查及 systemd 模板；麒麟/Ubuntu 仍需现场运行与并发验收。
+- Guard 增加消息泵卡死监测，连续 4.5 秒无心跳时退出，由 SYSTEM 服务重启。
+
 ## 1. 单文件安装包
 - 新增 `setup/NetGuardSetup.cs`（WinForms，.NET 3.5）与 `build_setup.bat`。
 - 产物：`release/client/NetGuard-Setup.exe`（约 250KB），嵌入 3 个客户端 exe、3 个 config、install/uninstall/diagnose/export_shots。

@@ -46,6 +46,7 @@ namespace NetGuard.Guard
         private const int VK_LWIN = 0x5B;
         private const int VK_RWIN = 0x5C;
         private static IntPtr _hookId = IntPtr.Zero;
+        private static long _messagePumpBeatTicks = DateTime.UtcNow.Ticks;
         // v2.16i: 低级键盘钩子的委托实例必须由静态字段全程保活!
         // SetWindowsHookEx 返回后系统长期持有裸函数指针, CLR 不自动保活;
         // 委托一旦被 GC 回收, 任意按键触发回调即跳野指针 -> native 崩溃,
@@ -369,6 +370,12 @@ namespace NetGuard.Guard
             // "WatermarkGuard 未响应" 弹窗 (即使钩子空闲/系统事件稀少)
             try { SetTimer(IntPtr.Zero, (UIntPtr)1, 2000, IntPtr.Zero); } catch { }
 
+            // Independent watchdog can still detect a pump blocked inside a native hook callback.
+            Thread pumpWatchdog = new Thread(MessagePumpWatchdogLoop);
+            pumpWatchdog.IsBackground = true;
+            try { pumpWatchdog.Name = "NetGuardMessagePumpWatchdog"; } catch { }
+            pumpWatchdog.Start();
+
             MSG msg;
             // v2.16j: 异常兜底移入循环体 —— 旧写法 try 在 while 外, 任何一次
             // Translate/Dispatch 异常都会退出泵, 截图拦截等防护随之静默失效
@@ -383,8 +390,28 @@ namespace NetGuard.Guard
                     if (gm <= 0) break;
                     TranslateMessage(ref msg);
                     DispatchMessage(ref msg);
+                    Interlocked.Exchange(ref _messagePumpBeatTicks, DateTime.UtcNow.Ticks);
                 }
                 catch { } // 单次消息处理异常吞掉, 泵继续
+            }
+        }
+
+        private static void MessagePumpWatchdogLoop()
+        {
+            while (true)
+            {
+                try
+                {
+                    Thread.Sleep(500);
+                    long beat = Interlocked.Read(ref _messagePumpBeatTicks);
+                    if (DateTime.UtcNow.Ticks - beat > TimeSpan.FromMilliseconds(4500).Ticks)
+                    {
+                        // Let the existing SYSTEM service observe a clean process exit and relaunch
+                        // Guard. This avoids leaving a hung low-level keyboard hook installed.
+                        Environment.Exit(73);
+                    }
+                }
+                catch { }
             }
         }
 
@@ -1701,7 +1728,7 @@ namespace NetGuard.Guard
         private const int ErrorUploadMaxBodyBytes = 256 * 1024;
         private const int ReportBackoffMinSec = 30;
         private const int ReportBackoffMaxSec = 600;
-        private const string AgentVersionText = "2.28";
+        private const string AgentVersionText = "2.29";
 
         private static readonly DateTime _guardStartedAt = DateTime.Now;
         // 去重: MD5(source|level|message 前200字符) -> 最近上报时刻, 24 小时内不重复; 上限 2000, 超限清一半
