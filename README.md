@@ -34,7 +34,7 @@
 
 ### Linux 服务端（Mono 兼容运行方式）
 
-当前先以 **Ubuntu 22.04 x86_64** 作为 Linux 服务端目标。服务端代码已包含 Mono/Linux 兼容处理，`build_all.bat` 会把 `start_server.sh` 和 systemd unit 一并放入 `release/server/`。Mono 官方下载页列出 Ubuntu 20.04 及以上 amd64 支持范围；在 Ubuntu 22.04 上先安装获批的 `mono-complete`/证书包，再按下面流程运行。此兼容说明不代表真实 Linux 启动和 5000 台负载验收已经完成；随后仍要在目标机核验 Mono 版本、`HttpListener` 远程监听、控制台资源、中文日志和并发。麒麟 V10 x86_64 将在 Ubuntu 验证后单独做现场兼容验证。Windows 客户端、Overlay、Guard 和 Windows Service 仍只运行在 Windows。
+当前先以 **Ubuntu 22.04 x86_64** 作为 Linux 服务端目标。服务端代码已包含 Mono/Linux 兼容处理，`build_all.bat` 会把 `start_server.sh` 和 systemd unit 一并放入 `release/server/`。Mono 官方下载页列出 Ubuntu 20.04 及以上 amd64 支持范围；Ubuntu 22.04.5 WSL2 已完成真实 Mono 启动和 systemd 启停验证，但 WSL 结果不能替代物理/虚拟 Ubuntu 服务器的网络与持续负载验收。麒麟 V10 x86_64 仍需单独做现场兼容验证。Windows 客户端、Overlay、Guard 和 Windows Service 仍只运行在 Windows。
 
 建议将服务端部署到独立目录 `/opt/netguard/server`，由专用 `netguard` 用户运行，开放 TCP 8888/8889。首次安装可以执行：
 
@@ -54,7 +54,7 @@ sudo systemctl enable --now netguard-server
 
 unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本执行位；`UMask=0077` 和启动脚本的 `umask 077` 让新生成的截图、日志和配置默认只允许服务账户读取。服务端还会把原图目录设为 0700、已有文件设为 0600；Windows 服务端则将原图目录 ACL 收紧为 SYSTEM 与 Administrators。权限加固失败时，服务端拒绝存取截图原图。启动后用 `curl -fsS http://127.0.0.1:8888/api/version` 检查服务；再从另一台终端请求服务器 IP，确认监听不是 localhost-only。服务日志用 `journalctl -u netguard-server` 查看。Mono 运行时需由管理员按内网软件源或获批离线包安装。
 
-**Ubuntu 22.04 首轮验证记录（2026-10-31）**：Ubuntu 22.04.5 x86_64 / WSL2、Mono 6.8.0.105；以 `netguard` 用户通过启动脚本运行成功，`systemd-analyze verify` 对 unit 返回 0，HTTP/TCP 均监听 `0.0.0.0`，从 Windows 主机也能访问 HTTP。5000 个不同终端的心跳在 200 并发下连续 8 轮（共 40,000 次）无失败，单轮约 1,652~1,957 次/秒、P95 约 95~159 ms；5000 条注册表约 2.9 MB，压测期间采样的 Mono 进程 RSS 为约 126~224 MiB，未观察到逐轮递增。加入证据权限加固后，又运行 3 轮 5000 心跳（共 15,000 次），约 2,014~2,081 次/秒、0 错误。有效 `.ngs` 样本通过 Mono 解密并按终端心跳 IP 写入索引；证据目录/PNG/元数据权限实测为 `700/600/600`，`nobody` 账号读取原图被拒绝。**这是同一 WSL 主机内的合成回环测试，不是 5000 台真实终端的网络/长时间稳定性验收；WSL 没有运行 systemd 管理器，因此实际 `systemctl start` 与重启策略仍需在 Ubuntu 主机验证。Windows 原图 ACL 代码已通过 .NET 3.5 编译，仍需在提升权限的 Windows 服务端现场验证。**
+**Ubuntu 22.04 首轮验证记录（2026-10-31）**：Ubuntu 22.04.5 x86_64 / WSL2、Mono 6.8.0.105；以 `netguard` 专用用户通过 systemd unit 启动，验证 enable/start/restart 后服务保持 active，HTTP/TCP 均监听 `0.0.0.0`，从 Windows 主机也能访问 HTTP。5000 个不同终端的心跳在 200 并发下连续 8 轮（共 40,000 次）无失败，单轮约 1,652~1,957 次/秒、P95 约 95~159 ms；5000 条注册表约 2.9 MB，压测期间采样的 Mono 进程 RSS 为约 126~224 MiB，未观察到逐轮递增。加入证据权限加固后，又运行 3 轮 5000 心跳（共 15,000 次），约 2,014~2,081 次/秒、0 错误。有效 `.ngs` 样本通过 Mono 解密并按终端心跳 IP 写入索引；证据目录/PNG/元数据权限实测为 `700/600/600`，`nobody` 账号读取原图被拒绝。最新证据预览接口以 1MB 样本验证了流式返回内容哈希一致，并确认 `no-store` 与 `nosniff` 响应头。**这些是同一 WSL 主机内的合成回环测试，不是 5000 台真实终端的网络/长时间稳定性验收，也不能替代物理/虚拟 Ubuntu 与麒麟 V10 现场验收。Windows 原图 ACL 代码已通过 .NET 3.5 编译，仍需在提升权限的 Windows 服务端现场验证。**
 
 ### 第二步：客户端安装（两种方式）
 

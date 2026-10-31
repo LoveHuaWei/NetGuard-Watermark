@@ -2766,14 +2766,23 @@ namespace NetGuard.Server
                     string full = Path.Combine(EvidencePath(), eid);
                     if (File.Exists(full))
                     {
-                        byte[] png = File.ReadAllBytes(full);
-                        response.ContentType = "image/png";
-                        // Browser preview is the normal review path; users can still save through
-                        // the browser's image context menu without forcing an attachment download.
-                        response.AddHeader("Content-Disposition", "inline; filename=\"" + eid + "\"");
-                        response.ContentLength64 = png.Length;
-                        response.OutputStream.Write(png, 0, png.Length);
-                        NgInfo("EVIDENCE", "存证图片已下载", new string[] { "id=" + eid, "bytes=" + png.Length, "operator=" + CurrentAdminUser(request), "ip=" + clientIp });
+                        long pngLength;
+                        using (FileStream png = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            pngLength = png.Length;
+                            response.ContentType = "image/png";
+                            // Evidence is sensitive: preview inline but never keep a browser cache.
+                            response.AddHeader("Content-Disposition", "inline; filename=\"" + eid + "\"");
+                            response.AddHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+                            response.AddHeader("Pragma", "no-cache");
+                            response.AddHeader("X-Content-Type-Options", "nosniff");
+                            response.ContentLength64 = pngLength;
+                            byte[] transferBuffer = new byte[64 * 1024];
+                            int read;
+                            while ((read = png.Read(transferBuffer, 0, transferBuffer.Length)) > 0)
+                                response.OutputStream.Write(transferBuffer, 0, read);
+                        }
+                        NgInfo("EVIDENCE", "存证图片已下载", new string[] { "id=" + eid, "bytes=" + pngLength, "operator=" + CurrentAdminUser(request), "ip=" + clientIp });
                     }
                     else
                     {
