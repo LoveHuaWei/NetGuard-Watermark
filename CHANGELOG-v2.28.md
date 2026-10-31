@@ -6,6 +6,7 @@
 - 同步截图的索引 IP 优先取该终端最近心跳登记值；上传经过代理或 NAT 时仍按终端地址归类。
 - Linux 服务端增补 Mono 启动检查及 systemd 模板；麒麟/Ubuntu 仍需现场运行与并发验收。
 - Ubuntu 22.04 x86_64 作为首轮 Linux 服务端目标；Windows 构建同时打包 Linux shell/systemd 文件并纳入 SHA256 清单，systemd 通过 `/bin/sh` 启动脚本。
+- Ubuntu 22.04.5 / Mono 6.8.0.105 实际启动、HTTP/TCP 监听、心跳与截图解密同步已验证；40,000 次合成心跳无失败，真实 5000 台网络及 systemd 管理器仍需目标机验收（详见 README）。
 - Guard 增加消息泵卡死监测，连续 4.5 秒无心跳时退出，由 SYSTEM 服务重启。
 
 ## 1. 单文件安装包
