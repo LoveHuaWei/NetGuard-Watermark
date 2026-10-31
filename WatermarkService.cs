@@ -676,7 +676,7 @@ namespace NetGuard.Service
                     {
                         try
                         {
-                            if (File.GetLastWriteTime(files[i]) < cutoff) { File.Delete(files[i]); aged++; }
+                            if (File.GetLastWriteTime(files[i]) < cutoff) { File.Delete(files[i]); DeleteShotSyncMarker(files[i]); aged++; }
                         }
                         catch { }
                     }
@@ -702,6 +702,7 @@ namespace NetGuard.Service
                     {
                         long sz = new FileInfo(files[i]).Length;
                         File.Delete(files[i]);
+                        DeleteShotSyncMarker(files[i]);
                         total -= sz;
                         removed++;
                     }
@@ -712,6 +713,17 @@ namespace NetGuard.Service
                     ServiceLog.Write("[Vault] quota " + _vaultMaxMb + "MB exceeded: pruned " + removed + " oldest screenshot(s).");
                     CleanEmptyDirs(vault);
                 }
+            }
+            catch { }
+        }
+
+        private static void DeleteShotSyncMarker(string vaultFile)
+        {
+            try
+            {
+                string shotId = Path.GetFileNameWithoutExtension(vaultFile);
+                string marker = Path.Combine(Path.Combine(NgStorage.DataRoot(), "syncstate"), shotId + ".sent");
+                if (File.Exists(marker)) File.Delete(marker);
             }
             catch { }
         }
