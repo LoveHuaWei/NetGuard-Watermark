@@ -1834,7 +1834,19 @@ table.data tr:hover td { background: #f8fbff; }
   window.refreshGroups = refreshGroups;
 
   // FIX WEB-01: 原 safeName —— 仅用于内联 JS 字符串参数(去单引号), 证据文件名请用 fileSafeName
-  function jsArgEsc(n) { return esc(n).split("'").join(""); }
+  // Escape values embedded in single-quoted inline onclick arguments. HTML escaping
+  // alone does not protect JavaScript string literals: Vault\2026 was interpreted
+  // as legacy numeric escapes and corrupted the evidence path before it reached the API.
+  function jsArgEsc(n) {
+    var s = String(n === null || n === undefined ? "" : n)
+      .split("\\").join("\\\\")
+      .split("'").join("\\'")
+      .split("\r").join("\\r")
+      .split("\n").join("\\n")
+      .split("\u2028").join("\\u2028")
+      .split("\u2029").join("\\u2029");
+    return esc(s);
+  }
 
   function renderGroupStrip() {
     var strip = $("groupStrip");
