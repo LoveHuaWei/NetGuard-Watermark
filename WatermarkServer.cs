@@ -2870,31 +2870,41 @@ namespace NetGuard.Server
                                         }
                                         if (png != null)
                                         {
-                                            string shotId = Path.GetFileNameWithoutExtension(
-                                                string.IsNullOrEmpty(uPath) ? "shot" : uPath);
-                                            string dest = Path.Combine(EvidencePath(),
-                                                SafeName(uDev) + "__" + SafeName(shotId) + ".png");
-                                            File.WriteAllBytes(dest, png);
-                                            TrimEvidenceDir(2L * 1024 * 1024 * 1024); // FIX C7: evidence 目录配额 2GB
-                                            uOk = true;
-                                            string reqBy = "admin";
-                                            lock (_fetchLock)
+                                            string shotId = EvidenceShotId(uPath, "shot");
+                                            if (uDev.Length > 128 || shotId.Length > 128 || uPath.Length > 1024)
                                             {
-                                                FetchTask ft;
-                                                if (_pendingFetch.TryGetValue(uDev, out ft) && ft != null && !string.IsNullOrEmpty(ft.RequestedBy))
-                                                    reqBy = ft.RequestedBy;
-                                                _pendingFetch.Remove(uDev);
+                                                uErr = "device or shot id too long";
                                             }
-                                            NgInfo("EVIDENCE", "存证密文已接收并解密落盘", new string[] { "file=" + Path.GetFileName(dest), "bytes=" + png.Length, "device=" + uDev, "clientSha256=" + uSha });
-                                            // 取件留痕: 审计日志记一条, 便于事后核对"谁取走了哪张证"
-                                            try
+                                            else
                                             {
-                                                bool auditIgnored;
-                                                AppendAuditEvents("[{\"deviceId\":\"" + JsonEscape(uDev) +
-                                                    "\",\"username\":\"" + JsonEscape(reqBy) + "\",\"type\":\"shot_fetched\",\"detail\":\"evidence retrieved and decrypted: " +
-                                                    JsonEscape(shotId) + "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}]", out auditIgnored);
+                                                string dest = Path.Combine(EvidencePath(),
+                                                    SafeName(uDev) + "__" + SafeName(shotId) + ".png");
+                                                string saveError;
+                                                if (WriteEvidencePngAtomically(dest, png, out saveError))
+                                                {
+                                                    TrimEvidenceDir(2L * 1024 * 1024 * 1024); // evidence quota 2GB
+                                                    uOk = true;
+                                                    string reqBy = "admin";
+                                                    lock (_fetchLock)
+                                                    {
+                                                        FetchTask ft;
+                                                        if (_pendingFetch.TryGetValue(uDev, out ft) && ft != null && !string.IsNullOrEmpty(ft.RequestedBy))
+                                                            reqBy = ft.RequestedBy;
+                                                        _pendingFetch.Remove(uDev);
+                                                    }
+                                                    NgInfo("EVIDENCE", "存证密文已接收并解密落盘", new string[] { "file=" + Path.GetFileName(dest), "bytes=" + png.Length, "device=" + uDev, "clientSha256=" + uSha });
+                                                    // 取件留痕: 审计日志记一条, 便于事后核对"谁取走了哪张证"
+                                                    try
+                                                    {
+                                                        bool auditIgnored;
+                                                        AppendAuditEvents("[{\"deviceId\":\"" + JsonEscape(uDev) +
+                                                            "\",\"username\":\"" + JsonEscape(reqBy) + "\",\"type\":\"shot_fetched\",\"detail\":\"evidence retrieved and decrypted: " +
+                                                            JsonEscape(shotId) + "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}]", out auditIgnored);
+                                                    }
+                                                    catch { }
+                                                }
+                                                else uErr = saveError;
                                             }
-                                            catch { }
                                         }
                                     }
                                 }
@@ -2952,11 +2962,14 @@ namespace NetGuard.Server
                         string decryptError;
                         byte[] png = DecryptVaultBlob(encrypted, out decryptError);
                         if (png == null) { ReplyError(context, 400, "decrypt failed: " + decryptError); return; }
-                        string shotId = Path.GetFileNameWithoutExtension(syncPath ?? "shot");
-                        if (string.IsNullOrEmpty(shotId) || shotId.IndexOf("..", StringComparison.Ordinal) >= 0) { ReplyError(context, 400, "invalid shot id"); return; }
+                        string shotId = EvidenceShotId(syncPath, "shot");
+                        if (string.IsNullOrEmpty(shotId) || shotId.Length > 128 || syncDev.Length > 128 || syncPath.Length > 1024 ||
+                            shotId.IndexOf("..", StringComparison.Ordinal) >= 0) { ReplyError(context, 400, "invalid shot id"); return; }
                         string fileName = SafeName(syncDev) + "__" + SafeName(shotId) + ".png";
                         string target = Path.Combine(EvidencePath(), fileName);
-                        if (!File.Exists(target)) File.WriteAllBytes(target, png);
+                        string evidenceSaveError;
+                        if (!WriteEvidencePngAtomically(target, png, out evidenceSaveError))
+                        { ReplyError(context, 409, evidenceSaveError); return; }
                         TrimEvidenceDir(2L * 1024 * 1024 * 1024);
                         AppendEvidenceIndex(fileName, syncDev, syncIp, FindEvidenceCategory(syncDev, shotId), png.Length, syncSha);
                         byte[] syncReply = Encoding.UTF8.GetBytes("{\"success\":true,\"id\":\"" + JsonEscape(fileName) + "\"}");
@@ -5316,6 +5329,7 @@ namespace NetGuard.Server
         private static readonly Semaphore _forensicUploadGate = new Semaphore(2, 2);
         private static readonly string EvidenceDir = "evidence";
         private static readonly object _evidencePermissionLock = new object();
+        private static readonly object _evidenceSaveLock = new object();
         private static bool _evidencePermissionsApplied = false;
         private static bool _evidencePermissionWarned = false;
 
@@ -5374,6 +5388,10 @@ namespace NetGuard.Server
                                 System.Security.AccessControl.AccessControlType.Allow));
                             fileSecurity.SetOwner(sidAdmins);
                             File.SetAccessControl(existing[i], fileSecurity);
+                            if (existing[i].EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { File.Delete(existing[i]); } catch { }
+                            }
                         }
                     }
                     else if (Environment.OSVersion.Platform == PlatformID.Unix ||
@@ -5386,8 +5404,18 @@ namespace NetGuard.Server
                         string[] existing = Directory.GetFiles(dir);
                         for (int i = 0; i < existing.Length; i++)
                         {
+                            if (existing[i].EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // On Unix the private directory controls deletion, so remove
+                                // crash leftovers even if an older service account owned them.
+                                try { File.Delete(existing[i]); continue; } catch { }
+                            }
                             if (ChmodUnix(existing[i], 384U) != 0) // 0600
                                 throw new IOException("chmod evidence file failed, errno=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                            if (existing[i].EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { File.Delete(existing[i]); } catch { }
+                            }
                         }
                     }
                     else
@@ -5427,6 +5455,78 @@ namespace NetGuard.Server
             foreach (System.Security.AccessControl.FileSystemAccessRule rule in
                      security.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier))) old.Add(rule);
             foreach (System.Security.AccessControl.FileSystemAccessRule rule in old) security.RemoveAccessRule(rule);
+        }
+
+        /// <summary>
+        /// Commit a decrypted PNG atomically. A retry is idempotent only when the complete
+        /// existing file matches; a truncated or conflicting file must never be indexed.
+        /// </summary>
+        private static bool WriteEvidencePngAtomically(string target, byte[] png, out string error)
+        {
+            error = "";
+            string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                if (File.Exists(target))
+                {
+                    if (EvidenceFileMatches(target, png)) return true;
+                    error = "evidence id already exists with different or incomplete content";
+                    return false;
+                }
+
+                using (FileStream fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(png, 0, png.Length);
+                    fs.Flush();
+                }
+
+                lock (_evidenceSaveLock)
+                {
+                    if (File.Exists(target))
+                    {
+                        if (EvidenceFileMatches(target, png)) return true;
+                        error = "evidence id already exists with different or incomplete content";
+                        return false;
+                    }
+                    // Same-directory rename is atomic on the target filesystem. The short
+                    // commit lock prevents two ThreadPool workers from replacing the same id.
+                    File.Move(temp, target);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+
+        private static bool EvidenceFileMatches(string path, byte[] expected)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length != expected.Length) return false;
+                    byte[] buffer = new byte[64 * 1024];
+                    int offset = 0;
+                    while (offset < expected.Length)
+                    {
+                        int wanted = Math.Min(buffer.Length, expected.Length - offset);
+                        int read = fs.Read(buffer, 0, wanted);
+                        if (read <= 0) return false;
+                        for (int i = 0; i < read; i++)
+                            if (buffer[i] != expected[offset + i]) return false;
+                        offset += read;
+                    }
+                    return true;
+                }
+            }
+            catch { return false; }
         }
 
         private static void AppendEvidenceIndex(string fileName, string device, string ip, string category, int bytes, string sha)
@@ -5469,6 +5569,12 @@ namespace NetGuard.Server
             }
             catch { }
             return "clipboard";
+        }
+
+        private static string EvidenceShotId(string path, string fallback)
+        {
+            string normalized = string.IsNullOrEmpty(path) ? fallback : path.Replace('\\', '/');
+            return Path.GetFileNameWithoutExtension(normalized);
         }
 
         private static string SafeName(string s)
