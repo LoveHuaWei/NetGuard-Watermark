@@ -2917,6 +2917,7 @@ namespace NetGuard.Server
                         string syncPath = request.QueryString["path"] ?? "";
                         string syncSha = request.QueryString["sha256"] ?? "";
                         bool registered = false;
+                        string syncIp = clientIp;
                         _registryLock.EnterReadLock();
                         try
                         {
@@ -2925,7 +2926,13 @@ namespace NetGuard.Server
                                 foreach (ClientInfo registeredClient in _clientRegistry.Values)
                                 {
                                     if (registeredClient != null && string.Equals(registeredClient.DeviceId, syncDev, StringComparison.OrdinalIgnoreCase))
-                                    { registered = true; break; }
+                                    {
+                                        registered = true;
+                                        // Prefer the endpoint IP reported in its heartbeat so metadata
+                                        // remains useful when the upload traverses a proxy or NAT.
+                                        if (!string.IsNullOrEmpty(registeredClient.Ip)) syncIp = registeredClient.Ip;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2942,12 +2949,12 @@ namespace NetGuard.Server
                         string target = Path.Combine(EvidencePath(), fileName);
                         if (!File.Exists(target)) File.WriteAllBytes(target, png);
                         TrimEvidenceDir(2L * 1024 * 1024 * 1024);
-                        AppendEvidenceIndex(fileName, syncDev, clientIp, FindEvidenceCategory(syncDev, shotId), png.Length, syncSha);
+                        AppendEvidenceIndex(fileName, syncDev, syncIp, FindEvidenceCategory(syncDev, shotId), png.Length, syncSha);
                         byte[] syncReply = Encoding.UTF8.GetBytes("{\"success\":true,\"id\":\"" + JsonEscape(fileName) + "\"}");
                         response.ContentType = "application/json; charset=utf-8";
                         response.ContentLength64 = syncReply.Length;
                         response.OutputStream.Write(syncReply, 0, syncReply.Length);
-                        NgInfo("EVIDENCE", "自动截图同步完成", new string[] { "device=" + syncDev, "ip=" + clientIp, "shotId=" + shotId, "bytes=" + png.Length });
+                        NgInfo("EVIDENCE", "自动截图同步完成", new string[] { "device=" + syncDev, "ip=" + syncIp, "shotId=" + shotId, "bytes=" + png.Length });
                     }
                     catch (Exception ex) { ReplyError(context, 400, "sync failed: " + ex.Message); }
                     finally { _forensicUploadGate.Release(); }
