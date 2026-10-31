@@ -1236,7 +1236,7 @@ namespace NetGuard.Watermark
                         // (原单行判定由上方三行替代)
                         // FIX OVL-03 (契约 C4): 末尾追加 wdaEffective, 让服务端知道 block 是否真生效
                         string jsonBody = string.Format(
-                            "{{\"deviceId\":\"{0}\",\"hostname\":\"{1}\",\"ip\":\"{2}\",\"mac\":\"{3}\",\"username\":\"{4}\",\"status\":\"online\",\"os\":\"Windows\",\"osVersion\":\"{5}\",\"agentVersion\":\"2.28\",\"appliedRev\":{6},\"appliedHash\":\"{7}\",\"screenshotPolicy\":\"{8}\"{9},\"wdaEffective\":{10}}}",
+                            "{{\"deviceId\":\"{0}\",\"hostname\":\"{1}\",\"ip\":\"{2}\",\"mac\":\"{3}\",\"username\":\"{4}\",\"status\":\"online\",\"os\":\"Windows\",\"osVersion\":\"{5}\",\"agentVersion\":\"2.29\",\"appliedRev\":{6},\"appliedHash\":\"{7}\",\"screenshotPolicy\":\"{8}\"{9},\"wdaEffective\":{10}}}",
                             JsonEsc(Environment.MachineName), JsonEsc(Environment.MachineName), JsonEsc(GetLocalIP()), JsonEsc(GetLocalMac()), JsonEsc(Environment.UserName),
                             JsonEsc(Environment.OSVersion.VersionString), _appliedRev, JsonEsc(_appliedHash), _screenshotPolicy, tamperPart,
                             _wdaEffective ? "true" : "false");
