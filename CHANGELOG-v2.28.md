@@ -5,6 +5,7 @@
 - 截图自动同步策略 `shot_auto_sync` 默认关闭。启用后 SYSTEM 服务在后台错峰流式上传加密存证；服务端限并发/单图大小/证据目录配额，保存来源/IP索引，控制台支持按需预览。
 - 同步截图的索引 IP 优先取该终端最近心跳登记值；上传经过代理或 NAT 时仍按终端地址归类。
 - Linux 服务端增补 Mono 启动检查及 systemd 模板；麒麟/Ubuntu 仍需现场运行与并发验收。
+- Ubuntu 22.04 x86_64 作为首轮 Linux 服务端目标；Windows 构建同时打包 Linux shell/systemd 文件并纳入 SHA256 清单，systemd 通过 `/bin/sh` 启动脚本。
 - Guard 增加消息泵卡死监测，连续 4.5 秒无心跳时退出，由 SYSTEM 服务重启。
 
 ## 1. 单文件安装包

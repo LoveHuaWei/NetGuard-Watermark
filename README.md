@@ -34,9 +34,9 @@
 
 ### Linux 服务端（Mono 兼容运行方式）
 
-服务端代码已包含 Mono/Linux 兼容处理，仓库提供 `templates/start_server.sh` 和 `templates/netguard-server.service`。可在 Ubuntu 或麒麟系统上尝试运行**服务端**；Windows 客户端、水印 Overlay、Guard 和 Windows Service 仍然只能运行在 Windows。Linux 运行时仍需现场验证 Mono 版本、`HttpListener` URL 前缀权限、控制台资源文件、中文编码和 5000 台目标并发，不能将此启动脚本视为已完成麒麟认证或负载验收。
+当前先以 **Ubuntu 22.04 x86_64** 作为 Linux 服务端目标。服务端代码已包含 Mono/Linux 兼容处理，`build_all.bat` 会把 `start_server.sh` 和 systemd unit 一并放入 `release/server/`。Mono 官方下载页列出 Ubuntu 20.04 及以上 amd64 支持范围；在 Ubuntu 22.04 上先安装获批的 `mono-complete`/证书包，再按下面流程运行。此兼容说明不代表真实 Linux 启动和 5000 台负载验收已经完成；随后仍要在目标机核验 Mono 版本、`HttpListener` 远程监听、控制台资源、中文日志和并发。麒麟 V10 x86_64 将在 Ubuntu 验证后单独做现场兼容验证。Windows 客户端、Overlay、Guard 和 Windows Service 仍只运行在 Windows。
 
-建议将服务端部署到独立可写目录（例 `/opt/netguard/server`），由专用 `netguard` 用户运行，开放 TCP 8888/8889。将 `WatermarkServer.exe`、`index.html`、`login.html` 与 `start_server.sh` 放入该目录；复制 systemd 模板后按现场路径修改，再执行 `systemctl daemon-reload && systemctl enable --now netguard-server`。Mono 运行时需由管理员按内网软件源离线安装。
+建议将服务端部署到独立可写目录（例 `/opt/netguard/server`），由专用 `netguard` 用户运行，开放 TCP 8888/8889。把 `release/server/WatermarkServer.exe`、`index.html`、`login.html`、`start_server.sh` 放入该目录；将 `netguard-server.service` 安装到 `/etc/systemd/system/`，确认服务账户可写服务端目录后执行 `systemctl daemon-reload && systemctl enable --now netguard-server`。unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本执行位。启动后用 `curl -fsS http://127.0.0.1:8888/api/version` 检查服务；再从另一台终端请求服务器 IP，确认监听不是 localhost-only。服务日志用 `journalctl -u netguard-server` 查看。Mono 运行时需由管理员按内网软件源或获批离线包安装。
 
 ### 第二步：客户端安装（两种方式）
 

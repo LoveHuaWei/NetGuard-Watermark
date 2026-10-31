@@ -292,7 +292,7 @@ echo      release\server\server_shots*        [files and directories]
 echo      release\server\evidence\            [whole directory]
 echo      release\server\logs\                [whole directory]
 echo      release\VERSION.txt                 [stale manifest]
-echo   KEEP: admins.json, index.html, login.html, start_server.cmd/.sh, watermark_config.json
+echo   KEEP: admins.json, index.html, login.html, start_server.cmd/.sh, netguard-server.service, watermark_config.json
 call :NG_DEL_FILE "release\server\watermark_clients.json"
 call :NG_DEL_FILE "release\server\watermark_auth.jsonl"
 call :NG_DEL_FILE "release\server\ev_*.ngs"
@@ -460,8 +460,11 @@ echo      - [OK] release\client\_names.cmd (overlay=!NG_OVERLAY! guard=!NG_GUARD
 
 :AFTER_NAMES
 copy /y "templates\start_server.cmd" "release\server\start_server.cmd" >nul
+copy /y "templates\start_server.sh" "release\server\start_server.sh" >nul
+copy /y "templates\netguard-server.service" "release\server\netguard-server.service" >nul
 echo      - [OK] release\client\install.cmd / uninstall.cmd / diagnose.cmd / export_shots.cmd (XP/Win7 compatible)
 echo      - [OK] release\server\start_server.cmd
+echo      - [OK] release\server\start_server.sh / netguard-server.service (Ubuntu 22.04)
 echo.
 
 :: ------------------------------------------------------------------
@@ -488,6 +491,14 @@ if not exist "release\server\WatermarkServer.exe" (
     set "NG_VFAIL=1"
 ) else (
     echo      - [OK] release\server\WatermarkServer.exe
+)
+if not exist "release\server\start_server.sh" (
+    echo [ERROR] missing Linux server launcher: release\server\start_server.sh
+    set "NG_VFAIL=1"
+)
+if not exist "release\server\netguard-server.service" (
+    echo [ERROR] missing Linux systemd unit: release\server\netguard-server.service
+    set "NG_VFAIL=1"
 )
 if "!NG_VFAIL!"=="1" (
     color 0C
@@ -527,11 +538,17 @@ call :NG_SHA256 "release\client\!NG_SERVICE!"
 set "NG_SHA_SVC=!NG_HASH!"
 call :NG_SHA256 "release\server\WatermarkServer.exe"
 set "NG_SHA_SRV=!NG_HASH!"
+call :NG_SHA256 "release\server\start_server.sh"
+set "NG_SHA_LINUX_SH=!NG_HASH!"
+call :NG_SHA256 "release\server\netguard-server.service"
+set "NG_SHA_LINUX_SVC=!NG_HASH!"
 set "NG_SHA_MISS="
 if not defined NG_SHA_OVL set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_OVERLAY!]"
 if not defined NG_SHA_GRD set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_GUARD!]"
 if not defined NG_SHA_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_SERVICE!]"
 if not defined NG_SHA_SRV set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkServer.exe]"
+if not defined NG_SHA_LINUX_SH set "NG_SHA_MISS=!NG_SHA_MISS! [start_server.sh]"
+if not defined NG_SHA_LINUX_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [netguard-server.service]"
 if defined NG_SHA_MISS (
     color 0C
     echo ======================================================================
@@ -557,6 +574,8 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\!NG_GUARD!
 >> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\!NG_SERVICE!
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
+>> "release\VERSION.txt" echo !NG_SHA_LINUX_SH!  release\server\start_server.sh
+>> "release\VERSION.txt" echo !NG_SHA_LINUX_SVC!  release\server\netguard-server.service
 if "!NG_IP_BAD!"=="1" >> "release\VERSION.txt" echo WARNING: built with NG_ALLOW_LOOPBACK=1 [loopback client] - DEV BUILD ONLY, DO NOT SHIP
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo DO NOT SHIP if any hash missing.
@@ -567,7 +586,7 @@ if not exist "release\VERSION.txt" (
     pause
     exit /b 1
 )
-echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 4 SHA256 entries]
+echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 6 SHA256 entries]
 echo.
 echo ======================================================================
 echo [OK] All components compiled successfully!
@@ -577,6 +596,7 @@ echo   1. Give employees the WHOLE release\client folder:
 echo        install.cmd + uninstall.cmd + diagnose.cmd + export_shots.cmd + 3 exe + 3 config
 echo      They double-click install.cmd, click "Yes" once, done.
 echo   2. Start policy server : Run as Admin release\server\start_server.cmd
+echo      Ubuntu 22.04 : use release\server\start_server.sh and netguard-server.service
 echo   3. Web console         : http://127.0.0.1:8888 (admin login required)
 echo   4. Windows XP clients  : install .NET Framework 3.5 offline first,
 echo      then run install.cmd the same way (see README section 5).
