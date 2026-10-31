@@ -2810,7 +2810,11 @@ namespace NetGuard.Server
                             }
                         }
                     }
-                    byte[] pb = Encoding.UTF8.GetBytes("{\"success\":true,\"path\":\"" + JsonEscape(ppath) + "\"}");
+                    // Emit portable separators in JSON. Older XP/Win7 clients used a
+                    // minimal JSON string reader that did not decode escaped backslashes;
+                    // forward slashes avoid turning Vault\\2026 into a rooted \\2026 path.
+                    string clientPath = (ppath ?? "").Replace('\\', '/');
+                    byte[] pb = Encoding.UTF8.GetBytes("{\"success\":true,\"path\":\"" + JsonEscape(clientPath) + "\"}");
                     response.ContentType = "application/json; charset=utf-8";
                     response.ContentLength64 = pb.Length;
                     response.OutputStream.Write(pb, 0, pb.Length);

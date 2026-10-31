@@ -792,7 +792,16 @@ namespace NetGuard.Service
                 ServiceLog.Write("[Fetch] uploaded " + rel + " (" + blob.Length + "B) -> server said: " +
                                  (string.IsNullOrEmpty(up) ? "(no response)" : up));
             }
-            catch (Exception ex) { ServiceLog.Write("[Fetch] exception: " + ex.Message); }
+            catch (Exception ex)
+            {
+                // Keep an ASCII diagnostic even when the local Windows code page cannot
+                // represent the localized exception message (which otherwise becomes ???).
+                int exceptionHr = System.Runtime.InteropServices.Marshal.GetHRForException(ex);
+                string detail = ex.GetType().FullName + " HResult=0x" + exceptionHr.ToString("X8");
+                System.Net.WebException webEx = ex as System.Net.WebException;
+                if (webEx != null) detail += " WebExceptionStatus=" + webEx.Status.ToString();
+                ServiceLog.Write("[Fetch] exception: " + detail + " | " + ex.Message);
+            }
         }
 
         // Background auto-sync: one encrypted vault item per interval, always off the
@@ -911,9 +920,33 @@ namespace NetGuard.Service
                 if (i < 0) return "";
                 i = json.IndexOf('"', i + key.Length + 3);
                 if (i < 0) return "";
-                int j = json.IndexOf('"', i + 1);
-                if (j < 0) return "";
-                return json.Substring(i + 1, j - i - 1);
+                StringBuilder value = new StringBuilder();
+                for (int j = i + 1; j < json.Length; j++)
+                {
+                    char c = json[j];
+                    if (c == '"') return value.ToString();
+                    if (c != '\\') { value.Append(c); continue; }
+                    if (++j >= json.Length) return "";
+                    c = json[j];
+                    if (c == '"' || c == '\\' || c == '/') value.Append(c);
+                    else if (c == 'b') value.Append('\b');
+                    else if (c == 'f') value.Append('\f');
+                    else if (c == 'n') value.Append('\n');
+                    else if (c == 'r') value.Append('\r');
+                    else if (c == 't') value.Append('\t');
+                    else if (c == 'u')
+                    {
+                        if (j + 4 >= json.Length) return "";
+                        int code;
+                        if (!int.TryParse(json.Substring(j + 1, 4),
+                            System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture, out code)) return "";
+                        value.Append((char)code);
+                        j += 4;
+                    }
+                    else return "";
+                }
+                return "";
             }
             catch { return ""; }
         }
