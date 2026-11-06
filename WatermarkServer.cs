@@ -2472,6 +2472,19 @@ namespace NetGuard.Server
                     // FIX C7: 卸载通知 body 限 64KB
                     string offBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
                     if (offBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    // 空通知没有任何终端身份，禁止落入 RecordClientOffline 的来源 IP 兜底误标。
+                    if (string.IsNullOrEmpty(offBody.Trim()) ||
+                        (string.IsNullOrEmpty(ExtractJsonVal(offBody, "hostname").Trim()) &&
+                         string.IsNullOrEmpty(ExtractJsonVal(offBody, "deviceId").Trim())))
+                    {
+                        byte[] offErr = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"hostname required\"}");
+                        response.StatusCode = 400;
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = offErr.Length;
+                        response.OutputStream.Write(offErr, 0, offErr.Length);
+                        try { response.OutputStream.Close(); } catch { }
+                        return;
+                    }
                     // v3.0.5: 响应回显命中的 deviceId|hostname, 调用端/日志可确认标记到了谁
                     string offMatched = RecordClientOffline(offBody, clientIp);
                     try
@@ -2657,6 +2670,9 @@ namespace NetGuard.Server
                     // FIX C7: 策略 body 限 4MB（禁止无上限 ReadToEnd）
                     string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
                     if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    // 原件回显/落盘和策略投影都假定 body 是对象；先做完整语法校验，
+                    // 避免畸形 JSON 被拼进响应或在水印配置/策略原件中留下垃圾。
+                    if (!IsValidJsonObject(body)) { ReplyError(context, 400, "invalid json"); return; }
                     // FIX C9 (WEB-03): saveOnly=1 —— 只保存控制台策略原件（刷新不丢），
                     //   不投影、不自增 policyRev、不写历史、不广播，避免"只想保存却全网生效"。
                     if (request.QueryString != null && request.QueryString["saveOnly"] == "1")
@@ -5435,6 +5451,152 @@ namespace NetGuard.Server
         }
 
         // ---------- v2.7 稳健 JSON 提取器 ----------
+        // 策略原件在文本投影/回显前的严格语法闸门：只接受一个完整 JSON object，
+        // 不允许空 body、标量/数组顶层或尾随垃圾。递归深度限 128，防止恶意嵌套耗栈。
+        private static bool IsValidJsonObject(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return false;
+            int pos = 0;
+            SkipJsonWhitespace(json, ref pos);
+            if (pos >= json.Length || json[pos] != '{') return false;
+            if (!SkipJsonValue(json, ref pos, 0)) return false;
+            SkipJsonWhitespace(json, ref pos);
+            return pos == json.Length;
+        }
+
+        private static void SkipJsonWhitespace(string json, ref int pos)
+        {
+            while (pos < json.Length)
+            {
+                char c = json[pos];
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+                pos++;
+            }
+        }
+
+        private static bool SkipJsonString(string json, ref int pos)
+        {
+            if (pos >= json.Length || json[pos] != '"') return false;
+            pos++;
+            while (pos < json.Length)
+            {
+                char c = json[pos++];
+                if (c == '"') return true;
+                if (c < ' ') return false;
+                if (c != '\\') continue;
+                if (pos >= json.Length) return false;
+                char esc = json[pos++];
+                if (esc == 'u')
+                {
+                    if (pos + 4 > json.Length) return false;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        char h = json[pos + i];
+                        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                              (h >= 'A' && h <= 'F'))) return false;
+                    }
+                    pos += 4;
+                }
+                else if ("\"\\/bfnrt".IndexOf(esc) < 0) return false;
+            }
+            return false;
+        }
+
+        private static bool SkipJsonNumber(string json, ref int pos)
+        {
+            if (pos < json.Length && json[pos] == '-') pos++;
+            if (pos >= json.Length) return false;
+            if (json[pos] == '0')
+            {
+                pos++;
+                if (pos < json.Length && json[pos] >= '0' && json[pos] <= '9') return false;
+            }
+            else
+            {
+                if (json[pos] < '1' || json[pos] > '9') return false;
+                while (pos < json.Length && json[pos] >= '0' && json[pos] <= '9') pos++;
+            }
+            if (pos < json.Length && json[pos] == '.')
+            {
+                pos++;
+                if (pos >= json.Length || json[pos] < '0' || json[pos] > '9') return false;
+                while (pos < json.Length && json[pos] >= '0' && json[pos] <= '9') pos++;
+            }
+            if (pos < json.Length && (json[pos] == 'e' || json[pos] == 'E'))
+            {
+                pos++;
+                if (pos < json.Length && (json[pos] == '+' || json[pos] == '-')) pos++;
+                if (pos >= json.Length || json[pos] < '0' || json[pos] > '9') return false;
+                while (pos < json.Length && json[pos] >= '0' && json[pos] <= '9') pos++;
+            }
+            return true;
+        }
+
+        private static bool SkipJsonValue(string json, ref int pos, int depth)
+        {
+            SkipJsonWhitespace(json, ref pos);
+            if (pos >= json.Length || depth > 128) return false;
+            char c = json[pos];
+            if (c == '"') return SkipJsonString(json, ref pos);
+            if (c == '-' || (c >= '0' && c <= '9')) return SkipJsonNumber(json, ref pos);
+            if (c == 't')
+            {
+                if (pos + 4 > json.Length || string.CompareOrdinal(json, pos, "true", 0, 4) != 0) return false;
+                pos += 4;
+                return true;
+            }
+            if (c == 'f')
+            {
+                if (pos + 5 > json.Length || string.CompareOrdinal(json, pos, "false", 0, 5) != 0) return false;
+                pos += 5;
+                return true;
+            }
+            if (c == 'n')
+            {
+                if (pos + 4 > json.Length || string.CompareOrdinal(json, pos, "null", 0, 4) != 0) return false;
+                pos += 4;
+                return true;
+            }
+            if (c == '{')
+            {
+                pos++;
+                SkipJsonWhitespace(json, ref pos);
+                if (pos < json.Length && json[pos] == '}') { pos++; return true; }
+                while (pos < json.Length)
+                {
+                    if (!SkipJsonString(json, ref pos)) return false;
+                    SkipJsonWhitespace(json, ref pos);
+                    if (pos >= json.Length || json[pos] != ':') return false;
+                    pos++;
+                    if (!SkipJsonValue(json, ref pos, depth + 1)) return false;
+                    SkipJsonWhitespace(json, ref pos);
+                    if (pos >= json.Length) return false;
+                    if (json[pos] == '}') { pos++; return true; }
+                    if (json[pos] != ',') return false;
+                    pos++;
+                    SkipJsonWhitespace(json, ref pos);
+                }
+                return false;
+            }
+            if (c == '[')
+            {
+                pos++;
+                SkipJsonWhitespace(json, ref pos);
+                if (pos < json.Length && json[pos] == ']') { pos++; return true; }
+                while (pos < json.Length)
+                {
+                    if (!SkipJsonValue(json, ref pos, depth + 1)) return false;
+                    SkipJsonWhitespace(json, ref pos);
+                    if (pos >= json.Length) return false;
+                    if (json[pos] == ']') { pos++; return true; }
+                    if (json[pos] != ',') return false;
+                    pos++;
+                }
+                return false;
+            }
+            return false;
+        }
+
         // 定位 "key": 之后值的起点 (容忍空白/换行), 供字符串/数字/布尔提取共用
         private static int FindJsonValueStart(string json, string key)
         {

@@ -2,6 +2,15 @@
 
 版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
 
+## v3.0.7（2026-11-06）：服务端输入校验修复（规模验证发现的 P1-1/P1-2）
+
+v3.0.6 完整性与规模验证（见其验证节）发现的两个服务端 P1，本批修复并实测回归通过：
+
+- **P1-1 畸形策略 JSON 会改状态并回非法 JSON**：`POST /api/policies` 此前不验证 body 语法——`{bad` 会被拼进响应（非法 JSON）、policyRev 自增、template 被重置、垃圾写入 `watermark_policy_ui.json`。修复：新增 `IsValidJsonObject` 严格语法闸门（`WatermarkServer.cs:5453` 起，递归下降校验：object/array/string 全转义含 `\uXXXX`/number 语法/true/false/null，拒绝尾随垃圾、尾随逗号、非法控制字符、嵌套>128；要求顶层为 object），在 `/api/policies` 处理入口统一拦截（`:2674`，覆盖 saveOnly/定向/全网三个分支）：非法输入 400 `{"success":false,"error":"invalid json"}`，**零状态变化**。
+- **P1-2 空卸载通知按来源 IP 误标终端**：`POST /api/clients/offline` 空 body 会落入来源 IP 兜底，把同出口 IP 的终端标成 uninstalled（空 hostname 绕过了 v3.0.5 的 hostname 一致性校验）。修复：入口增加身份门槛（`:2467-2489`）——body 为空或 hostname/deviceId 均缺失时 400 `{"ok":false,"error":"hostname required"}`；v3.0.5 语义（正确 hostname 标记、错误不标、仅 IP 命中但 hostname 不一致宁可不标）不变。
+- **验证（2026-11-06）**：畸形输入 16 例（`{bad`/空/顶层标量/数组/尾随逗号/尾随垃圾/坏转义/坏 `\u`/前导零/残缺指数等）全部 400 且 `watermark_config.json`/`policy_state.json`/`watermark_policy_ui.json`/`watermark_policy_history.jsonl` 字节级不变；合法路径回归（全网/定向/saveOnly/嵌套对象/转义/小数指数）全部通过；offline 四例语义实测符合；`badge_hide_on_hover` 回归通过；双运行时（.NET 3.5 csc / .NET 8）编译 0 error。
+- 其余存量问题未随本批修复：P1-3（非管理员证据下载连接重置——仅 Windows 非管理员部署，麒麟 chmod 路径不受影响）与 P2×3，记录见 v3.0.6 验证节。
+
 ## v3.0.6（2026-11-06）：右上角标语鼠标悬停暂时隐藏
 
 **需求**：右上角威慑标语会遮挡用户实际要点选的控件（如浏览器右上角搜索框）。新增策略键 `badge_hide_on_hover`（JSON `badgeHideOnHover`，**默认全网开启**）：鼠标移入标语底纹区域 → 标语（底纹+文字）暂时隐藏、平铺水印铺回该角；移开 → 恢复显示。控制台「右上角标语」卡片可开关，支持定向/分组差异覆盖。
