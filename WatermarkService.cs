@@ -183,14 +183,12 @@ namespace NetGuard.Service
             catch { }
         }
 
-        private string _lastPulledKv = null;       // v2.16: 最近一次拉取并写入 HKLM 的策略 (去重)
-        private string _lastPromotedText = null;   // v2.16: 最近一次迁移提升的遗留策略文本 (去重)
         private DateTime _lastPolicyPull = DateTime.MinValue;
-        private bool _legacyMigrated = false;      // v2.16: 旧 policy_cache.txt 迁移只做一次
 
         // ── v2.19 截图存证保管库 (SYSTEM 独占) ──
         private DateTime _lastVaultMove = DateTime.MinValue;
         private DateTime _lastVaultPrune = DateTime.MinValue;
+        private DateTime _lastStagingCheck = DateTime.MinValue; // v3.0.2: 暂存可写周期自愈
         private static int _vaultMaxMb = 512;
         private static int _vaultRetainDays = 90;   // v2.21: 保留天数, 超期自动删除
         private static bool _vaultAclOk = false;
@@ -205,21 +203,14 @@ namespace NetGuard.Service
 
         /// <summary>
         /// v2.16 策略获取与持久化 (SYSTEM 服务专属职责):
-        ///   1) 首次运行时若 HKLM 无策略副本且本地存在验签通过的 policy_cache.txt
-        ///      (v2.15 遗留), 将其迁移进 HKLM 后删除 —— 客户端目录从此不再有任何策略文件;
-        ///   2) 每 30 秒 GET /api/policy (免认证 KV 文本), 以与 v2.15 相同的 HMAC 密钥
-        ///      签名后写入 HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。
+        ///   每 30 秒 GET /api/policy (免认证 KV 文本), 以 HMAC-SHA256 签名后写入
+        ///   HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。
         /// Overlay/Guard 启动与运行期只读注册表, 策略文件彻底退役。
         /// </summary>
         private void PolicyPullTick()
         {
             try
             {
-                if (!_legacyMigrated)
-                {
-                    _legacyMigrated = true;
-                    MigrateLegacyPolicyFile();
-                }
                 if ((DateTime.Now - _lastPolicyPull).TotalSeconds < 30) return;
                 _lastPolicyPull = DateTime.Now;
 
@@ -233,13 +224,17 @@ namespace NetGuard.Service
                 kv = kv.TrimEnd() + Environment.NewLine;
                 ParseVaultPolicy(kv); // v2.19: 从服务端策略里取保管库配额
                 string signed = kv + "#hmac=" + HmacHexSv(kv);
-                if (signed == _lastPulledKv) return; // 内容无变化不重写
+                // v3.0.2 修复(P0): 去重依据改为注册表现值。旧实现比较内存 _lastPulledKv,
+                // 若 HKLM 的 PolicyCache 被外部删除 (清理脚本/误操作/优化工具), 内容未变
+                // 就永不重写 → 新拉起的 Overlay/Guard 读不到策略、静默回落默认。
+                // 现在注册表缺失或值不同都会重写; 内容真没变且注册表完好时零写入。
                 using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable())
                 {
                     if (k == null) return;
+                    object cur = k.GetValue("PolicyCache");
+                    if (cur != null && (cur is string) && string.Equals((string)cur, signed, StringComparison.Ordinal)) return;
                     k.SetValue("PolicyCache", signed);
                 }
-                _lastPulledKv = signed;
             }
             catch { }
         }
@@ -267,28 +262,6 @@ namespace NetGuard.Service
             {
                 if (buf != IntPtr.Zero) { try { SessionHelper.WTSFreeMemory(buf); } catch { } }
             }
-        }
-
-        /// <summary>
-        /// v2.16 把 v2.15 遗留的带签名 policy_cache.txt 迁移进 HKLM 后删除文件。
-        /// 迁移失败不阻塞 —— 下一次 HTTP 拉取会覆盖 HKLM。
-        /// </summary>
-        private void MigrateLegacyPolicyFile()
-        {
-            try
-            {
-                string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
-                if (!File.Exists(p)) return;
-                string text = File.ReadAllText(p, Encoding.UTF8);
-                try { File.Delete(p); } catch { } // 无论是否可迁移, 本地文件一律退役
-                if (!IsPolicyTextTrustedSv(text)) return;
-                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable())
-                {
-                    if (k == null) return;
-                    if (k.GetValue("PolicyCache") == null) k.SetValue("PolicyCache", text);
-                }
-            }
-            catch { }
         }
 
         private static string HmacHexSv(string content)
@@ -328,54 +301,11 @@ namespace NetGuard.Service
         }
 
 
-        /// <summary>
-        /// v2.15 SYSTEM 级策略提升: 验签通过的 policy_cache.txt 内容写入
-        /// HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。Overlay/Guard
-        /// 启动与运行期都以该副本为最高优先可信源, 文件级篡改无法绕过。
-        /// </summary>
-        private void PromotePolicyCache()
-        {
-            try
-            {
-                string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "policy_cache.txt");
-                if (!File.Exists(p)) return;
-                string text = File.ReadAllText(p, Encoding.UTF8);
-                if (text == _lastPromotedText) return;          // 无变化不重写
-                if (!IsPolicyTextTrustedSv(text)) return;       // 无签名/验签失败 => 不提升
-                using (Microsoft.Win32.RegistryKey k = OpenNetGuardKeyWritable()) // v2.17: auto-create the key
-                {
-                    if (k == null) return;
-                    k.SetValue("PolicyCache", text);
-                }
-                _lastPromotedText = text;
-            }
-            catch { }
-        }
-
         private static byte[] PolicyHmacKeySv()
         {
             string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardPolicyCache|v2.16";
             using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
                 return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
-        }
-
-        private static bool IsPolicyTextTrustedSv(string text)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(text)) return false;
-                int idx = text.LastIndexOf("#hmac=", StringComparison.Ordinal);
-                if (idx < 0) return false;
-                string mac = text.Substring(idx + 6).Trim();
-                if (mac.Length != 64) return false;
-                System.Security.Cryptography.HMACSHA256 h = new System.Security.Cryptography.HMACSHA256(PolicyHmacKeySv());
-                byte[] code = h.ComputeHash(Encoding.UTF8.GetBytes(text.Substring(0, idx)));
-                h.Clear();
-                StringBuilder sb = new StringBuilder(code.Length * 2);
-                foreach (byte b in code) sb.Append(b.ToString("x2"));
-                return sb.ToString() == mac;
-            }
-            catch { return false; }
         }
 
         // ══════════════ v2.19 截图存证保管库 (SYSTEM 独占, 用户不可读/不可删) ══════════════
@@ -450,8 +380,8 @@ namespace NetGuard.Service
                     Directory.Exists(oldBak) && !PathEquals(oldBak, newBak))
                 {
                     Directory.CreateDirectory(newBak);
-                    string[] names = new string[] { "manifest.txt", "WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe",
-                        "WatermarkOverlay.exe.config", "WatermarkGuard.exe.config", "WatermarkService.exe.config" };
+                    string[] names = new string[] { "manifest.txt", BakedConfig.OverlayExe, BakedConfig.GuardExe, BakedConfig.ServiceExe,
+                        BakedConfig.OverlayExe + ".config", BakedConfig.GuardExe + ".config", BakedConfig.ServiceExe + ".config" };
                     for (int i = 0; i < names.Length; i++)
                     {
                         string src = Path.Combine(oldBak, names[i]);
@@ -510,11 +440,11 @@ namespace NetGuard.Service
         ///   2) 明确 SetOwner(SYSTEM) —— 实测证明: 若属主是某个普通用户 (例如用户
         ///      抢先建了该目录), 他能凭"属主可改 DACL"的规则夺回权限并删除, 加固
         ///      就形同虚设。SYSTEM 持有属主后, 普通用户再无任何抓手;
-        ///   3) \NetGuard\Vault: 断开继承, 仅 SYSTEM + Administrators 完全控制
+        ///   3) \data\Vault: 断开继承, 仅 SYSTEM + Administrators 完全控制
         ///      => 普通用户不可读、不可写、不可删 (实测三项全部被拒);
-        ///   4) \NetGuard (父目录): SYSTEM + Administrators 完全控制, Users 仅
-        ///      读取执行 (diagnose 仍可读服务日志), 但无删除/写入 => 用户无法
-        ///      删掉 Vault 子目录本身来绕过保护。
+        ///   4) v2.29 起不再加固父目录 (data 根) —— v2.28 父目录下有用户要写的
+        ///      data\screens, 可继承的"Users 只读"会弄坏截图暂存; 改由
+        ///      EnsureStagingWritable 保证暂存可写, Vault 自身 DACL 保证不可删。
         /// 失败不阻断服务 (仅记录), 下一轮继续重试。
         /// </summary>
         private static void EnsureVaultSecured()
@@ -523,35 +453,24 @@ namespace NetGuard.Service
             {
                 string vault = VaultDirPath();
                 if (string.IsNullOrEmpty(vault)) return;
-                string parent = Path.GetDirectoryName(vault);
-                if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
                 if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
 
                 System.Security.Principal.SecurityIdentifier sidSystem =
                     new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
                 System.Security.Principal.SecurityIdentifier sidAdmins =
                     new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
-                System.Security.Principal.SecurityIdentifier sidUsers =
-                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
                 System.Security.AccessControl.InheritanceFlags inh =
                     System.Security.AccessControl.InheritanceFlags.ContainerInherit |
                     System.Security.AccessControl.InheritanceFlags.ObjectInherit;
 
-                // ── 父目录: 用户只读 (可读日志, 不可写不可删) ──
-                System.Security.AccessControl.DirectorySecurity psec = Directory.GetAccessControl(parent);
-                psec.SetAccessRuleProtection(true, false);
-                ClearExplicitRules(psec);
-                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inh,
-                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
-                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                psec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidUsers, System.Security.AccessControl.FileSystemRights.ReadAndExecute, inh,
-                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                psec.SetOwner(sidSystem);
-                Directory.SetAccessControl(parent, psec);
+                // v2.29 修复: 不再加固父目录 (data 根)。
+                // v2.19 的布局里父目录是 C:\ProgramData\NetGuard (只有 Vault 和日志),
+                // 把"Users 只读"设为可继承没有副作用; v2.28 保管库迁到 <安装目录>\data
+                // 后, 父目录下还有 Guard 以用户身份写入的 data\screens —— 可继承的
+                // Users 只读 ACE 传播过去, 手工升级/ACL 丢失的机器上新截图会全部
+                // 写入失败。改为只加固 Vault 本身: 用户没有 Vault 的任何 ACE, 自然
+                // 也没有 DELETE, 删除/重命名保管库仍被拒绝; data 根由安装器负责。
+                EnsureStagingWritable();
 
                 // ── 保管库本体: 用户完全无权限 (不可读/不可写/不可删) ──
                 System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(vault);
@@ -593,6 +512,74 @@ namespace NetGuard.Service
         }
 
         /// <summary>
+        /// v2.29: 确保暂存目录 data\screens 对 Users 可写 (显式 Modify ACE, 幂等)。
+        /// 正常安装由 install.cmd 的 icacls 授予; 这里兜底两类机器:
+        ///   1) 手工复制部署/升级、没跑过新版 install.cmd 的机器;
+        ///   2) 被 v2.28 的"可继承 Users 只读"父目录加固污染过的机器 —— 该继承
+        ///      ACE 与这里新加的显式 Allow 叠加, Users 恢复 Modify, 写入自愈。
+        /// Guard 以登录用户身份写暂存目录, 写不了 = 截图存证全部失败, 必须兜底。
+        /// </summary>
+        private static void EnsureStagingWritable()
+        {
+            try
+            {
+                string staging = StagingDirPath();
+                if (string.IsNullOrEmpty(staging)) return;
+                if (!Directory.Exists(staging)) Directory.CreateDirectory(staging);
+
+                System.Security.Principal.SecurityIdentifier sidUsers =
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
+
+                // 已有 Users 的 Allow 写权限 (显式或继承) 则不动 DACL, 避免每次启动改写安全描述符
+                try
+                {
+                    System.Security.AccessControl.DirectorySecurity chk = Directory.GetAccessControl(staging);
+                    foreach (System.Security.AccessControl.FileSystemAccessRule r in
+                             chk.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+                    {
+                        if (r.AccessControlType != System.Security.AccessControl.AccessControlType.Allow) continue;
+                        if (!IdentityEquals(r.IdentityReference, sidUsers)) continue;
+                        if ((r.FileSystemRights & (System.Security.AccessControl.FileSystemRights.Write |
+                                                   System.Security.AccessControl.FileSystemRights.CreateFiles |
+                                                   System.Security.AccessControl.FileSystemRights.CreateDirectories |
+                                                   System.Security.AccessControl.FileSystemRights.Modify |
+                                                   System.Security.AccessControl.FileSystemRights.FullControl)) != 0)
+                            return; // 已可写
+                    }
+                }
+                catch { }
+
+                System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(staging);
+                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sidUsers, System.Security.AccessControl.FileSystemRights.Modify,
+                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                    System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                    System.Security.AccessControl.PropagationFlags.None,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                Directory.SetAccessControl(staging, sec);
+                ServiceLog.Write("[Storage] staging dir granted Users=Modify (self-heal): " + staging);
+            }
+            catch (Exception ex)
+            {
+                ServiceLog.Write("[Storage] EnsureStagingWritable failed: " + ex.Message);
+            }
+        }
+
+        private static bool IdentityEquals(System.Security.Principal.IdentityReference id,
+                                           System.Security.Principal.SecurityIdentifier sid)
+        {
+            try
+            {
+                System.Security.Principal.SecurityIdentifier s = id as System.Security.Principal.SecurityIdentifier;
+                if (s != null) return s.Value == sid.Value;
+                System.Security.Principal.SecurityIdentifier t = id.Translate(
+                    typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
+                return t != null && t.Value == sid.Value;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
         /// v2.19 把暂存目录 (用户可写) 里的 .ngs 搬入受保护保管库, 保持 年\月\日
         /// 结构。搬入后文件属主即 SYSTEM 且位于 Users 无权限的目录 —— 从此刻起
         /// 普通用户无法删除或查看。暂存期只是几秒的过渡窗口。
@@ -620,7 +607,7 @@ namespace NetGuard.Service
                         if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
                             Directory.CreateDirectory(destDir);
                         if (File.Exists(dest)) { try { File.Delete(dest); } catch { } }
-                        File.Move(files[i], dest);   // 同卷 (C:) 原子搬移
+                        File.Move(files[i], dest);   // 暂存与保管库同在安装目录 data 下, 同卷原子搬移
                         moved++;
                     }
                     catch
@@ -1257,6 +1244,13 @@ namespace NetGuard.Service
             try
             {
                 if (!_vaultAclOk) EnsureVaultSecured();
+                // v3.0.2: 暂存可写性低频自愈 (每 10 分钟) —— EnsureVaultSecured 成功后
+                // 不再进入, 管理员事后重置 data\screens ACL 的机器也能被重新修复。
+                if ((DateTime.Now - _lastStagingCheck).TotalMinutes >= 10)
+                {
+                    _lastStagingCheck = DateTime.Now;
+                    EnsureStagingWritable();
+                }
                 if ((DateTime.Now - _lastVaultMove).TotalSeconds >= 3)
                 {
                     _lastVaultMove = DateTime.Now;
@@ -1335,15 +1329,51 @@ namespace NetGuard.Service
         /// v2.26 维护线程: 策略拉取 (HTTP 5s)、保管库搬移/清理、安装目录自愈、
         /// 一键解密取件回传 (HTTP 20s) 全部放这里。旧实现把这些同步 I/O 放在
         /// 巡检线程里, 服务端不可达时会把"2 秒复活"拖到几十秒。
+        /// <summary>
+        /// v3.0: 把 Overlay/Guard 加入 Windows 错误报告(WER)"排除应用程序"清单(幂等, 一次)。
+        /// 现场 0xc06d007e 弹窗 = CLR 在 Main 之前延迟加载 DLL 偶发失败(首次开机/.NET
+        /// 刚装完的窗口期)——进程必死无疑, 但守护 2 秒内拉起的第二次即恢复正常;
+        /// 唯一问题是那个吓人的系统错误弹窗。WER 排除清单只压弹窗, 不影响自愈。
+        /// 安装脚本会写同样键; 这里兜底升级后未重跑安装脚本的机器。
         /// </summary>
+        private static bool _werExclusionDone = false;
+        private static void EnsureWerExclusion()
+        {
+            if (_werExclusionDone) return;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                    "SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\Excluded Applications"))
+                {
+                    if (k != null)
+                    {
+                        string[] names = new string[] { BakedConfig.OverlayExe, BakedConfig.GuardExe,
+                                                        "WatermarkOverlay.exe", "WatermarkGuard.exe" };
+                        for (int i = 0; i < names.Length; i++)
+                        {
+                            string n = names[i];
+                            if (string.IsNullOrEmpty(n)) continue;
+                            try { k.SetValue(n, 1, Microsoft.Win32.RegistryValueKind.DWord); } catch { }
+                        }
+                    }
+                }
+                _werExclusionDone = true; // v3.0.2: 成功后才置位, 失败下一轮重试
+                ServiceLog.Write("[Maint] WER exclusion registered for overlay/guard (0xc06d007e first-boot popup suppression)");
+            }
+            catch (Exception ex)
+            {
+                ServiceLog.Write("[Maint] WER exclusion failed (popup may still show): " + ex.Message);
+            }
+        }
+
         private void MaintenanceLoop()
         {
             while (_isRunning)
             {
                 try
                 {
+                    EnsureWerExclusion();
                     MigrateLegacyDataOnce();
-                    PromotePolicyCache();
                     PolicyPullTick();
                     VaultMaintenance();
                     SelfHealTick();

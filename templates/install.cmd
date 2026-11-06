@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard 水印客户端安装 v2.28
+title NetGuard 水印客户端安装 v3.0
 
 :: ==================================================================
-::  NetGuard v2.28 客户端安装 (Windows XP SP3 / Win7 / Win10 全兼容)
+::  NetGuard v3.0 客户端安装 (Windows XP SP3 / Win7 / Win10 全兼容)
 ::
 ::  两种用法:
 ::    1) 交互安装: 双击 / 右键以管理员运行  —— 有提示, 结束停留
@@ -13,7 +13,7 @@ title NetGuard 水印客户端安装 v2.28
 ::  静默模式退出码: 0=成功 10=非管理员 11=文件部署失败 12=服务注册失败
 ::  日志: %TEMP%\NetGuard_install.log (静默模式全部输出写这里)
 ::
-::  v2.28 加固: 安全模式启动注册 + 服务 DACL 收紧 + HKLM Run 自启 +
+::  v3.0 加固: 安全模式启动注册 + 服务 DACL 收紧 + HKLM Run 自启 +
 ::             安装目录 ACL 收紧 + 安装标记写注册表 (便于后台检测)
 ::  服务器地址与卸载密码已在构建时编译进 exe, 全程无需输入。
 :: ==================================================================
@@ -30,7 +30,7 @@ echo %* | findstr /i /c:"/elevated" >nul 2>&1
 if not errorlevel 1 set "ELEVATED=1"
 set "MODE=interactive"
 if "!SILENT!"=="1" set "MODE=silent"
-:: v2.28: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
+:: v3.0: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
 set "DEST="
 for %%A in (%*) do (
     echo %%A | findstr /i /b "/dest:" >nul 2>&1
@@ -49,7 +49,16 @@ set "NG_OVERLAY=WatermarkOverlay.exe"
 set "NG_GUARD=WatermarkGuard.exe"
 set "NG_SERVICE=WatermarkService.exe"
 set "NG_SVCNAME=NetGuardWatermarkService"
-if exist "%~dp0_names.cmd" call "%~dp0_names.cmd"
+:: v3.0.2: 版本号来源 _version.cmd (构建期生成, 与 version.txt 同源); 缺失回退默认
+set "NG_VERSION=3.0"
+if exist "%~dp0_version.cmd" call "%~dp0_version.cmd"
+:: v2.29.4: _names.cmd content sanity check before call - a corrupted or
+:: garbage _names.cmd (bad build / partial copy) used to execute random lines
+:: and pop up errors on some machines only. Only call it when it looks valid.
+if exist "%~dp0_names.cmd" (
+    findstr /b /c:"set" "%~dp0_names.cmd" >nul 2>&1
+    if not errorlevel 1 call "%~dp0_names.cmd"
+)
 
 :: -- 网络共享推送: cd /d 对 UNC 会失败, pushd 会自动映射盘符 --
 pushd "%~dp0"
@@ -60,9 +69,14 @@ if errorlevel 1 (
 )
 
 set "LOG=%TEMP%\NetGuard_install.log"
+:: v2.29.4: log the install context BEFORE any elevation attempt, so failures
+:: during elevation (the intermittent "cannot find path" popup) leave evidence
+:: in the log even when the elevated instance never starts.
+>> "%LOG%" echo ===== NetGuard install log =====
+>> "%LOG%" echo phase=pre src="%~f0" args=%* mode=!MODE! time=%DATE% %TIME% user=%USERNAME%
 
 :: -- 管理员检查 --
-:: v2.28 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
+:: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
 ::   单靠 net session 会误判: 它需要 SMB Server 服务在跑, 而加固过的内网机器
 ::   常把 Server 服务禁用 -> 真管理员被当成非管理员 -> 反复自提权 -> 疯狂弹窗。
 net session >nul 2>&1
@@ -88,7 +102,8 @@ echo   若取消或没有管理员账号, 会自动改为按【用户模式】安装:
 echo     水印/截图管控照常生效, 但进程以你的身份运行, 可以被结束。
 echo.
 if not exist "%SystemRoot%\system32\windowspowershell\v1.0\powershell.exe" goto :USER_MODE
-powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '/elevated %*' -Verb RunAs" >nul 2>&1
+>> "%LOG%" echo phase=elevate src="%~f0"
+powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -ArgumentList '/elevated %*' -Verb RunAs" >nul 2>&1
 if not errorlevel 1 ( popd & exit /b 0 )
 echo   提权未成功, 转为用户模式安装 (如需防杀模式请右键"以管理员身份运行")。
 
@@ -118,7 +133,7 @@ exit /b 0
 :: -- 执行主体: 静默=只写日志; 交互=写日志并同步打印到屏幕 --
 set "BODYLBL=:BODY"
 if "!USERMODE!"=="1" set "BODYLBL=:USER_BODY"
-> "%LOG%" echo ===== NetGuard install log =====
+>> "%LOG%" echo ----- body start -----
 >> "%LOG%" echo mode=!MODE! time=%DATE% %TIME% user=%USERNAME%
 
 if "!SILENT!"=="1" (
@@ -169,7 +184,7 @@ if not exist "%DEST%" (
     exit /b 11
 )
 if not exist "%DEST%\audit" mkdir "%DEST%\audit" >nul 2>&1
-:: v2.28: 截图/保管库/日志统一下沉到安装目录 data 下 (安装目录默认 D:)
+:: v3.0: 截图/保管库/日志统一下沉到安装目录 data 下 (安装目录默认 D:)
 if not exist "%DEST%\data" mkdir "%DEST%\data" >nul 2>&1
 if not exist "%DEST%\data\screens" mkdir "%DEST%\data\screens" >nul 2>&1
 if not exist "%DEST%\data\Vault" mkdir "%DEST%\data\Vault" >nul 2>&1
@@ -185,7 +200,7 @@ icacls "%DEST%\data\Vault" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-5
 if errorlevel 1 cacls "%DEST%\data\Vault" /t /e /g System:F Administrators:F >nul 2>&1
 icacls "%DEST%\backup" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
 if errorlevel 1 cacls "%DEST%\backup" /t /e /g System:F Administrators:F >nul 2>&1
-:: v2.28 加固: 主目录收紧为"用户只读", 防止普通用户替换 exe 借 SYSTEM 服务提权。
+:: v3.0 加固: 主目录收紧为"用户只读", 防止普通用户替换 exe 借 SYSTEM 服务提权。
 :: 子目录已各自显式授权, 不受影响。XP 无 icacls 时用 cacls 回退; 失败仅告警不阻断。
 icacls "%DEST%" /inheritance:r >nul 2>&1
 icacls "%DEST%" /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX >nul 2>&1
@@ -214,7 +229,7 @@ taskkill /f /im Guard.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 set "SRCDIR=%~dp0"
 set "COPY_FAIL=0"
-:: v2.28: 记住升级前的安装路径/版本 —— 新安装目录可能在 D:, 回滚必须回到旧 C: 安装。
+:: v3.0: 记住升级前的安装路径/版本 —— 新安装目录可能在 D:, 回滚必须回到旧 C: 安装。
 set "PREV_INSTALL="
 set "PREV_VERSION="
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_INSTALL=%%B"
@@ -222,7 +237,7 @@ if not defined PREV_INSTALL for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWAR
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Version 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_VERSION=%%B"
 if not defined PREV_VERSION for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Version /reg:32 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_VERSION=%%B"
 if defined PREV_INSTALL if not exist "!PREV_INSTALL!\!NG_SERVICE!" set "PREV_INSTALL="
-:: v2.28 升级事务: 先备份旧程序, 复制/注册失败时还原并重启旧服务
+:: v3.0 升级事务: 先备份旧程序, 复制/注册失败时还原并重启旧服务
 set "ROLLBACK_READY=0"
 set "RBDIR=!DEST!\rollback"
 set "BACKUP_SRC=!DEST!"
@@ -258,7 +273,7 @@ if exist "%SystemRoot%\system32\windowspowershell" (
     powershell -NoProfile -Command "Get-ChildItem -LiteralPath '!DEST!' -Filter *.exe -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 )
 
-:: v2.28: 自愈备份已随安装目录放到 DEST\backup。旧 C: 备份不删除:
+:: v3.0: 自愈备份已随安装目录放到 DEST\backup。旧 C: 备份不删除:
 ::        服务启动后会按新版本重新播种, 避免升级失败时无备份可用。
 
 echo [3/7] 清理旧版进程与残留自启 ...
@@ -280,9 +295,17 @@ if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\NetGuardWatermark" rd /s /q "%L
 
 echo [4/7] 注册 SYSTEM 服务 (防杀核心, 崩溃 1 秒自动重启) ...
 reg add "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
+:: v3.0: WER exclusion list -- a transient CLR early-startup failure (delay-load
+:: 0xc06d007e, seen randomly on FIRST boot after install/.NET setup) pops a scary
+:: system error dialog. The watchdog revives the process within 2s anyway; adding
+:: overlay/guard to WER "Excluded Applications" suppresses only the popup.
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_OVERLAY!" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_GUARD!" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkOverlay.exe /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkGuard.exe /t REG_DWORD /d 1 /f >nul 2>&1
 sc stop "!NG_SVCNAME!" >nul 2>&1
 ping -n 2 127.0.0.1 >nul
-:: v2.28 升级事务: 不先 sc delete —— 服务注册保留, 只更新 binPath;
+:: v3.0 升级事务: 不先 sc delete —— 服务注册保留, 只更新 binPath;
 ::        复制/配置失败可回滚旧程序并重启旧服务, 避免"服务被删+新程序没起来"。
 sc query "!NG_SVCNAME!" >nul 2>&1
 if errorlevel 1 (
@@ -305,17 +328,17 @@ sc description "!NG_SVCNAME!" "NetGuard watermark client guard service" >nul 2>&
 sc failure "!NG_SVCNAME!" reset= 86400 actions= restart/1000/restart/1000/restart/1000 >nul 2>&1
 if errorlevel 1 echo [WARN] 崩溃自动重启策略未生效 (服务已注册, 互保自愈仍可用)。
 
-:: v2.28 加固 A: 安全模式也启动服务 (堵住开机 F8 进安全模式绕过水印)
+:: v3.0 加固 A: 安全模式也启动服务 (堵住开机 F8 进安全模式绕过水印)
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\!NG_SVCNAME!" /ve /t REG_SZ /d "Service" /f >nul 2>&1
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\!NG_SVCNAME!" /ve /t REG_SZ /d "Service" /f >nul 2>&1
 if errorlevel 1 echo [WARN] 安全模式注册失败 (F8 安全模式仍可绕过水印)。
 
-:: v2.28 加固 B: 服务 DACL 收紧 —— 仅 SYSTEM + Administrators
+:: v3.0 加固 B: 服务 DACL 收紧 —— 仅 SYSTEM + Administrators
 :: (默认 DACL 本已拒绝非管理员停止; SDDL 若非法 sc 会拒绝, 不影响服务)
 sc sdset "!NG_SVCNAME!" D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA) >nul 2>&1
 if errorlevel 1 echo [WARN] 服务 DACL 收紧未生效 (不影响基本防杀)。
 
-:: v2.28 加固 C: HKLM Run 自启 (普通用户无权删改 HKLM), 登录即拉起水印进程
+:: v3.0 加固 C: HKLM Run 自启 (普通用户无权删改 HKLM), 登录即拉起水印进程
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v "!NG_SVCNAME!" /t REG_SZ /d "\"!DEST!\!NG_OVERLAY!\"" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermark /f >nul 2>&1
 
@@ -323,15 +346,15 @@ echo [5/7] 注册开机自启计划任务 (第二保险) ...
 schtasks /create /f /tn "NetGuardWatermarkBoot" /ru SYSTEM /sc onstart /tr "net start !NG_SVCNAME!" >nul 2>&1
 if errorlevel 1 echo [WARN] 开机计划任务注册失败 (服务 start= auto 本身仍会开机自启)。
 
-:: v2.28: 必须在服务/Guard 启动前写入 InstallPath —— StoragePaths 用它把
+:: v3.0: 必须在服务/Guard 启动前写入 InstallPath —— StoragePaths 用它把
 ::        截图/保管库/日志定位到 DEST\data; 升级时若仍是旧 C: 路径会写回 C:。
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "2.28"  /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ /d "admin" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ /d "!NG_OVERLAY!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v GuardExe    /t REG_SZ /d "!NG_GUARD!"   /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f /reg:32 >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "2.28"  /f /reg:32 >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f /reg:32 >nul 2>&1
 
 echo [6/7] 启动服务与水印 ...
 sc start "!NG_SVCNAME!" >nul 2>&1
@@ -347,13 +370,13 @@ ping -n 4 127.0.0.1 >nul
 
 echo [7/7] 写入安装标记 (供后台/SCCM 检测) ...
 reg add "HKLM\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1             /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "2.28"        /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"        /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ    /d "!DEST!"      /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v ServiceName /t REG_SZ    /d "!NG_SVCNAME!" /f >nul 2>&1
 :: FIX SRV-05/C5: 客户端是 x86 服务, 自愈/升级检测经 WOW64 32 位视图读 HKLM; 关键值同时写 32 位视图.
 ::               XP/32 位系统不支持 /reg:32, 失败忽略.
 reg add "HKLM\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1             /f /reg:32 >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "2.28"        /f /reg:32 >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"        /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ    /d "!DEST!"      /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v ServiceName /t REG_SZ    /d "!NG_SVCNAME!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ    /d "!NG_OVERLAY!" /f >nul 2>&1
@@ -362,9 +385,9 @@ reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "admin"      /f 
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallModeDetail /t REG_SZ /d "!MODE!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstalledAt /t REG_SZ    /d "%DATE% %TIME%" /f >nul 2>&1
 
-:: v2.28: 注册“程序和功能”卸载入口（管理员可在控制面板卸载）
+:: v3.0: 注册“程序和功能”卸载入口（管理员可在控制面板卸载）
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayName     /t REG_SZ    /d "NetGuard 水印客户端" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "2.28" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "!NG_VERSION!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v Publisher       /t REG_SZ    /d "NetGuard" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v InstallLocation /t REG_SZ    /d "!DEST!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_OVERLAY!" /f >nul 2>&1
@@ -372,7 +395,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoModify        /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoRepair        /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayName     /t REG_SZ    /d "NetGuard 水印客户端" /f /reg:32 >nul 2>&1
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "2.28" /f /reg:32 >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "!NG_VERSION!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v Publisher       /t REG_SZ    /d "NetGuard" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v InstallLocation /t REG_SZ    /d "!DEST!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_OVERLAY!" /f /reg:32 >nul 2>&1
@@ -391,7 +414,7 @@ exit /b 0
 
 
 :ROLLBACK
-:: v2.28: 升级失败优先还原 DEST\rollback 中的旧程序并重启旧服务;
+:: v3.0: 升级失败优先还原 DEST\rollback 中的旧程序并重启旧服务;
 ::        仅全新安装且无旧程序时才删除本次新建目录。
 set "ROLLBACK_DIR=!DEST!"
 if defined PREV_INSTALL set "ROLLBACK_DIR=!PREV_INSTALL!"
@@ -431,7 +454,7 @@ if "!DEST_CREATED!"=="1" (
 exit /b 40
 
 :PickDrive
-:: v2.28: 优先 D:/E:/F: 等非系统固定盘; 无权限/无盘时回退 C:。
+:: v3.0: 优先 D:/E:/F: 等非系统固定盘; 无权限/无盘时回退 C:。
 :: 用 mkdir + 写测试文件判断可写, 不依赖 WMIC/PowerShell (XP 也兼容)。
 set "PD_SUFFIX=NetGuardWatermark"
 if /i "%~1"=="user" set "PD_SUFFIX=NetGuardWatermarkUser"
@@ -524,7 +547,7 @@ if errorlevel 1 echo [WARN] HKCU Run 自启写入失败 (登录后可能需要手工启动一次)。
 
 echo [4/5] 写入用户级安装标记 ...
 reg add "HKCU\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1        /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "2.28"   /f >nul 2>&1
+reg add "HKCU\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"   /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "user"   /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ    /d "!DEST!" /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ    /d "!NG_OVERLAY!" /f >nul 2>&1

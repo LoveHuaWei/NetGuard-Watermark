@@ -1,13 +1,13 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard 水印策略服务端 v2.25
+title NetGuard 水印策略服务端 v3.0
 set "ELEVATED=0"
 echo %* | findstr /i /c:"/elevated" >nul 2>&1
 if not errorlevel 1 set "ELEVATED=1"
 
 cd /d "%~dp0"
 
-:: v2.25 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
+:: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
 ::   单靠 net session 会误判: 它需要 SMB Server 服务在跑, 而加固过的内网机器
 ::   常把 Server 服务禁用 -> 真管理员被当成非管理员 -> 反复自提权 -> 疯狂弹窗。
 net session >nul 2>&1

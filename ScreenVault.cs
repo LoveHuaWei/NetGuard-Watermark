@@ -204,7 +204,7 @@ namespace NetGuard.Guard
                     if (job == null) break;
                     ProcessJob(job); // 内部全包 try/catch, 异常不丢任务不杀线程
                 }
-                try { PruneIfDue(false); } catch { } // 空闲兜底配额巡检
+                try { PruneIfDue(); } catch { } // 空闲兜底配额巡检
             }
         }
 
@@ -430,14 +430,11 @@ namespace NetGuard.Guard
 
         // ════════════════ 磁盘配额 ════════════════
 
-        private static void PruneIfDue(bool force)
+        private static void PruneIfDue()
         {
             long budget = (long)MaxMb * 1024 * 1024;
             if (budget <= 0) return;
-            if (!force)
-            {
-                if ((DateTime.Now - _lastPruneAt).TotalMinutes < 5 && _writtenSincePrune < 100) return;
-            }
+            if ((DateTime.Now - _lastPruneAt).TotalMinutes < 5 && _writtenSincePrune < 100) return;
             _lastPruneAt = DateTime.Now;
             _writtenSincePrune = 0;
             try

@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard 水印客户端卸载 v2.25
+title NetGuard 水印客户端卸载 v3.0
 
 :: ==================================================================
-::  NetGuard v2.25 卸载 (XP SP3 / Win7 / Win10 全兼容; 需管理员 + 卸载密码)
+::  NetGuard v3.0 卸载 (XP SP3 / Win7 / Win10 全兼容; 需管理员 + 卸载密码)
 ::
 ::  两种用法:
 ::    1) 交互卸载: 双击 / 右键以管理员运行           (掩码输入卸载密码)
@@ -38,7 +38,7 @@ for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2
 set "DEST=%ALLUSERSPROFILE%\NetGuardWatermark"
 if defined DESTREG set "DEST=!DESTREG!"
 
-:: v2.25 是否"用户模式"安装 (无管理员权限时装在 %LOCALAPPDATA% 下)
+:: v3.0 是否"用户模式"安装 (无管理员权限时装在 %LOCALAPPDATA% 下)
 set "USERINST=0"
 reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
 if not errorlevel 1 set "USERINST=1"
@@ -49,7 +49,7 @@ if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
 pushd "%~dp0"
 
 :: -- 管理员检查 --
-:: v2.25 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
+:: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
 ::   单靠 net session 会误判: 它需要 SMB Server 服务在跑, 而加固过的内网机器
 ::   常把 Server 服务禁用 -> 真管理员被当成非管理员 -> 反复自提权 -> 疯狂弹窗。
 net session >nul 2>&1
@@ -93,6 +93,10 @@ goto :EXIT_NONADMIN
 :ADMIN_OK
 :: FIX OPS-02: 已具备管理员权限
 set "ISADMIN=1"
+:: v3.0.3: load build-time uninstall hash - fallback verification when Guard.exe
+:: cannot run (missing CLR / corrupted exe). _version.cmd ships with the package.
+set "NG_UNINSTALL_HASH="
+if exist "%~dp0_version.cmd" call "%~dp0_version.cmd"
 :TOOL_RESOLVE
 :: -- 定位客户端工具 --
 set "TOOL=!DEST!\!NG_GUARD!"
@@ -149,6 +153,11 @@ if not defined HASH goto :EXIT_NOPWD
 "!TOOL!" /verifyhash !HASH! > "%TEMP%\zng_vf.txt" 2>nul
 for /f "usebackq delims=" %%v in ("%TEMP%\zng_vf.txt") do set "VERDICT=%%v"
 del /f /q "%TEMP%\zng_vf.txt" >nul 2>&1
+rem v3.0.3: Guard unrunnable (no CLR / broken exe) outputs nothing - fall back
+rem to LOCAL comparison against the build-time hash from _version.cmd.
+if not "!VERDICT!"=="OK" if not "!VERDICT!"=="NO" if defined NG_UNINSTALL_HASH (
+    if /i "!HASH!"=="!NG_UNINSTALL_HASH!" set "VERDICT=OK"
+)
 goto :PWD_CHECK
 
 :PWD_SILENT
@@ -236,6 +245,11 @@ reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v "!NG_SVCNAME!
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermark /f >nul 2>&1
 reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\!NG_SVCNAME!" /f >nul 2>&1
 reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\!NG_SVCNAME!" /f >nul 2>&1
+rem v3.0.2: remove WER exclusion entries written by install.cmd
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkOverlay.exe /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkGuard.exe /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_OVERLAY!" /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_GUARD!" /f >nul 2>&1
 :: FIX SRV-05/C5: 同时清理 64/32 位视图, 避免残留安装标记 (失败忽略)
 reg delete "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\NetGuard" /f /reg:32 >nul 2>&1

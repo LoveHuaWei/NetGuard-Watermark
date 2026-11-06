@@ -1,0 +1,149 @@
+# NetGuard v3.0 — 首启弹窗修复 + 小字号清晰度 + 版本号统一 + 三智能体审查修复批
+
+版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
+
+## v3.0.6（2026-11-06）：右上角标语鼠标悬停暂时隐藏
+
+**需求**：右上角威慑标语会遮挡用户实际要点选的控件（如浏览器右上角搜索框）。新增策略键 `badge_hide_on_hover`（JSON `badgeHideOnHover`，**默认全网开启**）：鼠标移入标语底纹区域 → 标语（底纹+文字）暂时隐藏、平铺水印铺回该角；移开 → 恢复显示。控制台「右上角标语」卡片可开关，支持定向/分组差异覆盖。
+
+### 实现要点
+- **Overlay（WatermarkOverlay.cs）**：窗口 WS_EX_TRANSPARENT 收不到鼠标消息，新增 `_badgeHoverTimer`（200ms，UI 线程）轮询 `GetCursorPos`（Win2000+ API，XP 兼容，P/Invoke 仿现有惯例、调用点 try/catch）；绝对屏幕坐标减虚拟屏偏移换算位图本地坐标（已 SetProcessDPIAware，无 DPI 换算）；进出翻转时清 `_lastRenderSig` 立即重绘，响应 ≤约 200ms。badgeRect 由局部变量改为 `_badgeRectCache` 缓存；隐藏期间让位矩形传 Empty（周期位图与矢量回退两条路径一致处理，平铺铺回该角）；`_badgeHideOnHover`/`_badgeHoverHidden` 入渲染签名双保险。策略解析走 KV（1/0）与心跳 JSON 双通道。
+- **服务端（WatermarkServer.cs）**：默认策略 JSON、`BuildFlatConfigFromPolicy` 三级回退投影、`BuildPolicyKvText`（跟随 badge_enabled 的 1/0 惯例）、`FlatBoolFields`（定向差异覆盖）全部贯通；新增 `FlatBoolValue` 适配——旧全局/历史 flat 缺该键时按 **true**（默认开启语义），不落通用 bool 缺省 false。
+- **控制台（console/index.html）**：标语卡片新增「鼠标悬停时暂时隐藏」开关（b_hover_hide）；回显（缺键按开显示）、收集、已保存策略载入、有效策略预览行全部携带；`buildPolicyObject` 统一 `buildBadgeFields` 后各下发链路自动携带。ES5 纯度保持（jsc exit 0）。
+- **Guard 零改动**（对未知策略键静默忽略）。
+
+### 已知边界（如实记录）
+- 悬停期间截图：该角拍不到标语（平铺水印仍在）；需要威慑语必现的终端可按终端/分组定向关闭该键。
+- 新 Overlay + 旧服务端（无此键）：字段默认 true，行为即为悬停隐藏；旧 Overlay + 新服务端：新键被静默忽略，无副作用。
+
+### 验证（2026-11-06）
+- 四组件 .NET 3.5 csc 编译 0 error（`NG_SERVER_IP=20.8.254.57` + 默认卸载密码构建；`ConfigBaked.cs` 与上版逐字节一致，`release\VERSION.txt` 清单 6 条 SHA256 齐全，控制台版本门禁 v3.0 通过）。
+- 干净数据目录起服务端实测：默认 `watermark_config.json` 含 `badgeHideOnHover:true`、`GET /api/policy` KV 含 `badge_hide_on_hover=1`；管理员登录 → POST 切 off → KV=0 → 恢复 on → KV=1；定向策略 `targetScope=PC-TEST-HOVER` 差异覆盖：`/api/effective?deviceId=PC-TEST-HOVER` 返回 targeted/false，其他终端保持全局 true。
+- Overlay 悬停体验（移入 ≤约 200ms 隐藏/移开恢复）本机编译验证通过、未接管桌面实测，需 XP/Win7/Win11 真机验收（与本仓库历次交付口径一致）。
+
+### 规模与完整性验证（2026-11-06，同日追加；压测工具随仓库 `tests/ng_load.py`）
+
+- **5000 台规模压测**（win-x64 20 核验证机，.NET 3.5 与 .NET 8 win-x64 双线；麒麟实际为 .NET 8 linux-arm64，本机数字为同运行时代理值）：
+  - burst 复现基准（.NET 3.5，5000 终端 × 8 轮 @200 并发）：40,000 心跳 **0 错误**，约 **10,000 rps**（v2.29 Mono/WSL 基线记录为 1652~1957 rps）；
+  - 稳态混合流 2000 rps × 180s（心跳 55.6% / 策略拉取 44.4%，对应 5000 台实际构成）：.NET 3.5 353,900 请求 **0 错误** P50=7.6/P95=15.4/P99=22.3ms；.NET 8 351,300 请求 **0 错误** P50=7.3/P95=14.5/P99=19.2ms；出口约 1.65 MB/s；
+  - `KeepAlive=false` 连接风暴 120s：服务端全程健康（RSS 恒定 106MB，成功请求 P50=12.5ms）；报错为压测机**单 IP 临时端口耗尽**（16k 上限），非服务端问题；
+  - 内存：注册 5000 终端后 .NET 8 Private 仅 71.2MB（.NET 3.5 约 242.8MB，含未回收堆），无逐轮递增。5000 台稳态需求推算 ≈1950 req/s、出口 ≈13~25 Mbps——**两条运行时线均有 ≥5 倍余量**。
+- **服务端功能 E2E 矩阵**（33 项：认证/封禁/全局与定向策略/差异继承/回滚/终端三键注册/卸载通知语义/审计分页/客户端自检/日志筛选/异常输入/TCP 8889/重启持久化/数据布局）：`badge_hide_on_hover` 全链路回归 **PASS**；发现**存量问题**（非本功能引入）：**P1×3**——① 管理端畸形策略 JSON 会改状态并回非法 JSON（`/api/policies` 未先验证 JSON）；② 空卸载通知按来源 IP 误标终端 uninstalled（空 body 绕过 v3.0.5 的 hostname 一致性校验）；③ 非管理员下证据下载连接重置且列表掩报为"空"（仅影响 Windows 非管理员部署，麒麟 chmod 路径不受影响）；P2×3——errorCount24h 按批次计数、心跳字段无长度/严格 UTF-8 校验、坏 JSON/空 body 各端点语义不一致。修复建议与复现命令见测试记录，建议 ① ② 于 5000 台部署前修复（均为小改动）。
+
+## v3.0.5（2026-11-05）：最终版批次——UX 打磨 + 从零全量 E2E + 交付终审
+
+**本批次流程**：从零双线重建（客户端真 .NET 3.5 / 麒麟 linux-arm64 自包含）→ 干净数据目录起测试服务端 → 三个智能体并行（控制台 UX 实施 / 全功能 E2E / 交付一致性终审）→ 汇总修复 → 终版回归。
+
+### 控制台 UX（智能体 A 实施，浏览器实测通过）
+- **可折叠卡片**：全控制台 20 张卡片标题点击折叠/展开（▾ 指示符），状态记 localStorage（默认全展开）；标题行内按钮/输入框不触发折叠。
+- **策略中心快捷导航**：页签顶部 8 个跳转按钮（基础设置/平铺水印/右上角标语/截图管控/存证与取回/已保存策略/定向策略/终端分组），跨页签自动切换 + 滚动定位 + 目标卡高亮 300ms；折叠中的目标卡自动展开。
+- **运行日志分页**：与审计页同款（每页 50/100/200 可选，记 localStorage，筛选变化回第一页，自动刷新停留当前页）。
+- 空态文案统一；修正过期文件名引用。ES5 纯度自查（jsc 编译 exit 0）、括号配平、UTF-8 无 BOM、"Console v3.0" 闸门完好。
+
+### 从零全量 E2E（智能体 B，13 项矩阵）
+- 12 项完整通过：认证/全局策略 KV 三键/心跳注册/部门标签持久化/dept: 定向命中（-777 差异值正确下发）/分组/审计批量上报与分页（245 条 stats 正确）/错误上报/取证边界（无任务 403、路径穿越 403）/运行日志/5MB 与畸形输入防御（413/静默忽略）/落盘核对。
+- **并发压测：5000 次心跳 100% 成功、0 失败、20 轮无衰减，压后服务完全健康**。
+- 修复 E2E 发现：
+  - **P1 卸载通知匹配语义**：旧实现 IP 命中即标记、hostname 不校验——NAT 共享出口的多终端会标错机器。现在 hostname 精确匹配优先，IP 兜底时校验 hostname 一致性（不一致宁可不标），响应回显 `{"ok":bool,"matched":"deviceId|hostname"}`（Guard 不解析响应体，兼容安全；实测错误名拒绝、正确名命中）。
+  - **P2 /api/forensic/upload 缺 data 字段**：200+空 error → 400 `missing data field`。
+  - P2 文档化：登录接口字段（user/password）与封禁策略（5 次/5 分钟）写入使用手册 7.1。
+
+### 交付一致性终审（智能体 C，七项全过）
+- 4 个二进制 UTF-16/ASCII 双模式字节级搜索：版本串全部 v3.0、无 2.25/2.28/2.29 残留（Linux 单文件 3 处命中均为证书 OID/时间戳/编译机路径元数据，非版本串）。
+- templates ↔ release 12 组副本逐哈希一致；release\client 恰 11 文件、release\server 6+5 文件、zip 5 条目；VERSION.txt 6 条 SHA256 重算全部一致。
+- bash tests/server_smoke.sh 四项全 PASS。
+- 三份文档修正 22 处不实表述（Setup.exe 残留指引、_names.cmd、v2.29 zip 名、C:\ProgramData 旧路径、目录结构表、127.0.0.1 构建说明等）。
+- 配置键矩阵终审：35 键三端消费无"发了没人吃/要了没人发"。
+
+### 已知边界（如实记录，不阻塞发布）
+1. NAT/中继共享出口 IP 的终端卸载通知：hostname 匹配不到时宁可不标记（v3.0.5 语义），Server 端 60s 心跳超时是兜底。
+2. Linux 单文件内嵌 1 处编译机绝对路径元数据（G:\...v2.25-opt 目录名），不显示给用户、不影响功能。
+3. 控制台历史特性标注（如 v2.21 分组、v2.26 差异覆盖）保留为功能史说明。
+4. audit 历史视图排序依赖客户端上报 time 字段（终端时钟漂移影响展示顺序；服务端 recvTime 记录准确）。
+5. 当前 release 烘焙地址 20.8.254.57（VERSION.txt 记录）；发往其他现场前必须重跑 build_all.bat。
+
+## v3.0.4（2026-11-05）：build_server_linux.bat 重写（双击友好）
+
+**现场问题**：用户运行 build_server_linux.bat "没有反应"。该脚本此前不在三智能体审查范围（只查了版本字符串），端到端行为漏审——诚实记录。
+
+**根因（两处叠加）**：
+1. 全脚本无 `pause`——双击运行时无论成功（约 1 分钟后）还是失败（秒退）窗口都会自动关闭，失败时"一闪而过"看似没反应；
+2. SDK 探测只查 `%LOCALAPPDATA%` 一个位置——**以管理员身份运行时 LOCALAPPDATA 指向管理员配置文件目录**，找不到用户级安装的 .NET SDK → 报错秒退。
+
+**重写内容**：
+- SDK 五级探测：LOCALAPPDATA → ProgramFiles → **遍历所有用户配置文件目录** → PATH；每级失败都 pause 显示原因；
+- 全部退出路径（成功/5 种失败）均 `pause`，双击场景不再闪退；
+- 自动产出最终交付物 `release\NetGuard-server-linux-arm64-v3.0.zip`（此前 zip 需手动 PowerShell 打包）；
+- 5 步进度显示（SDK → linux-arm64 发布 → win-x64 发布 → 组装 → 打包），每步有输出；
+- 修复"括号块内 echo 含 `^^^(` 转义导致整个 if 块解析报错（此时不应有 .）"的 cmd 解析坑（探针法定位）。
+
+**验证**：从零冷启动（bin/obj/publish 已清空）端到端通过，zip 内容 5 文件齐全（NetGuardServer/start_server.sh/netguard-server.service/index.html/login.html）。
+
+## v3.0.3（2026-11-05）：卸载密码验证加固 + 工程清理
+
+**现场问题**：用户报告"以管理员运行 uninstall.cmd，输入正确的 666888 仍提示密码错误"。
+
+**根因**：早期分发的客户端是 CLR4 编译（编译机当时缺 .NET 3.5），在没装 .NET 4.x 的 Win7 上 **Guard.exe 本身起不来** → uninstall.cmd 的全部密码验证环节（/readpwd、/verifyhash）输出为空 → 无论输入什么都判"密码错误"。与"装完没效果 / 0xc06d007e 弹窗"同根同源（v3.0.1 已改为 .NET 3.5 编译根治新装机）。当前 v3.0.x 构建实测三条验证链路（/verifyhash、/verifyplain、/readpwd）全部正常。
+
+**加固（防再犯）**：
+1. `_version.cmd` 追加烘焙 `NG_UNINSTALL_HASH`（与 Guard.exe 内烘焙哈希同源，构建时从 BAKE_HASH 注入）；
+2. uninstall.cmd 增加本地降级验证：Guard.exe 不可运行（输出既非 OK 也非 NO）时，直接比对用户输入哈希与 `_version.cmd` 里的构建期哈希——**即使 Guard.exe 完全缺失/损坏，正确密码也能完成卸载，错误密码仍被拒绝**（沙箱双场景实测通过）。
+
+**工程清理**（用户已备份）：
+- 删除旧 CHANGELOG-v2.28/v2.29、`skip` 构建残留、`.dsh-project-memory`、`setup/` + `build_setup.bat`（单文件安装包方案已废弃）、`server-dotnet` 的 bin/obj/publish 中间产物（312MB，build_server_linux.bat 可再生）；
+- README 目录结构表同步更新。
+
+## v3.0.2（2026-11-05）：三智能体并行代码审查 → 修复批
+
+3 个审查智能体（服务端+控制台 / 客户端双进程 / 服务+脚本+跨组件）全文精读全部源码，产出 2 P0 + 8 P1 + 若干 P2 与死代码清单。全部修复：
+
+### P0（两处）
+1. **Overlay 超采样被 ResetTransform 清除**（默认字号即触发）：周期位图 3 倍超采样后，环绕副本循环里的 `pg.ResetTransform()` 把缩放矩阵一起清掉，第 2 个副本起全部画成 1x 错位小块贴满全屏。修复：循环前快照基准矩阵（`pg.Transform`），每次迭代恢复。
+2. **Service 策略缓存内存去重卡死**：`_lastPulledKv` 与内存比较，HKLM 注册表被外部删除后内容未变就永不重写 → 终端静默回落默认策略。修复：去重依据改为注册表现值。
+
+### P1（八处）
+1. 定向策略链路丢失三键（tileOffsetX/Y/adaptiveStrength）：FlatNumberFields 清单补齐，定向终端现在能收到新参数（实测 /api/effective 返回 -500/300/100）。
+2. Overlay 心跳 agentVersion "2.29"→"3.0"（二进制验证通过）。
+3. install.cmd 注册表 Version/ARP DisplayVersion 硬编码 "2.28"：改为运行时读取构建生成的 `_version.cmd`（与 version.txt 同源）。
+4. ProcessHttpRequest 外层 catch 不关闭响应 → 连接悬挂：补 `context.Response.Abort()`。
+5. 管理员用户名未校验字符集可写坏 admins.json（含 `"` 即损坏 → 下次启动退化为公开默认口令）：add/change_pw 拒绝 `"` `\` 换行。
+6. login.html 使用 CSS 变量/grid/mask → Win7 旧内核白底白字不可登录：全面重写为字面色值 + float 布局（ES5 JS 不变）。
+7. BuildRenderSignature 缺 badgePosX/Y → 无 {time} 模板下标语位置变更永不重绘：补入签名。
+8. 发布包残留 watermark_clients.json.bak（含内网 IP/用户名）：清场段补删 *.bak。
+
+### P2（修复项）
+- HTTP 自检单次探测无重试 → 失败后隔 2s 复测；EnsureWerExclusion 幂等标志改成功后置位；EnsureStagingWritable 改 10 分钟周期自愈；Guard 消息泵看门狗补睡眠唤醒宽限（>60s 视为唤醒重置，防误杀 exit 73）；审计重排队保持正序；Guard 两处 HTTP 补 Proxy=null；矢量回退路径平铺起点归一化（大正值偏移不再整屏漏铺）；AbsolutePath.ToLower → ToLowerInvariant；KV 头 v2.16→v3.0；控制台 FAQ 旧保管库路径更正。
+
+### 死代码清除（约 400 行）
+- Overlay：TcpPolicyListener(28行)、ApplyPolicyKeyValueFile(93行,与Lines版逐行重复)、_policyTamper 死分支、_policyCachePath、_rng、server_ip/port 解析臂。
+- Guard：TcpPolicyLoop(27行)、ApplyTcpPolicyLine(20行)、JsonValueOf(23行)、_tcpRng。
+- Service：PromotePolicyCache 死链、MigrateLegacyPolicyFile、IsPolicyTextTrustedSv、_lastPromotedText、_legacyMigrated、_lastPulledKv 改仅诊断。
+- Server：RollActiveLogFile(无调用)、/api/forensics/logs 空端点、emp_id 死键。
+- ScreenVault：PruneIfDue 死参数 force。
+
+### 卸载对称性
+- uninstall.cmd 补 WER Excluded Applications 4 值清理（install 写/uninstall 漏删的唯一硬残留）。
+- MigrateLegacyDataOnce 备份迁移清单改用 BakedConfig 名称（改名部署兼容）。
+
+### 验证
+- .NET 3.5 编译线全组件通过；net8 双线通过；麒麟 zip 重打（28MB）。
+- 冒烟实测：/api/version v3.0；KV 头 v3.0 + 三键默认值；定向策略 DEPT-X 命中 source=targeted 且三键差异值 -500/300/100 正确传递；登录页旧 CSS 变量清零、显示 v3.0；Overlay 二进制 agentVersion=3.0；install.cmd _version.cmd=3.0；uninstall WER 4 值；start_server.cmd/diagnose v3.0。
+
+> **v3.0 补充（2026-11-04）：按使用方要求彻底移除 InstallAsAdmin.exe 提权安装助手**（含构建接入、NgElevate 源码、凭据烘焙脚本与产物）——安装方式回归标准流程：右键"以管理员身份运行" install.cmd（交互）或 SCCM/域推送 `install.cmd /silent`。CHANGELOG-v2.29.md 中 2.9 节的描述仅作历史记录，该功能已不存在。
+
+> **v3.0.1（2026-11-04）：编译机已启用 .NET Framework 3.5，客户端产物改为真 3.5 编译**（此前为 NG_ALLOW_CLR4 回退产物）。这同时是"管理员运行 install.cmd 装完无效果 / 0xc06d007e 弹窗"的根治：Win7 自带 3.5，不再依赖 .NET 4.x。清单 `release\VERSION.txt` 标注 `Compiler: .NET 3.5 csc` 即为正式分发版；如需面向"仅装 4.x"的机器，用 `set NG_ALLOW_CLR4=1` 重编 CLR4 变体。
+
+## 1. 修复：首次开机偶发 0xc06d007e 错误弹窗（WatermarkOverlay / WatermarkGuard）
+- **根因**：0xc06d007e = "延迟加载的 DLL 未找到"，发生在 **CLR 启动早期（Main 之前）**——典型于 .NET 刚安装/系统首次开机后的窗口期，随机、之后自愈、无法复现。因早于 Main，进程内 SetErrorMode 压不住系统错误弹窗；且进程本身会被看门狗 2 秒内拉起恢复正常，**唯一问题就是那个吓人的弹窗**。
+- **修复**：安装时把 Overlay/Guard 写入 Windows 错误报告（WER）"排除应用程序"清单（`HKLM\...\Windows Error Reporting\Excluded Applications`），弹窗不再出现，自愈机制不受影响；SYSTEM 服务每次启动幂等自愈该注册表项（覆盖升级后未重跑安装脚本的机器）。
+- 若某台机器**每次开机都**弹（而非偶发），那台机器的 .NET 安装已损坏：修复 .NET 4.x 或 `sfc /scannow`。
+
+## 2. 修复：小字号（≤13px）水印发糊
+- 周期位图渲染引入 **3 倍超采样**：≤13px 字号的平铺水印先按 3 倍尺寸渲染、合成时缩回，边缘清晰度显著提升（"10 号字体发糊"的现场反馈）；周期位图总像素仍受 4M 像素上限约束，超限自动回退 1 倍（与旧渲染一致）；>13px 字号渲染路径不变。
+
+## 3. 版本号统一 v3.0
+- 全链路：version.txt / 构建脚本与控制台版本闸门 / 控制台页脚 / 登录页（原显示 v2.25-opt）/ 服务端启动日志与 /api/version / 客户端 agentVersion / install·uninstall·diagnose·export_shots 脚本标题 / .NET 8 工程版本，全部 v3.0。
+- 原历史变更记录文件（CHANGELOG-v2.29.md）已随 v3.0.3 工程清理移除。
+
+## 4. 验证
+- 双编译线构建通过；服务端 /api/version 报告 v3.0；控制台版本闸门（Console v3.0）通过；心跳 agentVersion=3.0。

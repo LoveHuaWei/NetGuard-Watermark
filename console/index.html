@@ -75,6 +75,20 @@ a { color: #2456e6; text-decoration: none; }
 .card-title { font-size: 16px; font-weight: 700; color: #16283f; margin-bottom: 4px; }
 .card-desc { font-size: 13px; color: #8798ad; margin-bottom: 18px; }
 
+/* ── v3.0 可折叠卡片 + 策略分区导航 ── */
+.card-title { cursor: pointer; }
+.ng-card-caret { display: inline-block; width: 15px; margin-right: 7px; color: #2456e6; font-size: 12px; cursor: pointer; }
+.card.collapsed .card-body { display: none; }
+.card.collapsed { padding-bottom: 20px; }
+.card-target-flash { border-color: #2456e6; box-shadow: 0 0 0 3px rgba(36, 86, 230, 0.28); }
+.policy-nav { margin: 0 0 20px 0; padding: 8px 14px; background: #f5f8fc; border: 1px solid #d9e2ec;
+  border-radius: 8px; font-size: 13px; color: #51637a; line-height: 2.2; }
+.policy-nav .pn-label { font-weight: 700; color: #16283f; margin-right: 10px; }
+.pn-btn { display: inline-block; *display: inline; zoom: 1; margin: 2px 6px 2px 0; padding: 3px 13px;
+  font-size: 13px; font-family: inherit; line-height: 1.9; cursor: pointer;
+  border: 1px solid #c4d0de; border-radius: 14px; background: #ffffff; color: #51637a; }
+.pn-btn:hover { border-color: #2456e6; color: #2456e6; background: #e8f0fe; }
+
 /* ── 指标卡 ── */
 .metrics { margin-bottom: 22px; }
 .metric-box {
@@ -132,6 +146,10 @@ table.data th {
   background: #f5f8fc; color: #51637a; font-size: 13px; font-weight: 700;
   text-align: left; padding: 12px 16px; border-bottom: 1px solid #e0e7f0; white-space: nowrap;
 }
+table.data th.audit-filter-cell { padding: 5px 6px; background: #fff; }
+.audit-sort-btn { border: 0; padding: 0; background: transparent; color: inherit; font: inherit; font-weight: 700; cursor: pointer; text-align: left; }
+.audit-sort-btn:hover { color: #2563eb; }
+.audit-col-filter { width: 100%; min-width: 58px; box-sizing: border-box; padding: 6px 7px; border: 1px solid #d9e2ec; border-radius: 5px; font-size: 12px; }
 table.data td { padding: 12px 16px; font-size: 14px; border-bottom: 1px solid #edf1f7; vertical-align: top; }
 table.data tr:last-child td { border-bottom: none; }
 table.data tr:hover td { background: #f8fbff; }
@@ -300,7 +318,19 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 策略中心 ============ -->
   <section id="tab-policy" class="tab-pane active">
-    <div class="card">
+    <!-- v3.0 策略中心分区快捷导航: 点击跳到对应卡片(跨页签自动切换)并短暂高亮 -->
+    <div class="policy-nav" id="policyNav">
+      <span class="pn-label">快捷导航</span>
+      <button type="button" class="pn-btn" onclick="pnGo('card-basic','policy')">基础设置</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-tile','policy')">平铺水印</button>
+      <button type="button" class="pn-btn" onclick="pnGo('badgeCard','policy')">右上角标语</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-shotctrl','capture')">截图管控</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-vault','capture')">存证与取回</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-saved','policy')">已保存策略</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-targeted','policy')">定向策略</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-groups','fleet')">终端分组</button>
+    </div>
+    <div class="card" id="card-basic">
       <div class="card-title">水印内容</div>
       <div class="card-desc">水印文字实时显示在每台终端的屏幕最顶层，任何截屏 / 拍照都会带上这些信息，用于泄漏溯源定责。</div>
       <div class="form-row">
@@ -333,7 +363,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-tile">
       <div class="card-title">水印样式</div>
       <div class="card-desc">透明度越低越接近"隐形"但肉眼仍可辨识；字号与间距决定整屏水印密度。</div>
       <div class="form-row">
@@ -364,8 +394,12 @@ table.data tr:hover td { background: #f8fbff; }
           </select>
         </div>
         <div class="form-item">
-          <label>颜色 RGB</label>
-          <input type="text" id="f_colorRgb" value="120,130,145" oninput="onStyleChange()">
+          <label>颜色</label>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <input type="color" id="f_colorPicker" value="#788291" title="点击选色（也可用下方预设色板）" style="width:46px;height:34px;padding:2px;cursor:pointer;border:1px solid #cfd8dc;border-radius:6px;background:#fff;" oninput="onColorPicked()">
+            <span id="colorSwatches" style="display:inline-flex;gap:4px;"></span>
+            <input type="text" id="f_colorRgb" value="120,130,145" style="width:104px;" title="RGB 文本（与取色器双向同步，可手输精确值）" oninput="onStyleChange()">
+          </div>
         </div>
         <div class="form-item">
           <label>旋转角度 (-90~90)</label>
@@ -380,10 +414,29 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="range" id="f_spacingY" min="80" max="2000" step="10" value="240" oninput="onStyleChange()">
         </div>
         <div class="form-item">
+          <label>起始位置 X (-1000~1000)</label>
+          <input type="range" id="f_tileX" min="-1000" max="1000" step="10" value="-100" title="整体平移平铺网格的水平起点（默认 -100）" oninput="onStyleChange()">
+        </div>
+        <div class="form-item">
+          <label>起始位置 Y (-1000~1000)</label>
+          <input type="range" id="f_tileY" min="-1000" max="1000" step="10" value="40" title="整体平移平铺网格的垂直起点（默认 40）" oninput="onStyleChange()">
+        </div>
+        <div class="form-item">
+          <label>自适应反差强度 (0~100)</label>
+          <input type="range" id="f_adaptStrength" min="0" max="100" step="5" value="80" title="深浅背景下水印与品牌色的混合比例；100=深色屏上最白最醒目（深蓝/深黑桌面建议 90~100）" oninput="onStyleChange()">
+        </div>
+        <div class="form-item">
           <label>背景自适应变色</label>
           <select id="f_adaptive" onchange="onStyleChange()">
             <option value="1">开启 (深浅背景自动反色)</option>
             <option value="0">关闭 (固定色)</option>
+          </select>
+        </div>
+        <div class="form-item">
+          <label>平铺水印</label>
+          <select id="f_watermark_enabled" onchange="onStyleChange()">
+            <option value="1">◉ 开启平铺水印</option>
+            <option value="0">⊘ 关闭平铺水印</option>
           </select>
         </div>
       </div>
@@ -399,6 +452,14 @@ table.data tr:hover td { background: #f8fbff; }
             <option value="1">显示右上角标语</option>
             <option value="0">关闭 (不显示)</option>
           </select>
+        </div>
+        <div class="form-item">
+          <label>鼠标悬停时暂时隐藏</label>
+          <select id="b_hover_hide" onchange="updateBadgePreview()">
+            <option value="1">开启 (悬停时隐藏)</option>
+            <option value="0">关闭 (始终显示)</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域暂时隐藏，移开恢复。</div>
         </div>
         <div class="form-item">
           <label>标语内容 (≤32字)</label>
@@ -454,14 +515,14 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-preview">
       <div class="card-title">效果预览 (所见即所得)</div>
       <div class="card-desc">模拟终端全屏平铺渲染效果，与客户端 GDI+ 绘制逻辑一致。</div>
       <div class="preview-box"><canvas id="previewCanvas" width="1180" height="380"></canvas></div>
       <div class="preview-note" id="previewNote"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-saved">
       <div class="card-title">已保存策略</div>
       <div class="card-desc">「载入」只把策略填入上方编辑器，需再点"保存并全网下发"才生效；「载入并下发」会立即载入并全网下发。
         注意：定向策略中的字段优先于全网默认，若该终端在定向清单里，请用「有效策略预览」确认最终值。</div>
@@ -479,14 +540,16 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-targeted">
       <div class="card-title">定向策略管理 <span class="chip chip-evt-blue">v2.8 新增</span></div>
       <div class="card-desc">让指定终端持有与全网不同的水印策略：选择一条已保存策略，填写终端清单后定向下发。
         终端在下一个心跳周期 (≤6 秒) 内生效；未列入任何定向清单的终端继续使用全网默认策略。
         标识支持计算机名 / 登录用户名 / IP，逗号、空格或换行分隔，可混合填写。<br>
         <b>v2.21 支持整组匹配</b>：令牌写 <code>ip:175.16.*</code>（该网段全部终端）或
-        <code>host:PC-FIN-*</code>（该前缀的全部机器）。优先级由特异到宽泛：
-        精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; <code>ip:</code> 网段 &gt; <code>host:</code> 前缀（同类前缀取最长匹配）。<br>
+        <code>host:PC-FIN-*</code>（该前缀的全部机器）。<br>
+        <b>支持按部门匹配</b>：先在「终端管理」页给终端点 <code>+ 部门</code> 打部门标签，
+        这里令牌写 <code>dept:财务部</code> 即可命中该部门全部终端。优先级由特异到宽泛：
+        精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; <code>dept:</code> 部门 &gt; <code>ip:</code> 网段 &gt; <code>host:</code> 前缀（同类前缀取最长匹配）。<br>
         <b>v2.26 差异覆盖</b>：定向策略只落库与全网当前值不同的字段，全局改透明度/字号后部门策略会自动继承，不必逐条重发。</div>
       <div class="tgt-form">
         <div class="tgt-row">
@@ -500,10 +563,21 @@ table.data tr:hover td { background: #f8fbff; }
         <div class="tgt-row">
           <div class="tr-label">2. 终端清单</div>
           <div class="tr-field">
-            <textarea id="tgtScope" style="width:100%;" placeholder="示例：&#10;PC-FINANCE-01, PC-FINANCE-02&#10;zhangsan&#10;10.20.31.50"></textarea>
+            <textarea id="tgtScope" style="width:100%;" placeholder="示例：&#10;PC-FINANCE-01, PC-FINANCE-02&#10;zhangsan&#10;10.20.31.50&#10;dept:财务部（部门标签，须先在终端管理打标签）"></textarea>
           </div>
         </div>
-        <div class="tgt-hint">优先级：计算机名 &gt; 用户名 &gt; IP。同一策略重复下发会更新清单而不是产生重复条目。</div>
+        <div class="tgt-row">
+          <div class="tr-label">3. 平铺水印</div>
+          <div class="tr-field">
+            <select id="tgtWatermarkOverride" style="width:100%;max-width:420px;">
+              <option value="inherit">继承所选策略设置</option>
+              <option value="on">◉ 强制开启平铺水印</option>
+              <option value="off">⊘ 强制关闭平铺水印</option>
+            </select>
+            <div class="tgt-hint">只控制屏幕平铺水印；右上角红色标语由其独立开关控制。</div>
+          </div>
+        </div>
+        <div class="tgt-hint">优先级：计算机名 &gt; 用户名 &gt; IP &gt; 部门标签 &gt; ip:网段 &gt; host:前缀。同一策略重复下发会更新清单而不是产生重复条目。</div>
         <div class="tgt-row" style="margin-bottom:0;">
           <div class="tr-label"></div>
           <div class="tr-field">
@@ -519,7 +593,7 @@ table.data tr:hover td { background: #f8fbff; }
         </table>
       </div>
     </div>
-    <div class="card">
+    <div class="card" id="card-effprev">
       <div class="card-title">有效策略预览 <span class="chip chip-evt-blue">v2.26</span></div>
       <div class="card-desc">输入终端标识，查看它最终会拿到哪条策略、每个字段的最终值。定向策略只覆盖与全局不同的字段，其余自动继承。</div>
       <div class="form-row">
@@ -531,7 +605,7 @@ table.data tr:hover td { background: #f8fbff; }
       <div id="effResult" style="margin-top:12px;"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-history">
       <div class="card-title">策略变更历史 <span class="chip chip-evt-blue">v2.26</span></div>
       <div class="card-desc">记录每次全网/定向策略变更的操作人、时间、版本；可一键回滚到历史版本（回滚会生成一个新版本并重新下发）。</div>
       <div class="table-wrap">
@@ -546,7 +620,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 截图管控 ============ -->
   <section id="tab-capture" class="tab-pane">
-    <div class="card">
+    <div class="card" id="card-shotcur">
       <div class="card-title">当前全网生效的截图管控策略</div>
       <div class="card-desc">策略随心跳 (≤6 秒) 同步到所有在线终端；v2.26 起取消 TCP 长连，旧客户端仍兼容。修改后立即自增版本号并广播通知。</div>
       <div style="font-size:15px;">
@@ -555,7 +629,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-shotctrl">
       <div class="card-title">选择管控模式</div>
       <div class="card-desc">四种模式覆盖"从完全放开到完全禁止"的全部管控强度，可随时热切换，无需重启终端。</div>
       <div class="cap-row">
@@ -619,9 +693,9 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-vault">
       <div class="card-title">截图存证与取回策略</div>
-      <div class="card-desc">随策略一起下发，终端 ≤6 秒生效。关闭存证后 Guard 不再采集剪贴板图像（block 模式仍会清空剪贴板）；容量/保留期对保管库与暂存区同时生效。</div>
+      <div class="card-desc">随策略一起下发，终端 ≤6 秒生效。自动同步默认关闭，避免默认集中传输屏幕内容并占用全网带宽/服务器空间；关闭自动同步不影响终端本地加密存证或管理员按需一键取回。启用时保持「shot_vault」开启，将「截图自动同步到服务端」设为开启，再点下方「保存存证策略并全网下发」。</div>
       <div class="form-row">
         <div class="form-item">
           <label>存证开关 shot_vault</label>
@@ -659,7 +733,7 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="metric-box"><div class="metric-num red" id="mAlert">0</div><div class="metric-label">防篡改告警</div></div>
       <div class="metric-box"><div class="metric-num" id="mCompliant">0</div><div class="metric-label">策略达标终端</div></div>
     </div>
-    <div class="card">
+    <div class="card" id="card-fleet">
       <div class="card-title">终端列表 <span class="chip chip-evt-blue">v2.21 分组</span></div>
       <div class="card-desc">每 5 秒自动刷新；"策略版本"列展示终端已应用的版本，与其应得版本不一致即为滞后 (橙色)。
         点上方分组卡片可一键只看该组；"分组管理"里按 IP 段/机器名前缀自定义部门。</div>
@@ -720,7 +794,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-groups">
       <div class="card-title">终端分组管理 <span class="chip chip-evt-blue">v2.21 新增</span></div>
       <div class="card-desc">按 IP 段或计算机名前缀把 5000+ 终端归类，便于分类查看与按组下发策略。
         每行一个分组，格式：<code>名称|类型|匹配|颜色|备注</code>（类型填 <code>ip</code> 或 <code>host</code>；颜色与备注可留空）。
@@ -738,9 +812,10 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 审计日志 ============ -->
   <section id="tab-audit" class="tab-pane">
-    <div class="card">
+    <div class="card" id="card-audit">
       <div class="card-title">截图 / 防篡改审计事件</div>
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
+      <div class="td-sub" style="margin:0 0 8px 2px;">点击表头可升/降序；表头第二行可按列筛选当前已加载结果；每页条数可选（50/100/200，翻页按钮浏览）。历史数据请先用日期/终端查询，再用上一页/下一页浏览。</div>
       <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
         <span>🗄️ 截图存证：<b id="shotCount">0</b> 张 · 合计 <b id="shotSize">0 B</b> · 最新 <b id="shotLatest">—</b></span>
         <span style="color:#5b7a63;">自动同步默认关闭；开启后受控上传至服务端，按终端/IP/类别检索，管理员按需预览原图</span>
@@ -790,6 +865,11 @@ table.data tr:hover td { background: #f8fbff; }
         </div>
         <div class="ft-cell ft-page">
           <span id="auditInfo" class="fleet-info"></span>
+          <select id="auditPageSize" onchange="auditPageSizeChanged()" title="每页显示条数（实时视图与历史查询共用）" style="padding:6px 8px;border:1px solid #cfd8dc;border-radius:6px;background:#fff;">
+            <option value="50">每页 50 条</option>
+            <option value="100" selected>每页 100 条</option>
+            <option value="200">每页 200 条</option>
+          </select>
           <button class="btn btn-primary" onclick="queryAuditHistory(true)">查询历史</button>
           <button class="btn" onclick="auditPage(-1)">上一页</button>
           <button class="btn" onclick="auditPage(1)">下一页</button>
@@ -799,7 +879,22 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="table-wrap">
         <table class="data" id="auditTable">
           <thead>
-            <tr><th style="width:170px">时间</th><th>终端</th><th>用户</th><th style="width:150px">事件类型</th><th>详情</th><th style="width:110px">当时策略</th></tr>
+            <tr>
+              <th style="width:170px"><button type="button" class="audit-sort-btn" onclick="auditSortBy('time')">时间 <span id="auditSortTime">↓</span></button></th>
+              <th><button type="button" class="audit-sort-btn" onclick="auditSortBy('device')">终端 <span id="auditSortDevice"></span></button></th>
+              <th><button type="button" class="audit-sort-btn" onclick="auditSortBy('user')">用户 <span id="auditSortUser"></span></button></th>
+              <th style="width:150px"><button type="button" class="audit-sort-btn" onclick="auditSortBy('type')">事件类型 <span id="auditSortType"></span></button></th>
+              <th><button type="button" class="audit-sort-btn" onclick="auditSortBy('detail')">详情 <span id="auditSortDetail"></span></button></th>
+              <th style="width:110px"><button type="button" class="audit-sort-btn" onclick="auditSortBy('policy')">当时策略 <span id="auditSortPolicy"></span></button></th>
+            </tr>
+            <tr>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColTime" type="text" placeholder="时间包含…" title="筛选当前结果中的时间" oninput="auditColumnFilterChanged()"></th>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColDevice" type="text" placeholder="终端包含…" title="筛选当前结果中的终端" oninput="auditColumnFilterChanged()"></th>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColUser" type="text" placeholder="用户包含…" title="筛选当前结果中的用户" oninput="auditColumnFilterChanged()"></th>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColType" type="text" placeholder="事件包含…" title="筛选当前结果中的事件类型" oninput="auditColumnFilterChanged()"></th>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColDetail" type="text" placeholder="详情包含…" title="筛选当前结果中的详情" oninput="auditColumnFilterChanged()"></th>
+              <th class="audit-filter-cell"><input class="audit-col-filter" id="auditColPolicy" type="text" placeholder="策略包含…" title="筛选当前结果中的策略" oninput="auditColumnFilterChanged()"></th>
+            </tr>
           </thead>
           <tbody id="auditTableBody"><tr class="empty-row"><td colspan="6">加载中…</td></tr></tbody>
         </table>
@@ -829,7 +924,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 部署与安全 ============ -->
   <section id="tab-deploy" class="tab-pane">
-    <div class="card">
+    <div class="card" id="card-deploy">
       <div class="card-title">服务端部署 (Windows)</div>
       <div class="steps">
         <li>
@@ -857,7 +952,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-protect">
       <div class="card-title">终端防护模型 (不可轻易终止 / 无感知运行)</div>
       <div class="card-desc">三角互护架构：任何一环被终止都会被其余环节秒级复活，并上报防篡改告警。</div>
       <div class="table-wrap">
@@ -878,7 +973,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-admins">
       <div class="card-title">管理员账户 <span class="hint">存储于服务器本地 admins.json · 密码加盐哈希 · 支持多账户</span></div>
       <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;">
         <div class="form-item">
@@ -904,16 +999,16 @@ table.data tr:hover td { background: #f8fbff; }
         终端心跳 / 截图上报接口不受登录保护, 不影响终端无人值守运行; 其他电脑通过 <span class="inline-code">http://服务器IP:8888/</span> 访问时同样需要登录。
       </div>
     </div>
-    <div class="card">
+    <div class="card" id="card-faq">
       <div class="card-title">常见问题</div>
       <div class="table-wrap">
         <table class="data">
           <tbody>
-            <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台 (v2.7) 已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
+            <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性（v3.0 起登录页同步兼容）。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
             <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端管理"查看每台终端的版本达标情况。</td></tr>
             <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
             <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
-            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 screens\ 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 C:\ProgramData\NetGuard\Vault</b>（按 年\月\日 归档）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
+            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
             <tr><td>截图管控四级策略在哪里改？</td><td>"截图管控"页签，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
             <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
           </tbody>
@@ -924,7 +1019,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 运行日志 (v2.27 新增) ============ -->
   <section id="tab-logs" class="tab-pane">
-    <div class="card">
+    <div class="card" id="card-logs">
       <div class="card-title">服务端运行日志 <span class="chip chip-evt-blue">v2.27 新增</span></div>
       <div class="card-desc">读取服务端 <span class="inline-code">logs\server_yyyyMMdd.log</span> 的最近内容（<span class="inline-code">GET /api/logs</span>）。v2.29 起只按天创建一个文件、不设单日大小上限，保留 90 天；默认 CMD 窗口只显示启动过程与警告/错误，完整日志在本页查看。筛选项：级别 / 类别 / 日期（8 位 yyyymmdd，留空=今天）/ 关键字 / 重点操作；本页签激活且页面可见时每 10 秒自动刷新，页面切到后台自动暂停，切回立即刷新。</div>
       <div class="fleet-toolbar">
@@ -969,6 +1064,17 @@ table.data tr:hover td { background: #f8fbff; }
       <div style="margin:4px 2px 10px 2px;font-size:13px;color:#51637a;">
         <label style="margin-right:16px;white-space:nowrap;"><input type="checkbox" id="logAuto" checked style="vertical-align:middle;margin-right:4px;">自动刷新（10 秒，仅本页签可见时）</label>
         <span id="logInfo" class="fleet-info" style="display:inline-block;margin:0;">共 0 行 / 当前筛选 0 条</span>
+        <!-- v3.0 客户端分页(与审计日志同款): 每页条数 + 上一页/下一页 + 页码状态 -->
+        <span style="white-space:nowrap;margin-left:10px;">
+          <select id="logPageSize" onchange="logPageSizeChanged()" title="每页显示条数" style="width:auto;padding:6px 8px;border:1px solid #cfd8dc;border-radius:6px;background:#fff;font-size:13px;">
+            <option value="50">每页 50 条</option>
+            <option value="100" selected>每页 100 条</option>
+            <option value="200">每页 200 条</option>
+          </select>
+          <button type="button" class="btn btn-sm" onclick="logPage(-1)" style="margin-left:6px;">上一页</button>
+          <span id="logPageInfo" class="fleet-info" style="display:inline-block;margin:0 6px;">页 1/1</span>
+          <button type="button" class="btn btn-sm" onclick="logPage(1)">下一页</button>
+        </span>
         <span class="save-msg" id="logMsg" style="margin-left:10px;"></span>
       </div>
       <div class="table-wrap">
@@ -987,7 +1093,7 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
   </section>
 
-  <div class="footer">NetGuard Enterprise Watermark &amp; DLP Console v2.28 · 账户登录 · XP/Win7/Win10 客户端兼容 · 截图本地加密存证 + 零输入部署 + 定向策略 + 终端检索版</div>
+  <div class="footer">NetGuard Enterprise Watermark &amp; DLP Console v3.0 · 账户登录 · XP/Win7/Win10 客户端兼容 · 截图本地加密存证 + 零输入部署 + 定向策略 + 终端检索版</div>
 </div>
 
 <script>
@@ -1217,6 +1323,103 @@ table.data tr:hover td { background: #f8fbff; }
     if (name === "logs") { refreshLogs(); }   // v2.27: 运行日志页签打开即刷新(手动操作, 不受自动刷新开关限制)
   };
 
+  /* ── v3.0 可折叠卡片: 标题点击折叠/展开, 状态记忆在 localStorage(ng_card_state) ──
+     页面加载时把每个 .card 中标题之外的子节点包进 div.card-body(appendChild 移动,
+     不破坏既有事件与元素引用); 折叠只切 card 的 collapsed class, CSS 隐藏 card-body。
+     默认全部展开, 手动折叠后记住。 */
+  var CARD_STATE_KEY = "ng_card_state";
+  var _cardCarets = {};   // cardId -> caret span 元素
+  function cardStateRead() {
+    try { var s = JSON.parse(window.localStorage.getItem(CARD_STATE_KEY) || "{}"); return (s && typeof s === "object") ? s : {}; }
+    catch (e) { return {}; }
+  }
+  function cardStateWrite(id, collapsed) {
+    try {
+      var s = cardStateRead();
+      s[id] = collapsed ? 1 : 0;
+      window.localStorage.setItem(CARD_STATE_KEY, JSON.stringify(s));
+    } catch (e) {}   // localStorage 不可用(隐私模式/file://)时静默降级为不记忆
+  }
+  function cardSetCollapsed(card, collapsed, save) {
+    if (!card) return;
+    card.className = collapsed ? "card collapsed" : "card";
+    var caret = _cardCarets[card.id];
+    if (caret) caret.innerHTML = collapsed ? "&#9656;" : "&#9662;";   // ▸ 折叠 / ▾ 展开
+    if (save) cardStateWrite(card.id, collapsed);
+  }
+  function cardToggle(card) {
+    cardSetCollapsed(card, String(card.className || "").indexOf("collapsed") < 0, true);
+  }
+  function initCollapsibleCards() {
+    var divs = document.getElementsByTagName("div");
+    var cards = [];
+    for (var i = 0; i < divs.length; i++) {
+      var c = String(divs[i].className || "");
+      if (c === "card" || c === "card collapsed") cards.push(divs[i]);
+    }
+    var saved = cardStateRead();
+    for (var j = 0; j < cards.length; j++) {
+      var card = cards[j];
+      var title = null;
+      for (var k = 0; k < card.children.length; k++) {
+        if (String(card.children[k].className || "") === "card-title") { title = card.children[k]; break; }
+      }
+      if (!title) continue;   // 无标题的卡片不参与折叠
+      var body = document.createElement("div");
+      body.className = "card-body";
+      var kids = [];
+      for (var k2 = 0; k2 < card.children.length; k2++) kids.push(card.children[k2]);
+      for (var k3 = 0; k3 < kids.length; k3++) {
+        if (kids[k3] === title) continue;   // 标题留在 card 下, 其余全部移入 card-body
+        body.appendChild(kids[k3]);
+      }
+      card.appendChild(body);
+      if (!card.id) card.id = "card-auto-" + j;
+      var cid = card.id;
+      var collapsed = saved[cid] === 1;
+      var caret = document.createElement("span");
+      caret.className = "ng-card-caret";
+      caret.innerHTML = collapsed ? "&#9656;" : "&#9662;";
+      caret.title = "点击折叠 / 展开本卡片";
+      _cardCarets[cid] = caret;
+      if (title.firstChild) title.insertBefore(caret, title.firstChild);
+      else title.appendChild(caret);
+      if (collapsed) card.className = "card collapsed";
+      /* 折叠点击只绑在标题行(caret 指示符 + 标题文字)上; 标题里的按钮/输入框/链接
+         等交互元素点击时直接返回, 不触发折叠。 */
+      title.onclick = (function (cardRef) {
+        return function (ev) {
+          var e = ev || window.event;
+          var t = e.target || e.srcElement;
+          while (t && t !== cardRef) {
+            var tag = String(t.tagName || "").toUpperCase();
+            if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "A" || tag === "LABEL") return;
+            t = t.parentNode;
+          }
+          cardToggle(cardRef);
+        };
+      })(card);
+    }
+  }
+
+  /* ── v3.0 策略中心分区导航: 跨页签跳转 + scrollIntoView(false) + 300ms 高亮 ── */
+  function pnGo(cardId, tabName) {
+    var sec = tabName ? $("tab-" + tabName) : null;
+    if (sec && String(sec.className || "").indexOf("active") < 0) switchTab(tabName);
+    var el = $(cardId);
+    if (!el) return;
+    if (String(el.className || "").indexOf("collapsed") >= 0) cardSetCollapsed(el, false, true);   // 折叠时自动展开并记忆
+    if (el.scrollIntoView) { try { el.scrollIntoView(false); } catch (e) {} }
+    if (String(el.className || "").indexOf("card-target-flash") < 0) el.className += " card-target-flash";
+    window.setTimeout(function () {
+      var parts = String(el.className || "").split(/\s+/);
+      var out = [];
+      for (var i = 0; i < parts.length; i++) { if (parts[i] && parts[i] !== "card-target-flash") out.push(parts[i]); }
+      el.className = out.join(" ");
+    }, 300);
+  }
+  window.pnGo = pnGo;   // 导航按钮 onclick 属性需要全局可见
+
   /* ── 表单 ── */
   function fillFormFromFlat(flat) {
     $("f_name").value = "当前生效策略";
@@ -1234,9 +1437,16 @@ table.data tr:hover td { background: #f8fbff; }
     $("f_angle").value = (flat.angle === 0 || flat.angle) ? flat.angle : -22;
     $("f_spacingX").value = flat.spacingX || 380;
     $("f_spacingY").value = flat.spacingY || 240;
+    // v2.29.5: 起始位置与自适应强度回显
+    $("f_tileX").value = (flat.tileOffsetX === 0 || flat.tileOffsetX) ? flat.tileOffsetX : -100;
+    $("f_tileY").value = (flat.tileOffsetY === 0 || flat.tileOffsetY) ? flat.tileOffsetY : 40;
+    $("f_adaptStrength").value = (flat.adaptiveStrength === 0 || flat.adaptiveStrength) ? flat.adaptiveStrength : 80;
+    syncPickerFromText();
     $("f_adaptive").value = (flat.adaptiveColor === false) ? "0" : "1";
+    $("f_watermark_enabled").value = (flat.watermarkEnabled === false) ? "0" : "1";
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
+    $("b_hover_hide").value = (flat.badgeHideOnHover === false) ? "0" : "1";
     $("b_text").value = flat.badgeText || "泄露必究，拍照留痕";
     $("b_size").value = flat.badgeFontSize || 17;
     $("b_color").value = rgbToHex(flat.badgeColorRgb || "178,34,34");
@@ -1276,6 +1486,36 @@ table.data tr:hover td { background: #f8fbff; }
     var n = parseInt(m[1], 16);
     return ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255);
   }
+  /* ── v2.29.5: 主水印颜色取色器 + 预设色板 (与 RGB 文本双向同步) ── */
+  function syncPickerFromText() {
+    var el = $("f_colorPicker"); if (!el) return;
+    try { el.value = rgbToHex(($("f_colorRgb").value || "120,130,145").replace(/\s/g, "")); } catch (e) {}
+  }
+  function onColorPicked() {
+    var el = $("f_colorPicker"); if (!el) return;
+    $("f_colorRgb").value = hexToRgb(el.value);
+    onStyleChange();
+  }
+  window.onColorPicked = onColorPicked;
+
+  var COLOR_PRESETS = ["#788291", "#8b1a1a", "#1f3a93", "#1e6b3a", "#5b2d8e", "#2e86c1", "#b9770e", "#666666"];
+  (function initColorSwatches() {
+    var box = $("colorSwatches"); if (!box) return;
+    for (var i = 0; i < COLOR_PRESETS.length; i++) {
+      var s = document.createElement("span");
+      s.title = COLOR_PRESETS[i];
+      s.style.cssText = "display:inline-block;width:18px;height:18px;cursor:pointer;border:1px solid #cfd8dc;border-radius:4px;background:" + COLOR_PRESETS[i] + ";";
+      s.onclick = (function (hex) {
+        return function () {
+          $("f_colorPicker").value = hex;
+          $("f_colorRgb").value = hexToRgb(hex);
+          onStyleChange();
+        };
+      })(COLOR_PRESETS[i]);
+      box.appendChild(s);
+    }
+  })();
+
   function updateBadgePreview() {
     var badge = $("badgePreviewBadge");
     if (!badge) return;
@@ -1308,6 +1548,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   function buildBadgeFields(obj) {
     obj.badgeEnabled = $("b_on").value === "1";
+    obj.badgeHideOnHover = $("b_hover_hide").value === "1";
     obj.badgeText = ($("b_text").value || "").replace(/^\s+|\s+$/g, "").substring(0, 32) || "泄露必究，拍照留痕";
     obj.badgeFontSize = Math.max(8, Math.min(60, parseInt($("b_size").value, 10) || 17));
     obj.badgeColorRgb = hexToRgb($("b_color").value);
@@ -1340,7 +1581,6 @@ table.data tr:hover td { background: #f8fbff; }
 
   window.dispatchBadgePolicy = function () {
     var obj = buildPolicyObject();
-    buildBadgeFields(obj);
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("badgeMsg", "标语下发失败: " + err, false); return; }
       setMsg("badgeMsg", "✔ 右上角标语已全网下发 (平铺水印参数未改动)", true);
@@ -1350,6 +1590,7 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   window.onStyleChange = function () {
+    syncPickerFromText();
     var op = parseInt($("f_opacity").value, 10) || 0;
     $("f_opacityPct").innerHTML = "≈" + (Math.round(op / 255 * 1000) / 10) + "% 不透明";
     renderPreview();
@@ -1423,6 +1664,11 @@ table.data tr:hover td { background: #f8fbff; }
     var spacingY = parseInt($("f_spacingY").value, 10) || 240;
     var angle = parseInt($("f_angle").value, 10) || 0;
     var adaptive = $("f_adaptive").value === "1";
+    // v2.29.5: 起始位置(预览按 1/3 缩放体现) + 自适应强度
+    var tileOx = Math.round((parseInt($("f_tileX").value, 10) || 0) / 3);
+    var tileOy = Math.round((parseInt($("f_tileY").value, 10) || 0) / 3);
+    var adaptStrength = parseInt($("f_adaptStrength").value, 10);
+    if (isNaN(adaptStrength)) adaptStrength = 80;
 
     var text = expandTemplate($("f_template").value || "");
     text = text.split("\\n").join("\n");
@@ -1434,9 +1680,10 @@ table.data tr:hover td { background: #f8fbff; }
     var alpha = opacity / 255;
     var rad = angle * Math.PI / 180;
 
+    var watermarkOn = $("f_watermark_enabled").value !== "0";
     var col = 0;
-    for (var y = 20; y < H + spacingY; y += spacingY) {
-      for (var x = ((col % 2) * spacingX / 2) - spacingX; x < W + spacingX; x += spacingX) {
+    if (watermarkOn) for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
+      for (var x = ((col % 2) * spacingX / 2) - spacingX + tileOx; x < W + spacingX; x += spacingX) {
         ctx.save();
         ctx.translate(x, y);
         ctx.rotate(rad);
@@ -1455,8 +1702,9 @@ table.data tr:hover td { background: #f8fbff; }
     ctx.restore();
 
     $("previewNote").innerHTML = esc("透明度 " + opacity + "/255 (" + (Math.round(alpha * 1000) / 10) +
-      "%) · 字号 " + fontSize + "px · 间距 " + spacingX + "×" + spacingY +
-      " · 角度 " + angle + "° · 自适应变色 " + (adaptive ? "开" : "关"));
+      "%) · 平铺水印 " + (watermarkOn ? "开" : "关") + " · 字号 " + fontSize + "px · 间距 " + spacingX + "×" + spacingY +
+      " · 角度 " + angle + "° · 起始 " + tileOx * 3 + "," + tileOy * 3 +
+      " · 自适应变色 " + (adaptive ? "开(强度 " + adaptStrength + ")" : "关"));
   };
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -1481,13 +1729,13 @@ table.data tr:hover td { background: #f8fbff; }
     if (isNaN(vMax) || vMax < 50) vMax = 512;
     var vDays = $("v_days") ? parseInt($("v_days").value, 10) : 90;
     if (isNaN(vDays) || vDays < 0) vDays = 90;
-    return {
+    var obj = {
       id: "pol-console-current",
       name: $("f_name").value || "控制台策略",
       dept: $("f_dept").value,
       enabled: true,
       visibleWatermark: {
-        enabled: true,
+        enabled: $("f_watermark_enabled").value !== "0",
         contentPattern: $("f_template").value,
         opacity: Math.round(opacity255 / 255 * 1000) / 1000,
         fontSize: parseInt($("f_fontSize").value, 10) || 16,
@@ -1496,8 +1744,13 @@ table.data tr:hover td { background: #f8fbff; }
         fontFamily: $("f_fontFamily").value,
         fontWeight: $("f_isBold").value === "1" ? "bold" : "normal",
         spacingX: parseInt($("f_spacingX").value, 10) || 380,
-        spacingY: parseInt($("f_spacingY").value, 10) || 240
+        spacingY: parseInt($("f_spacingY").value, 10) || 240,
+        // v2.29.5: 平铺起始位置与自适应强度
+        tileOffsetX: parseInt($("f_tileX").value, 10),
+        tileOffsetY: parseInt($("f_tileY").value, 10),
+        adaptiveStrength: parseInt($("f_adaptStrength").value, 10)
       },
+      watermarkEnabled: $("f_watermark_enabled").value !== "0",
       screenshotPolicy: state.screenshotPolicy || "watermark",
       // v2.26: 背景自适应开关此前没进 POST, 是死开关; 这里补上
       adaptiveColor: $("f_adaptive").value === "1",
@@ -1510,6 +1763,8 @@ table.data tr:hover td { background: #f8fbff; }
       source: "web-console-v27",
       updatedAt: formatNow()
     };
+    buildBadgeFields(obj);
+    return obj;
   }
 
   function formatNow() {
@@ -1584,12 +1839,12 @@ table.data tr:hover td { background: #f8fbff; }
   function loadPolicies() {
     api("GET", "/api/policies?t=" + new Date().getTime(), null, function (err, res) {
       var tbody = $("policyTableBody");
-      if (err || !res || !res.data) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">读取失败</td></tr>'; return; }
+      if (err || !res || !res.data) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">读取失败 —— 请确认服务端可达后重试</td></tr>'; return; }
       var list = res.data;
       // v2.8: 缓存策略原件供定向卡片选择; 同步两个策略下拉
       state.savedPolicies = list;
       syncPolSelects();
-      if (!list.length) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无保存的策略 —— 编辑上方表单后点击"保存并全网下发"</td></tr>'; return; }
+      if (!list.length) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无保存的策略 —— 编辑上方表单后点击「保存并全网下发」</td></tr>'; return; }
       var html = "";
       for (var i = list.length - 1; i >= 0; i--) {
         var p = list[i];
@@ -1630,7 +1885,13 @@ table.data tr:hover td { background: #f8fbff; }
         $("f_angle").value = (vw.rotation === 0 || vw.rotation) ? vw.rotation : -22;
         $("f_spacingX").value = vw.spacingX || 380;
         $("f_spacingY").value = vw.spacingY || 240;
+        // v2.29.5
+        $("f_tileX").value = (vw.tileOffsetX === 0 || vw.tileOffsetX) ? vw.tileOffsetX : -100;
+        $("f_tileY").value = (vw.tileOffsetY === 0 || vw.tileOffsetY) ? vw.tileOffsetY : 40;
+        $("f_adaptStrength").value = (vw.adaptiveStrength === 0 || vw.adaptiveStrength) ? vw.adaptiveStrength : 80;
+        syncPickerFromText();
         if (p.adaptiveColor !== undefined) $("f_adaptive").value = p.adaptiveColor ? "1" : "0";
+        $("b_hover_hide").value = (p.badgeHideOnHover === false) ? "0" : "1";
         if ($("v_vault")) $("v_vault").value = (p.shot_vault === "off" || p.shot_vault === false) ? "off" : "on";
         if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
         if ($("v_days")) $("v_days").value = (p.shot_vault_days === 0 || p.shot_vault_days) ? p.shot_vault_days : 90;
@@ -1758,7 +2019,7 @@ table.data tr:hover td { background: #f8fbff; }
   function renderFleetRows() {
     var tbody = $("fleetTableBody");
     if (!fleetState.cache.length) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="10">暂无终端接入 —— 请在终端执行 install_service.cmd 完成安装</td></tr>';
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="10">暂无终端接入 —— 请在终端执行 install.cmd 完成安装</td></tr>';
       $("fleetInfo").innerHTML = "共 <b>0</b> 台";
       return;
     }
@@ -1775,7 +2036,11 @@ table.data tr:hover td { background: #f8fbff; }
       html += "<tr>" +
         "<td><b>" + esc(c.hostname || c.deviceId) + '</b><div class="td-sub">' + esc(c.deviceId) + "</div></td>" +
         "<td>" + esc(c.username || "-") + '<div class="td-sub">' + esc(c.empId || "") + "</div></td>" +
-        "<td>" + groupChip(c.group) + "</td>" +
+        "<td>" + groupChip(c.group) + " " +
+        '<span style="cursor:pointer;margin-left:4px;padding:1px 8px;border:1px ' + (c.department ? "solid #6b7fd7;color:#4356b0;background:#eef0fb" : "dashed #b0b8c4;color:#8a93a0") + ';border-radius:10px;font-size:12px;white-space:nowrap;" ' +
+        'title="点击设置部门标签 —— 定向策略可用 dept:部门名 精确匹配这些终端" ' +
+        'onclick="editDept(\'' + jsArgEsc(c.deviceId || c.hostname) + '\',\'' + jsArgEsc(c.department || "") + '\')">' +
+        (c.department ? esc(c.department) : "+ 部门") + "</span></td>" +
         "<td>" + esc(c.ip || "-") + "</td>" +
         '<td class="td-sub">' + esc((c.os || "Windows") + " " + (c.osVersion || "")) + "</td>" +
         "<td>" + statusBadge(c.status) + healthDot(c) + "</td>" +
@@ -1787,7 +2052,7 @@ table.data tr:hover td { background: #f8fbff; }
         "<td>" + ((c.tamperCount || 0) > 0 ? '<span class="badge badge-tampered">' + c.tamperCount + " 次</span>" : '<span class="td-sub">0</span>') + "</td>" +
         "</tr>";
     }
-    if (!slice.length) html = '<tr class="empty-row"><td colspan="10">没有符合条件的终端 —— 请调整搜索/筛选条件</td></tr>';
+    if (!slice.length) html = '<tr class="empty-row"><td colspan="10">暂无匹配终端 —— 请调整搜索 / 筛选条件</td></tr>';
     tbody.innerHTML = html;
     $("fleetInfo").innerHTML = "共 <b>" + fleetState.cache.length + "</b> 台 · 筛出 <b>" + rows.length + "</b> 台 · 第 " +
       fleetState.page + "/" + pages + " 页";
@@ -1810,6 +2075,19 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   /* ── v2.21 终端分组: 实况条 / 筛选 / 管理 / 导出 / 一键转定向策略 ── */
+  /* v2.29.2 部门标签: 点击终端行的"+ 部门"设置; 定向策略用 dept:部门名 精确匹配 */
+  function editDept(deviceId, currentDept) {
+    var v = window.prompt("设置该终端的部门标签（用于定向策略 dept:部门名 匹配；留空并确定 = 清除标签，上限 32 字）：", currentDept || "");
+    if (v === null) return;
+    v = String(v).replace(/^\s+|\s+$/g, "").substring(0, 32);
+    api("POST", "/api/clients/" + encodeURIComponent(deviceId) + "/dept", { dept: v }, function (err, res) {
+      if (err || !res || !res.success) { showBanner("部门标签保存失败: " + (err || "未知错误")); return; }
+      showBanner("");
+      refreshFleet();
+    });
+  }
+  window.editDept = editDept;
+
   function groupColorOf(name) {
     for (var i = 0; i < groupState.list.length; i++)
       if (groupState.list[i].name === name) return groupState.list[i].color || "";
@@ -2118,6 +2396,13 @@ table.data tr:hover td { background: #f8fbff; }
     for (var k in pol) if (Object.prototype.hasOwnProperty.call(pol, k)) obj[k] = pol[k];
     obj.id = pid;
     obj.targetScope = scope;
+    var wmOverride = $("tgtWatermarkOverride").value;
+    if (wmOverride !== "inherit") {
+      var wmOn = wmOverride === "on";
+      obj.watermarkEnabled = wmOn;
+      if (!obj.visibleWatermark) obj.visibleWatermark = {};
+      obj.visibleWatermark.enabled = wmOn;
+    }
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("tgtMsg", "定向下发失败: " + err, false); return; }
       setMsg("tgtMsg", "✔ 定向策略已下发, 清单内终端下一心跳生效", true);
@@ -2151,6 +2436,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
+        ["悬停隐藏标语", f.badgeHideOnHover === false ? "关" : "开"],
         ["存证", (f.shot_vault === "off" ? "关" : "开") + " · 配额 " + (f.shot_vault_max_mb || 512) + "MB · 保留 " + (f.shot_vault_days == 0 ? "仅按容量" : (f.shot_vault_days || 90) + "天")],
         ["一键取回", (f.forensic_fetch === "off" ? "关" : "开")]
       ];
@@ -2168,8 +2454,8 @@ table.data tr:hover td { background: #f8fbff; }
     api("GET", "/api/policy/history?t=" + new Date().getTime(), null, function (err, res) {
       var tb = $("policyHistoryBody");
       if (!tb) return;
-      if (err || !res || !res.data) { tb.innerHTML = '<tr class="empty-row"><td colspan="7">加载失败</td></tr>'; return; }
-      if (!res.data.length) { tb.innerHTML = '<tr class="empty-row"><td colspan="7">暂无策略变更记录</td></tr>'; return; }
+      if (err || !res || !res.data) { tb.innerHTML = '<tr class="empty-row"><td colspan="7">加载失败 —— 请点「刷新历史」重试</td></tr>'; return; }
+      if (!res.data.length) { tb.innerHTML = '<tr class="empty-row"><td colspan="7">暂无策略变更记录 —— 下发全网 / 定向策略后自动记录</td></tr>'; return; }
       var h = "";
       for (var i = res.data.length - 1; i >= 0; i--) {
         var e = res.data[i];
@@ -2224,8 +2510,30 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   /* ── 审计日志 (v2.8: 搜索 + 筛选, 与终端管理同款工具条) ── */
+  /* v2.29.2: 分页展示 —— 实时视图在客户端按 pageSize 切片翻页, 历史查询把 pageSize
+     作为 limit/步长传给服务端; 每页条数可选 50/100/200 并记忆在 localStorage。 */
   var auditState = { cache: [], q: "", type: "all", pol: "all", age: "all",
-    device: "", date: "", offset: 0, total: 0, hasMore: false, history: false, debounce: 0 };
+    device: "", date: "", offset: 0, total: 0, hasMore: false, history: false, debounce: 0,
+    sortKey: "time", sortDir: "desc",
+    pageSize: (function () { try { var v = parseInt(window.localStorage.getItem("ng_audit_pagesize"), 10); return (v === 50 || v === 100 || v === 200) ? v : 100; } catch (e) { return 100; } })(),
+    cPage: 0,
+    columns: { time: "", device: "", user: "", type: "", detail: "", policy: "" } };
+  (function () {
+    try {
+      var sel = $("auditPageSize");
+      if (sel) sel.value = String(auditState.pageSize);
+    } catch (e) {}
+  })();
+
+  function auditPageSizeChanged() {
+    var v = parseInt($("auditPageSize").value, 10) || 100;
+    auditState.pageSize = v;
+    auditState.cPage = 0;
+    try { window.localStorage.setItem("ng_audit_pagesize", String(v)); } catch (e) {}
+    if (auditState.history) { auditState.offset = 0; refreshAudit(); }
+    else renderAuditRows();
+  }
+  window.auditPageSizeChanged = auditPageSizeChanged;
 
   function parseAuditTime(s) {
     // 服务端时间 "yyyy-MM-dd HH:mm:ss"; 换成 "/" 分隔以兼容旧内核 (IE/奇安信) 的 Date 解析
@@ -2235,6 +2543,51 @@ table.data tr:hover td { background: #f8fbff; }
     return isNaN(t) ? 0 : t;
   }
 
+  function auditColumnValue(e, key) {
+    var meta = eventTypeMeta(e.type);
+    var sm = (window._evidenceMeta || {})[e.shotId] || {};
+    if (key === "time") return e.recvTime || e.time || "";
+    if (key === "device") return e.deviceId || "";
+    if (key === "user") return e.username || "";
+    if (key === "type") return (meta.label || e.type || "") + " " + (e.type || "");
+    if (key === "detail") return (e.detail || "") + " " + (e.shotId || "") + " " + (e.shotPath || "") + " " + (sm.ip || "") + " " + (sm.category || "");
+    if (key === "policy") {
+      var labels = { block: "完全禁止截图", audit: "截图+审计上报", watermark: "截图强制水印", allow: "完全放开" };
+      var pol = e.policy || "watermark";
+      return pol + " " + (labels[pol] || "");
+    }
+    return "";
+  }
+
+  function updateAuditSortIndicators() {
+    var keys = ["time", "device", "user", "type", "detail", "policy"];
+    var ids = ["auditSortTime", "auditSortDevice", "auditSortUser", "auditSortType", "auditSortDetail", "auditSortPolicy"];
+    for (var i = 0; i < keys.length; i++) {
+      var el = $(ids[i]);
+      if (el) el.innerHTML = auditState.sortKey === keys[i] ? (auditState.sortDir === "asc" ? "↑" : "↓") : "";
+    }
+  }
+
+  function auditSortBy(key) {
+    if (auditState.sortKey === key) auditState.sortDir = auditState.sortDir === "asc" ? "desc" : "asc";
+    else { auditState.sortKey = key; auditState.sortDir = key === "time" ? "desc" : "asc"; }
+    updateAuditSortIndicators();
+    auditState.cPage = 0;
+    renderAuditRows();
+  }
+  window.auditSortBy = auditSortBy;
+
+  function auditColumnFilterChanged() {
+    var keys = ["time", "device", "user", "type", "detail", "policy"];
+    for (var i = 0; i < keys.length; i++) {
+      var el = $("auditCol" + keys[i].charAt(0).toUpperCase() + keys[i].substring(1));
+      auditState.columns[keys[i]] = el ? String(el.value || "").replace(/^\s+|\s+$/g, "").toLowerCase() : "";
+    }
+    auditState.cPage = 0;
+    renderAuditRows();
+  }
+  window.auditColumnFilterChanged = auditColumnFilterChanged;
+
   function auditFilterChanged() {
     auditState.q = ($("auditQ").value || "").replace(/^\s+|\s+$/g, "").toLowerCase();
     auditState.type = $("auditType").value;
@@ -2242,6 +2595,7 @@ table.data tr:hover td { background: #f8fbff; }
     auditState.age = $("auditAge").value;
     auditState.device = $("auditDevice") ? String($("auditDevice").value || "").replace(/^\s+|\s+$/g, "") : "";
     auditState.offset = 0;
+    auditState.cPage = 0;
     renderAuditRows();
     if (auditState.history) {
       if (auditState.debounce) { try { window.clearTimeout(auditState.debounce); } catch (e) {} }
@@ -2271,11 +2625,23 @@ table.data tr:hover td { background: #f8fbff; }
   window.queryAuditHistory = queryAuditHistory;
 
   function auditPage(dir) {
-    if (!auditState.history) { auditState.offset = 0; refreshAudit(); return; }
-    var next = auditState.offset + (dir > 0 ? 200 : -200);
-    if (next < 0) next = 0;
+    if (!auditState.history) {
+      // v2.29.2: 实时视图客户端翻页 —— 不再一屏渲染全部, 按每页条数切片
+      var list = auditFiltered();
+      var ps = auditState.pageSize || 100;
+      var pages = Math.max(1, Math.ceil(list.length / ps));
+      var next = auditState.cPage + dir;
+      if (next < 0) next = 0;
+      if (next > pages - 1) next = pages - 1;
+      auditState.cPage = next;
+      renderAuditRows();
+      return;
+    }
+    var psH = auditState.pageSize || 200;
+    var nextH = auditState.offset + (dir > 0 ? psH : -psH);
+    if (nextH < 0) nextH = 0;
     if (dir > 0 && !auditState.hasMore) return;
-    auditState.offset = next;
+    auditState.offset = nextH;
     refreshAudit();
   }
   window.auditPage = auditPage;
@@ -2287,9 +2653,15 @@ table.data tr:hover td { background: #f8fbff; }
     $("auditAge").value = "all";
     if ($("auditDevice")) $("auditDevice").value = "";
     if ($("auditDate")) $("auditDate").value = "";
+    var colKeys = ["Time", "Device", "User", "Type", "Detail", "Policy"];
+    for (var ci = 0; ci < colKeys.length; ci++) if ($("auditCol" + colKeys[ci])) $("auditCol" + colKeys[ci]).value = "";
     auditState.q = ""; auditState.type = "all"; auditState.pol = "all"; auditState.age = "all";
     auditState.device = ""; auditState.date = ""; auditState.offset = 0;
+    auditState.cPage = 0;
     auditState.history = false; auditState.total = 0; auditState.hasMore = false;
+    auditState.columns = { time: "", device: "", user: "", type: "", detail: "", policy: "" };
+    auditState.sortKey = "time"; auditState.sortDir = "desc";
+    updateAuditSortIndicators();
     renderAuditRows();
     refreshAudit();
   }
@@ -2311,8 +2683,30 @@ table.data tr:hover td { background: #f8fbff; }
         var hay = ((e.deviceId || "") + " " + (e.username || "") + " " + (e.detail || "") + " " + (e.type || "") + " " + (e.shotId || "") + " " + (e.shotPath || "") + " " + (sm.ip || "") + " " + (sm.category || "")).toLowerCase();
         if (hay.indexOf(auditState.q) < 0) continue;
       }
+      var columnMismatch = false;
+      for (var ck in auditState.columns) {
+        if (!auditState.columns.hasOwnProperty(ck) || !auditState.columns[ck]) continue;
+        if (String(auditColumnValue(e, ck)).toLowerCase().indexOf(auditState.columns[ck]) < 0) { columnMismatch = true; break; }
+      }
+      if (columnMismatch) continue;
       out.push(e);
     }
+    var sortKey = auditState.sortKey || "time";
+    var sortDir = auditState.sortDir === "asc" ? 1 : -1;
+    out.sort(function (a, b) {
+      var av, bv;
+      if (sortKey === "time") {
+        // Server timestamps use sortable yyyy-MM-dd HH:mm:ss form.
+        av = String(a.recvTime || a.time || "");
+        bv = String(b.recvTime || b.time || "");
+      } else {
+        av = String(auditColumnValue(a, sortKey)).toLowerCase();
+        bv = String(auditColumnValue(b, sortKey)).toLowerCase();
+      }
+      if (av < bv) return -1 * sortDir;
+      if (av > bv) return 1 * sortDir;
+      return 0;
+    });
     return out;
   }
 
@@ -2330,15 +2724,25 @@ table.data tr:hover td { background: #f8fbff; }
       $("auditInfo").innerHTML = "历史共 <b>" + auditState.total + "</b> 条 · 当前第 <b>" + shown + "</b>–<b>" +
         (auditState.offset + list.length) + "</b> 条" + (auditState.hasMore ? " · 还有更多" : " · 已到末页");
     } else {
-      $("auditInfo").innerHTML = "共 " + auditState.cache.length + " 条 · 符合 " + list.length + " 条";
+      // v2.29.2: 实时视图分页切片渲染 (自动刷新后停留当前页, 页数收缩时自动钳到末页)
+      var ps = auditState.pageSize || 100;
+      var pages = Math.max(1, Math.ceil(list.length / ps));
+      if (auditState.cPage > pages - 1) auditState.cPage = pages - 1;
+      if (auditState.cPage < 0) auditState.cPage = 0;
+      var startIdx = auditState.cPage * ps;
+      var sliced = list.slice(startIdx, startIdx + ps);
+      $("auditInfo").innerHTML = "共 " + auditState.cache.length + " 条 · 符合 <b>" + list.length + "</b> 条 · " +
+        "第 <b>" + (list.length ? startIdx + 1 : 0) + "–" + (startIdx + sliced.length) + "</b> 条 · " +
+        "页 <b>" + (auditState.cPage + 1) + "</b>/" + pages;
+      list = sliced;
     }
     if (!list.length) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="6">无匹配结果 —— 试试放宽筛选条件或点击"清除筛选"</td></tr>';
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无匹配结果 —— 试试放宽筛选条件或点击「清除筛选」</td></tr>';
       return;
     }
     var html = "";
     window._shotCmds = [];
-    for (var i = list.length - 1; i >= 0; i--) {
+    for (var i = 0; i < list.length; i++) {
       var e = list[i];
       var meta = eventTypeMeta(e.type);
       var when = e.recvTime || e.time || "-";
@@ -2395,7 +2799,7 @@ table.data tr:hover td { background: #f8fbff; }
     auditState.history = date.length === 8 || !!device;
     var url;
     if (auditState.history) {
-      url = "/api/audit/events?limit=200&date=" + encodeURIComponent(date || logToday()) +
+      url = "/api/audit/events?limit=" + (auditState.pageSize || 200) + "&date=" + encodeURIComponent(date || logToday()) +
         "&device=" + encodeURIComponent(device) +
         "&type=" + encodeURIComponent(auditState.type || "all") +
         "&q=" + encodeURIComponent($("auditQ") ? $("auditQ").value || "" : "") +
@@ -2600,7 +3004,7 @@ table.data tr:hover td { background: #f8fbff; }
     var tbody = $("clientErrTableBody");
     if (!tbody) return;
     var list = clientErrState.cache;
-    if (!list.length) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无客户端错误上报</td></tr>'; return; }
+    if (!list.length) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无客户端错误上报 —— 终端自检无异常或暂未上报</td></tr>'; return; }
     var html = "";
     for (var i = 0; i < list.length; i++) {
       var e = list[i] || {};
@@ -2683,8 +3087,18 @@ table.data tr:hover td { background: #f8fbff; }
   var LOG_AUTO_MS = 10000;    // 自动刷新间隔
   var logsState = {
     cache: [], view: [], expanded: [], filters: null, stats: null,
-    inflight: false, pending: false, lastOk: 0, debounce: 0
+    inflight: false, pending: false, lastOk: 0, debounce: 0,
+    // v3.0 客户端分页: 每页条数记忆在 localStorage(ng_log_pagesize), 筛选变化回第一页
+    pageSize: (function () { try { var v = parseInt(window.localStorage.getItem("ng_log_pagesize"), 10); return (v === 50 || v === 100 || v === 200) ? v : 100; } catch (e) { return 100; } })(),
+    cPage: 0,
+    viewTotal: 0
   };
+  (function () {
+    try {
+      var sel = $("logPageSize");
+      if (sel) sel.value = String(logsState.pageSize);
+    } catch (e) {}
+  })();
 
   function logsTabActive() {
     var el = $("tab-logs");
@@ -2783,29 +3197,43 @@ table.data tr:hover td { background: #f8fbff; }
   function renderLogRows() {
     var tbody = $("logTableBody");
     var info = $("logInfo");
+    var pg = $("logPageInfo");
     var st = logsState.stats || {};
     var total = parseInt(st.lines, 10);
     if (isNaN(total) || total < 0) total = logsState.cache.length;
     var list = logOrdered(logFiltered());
-    logsState.view = list;
+    logsState.viewTotal = list.length;
+    // v3.0 客户端分页切片(与审计实时视图同款): 自动刷新停留当前页, 页数收缩时钳到末页
+    var ps = logsState.pageSize || 100;
+    var pages = Math.max(1, Math.ceil(list.length / ps));
+    if (logsState.cPage > pages - 1) logsState.cPage = pages - 1;
+    if (logsState.cPage < 0) logsState.cPage = 0;
+    var startIdx = logsState.cPage * ps;
+    var sliced = list.slice(startIdx, startIdx + ps);
+    logsState.view = sliced;   // 展开/复制按当前页索引取行
     if (info) {
       var dtxt = st.date ? String(st.date) : ((logsState.filters && logsState.filters.date) || logToday());
       info.innerHTML = "共 <b>" + total + "</b> 行 / 当前筛选 <b>" + list.length + "</b> 条" +
         " · 日期 <b>" + esc(dtxt) + "</b>" +
         (logsState.lastOk ? " · 最后刷新 " + esc(logClock(logsState.lastOk)) : "");
     }
+    if (pg) {
+      pg.innerHTML = list.length
+        ? ("第 <b>" + (startIdx + 1) + "–" + (startIdx + sliced.length) + "</b> 条 · 页 <b>" + (logsState.cPage + 1) + "</b>/" + pages)
+        : "页 1/1";
+    }
     if (!tbody) return;
     if (!logsState.cache.length) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="4">日志文件尚未生成（服务端启动后产生）</td></tr>';
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="4">暂无运行日志 —— 日志文件尚未生成（服务端启动后产生）</td></tr>';
       return;
     }
     if (!list.length) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="4">当前筛选无匹配日志 —— 放宽级别 / 类别 / 关键字，或点「清除筛选」</td></tr>';
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="4">暂无匹配日志 —— 放宽级别 / 类别 / 关键字，或点击「清除筛选」</td></tr>';
       return;
     }
     var html = "";
-    for (var i = 0; i < list.length; i++) {
-      var e = list[i] || {};
+    for (var i = 0; i < sliced.length; i++) {
+      var e = sliced[i] || {};
       var lv = logNormLevel(e.level);
       var cat = String(e.category || "-").toUpperCase();
       var full = String(e.message === null || e.message === undefined ? "" : e.message);
@@ -2838,6 +3266,24 @@ table.data tr:hover td { background: #f8fbff; }
     if (!e) return;
     copyText(String(e.message === null || e.message === undefined ? "" : e.message));
   };
+  /* ── v3.0 运行日志客户端分页(与审计日志同款): 纯本地切片, 不改动 /api/logs 请求 ── */
+  function logPageSizeChanged() {
+    var v = parseInt($("logPageSize").value, 10) || 100;
+    logsState.pageSize = v;
+    logsState.cPage = 0;
+    try { window.localStorage.setItem("ng_log_pagesize", String(v)); } catch (e) {}
+    renderLogRows();
+  }
+  window.logPageSizeChanged = logPageSizeChanged;   // HTML onchange 属性需要全局可见
+  function logPage(dir) {
+    var ps = logsState.pageSize || 100;
+    var pages = Math.max(1, Math.ceil((logsState.viewTotal || 0) / ps));
+    logsState.cPage += dir;
+    if (logsState.cPage > pages - 1) logsState.cPage = pages - 1;
+    if (logsState.cPage < 0) logsState.cPage = 0;
+    renderLogRows();
+  }
+  window.logPage = logPage;   // HTML onclick 属性需要全局可见
   function renderLogError(err, res) {
     var detail = err ? String(err) : String((res && res.error) || "服务端未返回数据");
     var msg;
@@ -2851,9 +3297,12 @@ table.data tr:hover td { background: #f8fbff; }
     if (logsState.cache.length) { renderLogRows(); return; }   // 保留上次成功数据, 不清空表格
     var info = $("logInfo");
     if (info) info.innerHTML = "共 <b>0</b> 行 / 当前筛选 <b>0</b> 条";
+    var pg = $("logPageInfo");
+    if (pg) pg.innerHTML = "页 1/1";
     var tbody = $("logTableBody");
     if (tbody) tbody.innerHTML = '<tr class="empty-row"><td colspan="4">' + esc(msg) + "</td></tr>";
     logsState.view = [];
+    logsState.viewTotal = 0;
   }
   function refreshLogs() {
     var msgEl = $("logMsg");
@@ -2893,6 +3342,7 @@ table.data tr:hover td { background: #f8fbff; }
   window.refreshLogs = refreshLogs;
   function logFilterChanged(immediate) {
     logDateInput();
+    logsState.cPage = 0;   // v3.0: 筛选变化回第一页
     if (logsState.debounce) {
       try { window.clearTimeout(logsState.debounce); } catch (e) {}
       logsState.debounce = 0;
@@ -2911,6 +3361,7 @@ table.data tr:hover td { background: #f8fbff; }
     if ($("logQ")) $("logQ").value = "";
     if ($("logOps")) $("logOps").checked = false;
     logsState.expanded = [];
+    logsState.cPage = 0;   // v3.0: 清除筛选回第一页
     refreshLogs();
   }
   window.clearLogFilter = clearLogFilter;
@@ -2979,6 +3430,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function init() {
     state.nowMs = new Date().getTime();
+    initCollapsibleCards();   // v3.0: 卡片折叠(须在业务定时器前完成 DOM 包裹)
     refreshAdminUI();
     var _a = authInfo();
     if (_a && _a.token) {

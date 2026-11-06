@@ -13,14 +13,14 @@
 ## 二、三步极速操作流程
 
 ### 第一步：一键编译（在你的电脑上）
-1. 打开 `win_standalone_kit` 文件夹。
+1. 在源码根目录（`build_all.bat` 所在目录）操作。
 2. **双击运行 `build_all.bat`**。
 3. 批处理会自动调用系统内置 .NET 3.5 编译器，编译 4 个组件，并在 `release` 目录下生成：
    - `release/client/WatermarkOverlay.exe`（全屏防截屏水印核心）
    - `release/client/WatermarkGuard.exe`（轻量防杀守护进程）
    - `release/client/WatermarkService.exe`（SYSTEM 服务，开机自启 + 巡检拉活）
    - `release/server/WatermarkServer.exe`（独立内网服务端）
-   - `release/client/_names.cmd`（进程/服务名的**唯一来源**，安装脚本读它）
+   - `release/client/_version.cmd`（构建期生成的版本号与卸载密码哈希，install/uninstall 脚本读取）
 4. 服务器地址与卸载密码在编译时烘焙进 exe，无需任何配置文件。
 
 > **可选：改名部署降低可识别性**。运行 `build_all.bat` 前先设置环境变量即可，三个组件与部署脚本的名称都由它统一决定，不会出现互相找不到的情况：
@@ -32,11 +32,49 @@
 > ```
 > 不设置则沿用 `WatermarkOverlay.exe` / `WatermarkGuard.exe` / `NetGuardWatermarkService`，与原版完全一致。
 
-### Linux 服务端（Mono 兼容运行方式）
+### Linux 服务端（银河麒麟 V10 原生自包含 / Ubuntu Mono，二选一）
 
-当前先以 **Ubuntu 22.04 x86_64** 作为 Linux 服务端目标。服务端代码已包含 Mono/Linux 兼容处理，`build_all.bat` 会把 `start_server.sh` 和 systemd unit 一并放入 `release/server/`。Mono 官方下载页列出 Ubuntu 20.04 及以上 amd64 支持范围；Ubuntu 22.04.5 WSL2 已完成真实 Mono 启动和 systemd 启停验证，但 WSL 结果不能替代物理/虚拟 Ubuntu 服务器的网络与持续负载验收。麒麟 V10 x86_64 仍需单独做现场兼容验证。Windows 客户端、Overlay、Guard 和 Windows Service 仍只运行在 Windows。
+Linux 服务端有两条运行路线，**银河麒麟 V10（尤其 ARM64 飞腾/鲲鹏 + 纯离线内网）一律推荐路线 A**：
 
-建议将服务端部署到独立目录 `/opt/netguard/server`，由专用 `netguard` 用户运行，开放 TCP 8888/8889。首次安装可以执行：
+- **路线 A（v2.29 新增，推荐）：.NET 8 自包含原生程序**。在 Windows 编译机上运行 `build_server_linux.bat` 产出 `release/server/linux-arm64/NetGuardServer`（约 70MB 单文件），拷到麒麟服务器 `chmod +x` 直接运行——**目标机不需要安装任何运行时**（Mono/.NET 都不用），完全满足离线内网"下载好导入"的交付方式。.NET 8 的 JIT/GC 性能也优于 Mono，对 5000 台并发更有余量。
+- **路线 B（备选）：Mono 运行 WatermarkServer.exe**。适用于 x86_64 且能离线安装 mono-complete 的环境。注意：Mono 官方不提供 ARM64 Linux 离线包，EPEL 的 aarch64 RPM 要求 glibc ≥ 2.34 而麒麟 V10 是 2.28——**ARM64 麒麟不要走这条路**。
+
+`start_server.sh` 会自动选择：目录里有 `NetGuardServer` 就跑原生程序，否则回退 Mono。systemd unit 两种路线通用。
+
+**v2.29 起，Linux 服务端支持两个环境变量（不设置时与旧版完全一致，数据/日志都在服务目录下）：**
+
+| 环境变量 | 作用 | 默认 |
+|---|---|---|
+| `NG_LOG_DIR` | 服务端运行日志目录（`server_yyyyMMdd.log`，按天一文件，自动保留 90 天） | `<服务目录>/logs` |
+| `NG_DATA_ROOT` | 数据根目录：策略 json、终端表、审计 jsonl、截图证据全部锚定于此（绝对路径，不再依赖进程工作目录） | `<服务目录>` |
+
+在 systemd unit（`netguard-server.service`）中已有注释行，取消注释并改成现场目录即可，例如 `Environment=NG_LOG_DIR=/var/log/netguard`。目标目录必须归 `netguard` 服务账户所有。设置后 `journalctl`、控制台「运行日志」页签与 `GET /api/logs` 读取的仍是同一目录，三处一致。
+
+**路线 A：银河麒麟 V10 首次安装（无需 Mono/任何运行时）：**
+
+```sh
+# 1) 建专用账户与目录
+sudo useradd --system --user-group --home-dir /opt/netguard/server --shell /usr/sbin/nologin netguard
+sudo install -d -o root  -g root      -m 0755 /opt/netguard
+sudo install -d -o netguard -g netguard -m 0750 /opt/netguard/server
+
+# 2) 从 Windows 编译机拷入 linux-arm64 目录内容（U盘/内网共享均可）
+#    （release\NetGuard-server-linux-arm64-v3.0.zip 解压后共 5 个文件：
+#     NetGuardServer + start_server.sh + netguard-server.service + index.html + login.html）
+sudo cp NetGuardServer start_server.sh netguard-server.service index.html login.html /opt/netguard/server/
+sudo chown -R netguard:netguard /opt/netguard/server
+sudo chmod +x /opt/netguard/server/NetGuardServer /opt/netguard/server/start_server.sh
+
+# 3) systemd 开机自启
+sudo install -m 0644 /opt/netguard/server/netguard-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now netguard-server
+
+# 4) 防火墙（麒麟服务器版默认 firewalld）
+sudo firewall-cmd --permanent --add-port=8888/tcp --add-port=8889/tcp && sudo firewall-cmd --reload
+```
+
+**路线 B：Ubuntu / x86_64 + Mono 首次安装：**
 
 ```sh
 sudo useradd --system --user-group --home-dir /opt/netguard/server --shell /usr/sbin/nologin netguard
@@ -52,7 +90,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now netguard-server
 ```
 
+**现场验收清单（首次部署必做）**：
+- `curl -fsS http://127.0.0.1:8888/api/version` 返回 `"build":"v3.0"`；
+- 从一台 Windows 终端浏览器打开 `http://服务器IP:8888` 能登录控制台（确认不是 localhost-only 监听）；
+- `bash tests/server_smoke.sh http://服务器IP:8888` 四项全 PASS；
+- 检查 `NG_LOG_DIR`（或默认 logs/）已生成当天日志文件，`NG_DATA_ROOT`（或服务目录）已生成 watermark_config.json；
+- 装一台真实 Win7/XP 客户端，确认水印 6 秒内出现、控制台终端列表可见该机器。
+
 unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本执行位；`UMask=0077` 和启动脚本的 `umask 077` 让新生成的截图、日志和配置默认只允许服务账户读取。服务端还会把原图目录设为 0700、已有文件设为 0600；Windows 服务端则将原图目录 ACL 收紧为 SYSTEM 与 Administrators。权限加固失败时，服务端拒绝存取截图原图。启动后用 `curl -fsS http://127.0.0.1:8888/api/version` 检查服务；再从另一台终端请求服务器 IP，确认监听不是 localhost-only。服务日志用 `journalctl -u netguard-server` 查看。Mono 运行时需由管理员按内网软件源或获批离线包安装。
+
+源码仓库提供只读部署冒烟检查：在仓库根目录运行 `bash tests/server_smoke.sh`，或传入远端控制台地址 `bash tests/server_smoke.sh http://服务器IP:8888`。它检查版本、公开策略、登录页和 TCP 8889，不创建合成终端或更改服务器数据；远端测试时可用 `NETGUARD_TCP_HOST` / `NETGUARD_TCP_PORT` 指定 TCP 地址与端口。
 
 **Ubuntu 22.04 首轮验证记录（2026-10-31）**：Ubuntu 22.04.5 x86_64 / WSL2、Mono 6.8.0.105；以 `netguard` 专用用户通过 systemd unit 启动，验证 enable/start/restart 后服务保持 active，HTTP/TCP 均监听 `0.0.0.0`，从 Windows 主机也能访问 HTTP。5000 个不同终端的心跳在 200 并发下连续 8 轮（共 40,000 次）无失败，单轮约 1,652~1,957 次/秒、P95 约 95~159 ms；5000 条注册表约 2.9 MB，压测期间采样的 Mono 进程 RSS 为约 126~224 MiB，未观察到逐轮递增。加入证据权限加固后，又运行 3 轮 5000 心跳（共 15,000 次），约 2,014~2,081 次/秒、0 错误。有效 `.ngs` 样本通过 Mono 解密并按终端心跳 IP 写入索引；证据目录/PNG/元数据权限实测为 `700/600/600`，`nobody` 账号读取原图被拒绝。最新证据预览接口以 1MB 样本验证了流式返回内容哈希一致，并确认 `no-store` 与 `nosniff` 响应头；截图同步接口用 Windows 反斜杠路径验证了 ID 归一化、原子落盘、重复上传幂等、冲突拒绝和重启遗留临时文件清理。**这些是同一 WSL 主机内的合成回环测试，不是 5000 台真实终端的网络/长时间稳定性验收，也不能替代物理/虚拟 Ubuntu 与麒麟 V10 现场验收。Windows 原图 ACL 代码已通过 .NET 3.5 编译，仍需在提升权限的 Windows 服务端现场验证。**
 
@@ -199,8 +246,9 @@ WatermarkGuard.exe /vaultpath                                            打印�
 
 控制台「审计日志」页签中：
 - 顶部**存证统计条**显示「存证 N 张 · 合计 X MB · 最新时间」，点「只看存证」一键筛出全部存证事件。
+- 审计表每个表头可切换升/降序；表头第二行可分别筛时间、终端、用户、事件、详情和策略。列筛选/排序作用于当前已加载页；查更早历史请用日期/终端查询并翻页。
 - 每条 `shot_archived` 事件以专用样式展示 shotId / 大小 / 路径 / sha256 摘要，并有**「复制解密命令」**按钮（生成 `/exportshotv` 命令，粘到管理员命令行执行即可定位那一张）。
-- 管理员按需取回完成后，PNG 在控制台点击会以浏览器内联方式预览；浏览器仍可另存图片。截图自动同步默认关闭，可在策略中心单独开启；开启后 SYSTEM 服务错峰扫描并每轮上传 1 张密文（成功后 15~45 分钟再传，失败后 15~60 分钟重试），服务端最多并行解密 2 张，保存终端/IP/截图来源元数据供检索。
+- 管理员按需取回完成后，PNG 在控制台点击会以浏览器内联方式预览；浏览器仍可另存图片。自动同步默认关闭，以免默认集中传输屏幕内容并占用全网带宽/服务器空间；需要启用时到「策略中心」→「截图存证与取回策略」，确认 `shot_vault` 开启，将「截图自动同步到服务端」设为开启，再点「保存存证策略并全网下发」。SYSTEM 服务随机错峰 5~60 分钟启动并每轮上传 1 张密文（成功后 15~45 分钟再传，失败后 15~60 分钟重试），服务端最多并行解密 2 张，保存终端/IP/截图来源元数据供检索。
 - 搜索框支持按 shotId / 设备 / 用户 / 已同步截图的 IP 和类别检索。
 
 ### Guard 无响应自恢复
@@ -218,15 +266,18 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 | 路径 | 是什么 | 你需要动它吗 |
 |------|--------|-------------|
 | `build_all.bat` | **编译脚本**：调系统自带 .NET 3.5 编译器，把 6 个 `.cs` 源码编成 exe，并把脚本、页面部署进 `release/` | 要改服务器 IP/端口/卸载密码、或给 exe 改名时改这里（或直接双击运行、按提示输入） |
+| `build_server_linux.bat` | **Linux 服务端编译脚本**：调 .NET 8 SDK 产出 `release/server/linux-arm64/NetGuardServer` 并自动打包 `release/NetGuard-server-linux-arm64-v3.0.zip` | 编译麒麟 V10 服务端时运行 |
+| `server-dotnet/` | **.NET 8 服务端工程**（直接链接 `WatermarkServer.cs` + `ConfigBaked.cs`，与 Windows 交付线共用同一份源码） | 不需要 |
+| `tests/` | 只读部署冒烟脚本（`server_smoke.sh`，检查版本/策略/登录页/TCP 四项） | 可选 |
 | `*.cs`（6 个） | **客户端/服务端源码**：Overlay（水印）、Guard（截图管控+存证）、Service（SYSTEM 服务）、Server（策略服务端）、ScreenVault（加密存证）、StoragePaths（安装目录/数据路径解析） | 不需要 |
 | `ConfigBaked.cs` | **构建产物**：由 `build_all.bat` 每次运行自动生成，装着"烘焙进 exe 的参数"（服务器地址、端口、卸载密码哈希、exe 名称） | **不要手改**（下次构建会覆盖） |
 | `console/` | **控制台页面源码**（单文件 `index.html`，零外链）。构建时被复制到 `release/server/` | 不需要 |
 | `templates/` | **部署脚本模板**（GBK 编码，中文 Windows 的 cmd 才能正确显示中文）。构建时被复制到 `release/client` 与 `release/server` | 不需要改；要改脚本请改这里（改完重新构建） |
-| `setup/` / `build_setup.bat` | **单文件安装包源码/构建脚本**：把 3 个客户端 exe、配置和 4 个部署脚本嵌入一个 `NetGuard-Setup.exe`，员工只需拿一个文件 | 要改安装界面/流程时改 `setup/NetGuardSetup.cs`，改完跑 `build_setup.bat` |
+| `setup/` / `build_setup.bat` | （已移除）历史上用于生成单文件 Setup.exe；v3.0 起交付方案为直接分发 `release/client/` 文件夹 + 右键管理员运行 `install.cmd` | — |
 | `version.txt` | **唯一版本号来源**：`build_all.bat` 读取它并生成 `release/VERSION.txt` | 发版改版本号时只改这里 |
 | `release/` | **构建产物，真正要用的东西**：`release/client/` 发给员工，`release/server/` 放服务器 | **是**，部署就用这里 |
 | `unblock_files.bat` | 小工具：从网上下载/解压后文件会被 Windows 标记"来自网络"导致 exe 打不开，双击它一键解除标记 | 可选；文件打不开时用 |
-| `README.md` / `使用手册.md` / `CHANGELOG-v2.28.md` | 文档：快速上手 / 功能全说明 / 版本变更记录 | 阅读用 |
+| `README.md` / `使用手册.md` / `CHANGELOG-v3.0.md` | 文档：快速上手 / 功能全说明 / 版本变更记录 | 阅读用 |
 
 **一句话理解流水线**：
 
@@ -308,20 +359,25 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 | WatermarkGuard.exe.config | 运行时配置 |
 | WatermarkService.exe | SYSTEM 服务（开机自启 + 巡检拉活） |
 | WatermarkService.exe.config | 运行时配置 |
+| _version.cmd | 构建期生成的版本号（NG_VERSION）与卸载密码哈希（NG_UNINSTALL_HASH），install/uninstall 运行时读取 |
 | install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动） |
 | uninstall.cmd | 管理员卸载（需输入卸载密码） |
 | diagnose.cmd | 一键诊断（服务状态/进程/策略/日志/存证目录统计） |
 | export_shots.cmd | 一键取证导出（把 screens 存证批量解密为 PNG） |
 
 ### 服务端 (release/server/)
+随盘分发文件：
 | 文件 | 说明 |
 |------|------|
 | WatermarkServer.exe | 策略管理 + TCP 广播 + Web 控制台 |
 | index.html | 管理控制台页面 |
-| logs\server_yyyyMMdd.log | 服务端运行日志（v2.29：按天一个文件，不设单日大小上限，保留 90 天；控制台「运行日志」页签可按重点操作筛选） |
+| login.html | 管理员登录页（零外链） |
 | start_server.cmd | 启动服务端（自动 UAC 提权） |
-| admins.json | 管理员账号配置 |
-| watermark_config.json | 服务端默认配置 |
+| start_server.sh | Linux 启动脚本（原生 NetGuardServer/Mono 自动选择） |
+| netguard-server.service | systemd 服务单元（Linux） |
+| linux-arm64/ | 麒麟 V10 原生单文件目录：NetGuardServer + 上述 4 个文件（共 5 文件，另打包为 `release/NetGuard-server-linux-arm64-v3.0.zip`） |
+
+服务启动后运行时生成（不入发布包）：`logs\server_yyyyMMdd.log`（运行日志，v2.29 起按天一个文件、保留 90 天，控制台「运行日志」页签可按重点操作筛选）、`admins.json`（管理员账号配置）、`watermark_config.json`（当前全网策略）及各策略/审计/终端数据文件。
 
 ## 十一、客户端自检 / 错误上报（v2.26 新增）
 
@@ -363,7 +419,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 - **Win7 偶发“应用程序无响应”**：Overlay 的 IP/MAC 网络枚举与工作集回收已移出 UI 线程；新增 UI 看门狗，UI 线程卡顿 >4.2 秒会在 Windows 5 秒“未响应”弹窗前主动退出，由 Guard/Service 2 秒内复活，用户不再看到卡死窗口；`audit\overlay_error.log` 会记录 `[Hang] lastOp=...` 明细。已抑制 WER 崩溃弹窗。客户端需更新 Overlay/Guard/Service 三个 exe。
 - **服务端运行日志**：见第十三章；默认 CMD 只显示启动 + WARN/ERROR，完整日志在 `logs\server_yyyyMMdd.log`，控制台“运行日志”页签可按级别/类别/日期/关键字筛选。
 - **验证**：4 组件 .NET 3.5 csc 编译通过；服务端全量冒烟（含日志 API）全部 PASS；控制台日志页已用真实服务端数据做 headless 校验。Overlay 因会接管桌面，未在本机运行，需 XP/Win7 真机回归。
-- **注意**：release 当前为 `127.0.0.1` 测试构建；生产分发前按现场服务器 IP 重跑 `build_all.bat`。
+- **注意**：release 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`）；生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。
 
 ## 十五、v2.28：安装到 D 盘、截图/保管库不再默认写 C 盘
 
@@ -395,10 +451,51 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **单安装包（推荐分发方式）**：`release/client/NetGuard-Setup.exe` 一个文件，内部已嵌入 3 个 exe、3 个 config 和 install/uninstall/diagnose/export_shots 四个脚本；双击后自动解压到临时目录并静默调用 `install.cmd /silent /elevated`。
+- **分发方式（v3.0 现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本）。单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`）已随 v3.0 移除。
+  - 交互安装：把整个文件夹拷到终端后，**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
+  - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
   - 安装完成后不需要任何常驻快捷方式/托盘程序：水印由 SYSTEM 服务按登录会话拉起，用户只需使用电脑。
-  - 修复/升级：再双击同一个 Setup.exe，检测到已安装后点“是”即可原地升级，保留 `<安装目录>\data` 截图证据。
-  - 卸载仍需进入安装目录运行 `uninstall.cmd`（需卸载密码）；Setup 不保存密码，避免把卸载口令硬编码进分发文件。
+  - 修复/升级：用新包的 `install.cmd` 在终端重新安装即可原地升级，保留 `<安装目录>\data` 截图证据。
+  - 卸载仍需进入安装目录运行 `uninstall.cmd`（需卸载密码）。
 - **服务端日志**：每天一个 `logs\server_yyyyMMdd.log`，不再按单日 200MB 滚动，保留 90 天；启动时只清理 90 天前日志。控制台「运行日志」页签支持级别/类别/日期/关键字 + **重点操作** 筛选（`scope=ops`）。
 - **审计历史查询**：`GET /api/audit/events` 在带 `date`/`device`/`type`/`q`/`offset` 时从审计 `watermark_audit_yyyyMMdd.jsonl` 服务端过滤+分页（`stats.total/returned/hasMore`），不再受 20k 内存环限制；控制台审计页增加“历史日期、终端名、上一页/下一页”。截图存证查询用 `GET /api/shots?date=...&device=...&q=...&offset=...`（只返回 shot_archived 元数据，图像仍在终端保管库，按 shotId 取证）。
-- **注意**：`release` 当前仍为 `127.0.0.1` 测试构建（manifest 有 DEV 警告），生产分发前按现场服务器 IP 重跑 `build_all.bat`，再运行 `build_setup.bat` 生成新的 Setup.exe。
+- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。（交付方案自 v2.29 起为直接分发 `release/client/` 文件夹；v3.0 已移除 build_setup.bat/Setup.exe。）
+
+## 十七、v2.29：银河麒麟 V10 服务端、日志/数据独立目录、截图存储 ACL 自愈
+
+面向 5000 台规模（主力终端 Windows 7 与 Windows XP）的可靠性批次，共四项：
+
+### 17.1 银河麒麟 V10 服务端支持（原生自包含 + 路径加固）
+
+- **新增 .NET 8 原生自包含发布线**：`build_server_linux.bat` 产出 `release/server/linux-arm64/NetGuardServer` 单文件（约 70MB，linux-arm64 飞腾/鲲鹏通用），麒麟侧**零运行时依赖、拷贝即跑**——针对"ARM64 + 纯离线内网"设计（Mono 官方无 ARM64 离线包、EPEL aarch64 RPM 与麒麟 glibc 2.28 冲突，Mono 路线在 ARM64 麒麟上不可行）。工程 `server-dotnet/NetGuardServer.csproj` 直接链接 `WatermarkServer.cs` + `ConfigBaked.cs`，与 Windows .NET 3.5 交付线共用同一份源码，无代码分叉。
+- **数据文件全部改为绝对路径锚定**：`watermark_config.json`、`watermark_policies.json`、`watermark_groups.json`、`watermark_policy_ui.json`、`watermark_policy_history.jsonl`、`watermark_audit_yyyyMMdd.jsonl`、`watermark_clients.json`、`policy_state.json`、`admins.json`、`evidence/` 全部锚定到数据根目录。旧版用相对路径依赖进程工作目录，若在麒麟上不经过 `start_server.sh` 直接启动，会把配置/审计写进错误目录并重建默认策略；v2.29 起无论从哪里启动都写到固定位置。
+- **`NG_LOG_DIR` / `NG_DATA_ROOT` 环境变量**（见上表）：日志与数据可分别指向独立持久卷（如 `/var/log/netguard`、`/var/lib/netguard`），systemd unit 已内置注释行。日志本身按天落盘、保留 90 天的策略不变——这满足"日志记录可存储"的审计要求，且控制台「运行日志」页签读取同一目录。
+- **启动自检日志**：启动时记录 `os=`、`runtime=`（Mono/.NET）、`rootDir=`、`logDir=`，麒麟现场排障一眼确认环境与落盘位置。
+- 部署步骤与现场验收清单见「Linux 服务端」一节。
+
+### 17.2 修复：保管库父目录 ACL 加固弄坏截图暂存（v2.28 回归）
+
+v2.28 把保管库从 `C:\ProgramData\NetGuard\Vault` 迁到 `<安装目录>\data\Vault` 后，服务仍沿用 v2.19 的"父目录 Users 只读（可继承）"加固——该继承 ACE 会传播到 `data\screens`（Guard 以登录用户身份写入的截图暂存目录），在手工升级、ACL 丢失等安装器未授权的机器上，新截图加密文件会**全部写入失败**。
+
+v2.29 的修复：
+
+- 服务不再加固 `data` 根目录（保管库自身的 SYSTEM/Admins 独占 DACL 已足够阻止删除/重命名，`data` 根由安装器负责）；
+- 新增 `EnsureStagingWritable()` 自愈：每次启动检查 `data\screens` 是否对 Users 有写权限，没有则补授显式 Modify ACE（幂等）——被旧版污染过的机器升级后自动恢复可写；
+- 该修复对正常 install.cmd 安装的机器无副作用（安装器本来就授予了 Users Modify）。
+
+### 17.3 截图存储位置（确认）
+
+v2.28 起 `.ngs` 加密截图就存储在**安装目录**而非 C 盘固定路径：暂存 `<安装目录>\data\screens`，SYSTEM 保管库 `<安装目录>\data\Vault`（优先装 D: 等非系统盘；旧 `C:\ProgramData\NetGuard` 数据由服务一次性迁移）。v2.29 的 ACL 自愈（17.2）保证这条链路在各类安装路径下都能真正写进去。如果安装目录本身在 C:（仅有单分区且未用 `/dest:` 指定），数据随安装目录在 C:——这是"跟随安装目录"语义的正常结果，可用 `install.cmd /dest:D:\NetGuardWatermark` 指定。
+
+### 17.4 构建注意（重要）
+
+本机若未安装 .NET Framework 3.5，可用 `set NG_ALLOW_CLR4=1` 用 v4 编译器做**本机验证构建**，产物清单 `release\VERSION.txt` 会如实标注 `Compiler: .NET 4.x`。**CLR4 产物需要 .NET 4.x 运行时，不可发给 XP/仅装 3.5 的 Win7 终端**——正式对 5000 台分发前，必须在装有 .NET 3.5 的机器上（控制面板→启用或关闭 Windows 功能→勾选 .NET Framework 3.5）重跑 `build_all.bat`，并确认清单里编译器一行为 .NET 3.5。
+
+### 17.5 Linux 原生服务端构建（build_server_linux.bat）
+
+在 Windows 编译机上运行 `build_server_linux.bat`（需 .NET 8 SDK，用户目录安装即可：官方安装脚本下载地址 `https://dot.net/v1/dotnet-install.ps1`——离线内网请提前在有网环境下载后拷入编译机，再执行 `powershell -File %TEMP%\dotnet-install.ps1 -Channel 8.0 -InstallDir "%LOCALAPPDATA%\Microsoft\dotnet"`；脚本自带 SDK 五级探测，找不到会暂停提示）。产出：
+
+- `release\server\linux-arm64\NetGuardServer`——linux-arm64 自包含单文件（飞腾/鲲鹏通用），拷到麒麟 `chmod +x` 即跑，零运行时依赖；
+- 同源代码同时发布 win-x64 自包含版用于本机冒烟（已验证 v2.29 全部端点 + NG_LOG_DIR/NG_DATA_ROOT 行为与 .NET 3.5 版一致）。
+
+麒麟交付物：`release\NetGuard-server-linux-arm64-v3.0.zip`（内含 NetGuardServer、start_server.sh、netguard-server.service、index.html、login.html 五个文件）。

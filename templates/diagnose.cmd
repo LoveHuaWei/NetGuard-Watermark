@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard 诊断工具 v2.25
+title NetGuard 诊断工具 v3.0
 
 set "ELEVATED=0"
 echo %* | findstr /i /c:"/elevated" >nul 2>&1
@@ -62,9 +62,9 @@ echo ===== 2. 服务状态 =====
 sc query "!NG_SVCNAME!"
 echo ===== 3. 服务注册信息 =====
 sc qc "!NG_SVCNAME!"
-echo ===== 3b. 服务 DACL (v2.25 收紧后应只有 SY/BA, 无 IU/SU) =====
+echo ===== 3b. 服务 DACL (v3.0 收紧后应只有 SY/BA, 无 IU/SU) =====
 sc sdshow "!NG_SVCNAME!"
-echo ===== 3c. 安全模式启动项 (v2.25 加固: 应存在) =====
+echo ===== 3c. 安全模式启动项 (v3.0 加固: 应存在) =====
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\!NG_SVCNAME!" 2>nul
 if errorlevel 1 echo [X] 未注册安全模式启动 - F8 安全模式可绕过水印
 echo ===== 4. 开机任务 =====
@@ -96,7 +96,7 @@ if exist "%DEST%\audit\guard_error.log" type "%DEST%\audit\guard_error.log"
 echo ===== 10. 服务端连通性 - 本机不监听 8888 是正常的 =====
 netstat -ano 2>nul | findstr ":8888" | findstr /i "ESTABLISHED"
 if errorlevel 1 echo [i] 未发现到 8888 的活动连接。请到服务端确认 8888/8889 监听, 或在客户端浏览器打开 http://服务器IP:8888 测试。
-echo ===== 11. 截图存证: 受保护保管库 (v2.25) =====
+echo ===== 11. 截图存证: 受保护保管库 (v3.0) =====
 set "VAULT="
 for /f "delims=" %%P in ('"%DEST%\!NG_GUARD!" /vaultpath 2^>nul') do set "VAULT=%%P"
 if "!VAULT!"=="" (

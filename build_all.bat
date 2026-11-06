@@ -1,11 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard Watermark Compiler v2.28
+title NetGuard Watermark Compiler v3.0
 color 0A
 cd /d "%~dp0"
 
 echo ======================================================================
-echo    NetGuard Watermark System - Offline Compiler v2.28
+echo    NetGuard Watermark System - Offline Compiler v3.0
 echo    Client: .NET 3.5 REQUIRED [Win7 zero-install / XP SP3 compatible; 4.x only with NG_ALLOW_CLR4=1]
 echo ======================================================================
 echo.
@@ -60,16 +60,16 @@ echo.
 
 :: ------------------------------------------------------------------
 :: FIX BLD-03: 发布版本单一来源 [version.txt]
-::   version.txt 只用于发布清单的版本号: 不改页面 footer, 不影响 Console 页面版本门禁 [当前 v2.28].
-::   缺失时自动创建 2.28 [ASCII + LF + 无 BOM], 内容只允许数字和点.
+::   version.txt 只用于发布清单的版本号: 不改页面 footer, 不影响 Console 页面版本门禁 [当前 v3.0].
+::   缺失时自动创建 3.0 [ASCII + LF + 无 BOM], 内容只允许数字和点.
 :: ------------------------------------------------------------------
 echo ------------------------------------------------------------------
 echo  [Step V] Release version [single source: version.txt]
 echo ------------------------------------------------------------------
 set "NG_VERSION="
 if not exist "version.txt" (
-    echo      - [WARN] version.txt missing - creating default 2.28
-    set "NG_VERSEED=2.28"
+    echo      - [WARN] version.txt missing - creating default 3.0
+    set "NG_VERSEED=3.0"
     powershell -NoProfile -Command "$t='!NG_VERSEED!'+[char]10; [System.IO.File]::WriteAllText('version.txt',$t)" >nul 2>&1
     if not exist "version.txt" (
         > "version.txt" echo !NG_VERSEED!
@@ -83,7 +83,7 @@ if not defined NG_VERSION (
     echo ======================================================================
     echo  [ERROR] version.txt is empty or unreadable - build aborted.
     echo ======================================================================
-    echo  Fix: save version.txt as ASCII or UTF-8 without BOM, one line, e.g. 2.28
+    echo  Fix: save version.txt as ASCII or UTF-8 without BOM, one line, e.g. 3.0
     echo.
     pause
     exit /b 1
@@ -93,7 +93,7 @@ for /f "eol= delims=0123456789." %%x in ("!NG_VERSION!") do set "NG_VCHK=1"
 if defined NG_VCHK (
     color 0C
     echo ======================================================================
-    echo  [ERROR] version.txt must contain digits and dots only [example: 2.28]
+    echo  [ERROR] version.txt must contain digits and dots only [example: 3.0]
     echo ======================================================================
     echo  The rejected value is not printed on purpose [it may be unsafe].
     echo  Rewrite version.txt as ASCII / UTF-8 without BOM, one line, digits and dots.
@@ -311,7 +311,8 @@ if "!NG_ADMINS_BEFORE!"=="1" if not exist "release\server\admins.json" (
     pause
     exit /b 1
 )
-echo      - [OK] test data cleaned, login data preserved
+echo del /f /q "release\server\*.bak" >nul 2>&1
+     - [OK] test data cleaned, login data preserved
 echo.
 :: ── 3. 编译 4 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
@@ -392,22 +393,22 @@ if !errorlevel! neq 0 (
 )
 echo      - [OK] release\server\WatermarkServer.exe
 
-:: ── 4. 部署 Web 控制台 [v2.28 版本闸门: 旧页面禁止混入] ──
+:: ── 4. 部署 Web 控制台 [v3.0 版本闸门: 旧页面禁止混入] ──
 set "CONSOLE_SRC=console\index.html"
 set "CONSOLE_DST=release\server\index.html"
 if not exist "%CONSOLE_SRC%" set "CONSOLE_SRC=release\server\index.html"
 if exist "%CONSOLE_SRC%" (
-    findstr /c:"Console v2.28" "%CONSOLE_SRC%" >nul 2>&1
+    findstr /c:"Console v3.0" "%CONSOLE_SRC%" >nul 2>&1
     if errorlevel 1 (
         color 0C
-        echo [ERROR] %CONSOLE_SRC% is NOT the v2.28 console page - version mark missing.
-        echo         Deploy stopped - restore the v2.28 file from the delivery package.
+        echo [ERROR] %CONSOLE_SRC% is NOT the v3.0 console page - version mark missing.
+        echo         Deploy stopped - restore the v3.0 file from the delivery package.
         echo.
         pause
         exit /b 1
     )
     if not "%CONSOLE_SRC%"=="%CONSOLE_DST%" copy /y "%CONSOLE_SRC%" "%CONSOLE_DST%" >nul
-    echo      - [OK] Web console v2.28 deployed: release\server\index.html
+    echo      - [OK] Web console v3.0 deployed: release\server\index.html
 ) else (
     color 0C
     echo [ERROR] No web console page found.
@@ -415,15 +416,15 @@ if exist "%CONSOLE_SRC%" (
     pause
     exit /b 1
 )
-findstr /c:"Console v2.28" "%CONSOLE_DST%" >nul 2>&1
+findstr /c:"Console v3.0" "%CONSOLE_DST%" >nul 2>&1
 if errorlevel 1 (
     color 0C
-    echo [ERROR] release\server\index.html is NOT v2.28 after deploy!
+    echo [ERROR] release\server\index.html is NOT v3.0 after deploy!
     echo.
     pause
     exit /b 1
 )
-echo      - [OK] Console page version verified: v2.28
+echo      - [OK] Console page version verified: v3.0
 
 :: ── 4b. 部署独立管理员登录页 (v2.26) ──
 if exist "console\login.html" (
@@ -443,10 +444,19 @@ copy /y "templates\uninstall.cmd"    "release\client\uninstall.cmd"    >nul
 copy /y "templates\diagnose.cmd"     "release\client\diagnose.cmd"     >nul
 copy /y "templates\export_shots.cmd" "release\client\export_shots.cmd" >nul
 
-:: v2.28: default names -> skip _names.cmd generation (scripts fall back to built-ins;
+:: v3.0.2: _version.cmd -- install.cmd reads NG_VERSION from here so the
+:: registry Version / ARP DisplayVersion always match version.txt.
+:: v3.0.3: also ship NG_UNINSTALL_HASH so uninstall.cmd can verify the
+:: password LOCALLY when Guard.exe is unrunnable (missing CLR etc).
+> "release\client\_version.cmd" echo @echo off
+>> "release\client\_version.cmd" echo set "NG_VERSION=!NG_VERSION!"
+>> "release\client\_version.cmd" echo set "NG_UNINSTALL_HASH=!BAKE_HASH!"
+echo      - [OK] release\client\_version.cmd (NG_VERSION=!NG_VERSION! + uninstall hash)
+
+:: v3.0: default names -> skip _names.cmd generation (scripts fall back to built-ins;
 ::         fewer files shipped to end users). Only generated when names were changed.
 if /i "!NG_OVERLAY!"=="WatermarkOverlay.exe" if /i "!NG_GUARD!"=="WatermarkGuard.exe" if /i "!NG_SERVICE!"=="WatermarkService.exe" if /i "!NG_SVCNAME!"=="NetGuardWatermarkService" goto :AFTER_NAMES
-:: v2.28: _names.cmd -- deploy scripts read exe/service names from here.
+:: v3.0: _names.cmd -- deploy scripts read exe/service names from here.
 :: Generated from the same vars that named the compiled exes, so scripts and
 :: binaries can never disagree (critical for the 3-way watchdog).
 > "release\client\_names.cmd" echo @echo off

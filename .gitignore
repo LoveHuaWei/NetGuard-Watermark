@@ -1,2 +1,13 @@
 # Build output: regenerate with build_all.bat; source and Linux templates are tracked.
 /release/
+
+# .NET 8 SDK intermediate output for the Linux native server package
+# (regenerate with build_server_linux.bat)
+/server-dotnet/bin/
+/server-dotnet/obj/
+/server-dotnet/publish/
+
+# ZCode machine-owned workflow drafts
+/.zcode/workflow-drafts/
+__pycache__/
+*.pyc

@@ -2,7 +2,7 @@
 // Baked deployment parameters compiled into every client exe.
 internal static class BakedConfig
 {
-    public const string ServerIp = "192.168.31.50";
+    public const string ServerIp = "20.8.254.57";
     public const int ServerPort = 8888;
     public const int TcpPort = 8889;
     public const string UninstallKeyHash = "4785507d686d918efb022c81796ea945";

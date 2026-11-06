@@ -409,6 +409,14 @@ namespace NetGuard.Guard
                     Thread.Sleep(500);
                     long beat = Interlocked.Read(ref _messagePumpBeatTicks);
                     long stalledTicks = DateTime.UtcNow.Ticks - beat;
+                    // v3.0.2: 睡眠/休眠唤醒宽限 —— DateTime.UtcNow 在睡眠期间照走, 唤醒后
+                    // 首个检查读到睡眠前的 beat 会得到 >4.5s 的假停滞并误杀 (exit 73)。
+                    // 停滞 >60s 只可能是睡眠恢复 (真泵死 4.5s 就该退出), 重置基准再观察。
+                    if (stalledTicks > TimeSpan.FromSeconds(60).Ticks)
+                    {
+                        Interlocked.Exchange(ref _messagePumpBeatTicks, DateTime.UtcNow.Ticks);
+                        continue;
+                    }
                     if (stalledTicks > TimeSpan.FromMilliseconds(4500).Ticks)
                     {
                         int lastMessage = Interlocked.CompareExchange(ref _messagePumpLastMessage, 0, 0);
@@ -914,6 +922,7 @@ namespace NetGuard.Guard
                 req.ContentType = "application/json";
                 req.Timeout = 4000;
                 req.ReadWriteTimeout = 4000;
+                req.Proxy = null; // v3.0.2: 内网直连, 不走 WPAD/IE 代理
                 byte[] data = System.Text.Encoding.UTF8.GetBytes(body);
                 req.ContentLength = data.Length;
                 using (System.IO.Stream st = req.GetRequestStream()) { st.Write(data, 0, data.Length); }
@@ -1162,6 +1171,7 @@ namespace NetGuard.Guard
                     req.Timeout = 5000;
                     req.ReadWriteTimeout = 5000;
                     req.KeepAlive = false;
+                    req.Proxy = null; // v3.0.2: 内网直连, 不走 WPAD/IE 代理
                     using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
                     using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
@@ -1176,83 +1186,6 @@ namespace NetGuard.Guard
                 catch { }
                 try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
             }
-        }
-
-        private static void TcpPolicyLoop()
-        {
-            while (true)
-            {
-                System.Net.Sockets.TcpClient client = null;
-                try
-                {
-                    string sip = "127.0.0.1"; try { sip = BakedConfig.ServerIp; } catch { }
-                    int tport = 8889; try { if (BakedConfig.TcpPort > 0 && BakedConfig.TcpPort < 65536) tport = BakedConfig.TcpPort; } catch { }
-                    client = new System.Net.Sockets.TcpClient();
-                    client.NoDelay = true;
-                    client.Connect(sip, tport);
-                    using (System.IO.StreamReader reader = new System.IO.StreamReader(client.GetStream(), Encoding.UTF8))
-                    {
-                        while (true)
-                        {
-                            string line = reader.ReadLine();
-                            if (line == null) break;
-                            if (line.Trim().Length > 0) ApplyTcpPolicyLine(line);
-                        }
-                    }
-                }
-                catch { }
-                try { if (client != null) client.Close(); } catch { }
-                try { Thread.Sleep(5000 + _tcpRng.Next(0, 3000)); } catch { Thread.Sleep(5000); }
-            }
-        }
-
-        private static readonly Random _tcpRng = new Random();
-
-        /// <summary>从服务端广播的一行 JSON 里取 screenshot_policy / policy_rev (轻量字符串解析, 不引入 JSON 库)。</summary>
-        private static void ApplyTcpPolicyLine(string json)
-        {
-            try
-            {
-                string v = JsonValueOf(json, "screenshotPolicy");
-                if (v.Length > 0)
-                {
-                    v = v.ToLower();
-                    if (v == "block" || v == "audit" || v == "watermark" || v == "allow")
-                        _screenshotPolicy = v;
-                }
-                string r = JsonValueOf(json, "policyRev");
-                if (r.Length > 0)
-                {
-                    double d;
-                    if (double.TryParse(r, out d) && d >= 0) _policyRev = (int)d;
-                }
-            }
-            catch { }
-        }
-
-        /// <summary>取 "key":值 中的值 (字符串去引号; 数字原样)。取不到返回空串。</summary>
-        private static string JsonValueOf(string json, string key)
-        {
-            try
-            {
-                int i = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
-                if (i < 0) return "";
-                i = json.IndexOf(':', i + key.Length + 2);
-                if (i < 0 || i + 1 >= json.Length) return "";
-                int j = i + 1;
-                while (j < json.Length && json[j] == ' ') j++;
-                if (j >= json.Length) return "";
-                if (json[j] == '"')
-                {
-                    int k = json.IndexOf('"', j + 1);
-                    if (k < 0) return "";
-                    return json.Substring(j + 1, k - j - 1);
-                }
-                int e = j;
-                while (e < json.Length && (char.IsDigit(json[e]) || json[e] == '.' || json[e] == '-')) e++;
-                return e > j ? json.Substring(j, e - j) : "";
-            }
-            catch { return ""; }
         }
 
         // v2.25 工作集回收: Guard 的基线约 30MB (.NET + WinForms/Drawing 程序集),
@@ -1719,7 +1652,10 @@ namespace NetGuard.Guard
                 try { System.Threading.Thread.Sleep(800); } catch { } // 文件被 Overlay/杀软占用: 稍候重试
                 lock (_auditLock)
                 {
-                    for (int i = batch.Length - 1; i >= 0; i--) _auditQueue.Enqueue(batch[i]); // 失败事件放回优先重写
+                    // v3.0.2: 逆序遍历 + Enqueue 会让最旧事件最后出队 (时间戳倒序落盘)。
+                    // 先逆序收集, 再按原顺序入队, 保证重排队后仍是最旧在前。
+                    for (int i = batch.Length - 1; i >= 0; i--) _auditQueue.Enqueue(batch[i]);
+                    for (int i = 0; i < batch.Length - 1; i++) _auditQueue.Enqueue(_auditQueue.Dequeue());
                 }
                 LogThrottled("audit-requeue", "audit write and %TEMP% fallback both failed, events requeued");
             }
@@ -1744,7 +1680,7 @@ namespace NetGuard.Guard
         private const int ErrorUploadMaxBodyBytes = 256 * 1024;
         private const int ReportBackoffMinSec = 30;
         private const int ReportBackoffMaxSec = 600;
-        private const string AgentVersionText = "2.29";
+        private const string AgentVersionText = "3.0";
 
         private static readonly DateTime _guardStartedAt = DateTime.Now;
         // 去重: MD5(source|level|message 前200字符) -> 最近上报时刻, 24 小时内不重复; 上限 2000, 超限清一半
@@ -2001,6 +1937,7 @@ namespace NetGuard.Guard
             try
             {
                 if (string.IsNullOrEmpty(line)) return false;
+                if (IsSuccessfulFetchUploadLog(line)) return false;
                 string u = line.ToUpperInvariant();
                 if (u.IndexOf("FAIL") >= 0) return true;
                 if (u.IndexOf("ERROR") >= 0) return true;
@@ -2017,6 +1954,7 @@ namespace NetGuard.Guard
         {
             try
             {
+                if (IsSuccessfulFetchUploadLog(line)) return "INFO";
                 string u = line == null ? "" : line.ToUpperInvariant();
                 if (u.IndexOf("ERROR") >= 0 || u.IndexOf("EXCEPTION") >= 0 || u.IndexOf("FATAL") >= 0 ||
                     u.IndexOf("CRITICAL") >= 0 || u.IndexOf("FAIL") >= 0 ||
@@ -2026,6 +1964,17 @@ namespace NetGuard.Guard
                 return "INFO";
             }
             catch { return "INFO"; }
+        }
+
+        private static bool IsSuccessfulFetchUploadLog(string line)
+        {
+            if (string.IsNullOrEmpty(line) || line.IndexOf("[Fetch] uploaded ", StringComparison.OrdinalIgnoreCase) < 0)
+                return false;
+            int said = line.IndexOf("server said:", StringComparison.OrdinalIgnoreCase);
+            if (said < 0) return false;
+            string response = line.Substring(said + "server said:".Length);
+            return response.IndexOf("\"success\":true", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   response.IndexOf("\"success\":false", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
         // FIX-B 2.1: 日志文本清洗 —— 控制字符(含 \t/0x00)替换为空格, 避免破坏上报 JSON

@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    NetGuard v2.29 服务端 .NET 8 工程（银河麒麟 V10 ARM64 原生自包含发布）
+    - 与 Windows 侧 .NET 3.5 单文件编译共用同一份源码（链接引用，不复制）:
+        ../WatermarkServer.cs  +  ../ConfigBaked.cs(build_all.bat 生成的烘焙参数)
+    - 发布命令见 build_server_linux.bat:
+        linux-arm64 自包含单文件  -> 麒麟 V10 (零依赖, 拷贝即跑)
+        win-x64    自包含        -> 本机冒烟验证同一份代码
+    - Windows 的 .NET 3.5 WatermarkServer.exe 交付路径不受影响。
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>NetGuard.Server</RootNamespace>
+    <AssemblyName>NetGuardServer</AssemblyName>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Version>3.0.0</Version>
+    <FileVersion>3.0.0</FileVersion>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- 服务端日志/审计都自行处理编码, 不依赖系统代码页 -->
+    <SystemTextEncodingUseStrictUTF8>false</SystemTextEncodingUseStrictUTF8>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\WatermarkServer.cs" />
+    <Compile Include="..\ConfigBaked.cs" />
+  </ItemGroup>
+
+</Project>

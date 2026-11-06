@@ -1,13 +1,13 @@
 @echo off
 setlocal enabledelayedexpansion
-title NetGuard 截图存证取证导出 v2.25
+title NetGuard 截图存证取证导出 v3.0
 set "ELEVATED=0"
 echo %* | findstr /i /c:"/elevated" >nul 2>&1
 if not errorlevel 1 set "ELEVATED=1"
 
 
 :: ==================================================================
-::  NetGuard v2.25 截图存证取证导出 (管理员工具)
+::  NetGuard v3.0 截图存证取证导出 (管理员工具)
 ::  - 导出【单张】: 输入存证 ID (或路径), 只解密那一张 —— 快, 不浪费时间
 ::  - 导出【全部】: 直接回车
 ::  - 也可把 ID 或 .ngs 文件作为参数传入, 或直接把 .ngs 文件拖到本脚本上
@@ -16,10 +16,10 @@ if not errorlevel 1 set "ELEVATED=1"
 ::  Windows XP SP3 / Win7 / Win10 全兼容。
 :: ==================================================================
 
-:: v2.25 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
+:: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
 ::   单靠 net session 会误判: 它需要 SMB Server 服务在跑, 而加固过的内网机器
 ::   常把 Server 服务禁用 -> 真管理员被当成非管理员 -> 反复自提权 -> 疯狂弹窗。
-:: v2.25 先看本机是哪种安装: 用户模式安装的存证在用户目录下, 读它不需要管理员
+:: v3.0 先看本机是哪种安装: 用户模式安装的存证在用户目录下, 读它不需要管理员
 set "USERINST=0"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
@@ -55,11 +55,11 @@ exit /b 1
 cd /d "%~dp0"
 
 echo ==================================================================
-echo   NetGuard 截图存证取证导出工具 v2.25
+echo   NetGuard 截图存证取证导出工具 v3.0
 echo ==================================================================
 echo.
 
-:: v2.25: 参数在顶层先存下 —— :MAIN 是子过程, 其 %1/%2 是子过程自己的
+:: v3.0: 参数在顶层先存下 —— :MAIN 是子过程, 其 %1/%2 是子过程自己的
 :: 参数 (call :MAIN 未传参即为空), 直接在 :MAIN 里用 %~1 会拿不到拖拽/命令行参数。
 set "ARG1=%~1"
 set "ARG2=%~2"

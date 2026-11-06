@@ -58,6 +58,10 @@ namespace NetGuard.Server
 
     class Program
     {
+        // v2.29: 数据根目录缓存 (声明在所有用 DataPath() 初始化的字段之前,
+        // 避免静态字段按声明顺序初始化时把先算好的缓存重置回 null)
+        private static string _dataRootCache = null;
+
         private static int _tcpPort = 8889;
         private static int _httpPort = 8888;
 
@@ -81,7 +85,7 @@ namespace NetGuard.Server
         private static readonly object _adminLock = new object();
         private static List<AdminAccount> _admins = new List<AdminAccount>();
         private static readonly Dictionary<string, AdminSession> _sessions = new Dictionary<string, AdminSession>();
-        private static string _adminsPath = "admins.json";
+        private static string _adminsPath = DataPath("admins.json");
 
         // Zero-Disk-IO In-Memory Policy Cache for High QPS Heartbeats
         private static volatile string _currentConfigJson = "";
@@ -94,10 +98,38 @@ namespace NetGuard.Server
         private static volatile int _policyRev = 0;
         private static volatile string _policyHash = "";
         private static volatile string _policyUpdatedAt = "";
-        private static readonly string PolicyStateFile = "policy_state.json";
+        private static readonly string PolicyStateFile = DataPath("policy_state.json");
 
         // Background Batch Persistence Timer
         private static Timer _flushTimer = null;
+
+        // v2.29: 统一数据根目录 —— 服务端所有 json/jsonl/evidence 文件的锚点。
+        // 优先 NG_DATA_ROOT 环境变量 (银河麒麟/Linux systemd 部署可把数据放到独立
+        // 卷, 如 /var/lib/netguard); 默认取 exe 所在目录的绝对路径。
+        // 之前全部用相对路径 (依赖进程当前工作目录), 在麒麟上若直接
+        // `mono /opt/netguard/server/WatermarkServer.exe` 而不是经 start_server.sh
+        // 启动, 配置/审计会写进错误目录并在"空目录"里重建默认策略。
+        private static string DataRootDir()
+        {
+            if (_dataRootCache != null) return _dataRootCache;
+            string root = null;
+            try { root = Environment.GetEnvironmentVariable("NG_DATA_ROOT"); } catch { }
+            if (string.IsNullOrEmpty(root)) root = AppDomain.CurrentDomain.BaseDirectory;
+            try
+            {
+                root = Path.GetFullPath(root).TrimEnd(
+                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch { }
+            try { Directory.CreateDirectory(root); } catch { }
+            _dataRootCache = root;
+            return _dataRootCache;
+        }
+
+        private static string DataPath(string name)
+        {
+            return Path.Combine(DataRootDir(), name);
+        }
 
         static void Main(string[] args)
         {
@@ -108,7 +140,12 @@ namespace NetGuard.Server
             try { Console.Title = "NetGuard Enterprise High-Concurrency Watermark Policy Server (5000+ Endpoints)"; }
             catch { }
             DisableConsoleQuickEdit(); // FIX C1: 关闭 QuickEdit，防止点选控制台窗口阻塞所有写日志时的控制台输出
-            NgInfo("STARTUP", "NetGuard 服务端进程启动", new string[] { "version=v2.28", "httpPort=" + _httpPort, "tcpPort=" + _tcpPort, "baseDir=" + AppDomain.CurrentDomain.BaseDirectory });
+            NgInfo("STARTUP", "NetGuard 服务端进程启动", new string[] {
+                "version=v3.0", "httpPort=" + _httpPort, "tcpPort=" + _tcpPort,
+                "baseDir=" + AppDomain.CurrentDomain.BaseDirectory,
+                "os=" + Environment.OSVersion.Platform + "/" + Environment.OSVersion.Version,
+                "runtime=" + (Type.GetType("Mono.Runtime") != null ? "Mono" : ".NET"),
+                "rootDir=" + DataRootDir(), "logDir=" + ServerLogDir() });
 
             // v2.18 单实例保护: 旧实现允许重复启动 —— 第二个实例抢不到 8888 端口
             // 却仍在后台跑 (各自维护独立的 fleet/session 内存), 管理员会看到
@@ -134,7 +171,7 @@ namespace NetGuard.Server
             try { GC.KeepAlive(serverLock); } catch { }
 
             NgBanner("==================================================================");
-            NgBanner("   NetGuard Enterprise Policy & Fleet Management Core (v2.28)");
+            NgBanner("   NetGuard Enterprise Policy & Fleet Management Core (v3.0)");
             NgBanner("   High Concurrency Engine: Async IOCP + In-Memory Zero-IO Cache");
             NgBanner("==================================================================");
 
@@ -143,6 +180,7 @@ namespace NetGuard.Server
             LoadUiPolicies();
             LoadTargetedPolicies();   // v2.8: 恢复定向策略库
             LoadGroups();             // v2.21: 恢复终端分组定义
+            LoadDeptTags();           // v2.29.2: 恢复终端部门标签 (定向策略 dept: 维度)
 
             // FIX C1: 审计存储改造 —— 启动时预热内存环形缓冲，并拉起唯一一个后台写线程
             //         (请求线程不再直接写审计文件，也不再每批写控制台)
@@ -195,6 +233,9 @@ namespace NetGuard.Server
         {
             lock (_configLock)
             {
+                // v3.0.2: 先更新内存再持久化 —— SavePolicyState 读取 _currentConfigJson
+                // 的 screenshotPolicy, 旧顺序导致该字段滞后一次保存
+                _currentConfigJson = newJson;
                 if (bumpRev)
                 {
                     _policyRev++;
@@ -202,7 +243,6 @@ namespace NetGuard.Server
                     _policyUpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                     SavePolicyState();
                 }
-                _currentConfigJson = newJson;
                 RebuildResponseCache();
                 // v2.26: 全局策略变了, 让所有"差异覆盖"的定向策略重新继承新全局
                 if (bumpRev) RecomputeAllTargetedPolicies();
@@ -212,7 +252,7 @@ namespace NetGuard.Server
                 {
                     string check = _cachedConfigBytes == null ? "" : Encoding.UTF8.GetString(_cachedConfigBytes);
                     if (ExtractJsonVal(check, "policyRev").Length > 0)
-                        WriteFileAtomic("watermark_config.json", newJson);
+                        WriteFileAtomic(DataPath("watermark_config.json"), newJson);
                     else
                         NgWarn("POLICY", "watermark_config.json 未写入: 配置投影不是合法 JSON (policyRev 缺失)", new string[] { "code=C14" });
                 }
@@ -314,7 +354,7 @@ namespace NetGuard.Server
 
         private static void LoadOrCreateDefaultConfig()
         {
-            string cfgPath = "watermark_config.json";
+            string cfgPath = DataPath("watermark_config.json");
             if (File.Exists(cfgPath))
             {
                 try
@@ -344,12 +384,17 @@ namespace NetGuard.Server
                 "  \"isBold\": false,\n" +
                 "  \"colorRgb\": \"120,130,145\",\n" +
                 "  \"spacingX\": 380,\n" +
+                "  \"tileOffsetX\": -100,\n" +
+                "  \"tileOffsetY\": 40,\n" +
+                "  \"adaptiveStrength\": 80,\n" +
                 "  \"spacingY\": 240,\n" +
                 "  \"angle\": -22,\n" +
                 "  \"antiCapture\": false,\n" +
                 "  \"screenshotPolicy\": \"audit\",\n" +
                 "  \"adaptiveColor\": true,\n" +
+                "  \"watermarkEnabled\": true,\n" +
                 "  \"badgeEnabled\": true,\n" +
+                "  \"badgeHideOnHover\": true,\n" +
                 "  \"badgeText\": \"泄露必究，拍照留痕\",\n" +
                 "  \"badgeFontSize\": 17,\n" +
                 "  \"badgeColorRgb\": \"178,34,34\",\n" +
@@ -450,6 +495,19 @@ namespace NetGuard.Server
         {
             string dir = _logDir;
             if (!string.IsNullOrEmpty(dir)) return dir;
+            // v2.29: NG_LOG_DIR 环境变量最高优先 —— 银河麒麟/Linux systemd 部署可把
+            // 日志指向 /var/log/netguard 等独立持久目录; 设了但不可写则告警并继续
+            // 走默认回退链 (exe 目录 logs\ → ProgramData → %TEMP%), 保证日志永远可落盘。
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("NG_LOG_DIR");
+                if (!string.IsNullOrEmpty(env))
+                {
+                    if (LogDirWritable(env)) { _logDir = env; return env; }
+                    NgWarn("MAINT", "NG_LOG_DIR 目录不可写, 日志回退默认位置", new string[] { "env=" + env });
+                }
+            }
+            catch { }
             string preferred = "logs";
             try { preferred = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs"); }
             catch { }
@@ -990,36 +1048,6 @@ namespace NetGuard.Server
             _logActivePath = null;
             _logActiveDay = 0;
             _logActiveSize = 0;
-        }
-
-        private static bool RollActiveLogFile(string dir, int day)
-        {
-            string path = _logActivePath;
-            try { CloseLogWriter(); } catch { }
-            bool moved = false;
-            try
-            {
-                if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                {
-                    string stem = "server_" + day.ToString("D8");
-                    for (int i = 1; i <= 999; i++)
-                    {
-                        string cand = Path.Combine(dir, stem + "_" + i + ".log");
-                        if (File.Exists(cand)) continue;
-                        try
-                        {
-                            File.Move(path, cand);
-                            moved = true;
-                        }
-                        catch { moved = false; }
-                        break;
-                    }
-                }
-            }
-            catch { moved = false; }
-            try { OpenLogWriter(day, dir); }
-            catch { return false; }
-            return moved;
         }
 
         private static void LogWriterFailure(Exception ex)
@@ -1876,7 +1904,7 @@ namespace NetGuard.Server
         {
             try
             {
-                string[] files = Directory.GetFiles(".", prefix + "*.jsonl");
+                string[] files = Directory.GetFiles(DataRootDir(), prefix + "*.jsonl");
                 if (files == null || files.Length == 0) return;
                 // 按最后写入时间升序（最旧在前）
                 Array.Sort(files, delegate(string a, string b)
@@ -2155,24 +2183,70 @@ namespace NetGuard.Server
 
         private static void StartHttpServerAsync()
         {
-            HttpListener listener = new HttpListener();
-            try
-            {
-                listener.Prefixes.Add(string.Format("http://*:{0}/", _httpPort));
-                listener.Start();
-                NgInfo("HTTP", "HTTP 策略服务与 Web 控制台已启动", new string[] { "port=" + _httpPort });
+            // v2.29.1: HTTP 绑定策略重做 —— 逐级尝试 + 启动后自检真实可达性。
+            //
+            // 旧逻辑绑 http://*:port/ 一旦抛异常就静默回退 localhost: 服务"启动成功"、
+            // 本机 curl 都通, 但远程浏览器/终端永远连不上 —— 现场表现为"服务起来了、
+            // 防火墙没开, 就是访问不到"。Windows 非管理员 (http.sys URL ACL 拒绝) 或
+            // Linux 上任何绑定异常都会触发该回退, 而旧行只有一行 WARN 极易漏看。
+            //
+            // 新策略: ① 强通配 +  ② 弱通配 *  ③ 逐网卡显式 IP  ④ 最后才 localhost;
+            // 无论绑成哪级, 启动后都对每个本机非回环 IPv4 发真实 HTTP 探测, 并把
+            // "仅本机可访问"作为 ERROR + 横幅打到控制台 —— 不可能再被漏看。
+            HttpListener listener = null;
+            string boundMode = "";
 
-                // Begin async listening loop using Windows IOCP completion ports
-                listener.BeginGetContext(OnHttpRequestReceived, listener);
-            }
-            catch (Exception ex)
+            string[] wildcard = new string[] { "+", "*" };
+            for (int i = 0; i < wildcard.Length && listener == null; i++)
             {
-                // v2.18: 通配前缀 http://*:port/ 需要管理员权限 (URL ACL)。未以管理员
-                // 启动时旧代码只报错退出 —— 控制台完全打不开, 管理员连"哪里错了"都
-                // 看不到。现在回退到 localhost-only: 至少能在本机打开控制台排查, 但
-                // 必须高亮警告"终端拉不到策略", 避免误以为一切正常。
-                NgError("HTTP", "绑定 http://*:" + _httpPort + "/ 失败（需要管理员权限/URL ACL）", ex, new string[] { "port=" + _httpPort });
-                NgWarn("HTTP", "提示: 请以管理员身份重新运行 WatermarkServer.exe，否则端口权限会被系统拒绝", new string[] { "hint=run as administrator" });
+                try
+                {
+                    HttpListener l = new HttpListener();
+                    l.Prefixes.Add("http://" + wildcard[i] + ":" + _httpPort + "/");
+                    l.Start();
+                    listener = l;
+                    boundMode = "all-interfaces (" + wildcard[i] + ")";
+                }
+                catch (Exception ex)
+                {
+                    NgError("HTTP", "绑定 http://" + wildcard[i] + ":" + _httpPort + "/ 失败", ex, new string[] { "port=" + _httpPort });
+                }
+            }
+
+            if (listener == null)
+            {
+                // 逐网卡显式 IP: Linux 托管监听器无 URL ACL 概念, 通配失败时显式 IP
+                // 仍有机会 (每块网卡一个前缀, 一个监听器); Windows 非管理员会被
+                // http.sys 同样拒绝, 自然落入下一级。
+                try
+                {
+                    System.Collections.Generic.List<string> ips = GetLocalIpv4Addresses();
+                    if (ips.Count > 0)
+                    {
+                        HttpListener l = new HttpListener();
+                        int added = 0;
+                        for (int i = 0; i < ips.Count; i++)
+                        {
+                            try { l.Prefixes.Add("http://" + ips[i] + ":" + _httpPort + "/"); added++; }
+                            catch { }
+                        }
+                        if (added > 0)
+                        {
+                            l.Start();
+                            listener = l;
+                            boundMode = "explicit-ip (" + added + " nic)";
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NgError("HTTP", "逐网卡显式 IP 绑定失败", ex, new string[] { "port=" + _httpPort });
+                }
+            }
+
+            if (listener == null)
+            {
+                NgWarn("HTTP", "提示: Windows 请以管理员身份运行; Linux 请检查端口占用与权限 (ss -tlnp | grep " + _httpPort + ")", new string[] { "hint=binding-permission" });
                 try
                 {
                     HttpListener localOnly = new HttpListener();
@@ -2181,15 +2255,150 @@ namespace NetGuard.Server
                     // 以 400 拒绝, 终端心跳全部失败, 表现为"控制台改了策略终端不生效"。
                     try { localOnly.Prefixes.Add(string.Format("http://127.0.0.1:{0}/", _httpPort)); } catch { }
                     localOnly.Start();
+                    listener = localOnly;
+                    boundMode = "LOCALHOST-ONLY";
                     NgWarn("HTTP", "HTTP 回退到 localhost 监听，仅本机可访问（终端无法拉取策略/上报审计）",
-                        new string[] { "url=http://localhost:" + _httpPort + "/", "action=restart as administrator" });
-                    localOnly.BeginGetContext(OnHttpRequestReceived, localOnly);
+                        new string[] { "url=http://localhost:" + _httpPort + "/", "action=按上一条提示修复后重启服务" });
                 }
                 catch (Exception ex2)
                 {
                     NgError("HTTP", "localhost 回退监听同样失败，HTTP 服务不可用", ex2);
+                    return;
                 }
             }
+
+            listener.BeginGetContext(OnHttpRequestReceived, listener);
+            NgInfo("HTTP", "HTTP 策略服务与 Web 控制台已启动", new string[] { "port=" + _httpPort, "bind=" + boundMode });
+            ProbeHttpReachability("HTTP", _httpPort);
+        }
+
+        /// <summary>
+        /// v2.29.1: 列出本机非回环、非链路本地(169.254.*) 的 IPv4 地址 (最多 4 个,
+        /// 适配多网卡服务器)。用于绑定回退与启动后可达性自检。
+        /// </summary>
+        private static System.Collections.Generic.List<string> GetLocalIpv4Addresses()
+        {
+            System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
+            try
+            {
+                System.Net.NetworkInformation.NetworkInterface[] nics =
+                    System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length && list.Count < 4; i++)
+                {
+                    try
+                    {
+                        if (nics[i].OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                        if (nics[i].NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                        System.Net.NetworkInformation.IPInterfaceProperties props = nics[i].GetIPProperties();
+                        if (props == null) continue;
+                        foreach (System.Net.NetworkInformation.UnicastIPAddressInformation ua in props.UnicastAddresses)
+                        {
+                            try
+                            {
+                                if (ua.Address == null) continue;
+                                if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                                string ip = ua.Address.ToString();
+                                if (ip.StartsWith("169.254.")) continue; // APIPA 自配地址, 无路由意义
+                                if (!list.Contains(ip)) list.Add(ip);
+                                if (list.Count >= 4) break;
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        /// <summary>
+        /// v2.29.1: 启动后可达性自检 —— 对每个本机非回环 IPv4 发一次真实 HTTP 请求
+        /// (GET /api/version)。这一步把"绑定成功但只有本机能连"从日志角落里的一行
+        /// WARN 变成控制台横幅上的明确结论, 现场第一时间就能看出问题。
+        /// </summary>
+        private static void ProbeHttpReachability(string category, int port)
+        {
+            try
+            {
+                System.Collections.Generic.List<string> ips = GetLocalIpv4Addresses();
+                if (ips.Count == 0)
+                {
+                    NgWarn(category, "未检测到非回环网卡 IPv4 地址, 无法自检远程可达性", new string[] { "port=" + port });
+                    return;
+                }
+                int okCount = 0;
+                for (int i = 0; i < ips.Count; i++)
+                {
+                    // v3.0.2: 启动瞬间线程池繁忙时单次 1.5s 探测可能超时误报, 失败后隔 2s 复测一次
+                    bool reachable = HttpProbeOne(ips[i], port);
+                    if (!reachable)
+                    {
+                        try { System.Threading.Thread.Sleep(2000); } catch { }
+                        reachable = HttpProbeOne(ips[i], port);
+                    }
+                    if (reachable)
+                    {
+                        okCount++;
+                        NgInfo(category, "网卡自检通过: 该 IP 可访问控制台", new string[] { "url=http://" + ips[i] + ":" + port + "/" });
+                    }
+                    else
+                    {
+                        NgWarn(category, "网卡自检失败: 该 IP 无法访问, 经此 IP 的远程浏览器/终端将连不上",
+                            new string[] { "ip=" + ips[i], "port=" + port });
+                    }
+                }
+                if (okCount == 0)
+                {
+                    NgError(category, "HTTP 仅本机可访问 —— 远程浏览器与全部终端都无法连接, 请立即处理 (Windows: 管理员运行; Linux: 查 ss -tlnp 绑定地址与端口占用)", null,
+                        new string[] { "port=" + port, "checkedIps=" + ips.Count });
+                    NgBanner("[HTTP WARNING] 当前 HTTP 仅本机可访问 (localhost-only), 远程无法连接 " + port + " 端口!");
+                }
+                else
+                {
+                    NgBanner("[HTTP Ready] 控制台已可经网卡远程访问, 例如: http://" + ips[0] + ":" + port + "/");
+                }
+            }
+            catch (Exception ex)
+            {
+                NgWarnEx(category, "可达性自检异常(不影响服务)", ex);
+            }
+        }
+
+        private static bool HttpProbeOne(string ip, int port)
+        {
+            System.Net.Sockets.Socket s = null;
+            try
+            {
+                s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
+                    System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+                s.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket,
+                    System.Net.Sockets.SocketOptionName.DontLinger, true);
+                IAsyncResult ar = s.BeginConnect(ip, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(1500, false)) return false;
+                s.EndConnect(ar);
+                byte[] req = Encoding.UTF8.GetBytes(
+                    "GET /api/version HTTP/1.0\r\nHost: " + ip + "\r\nConnection: close\r\n\r\n");
+                s.Send(req);
+                s.ReceiveTimeout = 1500;
+                // 必须收到 NetGuard 自己的响应 (含 "build":"v...) 才算该网卡可达。
+                // 不能只看 "HTTP/" 开头 —— 同端口若被其它服务占用 (如 http.sys 上的
+                // 别的进程), 它的 400 响应同样以 HTTP/ 开头, 会造成"可远程访问"误报。
+                byte[] buf = new byte[1024];
+                int total = 0;
+                while (total < buf.Length)
+                {
+                    int n = s.Receive(buf, total, buf.Length - total, System.Net.Sockets.SocketFlags.None);
+                    if (n <= 0) break;
+                    total += n;
+                    string part = Encoding.UTF8.GetString(buf, 0, total);
+                    if (part.IndexOf("\"build\":\"v") >= 0) return true;
+                    if (part.Length > 0 && part[0] != 'H') return false; // 非 HTTP 响应
+                }
+                return false;
+            }
+            catch { return false; }
+            finally { try { if (s != null) s.Close(); } catch { } }
         }
 
         private static void OnHttpRequestReceived(IAsyncResult ar)
@@ -2233,7 +2442,7 @@ namespace NetGuard.Server
                     return;
                 }
 
-                string path = request.Url.AbsolutePath.ToLower();
+                string path = request.Url.AbsolutePath.ToLowerInvariant(); // v3.0.2: 区域无关小写
                 string clientIp = request.RemoteEndPoint != null ? request.RemoteEndPoint.Address.ToString() : "127.0.0.1";
 
                 // v2.11 管理员认证: 终端心跳/截图上报/版本查询免认证 (无人值守), 其余 /api/* 需会话令牌
@@ -2263,10 +2472,12 @@ namespace NetGuard.Server
                     // FIX C7: 卸载通知 body 限 64KB
                     string offBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
                     if (offBody == null) { ReplyError(context, 413, "body too large"); return; }
-                    RecordClientOffline(offBody, clientIp);
+                    // v3.0.5: 响应回显命中的 deviceId|hostname, 调用端/日志可确认标记到了谁
+                    string offMatched = RecordClientOffline(offBody, clientIp);
                     try
                     {
-                        byte[] ok2 = Encoding.UTF8.GetBytes("{\"ok\":true}");
+                        byte[] ok2 = Encoding.UTF8.GetBytes("{\"ok\":" + (offMatched.Length > 0 ? "true" : "false") +
+                            ",\"matched\":\"" + JsonEscape(offMatched) + "\"}");
                         response.StatusCode = 200;
                         response.ContentType = "application/json";
                         response.ContentLength64 = ok2.Length;
@@ -2583,7 +2794,7 @@ namespace NetGuard.Server
                 }
                 else if (path == "/api/version" && request.HttpMethod == "GET")
                 {
-                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"build\":\"v2.28\"," +
+                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"build\":\"v3.0\"," +
                         "\"features\":[\"targetedPolicy\",\"fleetSearch\",\"xpCompatibleClient\",\"screenVault\"]," +
                         "\"serverTime\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}");
                     response.ContentType = "application/json; charset=utf-8";
@@ -2661,10 +2872,81 @@ namespace NetGuard.Server
                 // 4b. Per-client policy re-push (Web Console "重新下发策略" button)
                 else if (path.StartsWith("/api/clients/") && path.EndsWith("/sync") && request.HttpMethod == "POST")
                 {
-                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"message\":\"Policy dispatch queued via TCP realtime channel\"}");
+                    // v2.29.2: 旧实现返回 "queued via TCP realtime channel" 但实际什么都没
+                    // 做 —— TCP 通道 v2.26 起仅为旧客户端兼容保留, 新终端全部靠心跳拉取。
+                    // 这里如实返回当前策略版本与该终端的应用进度, 管理员不再被"已排队"误导。
+                    string syncId = "";
+                    try { syncId = Uri.UnescapeDataString(path.Substring("/api/clients/".Length, path.Length - "/api/clients/".Length - "/sync".Length)).Trim(); } catch { }
+                    bool found = false; int appliedRev = 0;
+                    try
+                    {
+                        _registryLock.EnterReadLock();
+                        try
+                        {
+                            foreach (ClientInfo c in _clientRegistry.Values)
+                            {
+                                if (string.Equals(c.DeviceId, syncId, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(c.Hostname, syncId, StringComparison.OrdinalIgnoreCase))
+                                { found = true; appliedRev = c.AppliedRev; break; }
+                            }
+                        }
+                        finally { _registryLock.ExitReadLock(); }
+                    }
+                    catch { }
+                    string syncMsg = found
+                        ? "当前策略版本 v" + _policyRev + ", 该终端已应用 v" + appliedRev + "; 终端每 4.5~6 秒心跳自动取走最新策略, 无需手动下发"
+                        : "终端当前离线/未注册; 其上线后首次心跳即自动取走最新策略 (当前 v" + _policyRev + ")";
+                    byte[] buffer = Encoding.UTF8.GetBytes(
+                        "{\"success\":true,\"policyRev\":" + _policyRev + ",\"appliedRev\":" + (found ? appliedRev.ToString() : "null") +
+                        ",\"message\":\"" + JsonEscape(syncMsg) + "\"}");
                     response.ContentType = "application/json; charset=utf-8";
                     response.ContentLength64 = buffer.Length;
                     response.OutputStream.Write(buffer, 0, buffer.Length);
+                }
+                // 4b2. v2.29.2 设置/清除终端部门标签 (定向策略 dept: 匹配维度)
+                else if (path.StartsWith("/api/clients/") && path.EndsWith("/dept") && request.HttpMethod == "POST")
+                {
+                    string deptId = "";
+                    try { deptId = Uri.UnescapeDataString(path.Substring("/api/clients/".Length, path.Length - "/api/clients/".Length - "/dept".Length)).Trim(); } catch { }
+                    string dBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 16 * 1024) : "";
+                    string deptVal = Sanitize(ExtractJsonVal(dBody, "dept"), "");
+                    if (deptVal.Length > 32) deptVal = deptVal.Substring(0, 32); // 与标语同级的短文本上限
+                    ClientInfo dHit = null;
+                    _registryLock.EnterReadLock();
+                    try
+                    {
+                        foreach (ClientInfo c in _clientRegistry.Values)
+                        {
+                            if (string.Equals(c.DeviceId, deptId, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(c.Hostname, deptId, StringComparison.OrdinalIgnoreCase))
+                            { dHit = c; break; }
+                        }
+                    }
+                    finally { _registryLock.ExitReadLock(); }
+                    if (dHit == null)
+                    {
+                        ReplyError(context, 404, "client_not_found");
+                    }
+                    else
+                    {
+                        SetDeptTag(dHit.DeviceId, deptVal);
+                        _registryLock.EnterWriteLock();
+                        try { dHit.Department = deptVal; }
+                        finally { _registryLock.ExitWriteLock(); }
+                        _registryDirty = true;
+                        BumpRegistryDataVersion();
+                        // 命中该终端的定向策略结果缓存随 10s TTL 自然失效
+                        NgInfo("ADMIN", "终端部门标签已更新", new string[] {
+                            "device=" + dHit.DeviceId,
+                            "dept=" + (deptVal.Length == 0 ? "(cleared)" : deptVal),
+                            "operator=" + CurrentAdminUser(request) });
+                        byte[] dBuffer = Encoding.UTF8.GetBytes(
+                            "{\"success\":true,\"deviceId\":\"" + JsonEscape(dHit.DeviceId) +
+                            "\",\"dept\":\"" + JsonEscape(deptVal) + "\"}");
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = dBuffer.Length;
+                        response.OutputStream.Write(dBuffer, 0, dBuffer.Length);
+                    }
                 }
                 // 4c. Remove a decommissioned endpoint from the live fleet registry
                 else if (path.StartsWith("/api/clients/") && request.HttpMethod == "DELETE")
@@ -2673,14 +2955,6 @@ namespace NetGuard.Server
                     bool removed = RemoveClientById(targetId);
                     NgInfo("CLIENT", "终端已从注册表移除", new string[] { "id=" + targetId, "removed=" + (removed ? "true" : "false"), "operator=" + CurrentAdminUser(request) });
                     byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":" + (removed ? "true" : "false") + ",\"removed\":\"" + targetId.Replace("\"", "") + "\"}");
-                    response.ContentType = "application/json; charset=utf-8";
-                    response.ContentLength64 = buffer.Length;
-                    response.OutputStream.Write(buffer, 0, buffer.Length);
-                }
-                // 5. Forensics Audit Log API
-                else if (path == "/api/forensics/logs")
-                {
-                    byte[] buffer = Encoding.UTF8.GetBytes("{\"success\":true,\"data\":[],\"serverTimestamp\":" + ToUnixMs(DateTime.Now) + "}");
                     response.ContentType = "application/json; charset=utf-8";
                     response.ContentLength64 = buffer.Length;
                     response.OutputStream.Write(buffer, 0, buffer.Length);
@@ -2848,6 +3122,12 @@ namespace NetGuard.Server
                                 && (DateTime.Now - ftCheck.Created).TotalMinutes <= 10) hasPendingTask = true;
                         }
                         if (!hasPendingTask) { ReplyError(context, 403, "no pending fetch task"); return; }
+                    }
+                    else
+                    {
+                        // v3.0.5 (E2E P2): body 缺 data 字段时旧实现返回 200+空 error,
+                        // 客户端无法区分"无任务"与"请求无效"—— 明确 400
+                        ReplyError(context, 400, "missing data field"); return;
                     }
                     try
                     {
@@ -3165,6 +3445,8 @@ namespace NetGuard.Server
                         new string[] { "path=" + reqPath, "method=" + reqMethod, "ip=" + reqIp });
                 }
                 catch { }
+                // v3.0.2: 中途抛异常时连接未关闭会悬挂占资源, 5000 终端规模下必须回收
+                try { context.Response.Abort(); } catch { }
             }
         }
 
@@ -3211,7 +3493,7 @@ namespace NetGuard.Server
             bool fileExists = false;
             try
             {
-                _adminsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "admins.json");
+                _adminsPath = DataPath("admins.json");
                 fileExists = File.Exists(_adminsPath);
                 if (fileExists)
                 {
@@ -3381,6 +3663,10 @@ namespace NetGuard.Server
             {
                 string pw = ExtractJsonString(body, "password");
                 if (user.Length == 0 || user.Length > 32) return "用户名需 1~32 字符";
+                // v3.0.2: 拒绝含引号/反斜杠/换行的用户名 —— SaveAdmins 直接拼 JSON,
+                // 特殊字符会写坏 admins.json, 下次启动解析失败退化为公开默认口令
+                if (user.IndexOf('"') >= 0 || user.IndexOf('\\') >= 0 || user.IndexOf('\n') >= 0 || user.IndexOf('\r') >= 0)
+                    return "用户名不能包含 \" \\ 或换行";
                 if (pw == null || pw.Length < 6) return "密码至少 6 位";
                 lock (_adminLock)
                 {
@@ -3418,10 +3704,11 @@ namespace NetGuard.Server
             {
                 if (string.IsNullOrEmpty(json)) return "";
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("# NetGuard server policy (v2.16) - persisted by SYSTEM service into HKLM");
+                sb.AppendLine("# NetGuard server policy (v3.0) - persisted by SYSTEM service into HKLM");
                 KvPut(sb, "template", ExtractJsonVal(json, "template"));
                 KvPut(sb, "dept", ExtractJsonVal(json, "dept"));
-                KvPut(sb, "emp_id", ExtractJsonVal(json, "empId"));
+                // v3.0.2: emp_id 死键移除 —— flat 投影从不含 empId, 此行恒不输出;
+                // 终端工号由 {empId} 占位符本地派生 (心跳上报链路不变)
                 int n;
                 n = ParseIntRange(ExtractJsonVal(json, "opacity"), 1, 255, -1); if (n >= 0) sb.AppendLine("opacity=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "fontSize"), 8, 60, -1); if (n >= 0) sb.AppendLine("font_size=" + n);
@@ -3432,13 +3719,21 @@ namespace NetGuard.Server
                 n = ParseIntRange(ExtractJsonVal(json, "spacingX"), 60, 2000, -1); if (n >= 0) sb.AppendLine("spacing_x=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "spacingY"), 40, 2000, -1); if (n >= 0) sb.AppendLine("spacing_y=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "angle"), -90, 90, -1000); if (n != -1000) sb.AppendLine("angle=" + n);
+                // v2.29.5: 平铺起始位置与自适应强度
+                n = ParseIntRange(ExtractJsonVal(json, "tileOffsetX"), -2000, 2000, -2001); if (n != -2001) sb.AppendLine("tile_offset_x=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "tileOffsetY"), -2000, 2000, -2001); if (n != -2001) sb.AppendLine("tile_offset_y=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "adaptiveStrength"), 0, 100, -1); if (n >= 0) sb.AppendLine("adaptive_strength=" + n);
                 string adapt = ExtractJsonVal(json, "adaptiveColor");
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
+                string wm = ExtractJsonVal(json, "watermarkEnabled");
+                if (wm.Length > 0) sb.AppendLine("watermark_enabled=" + ((wm == "1" || wm.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "screenshot_policy", ExtractJsonVal(json, "screenshotPolicy"));
                 string anti = ExtractJsonVal(json, "antiCapture");
                 if (anti.Length > 0) sb.AppendLine("anti_capture=" + ((anti == "1" || anti.ToLower() == "true") ? "1" : "0"));
                 string be = ExtractJsonVal(json, "badgeEnabled");
                 if (be.Length > 0) sb.AppendLine("badge_enabled=" + ((be == "1" || be.ToLower() == "true") ? "1" : "0"));
+                string bhh = ExtractJsonVal(json, "badgeHideOnHover");
+                if (bhh.Length > 0) sb.AppendLine("badge_hide_on_hover=" + ((bhh == "1" || bhh.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "badge_text", ExtractJsonVal(json, "badgeText"));
                 n = ParseIntRange(ExtractJsonVal(json, "badgeFontSize"), 8, 60, -1); if (n >= 0) sb.AppendLine("badge_font_size=" + n);
                 KvPut(sb, "badge_color", ExtractJsonVal(json, "badgeColorRgb"));
@@ -3591,8 +3886,17 @@ namespace NetGuard.Server
 
         #region Client Heartbeat & Fleet State Management
 
-        private static void RecordClientOffline(string json, string clientIp)
+        /// <summary>
+        /// 卸载通知匹配。v3.0.5 修复 E2E 发现的 P1: 旧实现"IP 命中即 break, hostname
+        /// 不参与校验", NAT/中继共享出口 IP 的多终端会静默标错机器。现在:
+        ///   1. 优先精确 hostname 匹配 (卸载通知本来就带 hostname);
+        ///   2. 仅当 hostname 匹配不到时才按 IP 兜底, 且 body 带 hostname 而与该
+        ///      记录不一致时拒绝标记 (宁可不标也不标错);
+        ///   3. 返回命中描述 (deviceId|hostname 或空), 由调用方回显给调用端。
+        /// </summary>
+        private static string RecordClientOffline(string json, string clientIp)
         {
+            string matched = "";
             try
             {
                 string host = ExtractJsonVal(json, "hostname");
@@ -3601,16 +3905,23 @@ namespace NetGuard.Server
                 try
                 {
                     ClientInfo hit = null;
-                    foreach (ClientInfo c in _clientRegistry.Values)
-                    {
-                        if (hit == null && !string.IsNullOrEmpty(clientIp) &&
-                            string.Equals(c.Ip, clientIp, StringComparison.OrdinalIgnoreCase)) hit = c;
-                    }
-                    if (hit == null && !string.IsNullOrEmpty(host))
+                    // 第 1 优先: 精确 hostname
+                    if (!string.IsNullOrEmpty(host))
                     {
                         foreach (ClientInfo c in _clientRegistry.Values)
                         {
                             if (string.Equals(c.Hostname, host, StringComparison.OrdinalIgnoreCase)) { hit = c; break; }
+                        }
+                    }
+                    // 第 2 优先: IP 兜底 —— body 带 hostname 但与记录不符时拒绝, 防标错机器
+                    if (hit == null && !string.IsNullOrEmpty(clientIp))
+                    {
+                        foreach (ClientInfo c in _clientRegistry.Values)
+                        {
+                            if (!string.Equals(c.Ip, clientIp, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!string.IsNullOrEmpty(host) &&
+                                !string.Equals(c.Hostname, host, StringComparison.OrdinalIgnoreCase)) continue;
+                            hit = c; break;
                         }
                     }
                     if (hit != null)
@@ -3619,16 +3930,18 @@ namespace NetGuard.Server
                         hit.LastHeartbeat = DateTime.Now.AddHours(-1); // 立即失活
                         // FIX-B B-6: 终端状态变化 → /api/clients 快照失效
                         BumpRegistryDataVersion();
+                        matched = hit.DeviceId + "|" + hit.Hostname;
                         NgInfo("CLIENT", "终端收到卸载通知，已标记为 uninstalled", new string[] { "hostname=" + hit.Hostname, "user=" + hit.Username, "ip=" + clientIp });
                     }
                     else
                     {
-                        NgWarn("CLIENT", "收到卸载通知但未匹配到终端记录", new string[] { "ip=" + clientIp, "hostname=" + host });
+                        NgWarn("CLIENT", "收到卸载通知但未匹配到终端记录 (IP/hostname 均无法确认)", new string[] { "ip=" + clientIp, "hostname=" + host });
                     }
                 }
                 finally { _registryLock.ExitWriteLock(); }
             }
             catch { }
+            return matched;
         }
 
         private static void RecordClientHeartbeat(string json, string clientIp)
@@ -3699,6 +4012,7 @@ namespace NetGuard.Server
                     string oldHostname = info.Hostname;
                     string oldIp = info.Ip;
                     string oldUsername = info.Username;
+                    string oldDept = info.Department;
                     info.DeviceId = sanDev;
                     info.Hostname = sanHost;
                     info.Ip = sanIp;
@@ -3706,6 +4020,10 @@ namespace NetGuard.Server
                     info.Username = sanUser;
                     if (!string.IsNullOrEmpty(empId)) info.EmpId = Sanitize(empId, "");
                     if (!string.IsNullOrEmpty(department)) info.Department = Sanitize(department, "");
+                    // v2.29.2: 管理员维护的部门标签优先 (客户端心跳不上报部门, 一般
+                    // 为空; 标签只影响定向策略匹配, 不改变水印文字里的 {dept} 变量)
+                    string adminDeptTag = LookupDeptTag(devId != null && devId.Length > 0 ? devId : sanDev);
+                    if (adminDeptTag.Length > 0) info.Department = adminDeptTag;
                     if (!string.IsNullOrEmpty(os)) info.Os = Sanitize(os, "");
                     if (!string.IsNullOrEmpty(osVersion)) info.OsVersion = Sanitize(osVersion, "");
                     if (!string.IsNullOrEmpty(agentVersion)) info.AgentVersion = Sanitize(agentVersion, "");
@@ -3743,7 +4061,8 @@ namespace NetGuard.Server
                         || !string.Equals(oldDeviceId, info.DeviceId, StringComparison.Ordinal)
                         || !string.Equals(oldHostname, info.Hostname, StringComparison.Ordinal)
                         || !string.Equals(oldIp, info.Ip, StringComparison.Ordinal)
-                        || !string.Equals(oldUsername, info.Username, StringComparison.Ordinal);
+                        || !string.Equals(oldUsername, info.Username, StringComparison.Ordinal)
+                        || !string.Equals(oldDept, info.Department, StringComparison.Ordinal); // v2.29.2
                     if (structural) BumpRegistryDataVersion();
                 }
                 finally
@@ -3798,7 +4117,7 @@ namespace NetGuard.Server
 
         private static readonly object _targetedLock = new object();
         private static List<TargetedPolicy> _targetedPolicies = new List<TargetedPolicy>();
-        private static readonly string TargetedPoliciesFile = "watermark_policies.json";
+        private static readonly string TargetedPoliciesFile = DataPath("watermark_policies.json");
 
         private static string[] ParseScope(string scope)
         {
@@ -3818,7 +4137,7 @@ namespace NetGuard.Server
         // v2.21: 新增"前缀/网段"匹配 —— 令牌形如 ip:175.16. / ip:175.16.* / host:PC-BM- /
         //        host:PC-BM-* , 用于把"某部门整段 IP / 整批机器名"一次纳入一条策略。
         //        匹配优先级(由特异到宽泛): 精确 deviceId > 精确 username > 精确 ip >
-        //        ip 前缀 > host 前缀; 同一层级内按策略定义顺序, 先定义先命中。
+        //        部门标签 (v2.29.2) > ip 前缀 > host 前缀; 同一层级内按策略定义顺序, 先定义先命中。
         private static TargetedPolicy ResolveTargetedPolicy(string deviceId, string username, string ip)
         {
             string d = (deviceId ?? "").Trim().ToLowerInvariant();
@@ -3841,6 +4160,23 @@ namespace NetGuard.Server
                     if (pass == 0 && d.Length > 0 && Array.IndexOf(tp.ScopeArr, d) >= 0) return tp;
                     if (pass == 1 && u.Length > 0 && Array.IndexOf(tp.ScopeArr, u) >= 0) return tp;
                     if (pass == 2 && i.Length > 0 && Array.IndexOf(tp.ScopeArr, i) >= 0) return tp;
+                }
+            }
+            // 第 3.5 轮 (v2.29.2): 部门标签精确匹配 —— 令牌形如 dept:财务部。
+            // 部门标签由管理员在控制台维护 (见 /api/clients/{id}/dept), 优先级高于
+            // ip/host 前缀: "某个部门"比"某段 IP"是更强的管理意图。
+            if (d.Length > 0)
+            {
+                string deptTag = LookupDeptTag(deviceId);
+                if (deptTag.Length > 0)
+                {
+                    string deptToken = "dept:" + deptTag.Trim().ToLowerInvariant();
+                    for (int k = 0; k < snapshot.Count; k++)
+                    {
+                        TargetedPolicy tp = snapshot[k];
+                        if (tp.ScopeArr == null) continue;
+                        if (Array.IndexOf(tp.ScopeArr, deptToken) >= 0) return tp;
+                    }
                 }
             }
             // 第 4 轮: ip 前缀 (ip:175.16. 或 ip:175.16.*)
@@ -3924,7 +4260,92 @@ namespace NetGuard.Server
 
         private static readonly object _groupsLock = new object();
         private static List<ClientGroup> _groups = new List<ClientGroup>();
-        private static readonly string GroupsFile = "watermark_groups.json";
+        private static readonly string GroupsFile = DataPath("watermark_groups.json");
+
+        // ====================================================================
+        // v2.29.2 部门标签: 管理员在控制台给终端打部门标签, 定向策略可用
+        //   "dept:部门名" 精确匹配。部门标签由管理端维护并单独持久化 —— 终端注册
+        //   表 watermark_clients.json 只写不读(重启靠心跳重建), 不能依赖它保存。
+        //   存储: watermark_dept_tags.json, 格式 [{"deviceId":"...","dept":"..."}]。
+        // ====================================================================
+        private static readonly object _deptLock = new object();
+        private static Dictionary<string, string> _deptTags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly string DeptTagsFile = DataPath("watermark_dept_tags.json");
+
+        private static void LoadDeptTags()
+        {
+            try
+            {
+                lock (_deptLock) _deptTags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!File.Exists(DeptTagsFile)) return;
+                string json = File.ReadAllText(DeptTagsFile, Encoding.UTF8);
+                List<string> objs = SplitTopLevelJsonObjects(json);
+                int loaded = 0;
+                for (int i = 0; i < objs.Count; i++)
+                {
+                    string dev = ExtractJsonVal(objs[i], "deviceId");
+                    string dep = ExtractJsonVal(objs[i], "dept");
+                    if (!string.IsNullOrEmpty(dev) && !string.IsNullOrEmpty(dep))
+                    {
+                        lock (_deptLock) _deptTags[dev] = dep;
+                        loaded++;
+                    }
+                }
+                if (loaded > 0)
+                    NgInfo("POLICY", "部门标签已加载", new string[] { "count=" + loaded, "file=" + Path.GetFileName(DeptTagsFile) });
+            }
+            catch (Exception ex)
+            {
+                NgWarnEx("POLICY", "部门标签文件读取失败(忽略, 从空开始)", ex);
+            }
+        }
+
+        private static void SaveDeptTags()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder(256);
+                sb.Append("[");
+                lock (_deptLock)
+                {
+                    foreach (KeyValuePair<string, string> kv in _deptTags)
+                    {
+                        if (sb.Length > 1) sb.Append(",");
+                        sb.Append("{\"deviceId\":\"").Append(JsonEscape(kv.Key))
+                          .Append("\",\"dept\":\"").Append(JsonEscape(kv.Value)).Append("\"}");
+                    }
+                }
+                sb.Append("]");
+                WriteFileAtomic(DeptTagsFile, sb.ToString());
+            }
+            catch (Exception ex) { NgWarnEx("POLICY", "部门标签保存失败", ex); }
+        }
+
+        private static string LookupDeptTag(string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return "";
+            try
+            {
+                lock (_deptLock)
+                {
+                    string v;
+                    if (_deptTags.TryGetValue(deviceId, out v)) return v == null ? "" : v;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static void SetDeptTag(string deviceId, string dept)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return;
+            lock (_deptLock)
+            {
+                if (string.IsNullOrEmpty(dept)) _deptTags.Remove(deviceId);
+                else _deptTags[deviceId] = dept;
+            }
+            SaveDeptTags();
+        }
 
         private static void LoadGroups()
         {
@@ -4355,7 +4776,7 @@ namespace NetGuard.Server
         #region Console Policy Persistence (UI 双存储: 终端扁平配置 + 控制台策略原件)
 
         private static string _uiPoliciesJson = "[]";
-        private static readonly string UiPoliciesFile = "watermark_policy_ui.json";
+        private static readonly string UiPoliciesFile = DataPath("watermark_policy_ui.json");
 
         // 启动时恢复上次控制台保存的策略 (解决"刷新后变回默认配置"问题)
         private static void LoadUiPolicies()
@@ -4530,6 +4951,22 @@ namespace NetGuard.Server
             if (angle < -90) angle = -90;
             if (angle > 90) angle = 90;
 
+            // 4b) v2.29.5: 平铺起始位置 (整体平移网格) 与自适应反差强度
+            double tileOxRaw = PolicyNum(policyJson, currentFlat, "tileOffsetX", -100);
+            int tileOffsetX = (int)Math.Round(tileOxRaw);
+            if (tileOffsetX < -2000) tileOffsetX = -2000;
+            if (tileOffsetX > 2000) tileOffsetX = 2000;
+
+            double tileOyRaw = PolicyNum(policyJson, currentFlat, "tileOffsetY", 40);
+            int tileOffsetY = (int)Math.Round(tileOyRaw);
+            if (tileOffsetY < -2000) tileOffsetY = -2000;
+            if (tileOffsetY > 2000) tileOffsetY = 2000;
+
+            double adaptiveStrengthRaw = PolicyNum(policyJson, currentFlat, "adaptiveStrength", 80);
+            int adaptiveStrength = (int)Math.Round(adaptiveStrengthRaw);
+            if (adaptiveStrength < 0) adaptiveStrength = 0;
+            if (adaptiveStrength > 100) adaptiveStrength = 100;
+
             // 5) 截图管控策略 (四级): block=完全禁止 / audit=允许+水印+审计上报 / watermark=允许+强制水印 / allow=完全放开
             //    兼容旧 antiCapture 布尔与 antiScreenshot 子对象
             string screenshotPolicy;
@@ -4563,11 +5000,23 @@ namespace NetGuard.Server
             else if (HasJsonField(currentFlat, "adaptiveColor")) adaptive = ExtractJsonBool(currentFlat, "adaptiveColor");
             else adaptive = true;
 
+            bool watermarkEnabled;
+            if (HasJsonField(policyJson, "watermarkEnabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermarkEnabled");
+            else if (HasJsonField(policyJson, "watermark_enabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermark_enabled");
+            else if (HasJsonField(policyJson, "visibleWatermark") && HasJsonField(ExtractJsonVal(policyJson, "visibleWatermark"), "enabled"))
+                watermarkEnabled = ExtractJsonBool(ExtractJsonVal(policyJson, "visibleWatermark"), "enabled");
+            else if (HasJsonField(currentFlat, "watermarkEnabled")) watermarkEnabled = ExtractJsonBool(currentFlat, "watermarkEnabled");
+            else watermarkEnabled = true;
+
             // 7) 右上角标语模块 (v2.9): 与平铺水印相互独立的第二个模块, 字段缺失时回退旧值/默认
             bool badgeEnabled;
             if (HasJsonField(policyJson, "badgeEnabled")) badgeEnabled = ExtractJsonBool(policyJson, "badgeEnabled");
             else if (HasJsonField(currentFlat, "badgeEnabled")) badgeEnabled = ExtractJsonBool(currentFlat, "badgeEnabled");
             else badgeEnabled = true;
+            bool badgeHideOnHover;
+            if (HasJsonField(policyJson, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(policyJson, "badgeHideOnHover");
+            else if (HasJsonField(currentFlat, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(currentFlat, "badgeHideOnHover");
+            else badgeHideOnHover = true;
             string badgeText;
             if (HasJsonField(policyJson, "badgeText")) badgeText = ExtractJsonString(policyJson, "badgeText");
             else if (HasJsonField(currentFlat, "badgeText")) badgeText = ExtractJsonString(currentFlat, "badgeText");
@@ -4643,12 +5092,17 @@ namespace NetGuard.Server
             sbFlat.Append("  \"isBold\": ").Append(isBold ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"colorRgb\": ").Append(JsonQuote(colorRgb)).Append(",\n");
             sbFlat.Append("  \"spacingX\": ").Append(spacingX).Append(",\n");
+            sbFlat.Append("  \"tileOffsetX\": ").Append(tileOffsetX).Append(",\n");
+            sbFlat.Append("  \"tileOffsetY\": ").Append(tileOffsetY).Append(",\n");
+            sbFlat.Append("  \"adaptiveStrength\": ").Append(adaptiveStrength).Append(",\n");
             sbFlat.Append("  \"spacingY\": ").Append(spacingY).Append(",\n");
             sbFlat.Append("  \"angle\": ").Append(angle).Append(",\n");
             sbFlat.Append("  \"antiCapture\": ").Append(screenshotPolicy == "block" ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"screenshotPolicy\": ").Append(JsonQuote(screenshotPolicy)).Append(",\n");
             sbFlat.Append("  \"adaptiveColor\": ").Append(adaptive ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"watermarkEnabled\": ").Append(watermarkEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"badgeHideOnHover\": ").Append(badgeHideOnHover ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeText\": ").Append(JsonQuote(badgeText)).Append(",\n");
             sbFlat.Append("  \"badgeFontSize\": ").Append(badgeFontSize).Append(",\n");
             sbFlat.Append("  \"badgeColorRgb\": ").Append(JsonQuote(badgeColorRgb)).Append(",\n");
@@ -4685,11 +5139,18 @@ namespace NetGuard.Server
             "opacity", "fontSize", "spacingX", "spacingY", "angle",
             "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
             "badgeBgAlpha", "badgeTextAlpha",
+            "tileOffsetX", "tileOffsetY", "adaptiveStrength",   // v3.0.2: 补齐——否则定向策略丢失三键
             "shot_vault_max_mb", "shot_vault_days"
         };
         private static readonly string[] FlatBoolFields = new string[] {
-            "isBold", "antiCapture", "adaptiveColor", "badgeEnabled"
+            "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "badgeEnabled", "badgeHideOnHover"
         };
+        private static bool FlatBoolValue(string json, string key)
+        {
+            // 新键默认 true: 旧全局/历史 flat 缺字段时不能按普通 bool 的缺省 false 处理。
+            if (key == "badgeHideOnHover" && !HasJsonField(json, key)) return true;
+            return ExtractJsonBool(json, key);
+        }
 
         /// <summary>把"差异 JSON"覆盖到当前全局 flat 上, 生成该定向策略的有效 flat。</summary>
         private static string BuildEffectiveFlat(string overrideJson, string baseFlat)
@@ -4722,7 +5183,7 @@ namespace NetGuard.Server
             {
                 string key = FlatBoolFields[i];
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
-                bool b = ExtractJsonBool(src, key);
+                bool b = FlatBoolValue(src, key);
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(b ? "true" : "false");
                 first = false;
@@ -4762,8 +5223,8 @@ namespace NetGuard.Server
             for (int i = 0; i < FlatBoolFields.Length; i++)
             {
                 string key = FlatBoolFields[i];
-                bool bf = ExtractJsonBool(fullFlat, key);
-                bool bb = ExtractJsonBool(baseFlat, key);
+                bool bf = FlatBoolValue(fullFlat, key);
+                bool bb = FlatBoolValue(baseFlat, key);
                 if (bf == bb) continue;
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(bf ? "true" : "false");
@@ -4817,7 +5278,7 @@ namespace NetGuard.Server
         }
 
         // ── v2.26 策略变更历史 / 回滚 ──
-        private static readonly string PolicyHistoryFile = "watermark_policy_history.jsonl";
+        private static readonly string PolicyHistoryFile = DataPath("watermark_policy_history.jsonl");
         private static readonly object _policyHistoryLock = new object();
 
         private static string CompactJson(string json)
@@ -5140,7 +5601,8 @@ namespace NetGuard.Server
 
         private static string AuditFilePath()
         {
-            return AuditFilePrefix + "_" + DateTime.Now.ToString("yyyyMMdd") + ".jsonl";
+            // v2.29: 锚定数据根目录绝对路径, 不随进程当前工作目录漂移
+            return DataPath(AuditFilePrefix + "_" + DateTime.Now.ToString("yyyyMMdd") + ".jsonl");
         }
 
         // 启动预热：尽力从当天文件尾部读最多 5MB 灌入内存环形缓冲（失败忽略），随后拉起写线程
@@ -5342,7 +5804,7 @@ namespace NetGuard.Server
 
         private static string EvidencePath()
         {
-            string d = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, EvidenceDir);
+            string d = DataPath(EvidenceDir);
             if (!Directory.Exists(d)) Directory.CreateDirectory(d);
             if (!EnsureEvidencePermissions(d))
                 throw new UnauthorizedAccessException("Screenshot evidence directory could not be restricted to administrators");
@@ -5366,7 +5828,9 @@ namespace NetGuard.Server
                             System.Security.AccessControl.InheritanceFlags.ContainerInherit |
                             System.Security.AccessControl.InheritanceFlags.ObjectInherit;
 
-                        System.Security.AccessControl.DirectorySecurity directorySecurity = Directory.GetAccessControl(dir);
+                        // v2.29: DirectoryInfo.GetAccessControl() 实例方法在 .NET 3.5 与 .NET 8
+                        // 双端可用 (静态 Directory.GetAccessControl 仅 .NET Framework 提供)
+                        System.Security.AccessControl.DirectorySecurity directorySecurity = new System.IO.DirectoryInfo(dir).GetAccessControl();
                         directorySecurity.SetAccessRuleProtection(true, false);
                         ClearEvidenceRules(directorySecurity);
                         directorySecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
@@ -5376,12 +5840,12 @@ namespace NetGuard.Server
                             sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inherit,
                             System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
                         directorySecurity.SetOwner(sidAdmins);
-                        Directory.SetAccessControl(dir, directorySecurity);
+                        new System.IO.DirectoryInfo(dir).SetAccessControl(directorySecurity);
 
                         string[] existing = Directory.GetFiles(dir);
                         for (int i = 0; i < existing.Length; i++)
                         {
-                            System.Security.AccessControl.FileSecurity fileSecurity = File.GetAccessControl(existing[i]);
+                            System.Security.AccessControl.FileSecurity fileSecurity = new System.IO.FileInfo(existing[i]).GetAccessControl();
                             fileSecurity.SetAccessRuleProtection(true, false);
                             ClearEvidenceRules(fileSecurity);
                             fileSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
@@ -5391,7 +5855,7 @@ namespace NetGuard.Server
                                 sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl,
                                 System.Security.AccessControl.AccessControlType.Allow));
                             fileSecurity.SetOwner(sidAdmins);
-                            File.SetAccessControl(existing[i], fileSecurity);
+                            new System.IO.FileInfo(existing[i]).SetAccessControl(fileSecurity);
                             if (existing[i].EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                             {
                                 try { File.Delete(existing[i]); } catch { }
@@ -5855,7 +6319,7 @@ namespace NetGuard.Server
             if (offset > 100000) offset = 100000;
             int requestedOffset = offset;
             string stamp = NormalizeLogDate(date);
-            string path = AuditFilePrefix + "_" + stamp + ".jsonl";
+            string path = DataPath(AuditFilePrefix + "_" + stamp + ".jsonl");
             List<string> matched = new List<string>();
             long totalShotBytes = 0;
             int scanned = 0;
@@ -6238,7 +6702,9 @@ namespace NetGuard.Server
             try
             {
                 string json = GetClientsJson(0);
-                File.WriteAllText("watermark_clients.json", json, Encoding.UTF8);
+                // v2.29.2: 改原子写 —— 5 秒一次的非原子覆写在进程崩溃瞬间可能留下
+                // 半截文件 (与全局 WriteFileAtomic 原则对齐)
+                WriteFileAtomic(DataPath("watermark_clients.json"), json);
             }
             catch { }
         }
