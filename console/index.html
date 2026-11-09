@@ -125,11 +125,14 @@ textarea#f_template { width: 100%; height: 120px; min-height: 120px; line-height
   outline: none; font-family: "Microsoft YaHei", Arial, sans-serif; font-size: 14px;
 }
 #templateEditor:focus { border-color: #2456e6; box-shadow: 0 0 0 3px rgba(36, 86, 230, 0.12); }
-#templateEditor table { border-collapse: collapse; }
-#templateEditor td { border: 1px solid #999; padding: 8px; min-width: 24px; }
+#templateEditor table { border-collapse: collapse; border-style: solid; border-width: 1px; border-color: #999; }
+#templateEditor table tbody, #templateEditor table thead, #templateEditor table tfoot,
+#templateEditor table tr, #templateEditor table td { border-style: solid; border-width: inherit; border-color: inherit; }
+#templateEditor td { padding: 8px; min-width: 24px; }
 #templateEditor blockquote { margin: 0 0 0 40px; }
 .rich-toolbar-row { line-height: 34px; }
 .rich-toolbar .btn:disabled { opacity: .45; cursor: default; background: #eef2f7; }
+.rich-toolbar select:disabled, .rich-toolbar .rich-color:disabled { opacity: .45; cursor: default; }
 .rich-palette { display: inline-block; *display: inline; zoom: 1; vertical-align: middle; }
 .rich-table-picker { display: inline-block; *display: inline; zoom: 1; position: relative; vertical-align: middle; }
 .rich-table-grid {
@@ -145,8 +148,10 @@ textarea#f_template { width: 100%; height: 120px; min-height: 120px; line-height
 .watermark-layer { position: absolute; left: 0; top: 0; z-index: 1; overflow: hidden; pointer-events: none; line-height: normal; }
 .watermark-tile { position: absolute; display: block; white-space: normal; word-break: break-all; }
 .watermark-tile p { margin: 0; }
-.watermark-tile table { border-collapse: collapse; }
-.watermark-tile td { border: 1px solid currentColor; padding: 8px; }
+.watermark-tile table { border-collapse: collapse; border-style: solid; border-width: 1px; }
+.watermark-tile table tbody, .watermark-tile table thead, .watermark-tile table tfoot,
+.watermark-tile table tr, .watermark-tile table td { border-style: solid; border-width: inherit; border-color: inherit; }
+.watermark-tile td { padding: 8px; }
 input[type="range"] { width: 100%; height: 30px; }
 .range-val { display: inline-block; min-width: 64px; font-weight: 700; color: #2456e6; }
 
@@ -168,6 +173,7 @@ input[type="range"] { width: 100%; height: 30px; }
 .rich-toolbar select { display: inline-block; *display: inline; zoom: 1; width: auto; min-width: 112px; height: 32px; padding: 3px 7px; vertical-align: middle; }
 .rich-separator { display: inline-block; *display: inline; zoom: 1; width: 1px; height: 22px; margin: 0 6px; background: #d5dfea; vertical-align: middle; }
 .rich-swatch { display: inline-block; *display: inline; zoom: 1; width: 18px; height: 18px; margin: 0 3px; border: 1px solid #b9c5d3; border-radius: 4px; cursor: pointer; vertical-align: middle; }
+.rich-swatch.disabled { opacity: .45; cursor: default; }
 .rich-color { width: 42px; height: 32px; padding: 2px; cursor: pointer; border: 1px solid #cfd8dc; border-radius: 6px; background: #fff; vertical-align: middle; }
 .action-bar { margin-top: 6px; padding-top: 16px; border-top: 1px solid #edf1f7; }
 .action-bar .btn { margin-right: 12px; }
@@ -444,6 +450,20 @@ table.data tr:hover td { background: #f8fbff; }
               <button type="button" class="btn btn-sm" onclick="templateTableAction('addColumn')" disabled>加列</button>
               <button type="button" class="btn btn-sm" onclick="templateTableAction('deleteColumn')" disabled>删列</button>
               <button type="button" class="btn btn-sm" title="当前单元格与下一行同列单元格纵向合并" onclick="templateTableAction('mergeDown')" disabled>纵向合并</button>
+              <span class="rich-separator"></span>
+              边框粗度
+              <select id="f_tableBorderWidth" title="光标所在表格的边框粗度" onchange="applyTemplateTableBorderWidth(this)" disabled>
+                <option value="0">无 (0)</option><option value="1" selected>细 (1px)</option>
+                <option value="2">中 (2px)</option><option value="3">粗 (3px)</option>
+              </select>
+              边框颜色
+              <input type="color" id="f_tableBorderColor" class="rich-color" value="#000000" title="边框颜色（当前跟随终端墨色）" onchange="applyTemplateTableBorderColor(this.value)" disabled>
+              <span id="tableBorderColorSwatches" class="rich-palette"></span>
+              <button type="button" class="btn btn-sm" title="清除边框颜色，跟随终端水印墨色" onclick="clearTemplateTableBorderColor()" disabled>跟随墨色</button>
+              单元格背景
+              <input type="color" id="f_tableCellBackground" class="rich-color" value="#ffffff" title="当前单元格背景（当前无）" onchange="applyTemplateCellBackground(this.value)" disabled>
+              <span id="tableCellBackgroundSwatches" class="rich-palette"></span>
+              <button type="button" class="btn btn-sm" title="清除当前单元格背景色" onclick="clearTemplateCellBackground()" disabled>清除背景</button>
             </div>
           </div>
           <div id="templateEditor" contenteditable="true" oninput="templateEditorChanged()" onpaste="return templateEditorPaste(event)" onmouseup="rememberTemplateSelection();updateTemplateTableTools()" onkeyup="rememberTemplateSelection();updateTemplateTableTools()">{username} | {empId} | {dept} | {ip} | {time}</div>
@@ -1862,6 +1882,8 @@ table.data tr:hover td { background: #f8fbff; }
   var _templatePreviewTimer = null;
   var _templateClampToastAt = 0;
   var RICH_COLORS = ["#ff0000", "#b22222", "#2456e6", "#1f3a93", "#1e6b3a", "#000000", "#666666"];
+  var TABLE_BORDER_COLORS = ["#000000", "#444444", "#c0392b", "#1f3a93"];
+  var TABLE_CELL_BACKGROUNDS = ["#ffff00", "#f2f2f2", "#ddebf7", "#e2f0d9"];
 
   function trimMark(s) { return String(s || "").replace(/^\s+|\s+$/g, ""); }
   function templateNodeInEditor(node) {
@@ -2180,7 +2202,7 @@ table.data tr:hover td { background: #f8fbff; }
     var html = '<table border="1" style="border-collapse:collapse">';
     for (var r = 0; r < rows; r++) {
       html += "<tr>";
-      for (var c = 0; c < cols; c++) html += '<td style="padding:8px;border:1px solid #999">&nbsp;</td>';
+      for (var c = 0; c < cols; c++) html += '<td>&nbsp;</td>';
       html += "</tr>";
     }
     html += "</table>";
@@ -2207,13 +2229,72 @@ table.data tr:hover td { background: #f8fbff; }
       var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range); _templateRange = range.cloneRange();
     } catch (e) {}
   }
+  function syncTemplateTablePropertyControls(cell, table) {
+    var tableStyles = table ? templateStyleMap(table) : {};
+    var cellStyles = cell ? templateStyleMap(cell) : {};
+    var width = templateBorderWidthValue(tableStyles["border-width"] || "");
+    var borderColor = normalizeTemplateColor(tableStyles["border-color"] || "");
+    var background = normalizeTemplateColor(cellStyles["background-color"] || "");
+    $("f_tableBorderWidth").value = width ? String(parseInt(width, 10)) : "1";
+    $("f_tableBorderColor").value = borderColor || "#000000";
+    $("f_tableBorderColor").title = borderColor ? ("边框颜色：" + borderColor) : "边框颜色（当前跟随终端墨色）";
+    $("f_tableCellBackground").value = background || "#ffffff";
+    $("f_tableCellBackground").title = background ? ("单元格背景：" + background) : "当前单元格背景（当前无）";
+  }
   window.updateTemplateTableTools = function () {
     var box = $("templateTableTools");
     if (!box) return;
-    var disabled = !currentTemplateCell();
-    var buttons = box.getElementsByTagName("button");
-    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = disabled;
+    var cell = currentTemplateCell(), table = cell ? templateClosest(cell, "table") : null;
+    var disabled = !cell || !table;
+    var buttons = box.getElementsByTagName("button"), selects = box.getElementsByTagName("select"), inputs = box.getElementsByTagName("input");
+    var i;
+    for (i = 0; i < buttons.length; i++) buttons[i].disabled = disabled;
+    for (i = 0; i < selects.length; i++) selects[i].disabled = disabled;
+    for (i = 0; i < inputs.length; i++) inputs[i].disabled = disabled;
+    var swatches = box.getElementsByTagName("span");
+    for (i = 0; i < swatches.length; i++) {
+      if (/(^|\s)rich-swatch(\s|$)/.test(swatches[i].className)) swatches[i].className = "rich-swatch" + (disabled ? " disabled" : "");
+    }
+    syncTemplateTablePropertyControls(disabled ? null : cell, disabled ? null : table);
   };
+  function templateTablePropertyTarget() {
+    if (!restoreTemplateSelection()) return null;
+    var cell = currentTemplateCell(), table = cell ? templateClosest(cell, "table") : null;
+    if (!cell || !table) {
+      consoleToast("请先把光标放入表格单元格");
+      updateTemplateTableTools();
+      return null;
+    }
+    return { cell: cell, table: table };
+  }
+  function finishTemplateTablePropertyChange() {
+    rememberCurrentTemplateRange();
+    updateTemplateTableTools();
+    scheduleTemplatePreview();
+  }
+  window.applyTemplateTableBorderWidth = function (selectEl) {
+    var width = templateBorderWidthValue(selectEl ? selectEl.value : "");
+    if (!width) { updateTemplateTableTools(); return; }
+    var target = templateTablePropertyTarget();
+    if (!target) return;
+    target.table.style.borderWidth = width;
+    finishTemplateTablePropertyChange();
+  };
+  function setTemplateTableColor(kind, hex) {
+    if (hex) {
+      hex = normalizeTemplateColor(hex);
+      if (!hex) return;
+    } else hex = "";
+    var target = templateTablePropertyTarget();
+    if (!target) return;
+    if (kind === "border") target.table.style.borderColor = hex;
+    else target.cell.style.backgroundColor = hex;
+    finishTemplateTablePropertyChange();
+  }
+  window.applyTemplateTableBorderColor = function (hex) { setTemplateTableColor("border", hex); };
+  window.clearTemplateTableBorderColor = function () { setTemplateTableColor("border", ""); };
+  window.applyTemplateCellBackground = function (hex) { setTemplateTableColor("background", hex); };
+  window.clearTemplateCellBackground = function () { setTemplateTableColor("background", ""); };
   window.templateTableAction = function (action) {
     if (!restoreTemplateSelection()) return;
     var cell = currentTemplateCell();
@@ -2312,6 +2393,23 @@ table.data tr:hover td { background: #f8fbff; }
     value = normalizeTemplateColor(map["background-color"] || ""); if (value) out.push("background-color:" + value);
     return out.join(";");
   }
+  function templateBorderWidthValue(value) {
+    var match = /^([0-9]+)(?:px)?$/.exec(trimMark(value).toLowerCase().replace(/\s+/g, ""));
+    if (!match) return "";
+    var width = parseInt(match[1], 10);
+    if (width > 3) return "";
+    return width + "px";
+  }
+  function templateTableStyle(node) {
+    var map = templateStyleMap(node), out = [], value;
+    value = templateBorderWidthValue(map["border-width"] || ""); if (value) out.push("border-width:" + value);
+    value = normalizeTemplateColor(map["border-color"] || ""); if (value) out.push("border-color:" + value);
+    return out.join(";");
+  }
+  function templateCellStyle(node) {
+    var background = normalizeTemplateColor(templateStyleMap(node)["background-color"] || "");
+    return background ? "background-color:" + background : "";
+  }
   function templateEscapeText(text) {
     return String(text || "").split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
   }
@@ -2358,12 +2456,18 @@ table.data tr:hover td { background: #f8fbff; }
       style = templateBlockStyle(node);
       return "<div" + (style ? ' style="' + esc(style) + '"' : "") + ">" + templateSerializeChildren(node) + "</div>";
     }
-    if (tag === "table" || tag === "tr") return "<" + tag + ">" + templateSerializeChildren(node) + "</" + tag + ">";
+    if (tag === "table") {
+      style = templateTableStyle(node);
+      return "<table" + (style ? ' style="' + esc(style) + '"' : "") + ">" + templateSerializeChildren(node) + "</table>";
+    }
+    if (tag === "tr") return "<tr>" + templateSerializeChildren(node) + "</tr>";
     if (tag === "td" || tag === "th") {
       attrs = "";
       var rowspan = parseInt(node.getAttribute("rowspan"), 10), colspan = parseInt(node.getAttribute("colspan"), 10);
       if (!isNaN(rowspan) && rowspan > 0) attrs += ' rowspan="' + rowspan + '"';
       if (!isNaN(colspan) && colspan > 0) attrs += ' colspan="' + colspan + '"';
+      style = templateCellStyle(node);
+      if (style) attrs += ' style="' + esc(style) + '"';
       return "<td" + attrs + ">" + templateSerializeChildren(node) + "</td>";
     }
     if (tag === "b" || tag === "strong" || tag === "i" || tag === "em" || tag === "u" || tag === "s" || tag === "strike" || tag === "del") {
@@ -2493,6 +2597,26 @@ table.data tr:hover td { background: #f8fbff; }
       box.appendChild(swatch);
     }
   }
+  function makeTemplateTablePalette(id, colors, kind) {
+    var box = $(id);
+    if (!box) return;
+    for (var i = 0; i < colors.length; i++) {
+      var swatch = document.createElement("span");
+      swatch.className = "rich-swatch disabled";
+      swatch.title = colors[i];
+      swatch.style.background = colors[i];
+      swatch.onclick = (function (hex, targetKind) {
+        return function () {
+          var control = $(targetKind === "border" ? "f_tableBorderColor" : "f_tableCellBackground");
+          if (control.disabled) return;
+          control.value = hex;
+          if (targetKind === "border") applyTemplateTableBorderColor(hex);
+          else applyTemplateCellBackground(hex);
+        };
+      })(colors[i], kind);
+      box.appendChild(swatch);
+    }
+  }
   function initTemplateEditor() {
     var ed = $("templateEditor"), legacy = $("f_template");
     if (!templateEditorSupported) {
@@ -2508,6 +2632,8 @@ table.data tr:hover td { background: #f8fbff; }
     size.innerHTML = html; size.value = "";
     makeRichPalette("richColorSwatches", false);
     makeRichPalette("richHighlightSwatches", true);
+    makeTemplateTablePalette("tableBorderColorSwatches", TABLE_BORDER_COLORS, "border");
+    makeTemplateTablePalette("tableCellBackgroundSwatches", TABLE_CELL_BACKGROUNDS, "background");
     var grid = $("tableGridCells");
     for (var r = 1; r <= 9; r++) for (var c = 1; c <= 6; c++) {
       var cell = document.createElement("span");

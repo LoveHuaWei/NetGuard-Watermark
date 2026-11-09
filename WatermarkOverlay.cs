@@ -455,7 +455,8 @@ namespace NetGuard.Watermark
         private int _periodScale = 1;                    // v3.0: 周期位图超采样倍数 (≤13px 字体取 3)
         private string _lastRenderSig = "";              // 整帧渲染签名 (未变化则整帧短路)
         private RectangleF _stampContentBox = RectangleF.Empty; // 单块文字内容(含描边/旋转)包围盒
-        private List<RectangleF> _wmBorders = null;   // v3.0.11: HTML 表格边框 (块坐标系, 与 wl 同帧; 旧管线为 null)
+        private List<WmBorder> _wmBorders = null;   // v3.0.11.1: HTML 表格边框 (含粗度/颜色; 块坐标系, 与 wl 同帧; 旧管线为 null)
+        private List<WmCellBg> _wmCellBgs = null;   // v3.0.11.1: HTML 单元格背景矩形 (块坐标系, 与 wl 同帧; 旧管线为 null)
         private const long MaxPeriodPixels = 4000000;    // 周期位图像素上限 (≈16MB), 超出回退矢量绘制
         // FIX-B B-3 (OVL-08): WDA 调用去重 —— 已应用状态 + 失败 30s 退避
         private string _wdaAppliedPolicy = "";           // ""=未知 / "block" / "none"
@@ -2248,15 +2249,17 @@ namespace NetGuard.Watermark
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // 消除一切黑边锯齿，丝滑文字抗锯齿！
                 g.Clear(Color.Transparent);   // FIX-B B-1: 复用帧缓冲必须先清空
 
-                // v3.0.11: HTML 布局 (块坐标已含全部定位; 边框矩形存 _wmBorders, 与文字同帧)
-                List<RectangleF> wmBorders = null;
+                // v3.0.11: HTML 布局 (块坐标已含全部定位; 边框/单元格背景矩形存 _wmBorders/_wmCellBgs, 与文字同帧)
+                List<WmBorder> wmBorders = null;
+                List<WmCellBg> wmCellBgs = null;
                 if (htmlMode)
                 {
                     WmFontCache layoutFonts = new WmFontCache(targetFontFamily);
-                    try { wl = LayoutHtmlBlocks(htmlRoot, g, layoutFonts, out wmBorders); }
+                    try { wl = LayoutHtmlBlocks(htmlRoot, g, layoutFonts, out wmBorders, out wmCellBgs); }
                     finally { layoutFonts.DisposeAll(); }
                 }
                 _wmBorders = wmBorders;
+                _wmCellBgs = wmCellBgs;
 
                 // v3.0.10: 逐行行高 (行内最大 run 字号 × _lineSpacing)/累计行起点/总高 totalH —— 纯算术, 不依赖 Graphics
                 float totalH = ComputeLineOffsets(wl);
@@ -2813,12 +2816,13 @@ namespace NetGuard.Watermark
         // v3.0.11: HTML 子集解析 + 布局引擎 (控制台 contentEditable 模板序列化)
         // 子集契约 (与控制台序列化器一致):
         //   块级: <p>/<div> (style: text-align / line-height / margin-left)、
-        //         <table> 含 <tr>/<td rowspan="N" colspan="N"> (边框 1px 墨色细线)
+        //         <table style="border-width:Npx; border-color:#rrggbb"> 含 <tr>/<td rowspan="N" colspan="N"
+        //         (td style="background-color:#rrggbb" = 单元格底色; 缺省边框 1px 组墨色)
         //   行内: <b>/<strong>、<i>/<em>、<u>、<s>/<strike>/<del>、
         //         <span style="font-size:NNpx; color:...; font-family:...; background-color:...">、<br>
         //   实体: &lt; &gt; &amp; &quot; &nbsp; (+ 数字 &#NN;)
         //   未知标签: unwrap 保文本; 嵌套样式继承 (span 套 span 取内层覆盖)
-        // 输出: WmLine[] (Abs=true, X/LineOff/LineHeight/run.X 全部填好) + 边框矩形列表 (块坐标系)
+        // 输出: WmLine[] (Abs=true, X/LineOff/LineHeight/run.X 全部填好) + 边框/单元格背景矩形列表 (块坐标系)
         // ════════════════════════════════════════════════════════════════════════
 
         private const float HtmlBlockGap = 6f;   // 块间垂直间距
@@ -3481,10 +3485,13 @@ namespace NetGuard.Watermark
         /// 列宽 = 各列单元格内容最大行宽 + 8px 内边距×2 (跨列格宽均摊到所跨各列);
         /// 单元格高 = 行内容高 (行内最大字号×行距) + 8px 内边距×2; 行高 = 该行各单元格最大高
         /// (跨行格不足时差额补到最后一行); 文字垂直顶部对齐, 水平按单元格 text-align。
-        /// 产出: 单元格文本行 (Abs 定位) + 边框矩形 (块坐标系, 含合并格)。
+        /// v3.0.11.1: 表格属性 —— <table style> border-width (数字 px, 钳 0~4, 缺省 1) /
+        /// border-color (#rrggbb, 缺省 = 组墨色) 作用于该表全部边框矩形; <td style>
+        /// background-color (#rrggbb, 缺省 = 无) 产出单元格背景矩形 (整格含内边距)。
+        /// 产出: 单元格文本行 (Abs 定位) + 边框矩形列表 (块坐标系, 含合并格) + 单元格背景矩形列表。
         /// </summary>
         private float LayoutHtmlTable(HNode table, Graphics g, WmFontCache fonts,
-                                      List<WmLine> outLines, List<RectangleF> borders, float y0)
+                                      List<WmLine> outLines, List<WmBorder> borders, List<WmCellBg> cellBgs, float y0)
         {
             List<List<HNode>> rows = new List<List<HNode>>();
             for (int i = 0; i < table.Children.Count; i++)
@@ -3597,6 +3604,24 @@ namespace NetGuard.Watermark
             float curY = 0f;
             for (int rr = 0; rr < nRows; rr++) { rowY[rr] = curY; curY += rowH[rr]; }
             float tableH = curY;
+            // v3.0.11.1: 表格边框属性 (<table style="border-width:Npx; border-color:#rrggbb">)
+            //   border-width: 数字 px, 钳 0~4, 缺省/非法 = 1; border-color: #rrggbb, 缺省/非法 = -1 (组墨色)
+            int tableBw = 1;
+            int tbr = -1, tbg = -1, tbb = -1;
+            string bwv = HtmlCssProp(table, "border-width");
+            if (bwv != null)
+            {
+                float bwf = ParseCssPx(bwv, 1f);
+                if (bwf < 0f) bwf = 0f;
+                if (bwf > 4f) bwf = 4f;
+                tableBw = (int)(bwf + 0.5f);
+            }
+            string bcv = HtmlCssProp(table, "border-color");
+            if (bcv != null)
+            {
+                int r2, g2, b2;
+                if (TryParseCssColor(bcv, out r2, out g2, out b2)) { tbr = r2; tbg = g2; tbb = b2; }
+            }
             // 6) 边框矩形 (含合并格) + 单元格内容定位 (顶部对齐, 左右 8px 内边距)
             for (int c = 0; c < cells.Count; c++)
             {
@@ -3609,7 +3634,27 @@ namespace NetGuard.Watermark
                 cell.CellY = rowY[cell.Row];
                 cell.CellW = w;
                 cell.CellH = h;
-                borders.Add(new RectangleF(cell.CellX, y0 + cell.CellY, w, h));
+                WmBorder bd = new WmBorder();
+                bd.Rect = new RectangleF(cell.CellX, y0 + cell.CellY, w, h);
+                bd.Width = tableBw;
+                bd.Cr = tbr; bd.Cg = tbg; bd.Cb = tbb;
+                borders.Add(bd);
+                // v3.0.11.1: td background-color → 单元格背景矩形 (整格含内边距, 与边框矩形同几何)
+                if (cellBgs != null)
+                {
+                    string bgsv = HtmlCssProp(cell.Node, "background-color");
+                    if (bgsv != null)
+                    {
+                        int r3, g3, b3;
+                        if (TryParseCssColor(bgsv, out r3, out g3, out b3))
+                        {
+                            WmCellBg bg = new WmCellBg();
+                            bg.Rect = bd.Rect;
+                            bg.R = r3; bg.G = g3; bg.B = b3;
+                            cellBgs.Add(bg);
+                        }
+                    }
+                }
             }
             for (int c = 0; c < cells.Count; c++)
             {
@@ -3633,9 +3678,11 @@ namespace NetGuard.Watermark
         }
 
         /// <summary>v3.0.11: HTML 布局总入口 —— 顶层分块 (table / p / div / 隐式行内段), 块间 6px 垂直堆叠。</summary>
-        private WmLine[] LayoutHtmlBlocks(HNode root, Graphics g, WmFontCache fonts, out List<RectangleF> borders)
+        private WmLine[] LayoutHtmlBlocks(HNode root, Graphics g, WmFontCache fonts,
+                                          out List<WmBorder> borders, out List<WmCellBg> cellBgs)
         {
-            borders = new List<RectangleF>();
+            borders = new List<WmBorder>();
+            cellBgs = new List<WmCellBg>();
             List<WmLine> outLines = new List<WmLine>();
             float y = 0f;
             bool anyBlock = false;
@@ -3660,7 +3707,7 @@ namespace NetGuard.Watermark
                 {
                     if (anyBlock) y += HtmlBlockGap;
                     anyBlock = true;
-                    y = LayoutHtmlTable(n, g, fonts, outLines, borders, y);
+                    y = LayoutHtmlTable(n, g, fonts, outLines, borders, cellBgs, y);
                 }
                 else if (n.Children.Count > 0)
                 {
@@ -3792,6 +3839,30 @@ namespace NetGuard.Watermark
             return m;
         }
 
+        /// <summary>v3.0.11.1: 表格边框矩形 (块坐标系) —— 粗度 0~4 (0=不描线) + 自定义颜色 (Cr<0=组墨色)。</summary>
+        private class WmBorder
+        {
+            public RectangleF Rect = RectangleF.Empty;
+            public int Width = 1;                    // 0 = 无边框 (不进绘制, 仍参与内容盒 Union)
+            public int Cr = -1, Cg = -1, Cb = -1;    // -1 = 组墨色 (v3.0.11 现状)
+        }
+
+        /// <summary>v3.0.11.1: 边框绘制单元 —— 按 (粗度,原始颜色) 分桶的一条路径 + 解析好的 Pen (BuildInkGroups 期构建, 随组释放)。</summary>
+        private class WmBorderDraw
+        {
+            public int Width = 0;
+            public int Cr = -1, Cg = -1, Cb = -1;    // 桶键 (MixInk 前的原始颜色; -1=组墨色)
+            public GraphicsPath Gp = null;
+            public Pen Pen = null;
+        }
+
+        /// <summary>v3.0.11.1: 单元格背景矩形 (td background-color, 块坐标系, 整格含内边距)。</summary>
+        private class WmCellBg
+        {
+            public RectangleF Rect = RectangleF.Empty;
+            public int R = 0, G = 0, B = 0;
+        }
+
         /// <summary>v3.0.10: 按颜色分组的绘制单元 —— 组墨色 (MixInk 后)、填充/描边画刷与 (自适应模式) 该组文字路径。</summary>
         private class WmInkGroup
         {
@@ -3803,8 +3874,7 @@ namespace NetGuard.Watermark
             public SolidBrush Light = null;               // 描边亮色 (固定, 与旧实现一致)
             public Pen DarkPen = null;
             public Pen LightPen = null;
-            public GraphicsPath BorderGp = null;   // v3.0.11: 表格边框路径 (仅第一组; 1px 细线)
-            public Pen BorderPen = null;
+            public List<WmBorderDraw> BorderDraws = null;   // v3.0.11.1: 表格边框绘制单元 (仅第一组; per-table 粗度/颜色分桶)
             public void Dispose()
             {
                 try { if (Fill != null) Fill.Dispose(); } catch { }
@@ -3813,8 +3883,16 @@ namespace NetGuard.Watermark
                 try { if (DarkPen != null) DarkPen.Dispose(); } catch { }
                 try { if (LightPen != null) LightPen.Dispose(); } catch { }
                 try { if (Gp != null) Gp.Dispose(); } catch { }
-                try { if (BorderGp != null) BorderGp.Dispose(); } catch { }
-                try { if (BorderPen != null) BorderPen.Dispose(); } catch { }
+                if (BorderDraws != null)
+                {
+                    for (int i = 0; i < BorderDraws.Count; i++)
+                    {
+                        if (BorderDraws[i] == null) continue;
+                        try { if (BorderDraws[i].Gp != null) BorderDraws[i].Gp.Dispose(); } catch { }
+                        try { if (BorderDraws[i].Pen != null) BorderDraws[i].Pen.Dispose(); } catch { }
+                    }
+                    BorderDraws = null;
+                }
             }
         }
 
@@ -3826,7 +3904,7 @@ namespace NetGuard.Watermark
         /// </summary>
         private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
                                                 int fillAlpha, int outlineAlpha, bool adaptive,
-                                                List<RectangleF> borders)
+                                                List<WmBorder> borders)
         {
             // 1) 收集去重颜色键 (首次出现顺序)
             List<int> keys = new List<int>();   // 每组 3 项: R,G,B (全局组 -1,-1,-1)
@@ -3866,17 +3944,40 @@ namespace NetGuard.Watermark
                 {
                     grp.Gp = AppendWmRuns(new GraphicsPath(), g, fonts, wl, kr, kg, kb);
                 }
-                // v3.0.11: 表格边框路径只挂第一组 (1px 细线, 组墨色)。刻意不进文字 gp:
-                // FillPath 会把闭合矩形填实盖住单元格内容, 边框必须独立成路径只描不填。
+                // v3.0.11.1: 表格边框只挂第一组 —— per-table 粗度 (0=不画, 1~4px) 与颜色
+                // (缺省=组墨色; 自定义色走 MixInk 与彩色 run 一致), 按 (粗度,原始颜色) 分桶。
+                // 缺省表 (全部 1px 组墨色) = 单桶, 与 v3.0.11 的单路径单 pen 逐位一致。
+                // 刻意不进文字 gp: FillPath 会把闭合矩形填实盖住单元格内容, 边框必须独立成路径只描不填。
                 if (groups.Count == 0 && borders != null && borders.Count > 0)
                 {
-                    grp.BorderGp = new GraphicsPath();
+                    List<WmBorderDraw> draws = new List<WmBorderDraw>();
                     for (int bi = 0; bi < borders.Count; bi++)
                     {
-                        RectangleF b = borders[bi];
-                        if (b.Width > 0f && b.Height > 0f) grp.BorderGp.AddRectangle(b);
+                        WmBorder b = borders[bi];
+                        if (b == null || b.Width <= 0) continue;   // 0 = 无边框: 只留内容盒 Union, 不描线
+                        RectangleF rect = b.Rect;
+                        if (rect.Width <= 0f || rect.Height <= 0f) continue;   // 退化矩形 (0 宽/高) 不画
+                        WmBorderDraw hit = null;
+                        for (int di = 0; di < draws.Count; di++)
+                        {
+                            WmBorderDraw d = draws[di];
+                            if (d.Width == b.Width && d.Cr == b.Cr && d.Cg == b.Cg && d.Cb == b.Cb) { hit = d; break; }
+                        }
+                        if (hit == null)
+                        {
+                            int pr, pg2, pb;
+                            if (b.Cr >= 0) MixInk(b.Cr, b.Cg, b.Cb, out pr, out pg2, out pb);
+                            else { pr = grp.InkR; pg2 = grp.InkG; pb = grp.InkB; }
+                            hit = new WmBorderDraw();
+                            hit.Width = b.Width;
+                            hit.Cr = b.Cr; hit.Cg = b.Cg; hit.Cb = b.Cb;
+                            hit.Gp = new GraphicsPath();
+                            hit.Pen = new Pen(Color.FromArgb(fillAlpha, pr, pg2, pb), (float)b.Width);
+                            draws.Add(hit);
+                        }
+                        hit.Gp.AddRectangle(rect);
                     }
-                    grp.BorderPen = new Pen(Color.FromArgb(fillAlpha, grp.InkR, grp.InkG, grp.InkB), 1f);
+                    if (draws.Count > 0) grp.BorderDraws = draws;
                 }
                 groups.Add(grp);
             }
@@ -3968,11 +4069,13 @@ namespace NetGuard.Watermark
                                 float blockH = (wl.Length > 0) ? wl[wl.Length - 1].LineOff + wl[wl.Length - 1].LineHeight : 0f;
                                 ink = new RectangleF(0f, 0f, blockW, blockH);
                             }
-                            // v3.0.11: 表格边框并入内容盒 (边框矩形为块坐标系, 与文字同帧)
+                            // v3.0.11: 表格边框并入内容盒 (边框矩形为块坐标系, 与文字同帧)。
+                            // v3.0.11.1: width=0 的边框矩形 (无边框表) 仍参与 Union —— 其几何
+                            // 与 v3.0.11 完全一致 (Union 只影响内容盒/让位清除区, 不进像素)。
                             if (_wmBorders != null)
                             {
                                 for (int bi = 0; bi < _wmBorders.Count; bi++)
-                                    ink = RectangleF.Union(ink, _wmBorders[bi]);
+                                    ink = RectangleF.Union(ink, _wmBorders[bi].Rect);
                             }
                             if (ink.Width <= 0f || ink.Height <= 0f)
                             {
@@ -4030,7 +4133,7 @@ namespace NetGuard.Watermark
                                             pg.Transform = baseXform;
                                             pg.TranslateTransform(shiftX, shiftY);
                                             pg.RotateTransform(_angle);
-                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
+                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
                                         }
                                     }
                                 }
@@ -4075,12 +4178,15 @@ namespace NetGuard.Watermark
         /// v3.0.10: 自适应分支按颜色分组 gp 三段绘制 (每组 gp 用该组墨色的 brush/描边, 组间文字不重叠);
         /// 非自适应分支逐 run DrawString (run.Brush 已按颜色分组解析)。签名由 (gp, darkPen, lightPen, fillBrush)
         /// 改为 (groups)。
+        /// v3.0.11.1: 绘制顺序 = 单元格背景 (td bg × 全局 alpha 30%) → run 高亮背景 → 文字 →
+        /// 删除线 → 表格边框 (groups[0].BorderDraws, per-table 粗度/颜色分桶)。
         /// </summary>
         private static void DrawWatermarkStamp(Graphics target, bool adaptive, WmLine[] wl, WmFontCache fonts,
-                                               List<WmInkGroup> groups, List<RectangleF> borders)
+                                               List<WmInkGroup> groups, List<WmCellBg> cellBgs)
         {
             // v3.0.11: 高亮背景 (run 背景色 × 全局 alpha 30%) 先于文字; 删除线与表格边框后于文字。
-            // 旧标记管线的 run 无背景/删除线 (字段默认关), borders 为 null —— 行为与 v3.0.10 完全一致。
+            // 旧标记管线的 run 无背景/删除线 (字段默认关), cellBgs 为 null —— 行为与 v3.0.10 完全一致。
+            DrawWmCellBgs(target, groups, cellBgs);
             DrawWmHighlights(target, wl);
             if (adaptive)
             {
@@ -4117,9 +4223,35 @@ namespace NetGuard.Watermark
                 for (int gi = 0; gi < groups.Count; gi++)
                 {
                     WmInkGroup grp = groups[gi];
-                    if (grp == null || grp.BorderGp == null || grp.BorderPen == null) continue;
-                    target.DrawPath(grp.BorderPen, grp.BorderGp);
+                    if (grp == null || grp.BorderDraws == null) continue;
+                    for (int bi = 0; bi < grp.BorderDraws.Count; bi++)
+                    {
+                        WmBorderDraw d = grp.BorderDraws[bi];
+                        if (d == null || d.Gp == null || d.Pen == null) continue;
+                        target.DrawPath(d.Pen, d.Gp);
+                    }
                 }
+            }
+        }
+
+        /// <summary>v3.0.11.1: 单元格背景层 (td background-color; 最先绘制; alpha = 全局 fill alpha × 30%, 与高亮同透明度策略)。</summary>
+        private static void DrawWmCellBgs(Graphics target, List<WmInkGroup> groups, List<WmCellBg> cellBgs)
+        {
+            if (cellBgs == null || cellBgs.Count == 0) return;
+            int a = 80;
+            if (groups != null && groups.Count > 0 && groups[0].Fill is SolidBrush)
+            {
+                int fillA = ((SolidBrush)groups[0].Fill).Color.A;
+                a = fillA * 30 / 100;
+            }
+            if (a < 1) a = 1;
+            if (a > 255) a = 255;
+            for (int i = 0; i < cellBgs.Count; i++)
+            {
+                WmCellBg bg = cellBgs[i];
+                if (bg.Rect.Width <= 0f || bg.Rect.Height <= 0f) continue;
+                using (SolidBrush hb = new SolidBrush(Color.FromArgb(a, bg.R, bg.G, bg.B)))
+                    target.FillRectangle(hb, bg.Rect.X, bg.Rect.Y, bg.Rect.Width, bg.Rect.Height);
             }
         }
 
@@ -4205,7 +4337,7 @@ namespace NetGuard.Watermark
                             }
                             g.TranslateTransform(x, y);
                             g.RotateTransform(_angle);
-                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
+                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
                             g.ResetTransform();
                         }
                         rowIdx++;
@@ -4327,7 +4459,7 @@ namespace NetGuard.Watermark
                                                 g.SetClip(band, CombineMode.Replace);
                                                 g.TranslateTransform(firstOrigin, y);
                                                 g.RotateTransform(_angle);
-                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
+                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
                                                 g.ResetTransform();
                                             }
                                             finally
