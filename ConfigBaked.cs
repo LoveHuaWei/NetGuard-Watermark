@@ -6,6 +6,7 @@ internal static class BakedConfig
     public const int ServerPort = 8888;
     public const int TcpPort = 8889;
     public const string UninstallKeyHash = "4785507d686d918efb022c81796ea945";
+    public const string Company = "";
     public const string OverlayExe = "WatermarkOverlay.exe";
     public const string GuardExe = "WatermarkGuard.exe";
     public const string ServiceExe = "WatermarkService.exe";

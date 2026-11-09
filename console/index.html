@@ -348,8 +348,9 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="text" id="f_company" maxlength="64" value="" oninput="renderPreview()">
         </div>
         <div class="form-item wide">
-          <label>水印文字模板 <span class="hint">支持真实回车多行，≤256字</span></label>
-          <textarea id="f_template">{username} | {empId} | {dept} | {ip} | {time}</textarea>
+          <label>水印文字模板 <span class="hint">支持真实回车多行，≤256字（含标记）</span></label>
+          <textarea id="f_template" oninput="renderPreview()">{username} | {empId} | {dept} | {ip} | {time}</textarea>
+          <div class="hint" style="margin:4px 0 0;">每行行首可写标记：[size=26] 字号(8~60)、[b] 加粗、[center]/[right]/[left] 对齐，可组合，如 [size=26][b]公司</div>
         </div>
         <div class="form-item">
           <label>时间格式 <span class="hint">{time} 变量</span></label>
@@ -477,6 +478,15 @@ table.data tr:hover td { background: #f8fbff; }
             <option value="0">关闭 (始终显示)</option>
           </select>
           <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域暂时隐藏，移开恢复。</div>
+        </div>
+        <div class="form-item">
+          <label>悬停时</label>
+          <select id="b_hover_action" onchange="updateBadgePreview()">
+            <option value="hide" selected>隐藏 (hide)</option>
+            <option value="move">移到对角 (move)</option>
+            <option value="none">不做处理 (none)</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域时的行为</div>
         </div>
         <div class="form-item">
           <label>每个显示器各显示一份</label>
@@ -1511,6 +1521,9 @@ table.data tr:hover td { background: #f8fbff; }
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
     $("b_hover_hide").value = (flat.badgeHideOnHover === false) ? "0" : "1";
+    var hoverAction = String(flat.badgeHoverAction || "hide").toLowerCase();
+    if (hoverAction !== "move" && hoverAction !== "none") hoverAction = "hide";
+    $("b_hover_action").value = hoverAction;
     $("b_per_monitor").value = (flat.badgePerMonitor === false) ? "0" : "1";
     $("b_text").value = flat.badgeText || "泄露必究，拍照留痕";
     $("b_size").value = flat.badgeFontSize || 17;
@@ -1614,6 +1627,7 @@ table.data tr:hover td { background: #f8fbff; }
   function buildBadgeFields(obj) {
     obj.badgeEnabled = $("b_on").value === "1";
     obj.badgeHideOnHover = $("b_hover_hide").value === "1";
+    obj.badgeHoverAction = $("b_hover_action").value;
     obj.badgePerMonitor = $("b_per_monitor").value === "1";
     obj.badgeText = ($("b_text").value || "").replace(/^\s+|\s+$/g, "").substring(0, 32) || "泄露必究，拍照留痕";
     obj.badgeFontSize = Math.max(8, Math.min(60, parseInt($("b_size").value, 10) || 17));
@@ -1709,6 +1723,36 @@ table.data tr:hover td { background: #f8fbff; }
     return { r: r, g: g, b: b };
   }
 
+  function parseLineMarks(line) {
+    var globalSize = parseInt($("f_fontSize").value, 10) || 16;
+    if (globalSize < 8) globalSize = 8;
+    if (globalSize > 60) globalSize = 60;
+    var text = String(line || "");
+    var size = globalSize;
+    var bold = false;
+    var align = "left";
+    while (text.length > 0) {
+      var match = /^\[([^\]]*)\]/.exec(text);
+      if (!match) break;
+      var mark = match[1].toLowerCase();
+      if (mark === "b") {
+        bold = true;
+      } else if (mark === "center" || mark === "right" || mark === "left") {
+        align = mark;
+      } else if (mark.indexOf("size=") === 0) {
+        var sizeText = mark.substring(5);
+        size = globalSize;
+        if (/^[+-]?\d+$/.test(sizeText)) {
+          size = Math.max(8, Math.min(60, parseInt(sizeText, 10)));
+        }
+      } else {
+        break;
+      }
+      text = text.substring(match[0].length);
+    }
+    return { text: text, size: size, bold: bold, align: align };
+  }
+
   window.renderPreview = function () {
     var canvas = $("previewCanvas");
     if (!canvas || !canvas.getContext) return;
@@ -1754,10 +1798,26 @@ table.data tr:hover td { background: #f8fbff; }
     var text = expandTemplate($("f_template").value || "");
     text = text.split("\\n").join("\n");
 
+    var lines = text.split("\n");
+    var lineInfo = [];
+    var lineWidths = [];
+    var lineH = [];
+    var blockW = 0;
+    var totalLineH = 0;
+    var fontFamily = $("f_fontFamily").value || "Microsoft YaHei";
+
     ctx.save();
-    ctx.font = (bold ? "bold " : "") + fontSize + 'px "' + ($("f_fontFamily").value || "Microsoft YaHei") + '"';
-    ctx.textAlign = "center";
+    ctx.textAlign = "left";
     ctx.textBaseline = "middle";
+    for (var mi = 0; mi < lines.length; mi++) {
+      lineInfo[mi] = parseLineMarks(lines[mi]);
+      lineH[mi] = lineInfo[mi].size * 1.5;
+      totalLineH += lineH[mi];
+      ctx.font = ((bold || lineInfo[mi].bold) ? "bold " : "") + lineInfo[mi].size + 'px "' + fontFamily + '"';
+      lineWidths[mi] = ctx.measureText(lineInfo[mi].text).width;
+      if (lineWidths[mi] > blockW) blockW = lineWidths[mi];
+    }
+    var startY = -totalLineH / 2;
     var alpha = opacity / 255;
     var rad = angle * Math.PI / 180;
 
@@ -1770,11 +1830,14 @@ table.data tr:hover td { background: #f8fbff; }
         ctx.rotate(rad);
         ctx.globalAlpha = alpha;
         ctx.fillStyle = "rgb(" + rgb.r + "," + rgb.g + "," + rgb.b + ")";
-        var lines = text.split("\n");
-        var lh = fontSize * 1.5;
-        var startY = -(lines.length - 1) * lh / 2;
+        var lineY = startY;
         for (var li = 0; li < lines.length; li++) {
-          ctx.fillText(lines[li], 0, startY + li * lh);
+          ctx.font = ((bold || lineInfo[li].bold) ? "bold " : "") + lineInfo[li].size + 'px "' + fontFamily + '"';
+          var lineX = -blockW / 2;
+          if (lineInfo[li].align === "center") lineX += (blockW - lineWidths[li]) / 2;
+          else if (lineInfo[li].align === "right") lineX += blockW - lineWidths[li];
+          ctx.fillText(lineInfo[li].text, lineX, lineY + lineH[li] / 2);
+          lineY += lineH[li];
         }
         ctx.restore();
       }
@@ -1977,6 +2040,9 @@ table.data tr:hover td { background: #f8fbff; }
         syncPickerFromText();
         if (p.adaptiveColor !== undefined) $("f_adaptive").value = p.adaptiveColor ? "1" : "0";
         $("b_hover_hide").value = (p.badgeHideOnHover === false) ? "0" : "1";
+        var savedHoverAction = String(p.badgeHoverAction || "hide").toLowerCase();
+        if (savedHoverAction !== "move" && savedHoverAction !== "none") savedHoverAction = "hide";
+        $("b_hover_action").value = savedHoverAction;
         $("b_per_monitor").value = (p.badgePerMonitor === false) ? "0" : "1";
         if ($("v_vault")) $("v_vault").value = (p.shot_vault === "off" || p.shot_vault === false) ? "off" : "on";
         if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
@@ -2523,6 +2589,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
         ["悬停隐藏标语", f.badgeHideOnHover === false ? "关" : "开"],
+        ["悬停行为", f.badgeHoverAction === "move" ? "移到对角 (move)" : (f.badgeHoverAction === "none" ? "不做处理 (none)" : "隐藏 (hide)")],
         ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
         ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
         ["公司名", f.company || ""],

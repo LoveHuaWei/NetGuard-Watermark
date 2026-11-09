@@ -2,6 +2,26 @@
 
 版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
 
+## v3.0.9（2026-11-09）：富文本水印（逐行字号/加粗/对齐）+ 标语悬停移对角 + 公司名烘焙
+
+三个需求：水印要 Word 式富文本（公司行大字号占两行、其余对齐）；标语悬停除隐藏外加"移到对角"行为；`{company}` 离线终端无值。
+
+- **富文本逐行样式**：模板每行行首可写标记（可组合、无闭合）：`[size=8~60]`（该行字号，钳制）、`[b]`（加粗）、`[left]/[center]/[right]`（行块内对齐）。示例 `[size=26][b]公司` + `姓名 max` + `{ip} {time}` → 公司行大字号视觉占两行、其余对齐。实现：新增 `WmLine`/`ParseWmLines`/`ComputeLineOffsets`（行高=size*1.45）/`ComputeAlignOffsets`（块宽=各行 max 宽，left=0/center=(W-w)/2/right=W-w，加在旋转前块坐标系）/`BuildWmPath`；周期位图、单块绘制、矢量回退、左缘修复四条渲染路径全部逐行适配；让位高度 3 处改总行高；`WmFontCache` 按 (size,bold) 去重缓存 Font（D=去重组合数，周期稳态 D+2 个/秒与旧版持平）。标记经 KV/JSON 通道零转义风险；displayText 入双签名 → 标记变化自动重绘+周期重建。**未知标记按普通文本**（不吞字）。控制台 `parseLineMarks` JS 镜像解析 + 预览逐行渲染所见即所得。
+- **标语悬停行为 `badge_hover_action`**（默认 `hide`，白名单外回退 hide）：`hide`=现状隐藏；`move`=悬停时移到**对角**（比例镜像 1000-PosX/1000-PosY；默认右上 margin 分支镜像为左下 margin），水印在原角铺回、对角让位，鼠标离开回位；`none`=不做处理。**防振荡设计**：`_badgeRectCache` 永远存源位置做悬停判定锚，镜像位置只用于绘制与让位。`_badgeHideOnHover` 仍是悬停总开关。
+- **公司名烘焙 `NG_COMPANY`**：`build_all.bat` Step 0 新增公司名输入（环境变量/交互，默认空）→ ConfigBaked.cs `Company` 字段 → 终端离线也有公司名，服务端策略非空仍可覆盖。**修复构建编码缺陷**：cmd echo 按 CP936 写 ConfigBaked.cs 而 csc 按 UTF-8 读，中文公司名会烘焙成乱码——公司名现转 **`\uXXXX` 纯 ASCII 转义**写入（任何构建机代码页安全，实测 exe 内 UTF-16 字符串正确）。
+- 服务端 `badgeHoverAction` 键全链贯通（默认 JSON/KV 值白名单/flat 三级回退/FlatStringFields）；控制台：标语卡片"悬停时"下拉、模板标记语法提示、富文本预览。
+
+### 已知取舍
+- 模板 256 字符钳制含标记字符；大字号行抬高内容盒 → 周期位图更易回退矢量路径（既有保护，显示一致）。
+- `move` 悬停中截图会拍到**对角**的标语（原角平铺水印）——需标语必现场景选 hide/none。
+- 烘焙公司名对旧版终端无效（需重装升级）；策略下发公司名与烘焙值"非空覆盖、空不清除"。
+
+### 验证（2026-11-09）
+- 双运行时编译 0 error（.NET 3.5 csc 四组件 / .NET 8 dotnet build）；控制台 node --check + Acorn ES5 检查通过；`NG_COMPANY=烘焙测试公司` 测试构建实测 exe 内含正确 UTF-16 公司名（编码修复验证），生产参数（20.8.254.57/666888）重建后烘焙值恢复空、`ConfigBaked.cs` 与策略可覆盖语义一致。
+- 干净数据目录端到端实测：默认 KV `badge_hover_action=hide`；`move` 切换 → KV=move；非法值 `jump` → 回退 hide；定向覆盖往返（targetScope 一台，全局模板更新后定向仍保持差异并继承）；**富文本模板** `[size=26][b]公司\n姓名 max\n{ip} {time}` 下发 → KV 单行字面量 `\n` 且标记原样保留、flat JSON 转义换行、`/api/effective` 三行正确；`company=端到端公司`、`timeFormat=HH:mm` 随行下发正确；回归：畸形 JSON 400 / 空 offline 400 / `badge_hide_on_hover`/`badge_per_monitor`/`time_format` 不受影响。
+- Overlay 静态审计边界：未知标记按文本、`_badgeHideOnHover=false` 关停所有悬停行为、镜像 margin 哨兵 -2 仅内部使用（策略值 0~1000 无冲突）。
+- **现场验收项（本机无法替代）**：双屏/三屏对角移动与逐屏判定；富文本真机渲染（公司行大字号占两行+对齐+预览一致性）；悬停隐藏模式回归。
+
 ## v3.0.8（2026-11-09）：多屏标语 + 时间格式可调 + 公司名/多行模板
 
 三个水印增强需求：

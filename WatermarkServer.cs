@@ -397,6 +397,7 @@ namespace NetGuard.Server
                 "  \"watermarkEnabled\": true,\n" +
                 "  \"badgeEnabled\": true,\n" +
                 "  \"badgeHideOnHover\": true,\n" +
+                "  \"badgeHoverAction\": \"hide\",\n" +
                 "  \"badgePerMonitor\": true,\n" +
                 "  \"badgeText\": \"泄露必究，拍照留痕\",\n" +
                 "  \"badgeFontSize\": 17,\n" +
@@ -3757,6 +3758,9 @@ namespace NetGuard.Server
                 if (be.Length > 0) sb.AppendLine("badge_enabled=" + ((be == "1" || be.ToLower() == "true") ? "1" : "0"));
                 string bhh = ExtractJsonVal(json, "badgeHideOnHover");
                 if (bhh.Length > 0) sb.AppendLine("badge_hide_on_hover=" + ((bhh == "1" || bhh.ToLower() == "true") ? "1" : "0"));
+                string bha = ExtractJsonVal(json, "badgeHoverAction").ToLower();
+                if (bha != "move" && bha != "none") bha = "hide";
+                KvPut(sb, "badge_hover_action", bha);
                 string bpm = ExtractJsonVal(json, "badgePerMonitor");
                 if (bpm.Length > 0) sb.AppendLine("badge_per_monitor=" + ((bpm == "1" || bpm.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "badge_text", ExtractJsonVal(json, "badgeText"));
@@ -5062,6 +5066,13 @@ namespace NetGuard.Server
             if (HasJsonField(policyJson, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(policyJson, "badgeHideOnHover");
             else if (HasJsonField(currentFlat, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(currentFlat, "badgeHideOnHover");
             else badgeHideOnHover = true;
+            string badgeHoverAction;
+            if (HasJsonField(policyJson, "badgeHoverAction")) badgeHoverAction = ExtractJsonString(policyJson, "badgeHoverAction");
+            else if (HasJsonField(currentFlat, "badgeHoverAction")) badgeHoverAction = ExtractJsonString(currentFlat, "badgeHoverAction");
+            else badgeHoverAction = "hide";
+            badgeHoverAction = badgeHoverAction.Trim().ToLowerInvariant();
+            if (badgeHoverAction.Length > 16) badgeHoverAction = badgeHoverAction.Substring(0, 16);
+            if (badgeHoverAction != "move" && badgeHoverAction != "none") badgeHoverAction = "hide";
             bool badgePerMonitor;
             if (HasJsonField(policyJson, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(policyJson, "badgePerMonitor");
             else if (HasJsonField(currentFlat, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(currentFlat, "badgePerMonitor");
@@ -5154,6 +5165,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"watermarkEnabled\": ").Append(watermarkEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHideOnHover\": ").Append(badgeHideOnHover ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"badgeHoverAction\": ").Append(JsonQuote(badgeHoverAction)).Append(",\n");
             sbFlat.Append("  \"badgePerMonitor\": ").Append(badgePerMonitor ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeText\": ").Append(JsonQuote(badgeText)).Append(",\n");
             sbFlat.Append("  \"badgeFontSize\": ").Append(badgeFontSize).Append(",\n");
@@ -5184,7 +5196,7 @@ namespace NetGuard.Server
         // ══════════════════════════════════════════════════════════════
         private static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "timeFormat", "company", "fontFamily", "colorRgb", "screenshotPolicy",
-            "badgeText", "badgeColorRgb", "badgeBgColorRgb",
+            "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
         private static readonly string[] FlatNumberFields = new string[] {

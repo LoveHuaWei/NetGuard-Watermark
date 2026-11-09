@@ -195,7 +195,21 @@ set "CFG_UPWD="
 if defined NG_UNINSTALL_PWD set "CFG_UPWD=!NG_UNINSTALL_PWD!"
 if not defined CFG_UPWD set /p "CFG_UPWD=    Uninstall password (ASCII only, Enter = default 666888): "
 if not defined CFG_UPWD set "CFG_UPWD=666888"
-echo      - [OK] Baking: server=!CFG_IP!:!CFG_PORT!  tcp=!CFG_TCP!  uninstall_key=[MD5 hash]
+:: v3.0.9: company name baking (NG_COMPANY env var, default empty) - baked local
+:: default for the {company} template variable; server policy key "company" overrides.
+set "CFG_COMPANY="
+if defined NG_COMPANY set "CFG_COMPANY=!NG_COMPANY!"
+if not defined CFG_COMPANY set /p "CFG_COMPANY=    Company name for {company} (Enter = empty; server policy overrides): "
+if not defined CFG_COMPANY set "CFG_COMPANY="
+:: v3.0.9: company must survive the codepage gap - cmd echo writes CP936 bytes into
+:: ConfigBaked.cs while csc reads it as UTF-8 (/codepage:65001). Convert to pure-ASCII
+:: \uXXXX C# escapes so the file stays ASCII on any build machine codepage.
+set "CFG_COMPANY_CS="
+if defined CFG_COMPANY (
+    for /f "usebackq delims=" %%U in (`powershell -NoProfile -Command "$s=$env:CFG_COMPANY;$o='';if($s){foreach($c in $s.ToCharArray()){$o+='\u{0:x4}' -f [int]$c}};$o"`) do set "CFG_COMPANY_CS=%%U"
+)
+if defined CFG_COMPANY if not defined CFG_COMPANY_CS echo      - [WARN] company escape conversion failed - baking empty company.
+echo      - [OK] Baking: server=!CFG_IP!:!CFG_PORT!  tcp=!CFG_TCP!  uninstall_key=[MD5 hash]  company=[!CFG_COMPANY!]
 echo.
 
 :: ©§©§ Step 0b: –∂‘ÿ√‹¬Î MD5 ©§©§
@@ -249,6 +263,7 @@ echo.
     echo     public const int ServerPort = !CFG_PORT!;
     echo     public const int TcpPort = !CFG_TCP!;
     echo     public const string UninstallKeyHash = "!BAKE_HASH!";
+    echo     public const string Company = "!CFG_COMPANY_CS!";
     echo     public const string OverlayExe = "!NG_OVERLAY!";
     echo     public const string GuardExe = "!NG_GUARD!";
     echo     public const string ServiceExe = "!NG_SERVICE!";
