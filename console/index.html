@@ -118,6 +118,7 @@ input[type="text"], input[type="number"], select, textarea {
 input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
   border-color: #2456e6; box-shadow: 0 0 0 3px rgba(36, 86, 230, 0.12); background: #ffffff;
 }
+textarea#f_template { width: 100%; height: 88px; min-height: 88px; line-height: 1.5; resize: vertical; }
 input[type="range"] { width: 100%; height: 30px; }
 .range-val { display: inline-block; min-width: 64px; font-weight: 700; color: #2456e6; }
 
@@ -342,9 +343,24 @@ table.data tr:hover td { background: #f8fbff; }
           <label>所属部门</label>
           <input type="text" id="f_dept" value="核心业务研发部">
         </div>
+        <div class="form-item">
+          <label>公司名称 <span class="hint">供 {company} 变量使用，≤64字</span></label>
+          <input type="text" id="f_company" maxlength="64" value="" oninput="renderPreview()">
+        </div>
         <div class="form-item wide">
-          <label>水印文字模板</label>
-          <input type="text" id="f_template" value="{username} | {empId} | {dept} | {ip} | {time}">
+          <label>水印文字模板 <span class="hint">支持真实回车多行，≤256字</span></label>
+          <textarea id="f_template">{username} | {empId} | {dept} | {ip} | {time}</textarea>
+        </div>
+        <div class="form-item">
+          <label>时间格式 <span class="hint">{time} 变量</span></label>
+          <select id="f_time_format" onchange="onTimeFormatChange()">
+            <option value="yyyy-MM-dd HH:mm" selected>日期+到分钟 yyyy-MM-dd HH:mm</option>
+            <option value="yyyy-MM-dd HH:mm:ss">完整到秒 yyyy-MM-dd HH:mm:ss</option>
+            <option value="HH:mm:ss">仅时间到秒 HH:mm:ss</option>
+            <option value="HH:mm">仅时分 HH:mm</option>
+            <option value="__custom">自定义</option>
+          </select>
+          <input type="text" id="f_time_custom" maxlength="32" value="yyyy-MM-dd HH:mm" style="display:none;margin-top:8px;" onchange="onTimeCustomChange()">
         </div>
       </div>
       <div class="form-row">
@@ -354,6 +370,7 @@ table.data tr:hover td { background: #f8fbff; }
             <span class="inline-code">{username}</span> 用户名 &nbsp;
             <span class="inline-code">{empId}</span> 工号 &nbsp;
             <span class="inline-code">{dept}</span> 部门 &nbsp;
+            <span class="inline-code">{company}</span> 公司名 &nbsp;
             <span class="inline-code">{ip}</span> IP &nbsp;
             <span class="inline-code">{mac}</span> MAC &nbsp;
             <span class="inline-code">{time}</span> 实时时钟 &nbsp;
@@ -460,6 +477,14 @@ table.data tr:hover td { background: #f8fbff; }
             <option value="0">关闭 (始终显示)</option>
           </select>
           <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域暂时隐藏，移开恢复。</div>
+        </div>
+        <div class="form-item">
+          <label>每个显示器各显示一份</label>
+          <select id="b_per_monitor" onchange="updateBadgePreview()">
+            <option value="1">开启 (每个显示器一份)</option>
+            <option value="0">关闭 (仅虚拟屏右上角一份)</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">多显示器终端分别在每块屏幕右上角显示标语。</div>
         </div>
         <div class="form-item">
           <label>标语内容 (≤32字)</label>
@@ -1420,11 +1445,50 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.pnGo = pnGo;   // 导航按钮 onclick 属性需要全局可见
 
+  var DEFAULT_TIME_FORMAT = "yyyy-MM-dd HH:mm";
+  function cleanTimeFormat(fmt) {
+    var v = String(fmt === undefined || fmt === null ? "" : fmt).replace(/[\r\n{}]/g, "");
+    if (v.length > 32) v = v.substring(0, 32);
+    return v || DEFAULT_TIME_FORMAT;
+  }
+  function getSelectedTimeFormat() {
+    var sel = $("f_time_format");
+    if (!sel) return DEFAULT_TIME_FORMAT;
+    if (sel.value !== "__custom") return cleanTimeFormat(sel.value);
+    return cleanTimeFormat($("f_time_custom").value);
+  }
+  function syncTimeFormatCustom() {
+    var sel = $("f_time_format");
+    if (sel && $("f_time_custom")) $("f_time_custom").style.display = sel.value === "__custom" ? "block" : "none";
+  }
+  function setTimeFormatControls(fmt) {
+    var v = cleanTimeFormat(fmt);
+    var sel = $("f_time_format");
+    var found = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === v) { found = true; break; }
+    }
+    sel.value = found ? v : "__custom";
+    $("f_time_custom").value = v;
+    syncTimeFormatCustom();
+  }
+  window.onTimeFormatChange = function () {
+    syncTimeFormatCustom();
+    renderPreview();
+  };
+  window.onTimeCustomChange = function () {
+    var el = $("f_time_custom");
+    el.value = cleanTimeFormat(el.value);
+    renderPreview();
+  };
+
   /* ── 表单 ── */
   function fillFormFromFlat(flat) {
     $("f_name").value = "当前生效策略";
     $("f_dept").value = flat.dept || "";
     $("f_template").value = flat.template || "{username} | {empId} | {dept} | {ip} | {time}";
+    setTimeFormatControls(flat.timeFormat || DEFAULT_TIME_FORMAT);
+    $("f_company").value = flat.company || "";
     $("f_opacity").value = flat.opacity || 22;
     $("f_fontSize").value = flat.fontSize || 16;
     var ff = flat.fontFamily || "Microsoft YaHei";
@@ -1447,6 +1511,7 @@ table.data tr:hover td { background: #f8fbff; }
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
     $("b_hover_hide").value = (flat.badgeHideOnHover === false) ? "0" : "1";
+    $("b_per_monitor").value = (flat.badgePerMonitor === false) ? "0" : "1";
     $("b_text").value = flat.badgeText || "泄露必究，拍照留痕";
     $("b_size").value = flat.badgeFontSize || 17;
     $("b_color").value = rgbToHex(flat.badgeColorRgb || "178,34,34");
@@ -1549,6 +1614,7 @@ table.data tr:hover td { background: #f8fbff; }
   function buildBadgeFields(obj) {
     obj.badgeEnabled = $("b_on").value === "1";
     obj.badgeHideOnHover = $("b_hover_hide").value === "1";
+    obj.badgePerMonitor = $("b_per_monitor").value === "1";
     obj.badgeText = ($("b_text").value || "").replace(/^\s+|\s+$/g, "").substring(0, 32) || "泄露必究，拍照留痕";
     obj.badgeFontSize = Math.max(8, Math.min(60, parseInt($("b_size").value, 10) || 17));
     obj.badgeColorRgb = hexToRgb($("b_color").value);
@@ -1597,17 +1663,32 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 预览渲染 (与客户端 GDI+ 逻辑一致) ── */
+  function formatPreviewTime(now, fmt) {
+    function pad2(n) { return (n < 10 ? "0" : "") + n; }
+    function pad3(n) { return (n < 10 ? "00" : (n < 100 ? "0" : "")) + n; }
+    var h12 = now.getHours() % 12;
+    if (h12 === 0) h12 = 12;
+    var out = cleanTimeFormat(fmt);
+    out = out.replace(/yyyy/g, String(now.getFullYear())).replace(/yy/g, pad2(now.getFullYear() % 100));
+    out = out.replace(/MM/g, pad2(now.getMonth() + 1)).replace(/M/g, String(now.getMonth() + 1));
+    out = out.replace(/dd/g, pad2(now.getDate())).replace(/d/g, String(now.getDate()));
+    out = out.replace(/HH/g, pad2(now.getHours())).replace(/H/g, String(now.getHours()));
+    out = out.replace(/hh/g, pad2(h12)).replace(/h/g, String(h12));
+    out = out.replace(/mm/g, pad2(now.getMinutes())).replace(/m/g, String(now.getMinutes()));
+    out = out.replace(/ss/g, pad2(now.getSeconds())).replace(/s/g, String(now.getSeconds()));
+    out = out.replace(/fff/g, pad3(now.getMilliseconds())).replace(/tt/g, now.getHours() < 12 ? "AM" : "PM");
+    return out;
+  }
   function expandTemplate(tpl) {
     var now = new Date();
-    function pad2(n) { return (n < 10 ? "0" : "") + n; }
-    var timeStr = now.getFullYear() + "-" + pad2(now.getMonth() + 1) + "-" + pad2(now.getDate()) +
-                  " " + pad2(now.getHours()) + ":" + pad2(now.getMinutes()) + ":" + pad2(now.getSeconds());
+    var timeStr = formatPreviewTime(now, getSelectedTimeFormat());
     var deptVal = $("f_dept").value || "核心业务研发部";
     var out = tpl;
     var rules = [
       ["username", "zhangsan"], ["user", "zhangsan"],
       ["empId", "GD1024"], ["empid", "GD1024"],
       ["dept", deptVal], ["department", deptVal],
+      ["company", $("f_company") ? $("f_company").value : "XX公司"],
       ["ip", "10.20.31.105"], ["mac", "A4:BB:6D:3E:82:1C"],
       ["time", timeStr], ["TIME", timeStr],
       ["deviceId", "PC-DEMO-01"], ["host", "PC-DEMO-01"]
@@ -1737,6 +1818,8 @@ table.data tr:hover td { background: #f8fbff; }
       visibleWatermark: {
         enabled: $("f_watermark_enabled").value !== "0",
         contentPattern: $("f_template").value,
+        timeFormat: getSelectedTimeFormat(),
+        company: String($("f_company").value || "").replace(/[\r\n]/g, "").substring(0, 64),
         opacity: Math.round(opacity255 / 255 * 1000) / 1000,
         fontSize: parseInt($("f_fontSize").value, 10) || 16,
         rotation: parseInt($("f_angle").value, 10) || 0,
@@ -1873,6 +1956,8 @@ table.data tr:hover td { background: #f8fbff; }
         $("f_dept").value = p.dept || "";
         var vw = p.visibleWatermark || {};
         $("f_template").value = vw.contentPattern || "";
+        setTimeFormatControls(vw.timeFormat !== undefined ? vw.timeFormat : (p.timeFormat || DEFAULT_TIME_FORMAT));
+        $("f_company").value = vw.company !== undefined ? vw.company : (p.company || "");
         if (vw.opacity !== undefined && vw.opacity !== null) {
           var op = Number(vw.opacity);
           if (op > 0 && op <= 1) op = Math.round(op * 255);
@@ -1892,6 +1977,7 @@ table.data tr:hover td { background: #f8fbff; }
         syncPickerFromText();
         if (p.adaptiveColor !== undefined) $("f_adaptive").value = p.adaptiveColor ? "1" : "0";
         $("b_hover_hide").value = (p.badgeHideOnHover === false) ? "0" : "1";
+        $("b_per_monitor").value = (p.badgePerMonitor === false) ? "0" : "1";
         if ($("v_vault")) $("v_vault").value = (p.shot_vault === "off" || p.shot_vault === false) ? "off" : "on";
         if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
         if ($("v_days")) $("v_days").value = (p.shot_vault_days === 0 || p.shot_vault_days) ? p.shot_vault_days : 90;
@@ -2437,6 +2523,9 @@ table.data tr:hover td { background: #f8fbff; }
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
         ["悬停隐藏标语", f.badgeHideOnHover === false ? "关" : "开"],
+        ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
+        ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
+        ["公司名", f.company || ""],
         ["存证", (f.shot_vault === "off" ? "关" : "开") + " · 配额 " + (f.shot_vault_max_mb || 512) + "MB · 保留 " + (f.shot_vault_days == 0 ? "仅按容量" : (f.shot_vault_days || 90) + "天")],
         ["一键取回", (f.forensic_fetch === "off" ? "关" : "开")]
       ];

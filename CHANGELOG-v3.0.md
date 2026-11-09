@@ -2,6 +2,25 @@
 
 版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
 
+## v3.0.8（2026-11-09）：多屏标语 + 时间格式可调 + 公司名/多行模板
+
+三个水印增强需求：
+
+- **多屏标语（`badge_per_monitor`，默认开）**：双屏/三屏时右上角威慑标语**每个显示器各显示一份**（此前仅虚拟屏右上角=最右屏一份）。Overlay 按 `Screen.AllScreens` 逐屏计算标语区域（位图本地坐标=屏 Bounds 减虚拟屏原点，比例定位/钳制用单屏宽高，`_badgePosX<0` 锚定该屏右缘）；三个让位函数（`ClearSkippedWatermarkTiles`/`RepairLeftEdgeTiles`/`DrawWatermarkTilesByVector`）与悬停检测由单 rect 改 **rect 列表**（"与任一屏标语相交即让位/悬停"——外层按屏循环调用会互毁，Repair 会把其他屏让位区补画回去）；悬停隐藏对每份独立判定。关闭时保持旧版虚拟屏单份行为。
+- **时间格式可调（`time_format`，默认 `yyyy-MM-dd HH:mm`）**：`{time}` 变量的时间格式改为策略键下发，控制台提供预设下拉（日期+到分钟【默认】/完整到秒/仅时间到秒/仅时分/自定义 .NET 格式串）。**无秒格式下 displayText 每分钟才变化，渲染签名自动把重绘降为每分钟一次（更省 CPU）**。非法/空格式回退秒级默认（try/catch FormatException）；值过滤换行与花括号（防二次展开），≤32 字符。**默认值从到秒改为到分钟**——升级后全网水印时间不再显示秒，需要秒级时在控制台切回。
+- **公司名 + 多行模板（`company` 键 + `{company}` 变量）**：新增公司名策略键（≤64 字），模板里 `{company}` 引用——改公司名只改一处不必重发模板。控制台模板输入框改**多行文本框**（真实回车换行）；渲染层本就按 `\n`（字面量或真换行）逐行排版且周期位图按行数自适应，多行无上限。**多行传输修复**：`BuildPolicyKvText` 的 template 值先把真实换行转**字面量 `\n`** 再进 KV（此前 `KvPut` 剥换行会把多行压扁，破坏 HKLM 断网容灾通道）；JSON 通道本就无损。template 增长钳制 256 字符。
+- 服务端三键全链路贯通（默认 JSON/KV/flat 三级回退/`FlatStringFields`/`FlatBoolFields`）；`FlatBoolValue` 对 `badgePerMonitor` 同样加缺省 true 特例（旧历史 flat 缺键不能当 false）。控制台：标语卡片新增"每个显示器各显示一份"开关、策略中心新增公司名称/时间格式控件、有效策略预览加三行；预览 `expandTemplate` 按所选格式生成时间并展开 `{company}`。
+- Guard 零改动（未知键忽略）。
+
+### 已知取舍
+- 三项新能力均需**升级终端**（旧 exe 忽略新键）；升级后多屏终端每屏出现标语（正是需求）、时间默认变到分钟（控制台可切回）。
+
+### 验证（2026-11-09）
+- 双运行时编译 0 error（.NET 3.5 csc 四组件 / .NET 8 `dotnet build`）；控制台 node --check + jsc ES5 检查 exit 0；`NG_SERVER_IP=20.8.254.57` 生产参数构建，`ConfigBaked.cs` 与上版逐字节一致。
+- 干净数据目录端到端实测：默认 KV `badge_per_monitor=1`/`time_format=yyyy-MM-dd HH:mm`/`company`（空不输出）；**多行模板**（`{company}`+姓名+IP+时间 三行）POST → flat JSON 保留转义换行、**KV 文本为单行字面量 `\n`**、`/api/effective` 正确；定向覆盖 `targetScope=PC-MULTI-01`（company/timeFormat 差异覆盖、template 多行继承）往返正确；P1 闸门回归（畸形 JSON 400 / 空 offline 400）与 `badge_hide_on_hover` 回归通过。
+- 双方实施自测（Overlay csc 0 error；Server/控制台含 Unicode 转义载荷端到端、定向 A/B 幂等 upsert、钳制实测 256/32/64）全部通过。
+- **现场验收项（本机单屏无法替代）**：双屏/三屏每屏标语各一份（含悬停逐屏判定）；`time_format` 到分钟后的水印显示与每分钟重绘的 CPU 降频；多行模板真机渲染效果（公司名多行排版）。
+
 ## v3.0.7（2026-11-06）：服务端输入校验修复（规模验证发现的 P1-1/P1-2）
 
 v3.0.6 完整性与规模验证（见其验证节）发现的两个服务端 P1，本批修复并实测回归通过：

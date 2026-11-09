@@ -1,59 +1,67 @@
-# 右上角威慑标语：鼠标悬停暂时隐藏
+# 水印增强批：多屏标语 + 时间格式可调 + 公司名/多行模板
 
 ## Context
 
-终端屏幕右上角的红色威慑标语（"泄露必究，拍照留痕"+底纹）会遮挡用户实际要点选的右上角搜索框。需求：**鼠标移入标语底纹区域时暂时隐藏标语，移开后恢复**。你已选择落地方式：**新增策略键 `badge_hide_on_hover`，默认全网开启**，控制台可开关、支持定向策略。
+三个需求：① 双屏/三屏时红色标语只在最右屏显示一份，要求**每个显示器各显示一份**；② 水印 `{time}` 目前固定到秒，要求**可调且默认到分钟**；③ 模板要求**更自由的多行排版**——公司名（可能 1~2 行）在前、姓名/IP/时间在后。
 
-关键现状（已探查核实，行号基于当前源码）：
-- 标语整份内联绘制在 `RedrawLayeredWatermark()`（WatermarkOverlay.cs:1996），badgeRect 局部变量（:2054-2072），**不缓存**；底纹 :2118-2124，文字 :2125-2138；窗口覆盖整个虚拟屏（多屏只画一份，在虚拟屏右上角）
-- Overlay 窗口是鼠标穿透的（WS_EX_TRANSPARENT），收不到鼠标消息，**全项目目前无任何光标 API** → 必须轮询 `GetCursorPos`（Win2000+ API，XP 可用，符合工程 P/Invoke 惯例 ：95-356，`POINT` 结构已有）
-- 重绘签名短路在 :2035-2041（`BuildRenderSignature` :2248-2266，badge 字段已在签名内）；无现成 ForceRedraw，翻转时需 `_lastRenderSig=""; SafeRedrawLayeredWatermark()`（复位惯例 :2159/2212/2236）
-- Guard 对未知策略键静默忽略（WatermarkGuard.cs:1077-1145）→ **Guard 零改动**
+探查确认的关键现状（行号为当前源码）：渲染层对多行模板**已自适应**（`OVL:2087` 按字面量 `\n` 或真换行 Split，周期位图按 `lines.Length` 自适应、4M 像素上限与行数无关）；`displayText` 是渲染签名首项（`OVL:2321`）→ 时间格式无秒时**每分钟才真重绘**（签名短路 `OVL:2093-2098`），自动省 CPU；多屏标语需把三个让位函数与悬停链路从单 rect 改 rect 列表（外层按屏循环调用会互毁——`RepairLeftEdgeTiles` 会把其他屏让位区补画回去）；`Screen.AllScreens` .NET 3.5/XP 可用、与 `VirtualScreen` 同坐标系；**KV/HKLM 通道无法承载真换行**（`KvPut SRV:3781` 剥换行），多行必须字面量化 `\n`。
+
+## 落地决定（按你的需求取值）
+
+- 新键 `badge_per_monitor`（**默认 on**：每屏显示）；`time_format`（**默认 `yyyy-MM-dd HH:mm`**，可调回秒）；新键 `company` + 模板变量 `{company}`（默认空，控制台填公司名，模板里 `{company}` 引用，改公司名不用重发模板）
+- 控制台模板输入框改**多行文本框**（textarea，支持真实回车），多行经 JSON 通道无损、经 KV 通道字面量化后无损
 
 ## 改动清单
 
-### 1. WatermarkOverlay.cs（客户端，派 ng-client-expert / deepseek）
+### 1. WatermarkOverlay.cs（派 deepseek / ng-client-expert）
 
-- **新字段**（badge 字段区 :383-396 附近）：`_badgeHideOnHover`（默认 `true`）、`volatile bool _badgeHoverHidden`、`Rectangle _badgeRectCache = Rectangle.Empty`
-- **P/Invoke**：`[DllImport("user32.dll")] GetCursorPos`（加入 :95-356 区域，复用现有 `POINT`）
-- **RedrawLayeredWatermark**：
-  - badgeRect 算出后（~:2068）写入 `_badgeRectCache`；badge 关闭/文字为空时把缓存置 Empty、`_badgeHoverHidden` 置 false
-  - 跳过绘制：:2102 `if (!badgeRect.IsEmpty && !_badgeHoverHidden)`（同时跳过底纹与文字）
-  - 平铺铺回：:2090-2091 传给 `ClearSkippedWatermarkTiles`/`RepairLeftEdgeTiles` 的 rect 改为 `_badgeHoverHidden ? Rectangle.Empty : badgeRect`（Empty 早退安全，:2595）——隐藏期间该角平铺水印照常铺，视野自然
-- **悬停轮询**：新加 ~200ms WinForms Timer（完全仿 `_uiBeatTimer` 模式 :652-658，OnFormClosed 统一 Stop :775-778）。tick：`GetCursorPos` → 减 `SystemInformation.VirtualScreen.X/Y` 转位图本地坐标（与 badgeRect 同坐标系；已 SetProcessDPIAware 无需 DPI 换算）→ `_badgeRectCache.Contains(pt)`；**进出翻转时** `_lastRenderSig=""; SafeRedrawLayeredWatermark()`；`_badgeHideOnHover=false` 或缓存 Empty 时强制 hover=false
-- **签名**：`_badgeHideOnHover` 与 `_badgeHoverHidden` 加入 `BuildRenderSignature` badge 段（:2259-2264）双保险
-- **策略解析**：`ApplyPolicyKeyValueLines` badge 块（:1032-1059）加 `badge_hide_on_hover`（布尔解析仿 :1033 惯例）；`ParseServerConfigResponse` badge 段（:1301-1349）加 `badgeHideOnHover` JSON 字段
+**多屏标语**：
+- 字段区（:404 旁）：`_badgePerMonitor`（默认 true）；`_badgeRectCache`（:406）由 `Rectangle` 改 `List<Rectangle>`
+- badgeRect 计算段（:2112-2142）：`_badgePerMonitor` 时按 `Screen.AllScreens` 每屏计算（屏 rect 减 `VirtualScreen.X/Y` 转位图本地坐标；`_badgePosX/Y` 比例换算与屏幕内钳制改用**单屏宽高**；`_badgePosX<0` 锚定该屏右缘）；关闭时保持现有虚拟屏单份逻辑
+- badge 绘制块（:2172-2212）：循环每 rect 画底纹+文字
+- 三个让位函数（`ClearSkippedWatermarkTiles` :2664 / `RepairLeftEdgeTiles` :2703 / `DrawWatermarkTilesByVector` :2602）：`badgeRect` 参数改 rect 列表，三处 `IntersectsWith`（:2641-2644/:2683/:2758-2761）改"任一命中"，Empty 早退（:2666）改列表空判定
+- 悬停链路：tick 早退（:677）与 `Contains`（:694-698）改列表任一命中；缓存填充/清空（:2132-2140）改重建列表
+- 渲染签名 badge 段（:2335 旁）追加 `_badgePerMonitor`
 
-### 2. WatermarkServer.cs（服务端，派 ng-server-expert / kimi）
+**时间格式**：字段 `_timeFormat` 默认 `yyyy-MM-dd HH:mm`；`OVL:2065` 改 `DateTime.Now.ToString(_timeFormat)` 并 try/catch（FormatException 回退默认格式）；KV `time_format`（:1061 旁，过滤换行与 `{}`、长度 ≤32）+ JSON `timeFormat`（:1336 旁）
 
-- 默认策略 JSON（:378-413，badge 区 :396-406）：加 `"badgeHideOnHover": true`
-- `BuildFlatConfigFromPolicy`（:4891）：解析（:5008-5060 三级回退）+ flat JSON 输出（:5097-5107）
-- `BuildPolicyKvText`（:3700-3755）：badge 区加 `badge_hide_on_hover=1/0`（跟随 `badge_enabled` 的 1/0 布尔惯例 :3732-3733）
-- `FlatBoolFields`（:5137-5139）：加入 `badgeHideOnHover`，使定向/分组策略可按终端覆盖
+**公司名**：字段 `_company` 默认空；展开链 `OVL:2074` 旁加 `ReplaceVariable(displayText, "company", _company)`；KV `company`（:1062 旁）+ JSON `company`（:1339 旁）
 
-### 3. console/index.html（控制台，派 ng-server-expert / kimi）
+### 2. WatermarkServer.cs（派 kimi / ng-server-expert）
 
-- badgeCard（:445-508）新增开关框（id 沿用 `b_*` 惯例），标签"鼠标悬停时暂时隐藏"
-- `fillFormFromFlat` 回显（:1439-1455）、`buildBadgeFields` 收集 `obj.badgeHideOnHover`（:1540-1551）；`dispatchBadgePolicy`/下发链路自动携带，预览不模拟悬停（保持最小改动）
+三个新键贯通（样板：`badgeHideOnHover` 全链）：
+- `badgePerMonitor`：默认 JSON（:397 旁 true）、KV 1/0（:3751 旁）、flat 读（:5032 旁）/写（:5121 旁）、`FlatBoolFields`（:5161）、**`FlatBoolValue` 缺省 true 特例（:5164-5169 同 badgeHideOnHover）**——旧策略缺键必须按 true，否则历史回滚/定向差异会把它当 false
+- `timeFormat`：默认 JSON `yyyy-MM-dd HH:mm`（:379 旁）、KV `time_format`（:3724 旁）、flat 读/写 + `FlatStringFields`；值钳制（去换行、去 `{}`、≤32）
+- `company`：默认 JSON 空、KV `company`（:3725 旁）、flat 读/写 + `FlatStringFields`；长度上限 64
+- **多行模板 KV 字面量化**：`BuildPolicyKvText` :3724 的 template 值在 `KvPut` 前 `.Replace("\r","").Replace("\n","\\n")`——真换行转字面量 `\n`，保住 HKLM 断网容灾通道（JSON 通道本就无损）；服务端 flat 读取 template 加 ≤256 字符钳制（防滥用）
 
-### 4. 文档（我自己改）
+### 3. console/index.html（派 kimi）
 
-- 使用手册.md §3.2 表加一行：`鼠标悬停暂时隐藏 badge_hide_on_hover | on/off | on`
-- CHANGELOG-v3.0.md 新增 v3.0.6 条目（版本号维持 3.0，按本仓库补丁批次惯例）
+- badgeCard 加"每个显示器各显示一份"开关（`b_per_monitor`，样式仿 `b_hover_hide` :458-462）
+- 策略中心：时间格式下拉（预设：日期+到分钟【默认】/完整到秒/仅时间到秒/仅时分/自定义）+ 自定义格式输入框；公司名称输入框 + 变量提示补 `{company}`；`f_template`（:347）input 改 textarea
+- `expandTemplate`（:1601-1604 时间串按所选格式生成；规则表 :1610 旁加 `company`）；`renderPreview` 已支持多行（:1674）
+- 回显/收集/载入链路逐处携带三新键：`fillFormFromFlat`（:1427/:1449 旁）、`buildPolicyObject`（:1739 旁）、`buildBadgeFields`（:1551 旁）、`applySavedPolicy`（:1875/:1894 旁）、有效策略预览行（:2439 旁）
 
-## 执行方式（专家团队）
+### 4. 文档 + git（我）
 
-deepseek 改 Overlay、kimi 改 Server+控制台，两个文件不相交**可并行**；我负责 review diff、文档、构建与验证、汇总。改码风格照本工程 C# 3.0 / .NET 3.5 惯例（无 LINQ，新 API 调用点 try/catch）。
+- 使用手册 §3.1 加 `time_format`/`company` 参数行与多行模板说明、变量表加 `{company}`；§3.2 加 `badge_per_monitor` 行
+- CHANGELOG-v3.0.md 新增 v3.0.8 条目（含验证记录）
+- **git 提交**（你的既定要求）：fb3174d 之上本批独立提交，可回溯
 
-## 已知取舍（如实说明）
+## 执行方式
 
-- 悬停期间截图：该角拍不到标语（平铺水印仍在）——需要威慑语必现的终端/分组可把该键定向关闭
-- 新 Overlay + 旧服务端（无此键）：字段默认 true → 行为即为悬停隐藏；旧 Overlay + 新服务端：新键被静默忽略，无副作用
+deepseek 改 Overlay、kimi 改 Server+控制台（文件不相交，并行），我 review diff + 双线构建 + 验证 + 文档 + 提交。
 
 ## 验证
 
-1. **编译**：`build_all.bat`（.NET 3.5 线）四组件全过、VERSION.txt 清单齐全。本地验证构建用 `NG_ALLOW_LOOPBACK=1 + NG_SERVER_IP=127.0.0.1`（**该产物严禁分发**）；正式分发需按现场 IP 重跑并重装终端
-2. **策略往返**：干净数据目录起服务端 → 默认 `watermark_config.json` 含 `badgeHideOnHover:true`；`GET /api/policy` KV 含 `badge_hide_on_hover=1`；控制台/`POST /api/policies` 切 off → KV 与 flat JSON 跟随；定向策略差异覆盖含该键
-3. **控制台**：标语卡片出现新开关、回显与保存下发正确
-4. **真机体验**（你在场短跑 Overlay）：鼠标移入底纹 ≤~200ms 标语消失、平铺铺回该角；移开 ≤~200ms 恢复；控制台关掉该键后不再隐藏
-5. 兼容性由通读结论保证（Guard 忽略未知键），不额外改 Guard
+1. 双运行时编译 0 error（.NET 3.5 csc + .NET 8）
+2. 干净数据目录起服务端，策略往返实测：三新键默认值 → 切换/下发 → KV/flat/定向覆盖正确；**多行模板端到端**：textarea 输入 3 行（`{company}`/姓名/IP+时间）→ 保存 → flat JSON 保留换行、KV 文本为字面量 `\n`、心跳响应与 `/api/effective` 均正确
+3. 回归：悬停隐藏、单屏行为、`badge_hide_on_hover` 链路不破
+4. **现场验收项（本机无法替代）**：双屏/三屏每屏标语各一份（含悬停）；`time_format` 到分钟显示与每分钟重绘的 CPU 降频；多行模板真机渲染（含公司名多行）
+5. `build_all.bat`（生产参数 20.8.254.57/666888）+ `build_server_linux.bat` 双交付物重建，git 提交
+
+## 已知取舍（如实说明）
+
+- 旧终端（不升级 exe）收到新键会被忽略，三项新能力都需**升级终端**后生效；`badge_per_monitor` 默认开——升级后多屏终端每屏都出现标语（正是需求）
+- `time_format` 默认从到秒改为到分钟：升级后所有终端水印时间不再显示秒（你的诉求；控制台可切回"完整到秒"）
+- 悬停隐藏现在命中**任一屏**的标语即隐藏该屏标语（多屏下逐屏独立判定）

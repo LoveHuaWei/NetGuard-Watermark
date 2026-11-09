@@ -11,3 +11,6 @@
 /.zcode/workflow-drafts/
 __pycache__/
 *.pyc
+
+# plugin machine state
+/.mimosa/

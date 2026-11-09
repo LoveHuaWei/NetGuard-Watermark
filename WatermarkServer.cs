@@ -378,6 +378,8 @@ namespace NetGuard.Server
             string defaultJson = "{\n" +
                 "  \"template\": \"{username} | {dept} | {ip} | {time}\",\n" +
                 "  \"dept\": \"核心业务研发部\",\n" +
+                "  \"timeFormat\": \"yyyy-MM-dd HH:mm\",\n" +
+                "  \"company\": \"\",\n" +
                 "  \"opacity\": 22,\n" +
                 "  \"fontSize\": 13,\n" +
                 "  \"fontFamily\": \"Microsoft YaHei\",\n" +
@@ -395,6 +397,7 @@ namespace NetGuard.Server
                 "  \"watermarkEnabled\": true,\n" +
                 "  \"badgeEnabled\": true,\n" +
                 "  \"badgeHideOnHover\": true,\n" +
+                "  \"badgePerMonitor\": true,\n" +
                 "  \"badgeText\": \"泄露必究，拍照留痕\",\n" +
                 "  \"badgeFontSize\": 17,\n" +
                 "  \"badgeColorRgb\": \"178,34,34\",\n" +
@@ -3721,8 +3724,12 @@ namespace NetGuard.Server
                 if (string.IsNullOrEmpty(json)) return "";
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("# NetGuard server policy (v3.0) - persisted by SYSTEM service into HKLM");
-                KvPut(sb, "template", ExtractJsonVal(json, "template"));
+                // KV/HKLM 是单行通道: 真实换行必须转成字面量 \n, 由客户端展开, 避免多行模板被压扁。
+                string templateKv = ExtractJsonVal(json, "template").Replace("\r", "").Replace("\n", "\\n");
+                KvPut(sb, "template", templateKv);
                 KvPut(sb, "dept", ExtractJsonVal(json, "dept"));
+                KvPut(sb, "time_format", ExtractJsonVal(json, "timeFormat"));
+                KvPut(sb, "company", ExtractJsonVal(json, "company"));
                 // v3.0.2: emp_id 死键移除 —— flat 投影从不含 empId, 此行恒不输出;
                 // 终端工号由 {empId} 占位符本地派生 (心跳上报链路不变)
                 int n;
@@ -3750,6 +3757,8 @@ namespace NetGuard.Server
                 if (be.Length > 0) sb.AppendLine("badge_enabled=" + ((be == "1" || be.ToLower() == "true") ? "1" : "0"));
                 string bhh = ExtractJsonVal(json, "badgeHideOnHover");
                 if (bhh.Length > 0) sb.AppendLine("badge_hide_on_hover=" + ((bhh == "1" || bhh.ToLower() == "true") ? "1" : "0"));
+                string bpm = ExtractJsonVal(json, "badgePerMonitor");
+                if (bpm.Length > 0) sb.AppendLine("badge_per_monitor=" + ((bpm == "1" || bpm.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "badge_text", ExtractJsonVal(json, "badgeText"));
                 n = ParseIntRange(ExtractJsonVal(json, "badgeFontSize"), 8, 60, -1); if (n >= 0) sb.AppendLine("badge_font_size=" + n);
                 KvPut(sb, "badge_color", ExtractJsonVal(json, "badgeColorRgb"));
@@ -4913,8 +4922,28 @@ namespace NetGuard.Server
             if (currentFlat == null) currentFlat = "{}";
 
             // 1) 文本模板与部门 (字符串 —— 旧逻辑本就支持)
-            string template = PolicyVal(policyJson, currentFlat, "contentPattern", "{username} | {empId} | {dept} | {ip} | {time}");
+            // 控制台原件使用 visibleWatermark.contentPattern; flat/API 调用使用 template。
+            string template = ExtractJsonString(policyJson, "contentPattern");
+            if (template.Length == 0) template = ExtractJsonString(policyJson, "template");
+            if (template.Length == 0) template = ExtractJsonString(currentFlat, "contentPattern");
+            if (template.Length == 0) template = ExtractJsonString(currentFlat, "template");
+            if (template.Length == 0) template = "{username} | {empId} | {dept} | {ip} | {time}";
+            if (template.Length > 256) template = template.Substring(0, 256);
             string dept = PolicyVal(policyJson, currentFlat, "dept", "核心业务研发部");
+            // 新字符串键同样在写入 flat 前钳制; 显式空 company 用于清除公司名。
+            string timeFormat;
+            if (HasJsonField(policyJson, "timeFormat")) timeFormat = ExtractJsonString(policyJson, "timeFormat");
+            else if (HasJsonField(currentFlat, "timeFormat")) timeFormat = ExtractJsonString(currentFlat, "timeFormat");
+            else timeFormat = "yyyy-MM-dd HH:mm";
+            timeFormat = timeFormat.Replace("\r", "").Replace("\n", "").Replace("{", "").Replace("}", "");
+            if (timeFormat.Length > 32) timeFormat = timeFormat.Substring(0, 32);
+            if (timeFormat.Length == 0) timeFormat = "yyyy-MM-dd HH:mm";
+            string company;
+            if (HasJsonField(policyJson, "company")) company = ExtractJsonString(policyJson, "company");
+            else if (HasJsonField(currentFlat, "company")) company = ExtractJsonString(currentFlat, "company");
+            else company = "";
+            company = company.Replace("\r", "").Replace("\n", "");
+            if (company.Length > 64) company = company.Substring(0, 64);
 
             // 2) 透明度: 控制台用 0.01~0.50 小数, 终端协议用 1~255 整数 —— 量纲自适应。
             //    旧版 ExtractJsonVal 只认 "key":"value" 字符串形态, 数字字段永远匹配失败
@@ -5033,6 +5062,10 @@ namespace NetGuard.Server
             if (HasJsonField(policyJson, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(policyJson, "badgeHideOnHover");
             else if (HasJsonField(currentFlat, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(currentFlat, "badgeHideOnHover");
             else badgeHideOnHover = true;
+            bool badgePerMonitor;
+            if (HasJsonField(policyJson, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(policyJson, "badgePerMonitor");
+            else if (HasJsonField(currentFlat, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(currentFlat, "badgePerMonitor");
+            else badgePerMonitor = true;
             string badgeText;
             if (HasJsonField(policyJson, "badgeText")) badgeText = ExtractJsonString(policyJson, "badgeText");
             else if (HasJsonField(currentFlat, "badgeText")) badgeText = ExtractJsonString(currentFlat, "badgeText");
@@ -5102,6 +5135,8 @@ namespace NetGuard.Server
             sbFlat.Append("{\n");
             sbFlat.Append("  \"template\": ").Append(JsonQuote(template)).Append(",\n");
             sbFlat.Append("  \"dept\": ").Append(JsonQuote(dept)).Append(",\n");
+            sbFlat.Append("  \"timeFormat\": ").Append(JsonQuote(timeFormat)).Append(",\n");
+            sbFlat.Append("  \"company\": ").Append(JsonQuote(company)).Append(",\n");
             sbFlat.Append("  \"opacity\": ").Append(opacity255).Append(",\n");
             sbFlat.Append("  \"fontSize\": ").Append(fontSize).Append(",\n");
             sbFlat.Append("  \"fontFamily\": ").Append(JsonQuote(fontFamily)).Append(",\n");
@@ -5119,6 +5154,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"watermarkEnabled\": ").Append(watermarkEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHideOnHover\": ").Append(badgeHideOnHover ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"badgePerMonitor\": ").Append(badgePerMonitor ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeText\": ").Append(JsonQuote(badgeText)).Append(",\n");
             sbFlat.Append("  \"badgeFontSize\": ").Append(badgeFontSize).Append(",\n");
             sbFlat.Append("  \"badgeColorRgb\": ").Append(JsonQuote(badgeColorRgb)).Append(",\n");
@@ -5147,7 +5183,7 @@ namespace NetGuard.Server
         //   旧版全量 flat 仍然兼容: 所有字段都与旧全局不同时, 等价于全量。
         // ══════════════════════════════════════════════════════════════
         private static readonly string[] FlatStringFields = new string[] {
-            "template", "dept", "fontFamily", "colorRgb", "screenshotPolicy",
+            "template", "dept", "timeFormat", "company", "fontFamily", "colorRgb", "screenshotPolicy",
             "badgeText", "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
@@ -5159,12 +5195,12 @@ namespace NetGuard.Server
             "shot_vault_max_mb", "shot_vault_days"
         };
         private static readonly string[] FlatBoolFields = new string[] {
-            "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "badgeEnabled", "badgeHideOnHover"
+            "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "badgeEnabled", "badgeHideOnHover", "badgePerMonitor"
         };
         private static bool FlatBoolValue(string json, string key)
         {
             // 新键默认 true: 旧全局/历史 flat 缺字段时不能按普通 bool 的缺省 false 处理。
-            if (key == "badgeHideOnHover" && !HasJsonField(json, key)) return true;
+            if ((key == "badgeHideOnHover" || key == "badgePerMonitor") && !HasJsonField(json, key)) return true;
             return ExtractJsonBool(json, key);
         }
 
