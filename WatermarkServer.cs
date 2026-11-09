@@ -379,6 +379,7 @@ namespace NetGuard.Server
                 "  \"template\": \"{username} | {dept} | {ip} | {time}\",\n" +
                 "  \"dept\": \"核心业务研发部\",\n" +
                 "  \"timeFormat\": \"yyyy-MM-dd HH:mm\",\n" +
+                "  \"lineSpacing\": 1.45,\n" +
                 "  \"company\": \"\",\n" +
                 "  \"opacity\": 22,\n" +
                 "  \"fontSize\": 13,\n" +
@@ -3730,6 +3731,13 @@ namespace NetGuard.Server
                 KvPut(sb, "template", templateKv);
                 KvPut(sb, "dept", ExtractJsonVal(json, "dept"));
                 KvPut(sb, "time_format", ExtractJsonVal(json, "timeFormat"));
+                double lineSpacingKv;
+                if (!double.TryParse(ExtractJsonVal(json, "lineSpacing"),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out lineSpacingKv))
+                    lineSpacingKv = 1.45;
+                if (lineSpacingKv < 1.0) lineSpacingKv = 1.0;
+                if (lineSpacingKv > 2.5) lineSpacingKv = 2.5;
+                sb.AppendLine("line_spacing=" + lineSpacingKv.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
                 KvPut(sb, "company", ExtractJsonVal(json, "company"));
                 // v3.0.2: emp_id 死键移除 —— flat 投影从不含 empId, 此行恒不输出;
                 // 终端工号由 {empId} 占位符本地派生 (心跳上报链路不变)
@@ -4932,7 +4940,7 @@ namespace NetGuard.Server
             if (template.Length == 0) template = ExtractJsonString(currentFlat, "contentPattern");
             if (template.Length == 0) template = ExtractJsonString(currentFlat, "template");
             if (template.Length == 0) template = "{username} | {empId} | {dept} | {ip} | {time}";
-            if (template.Length > 256) template = template.Substring(0, 256);
+            if (template.Length > 512) template = template.Substring(0, 512);
             string dept = PolicyVal(policyJson, currentFlat, "dept", "核心业务研发部");
             // 新字符串键同样在写入 flat 前钳制; 显式空 company 用于清除公司名。
             string timeFormat;
@@ -4942,6 +4950,18 @@ namespace NetGuard.Server
             timeFormat = timeFormat.Replace("\r", "").Replace("\n", "").Replace("{", "").Replace("}", "");
             if (timeFormat.Length > 32) timeFormat = timeFormat.Substring(0, 32);
             if (timeFormat.Length == 0) timeFormat = "yyyy-MM-dd HH:mm";
+            // v3.0.10: 全局行距 1.0~2.5；策略原件优先，缺失/非法时回退当前 flat，最后默认 1.45。
+            double lineSpacing;
+            string lineSpacingRaw = ExtractJsonVal(policyJson, "lineSpacing");
+            if (!double.TryParse(lineSpacingRaw, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out lineSpacing))
+            {
+                lineSpacingRaw = ExtractJsonVal(currentFlat, "lineSpacing");
+                if (!double.TryParse(lineSpacingRaw, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out lineSpacing)) lineSpacing = 1.45;
+            }
+            if (lineSpacing < 1.0) lineSpacing = 1.0;
+            if (lineSpacing > 2.5) lineSpacing = 2.5;
             string company;
             if (HasJsonField(policyJson, "company")) company = ExtractJsonString(policyJson, "company");
             else if (HasJsonField(currentFlat, "company")) company = ExtractJsonString(currentFlat, "company");
@@ -5147,6 +5167,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"template\": ").Append(JsonQuote(template)).Append(",\n");
             sbFlat.Append("  \"dept\": ").Append(JsonQuote(dept)).Append(",\n");
             sbFlat.Append("  \"timeFormat\": ").Append(JsonQuote(timeFormat)).Append(",\n");
+            sbFlat.Append("  \"lineSpacing\": ").Append(lineSpacing.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)).Append(",\n");
             sbFlat.Append("  \"company\": ").Append(JsonQuote(company)).Append(",\n");
             sbFlat.Append("  \"opacity\": ").Append(opacity255).Append(",\n");
             sbFlat.Append("  \"fontSize\": ").Append(fontSize).Append(",\n");
@@ -5200,7 +5221,7 @@ namespace NetGuard.Server
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
         private static readonly string[] FlatNumberFields = new string[] {
-            "opacity", "fontSize", "spacingX", "spacingY", "angle",
+            "opacity", "fontSize", "lineSpacing", "spacingX", "spacingY", "angle",
             "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
             "badgeBgAlpha", "badgeTextAlpha",
             "tileOffsetX", "tileOffsetY", "adaptiveStrength",   // v3.0.2: 补齐——否则定向策略丢失三键
@@ -5238,9 +5259,21 @@ namespace NetGuard.Server
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
                 double d = ExtractJsonNumber(src, key);
                 if (double.IsNaN(d)) d = ExtractJsonNumber(baseFlat, key);
-                int v = double.IsNaN(d) ? 0 : (int)Math.Round(d);
                 if (!first) sb.Append(",");
-                sb.Append("\"").Append(key).Append("\":").Append(v);
+                sb.Append("\"").Append(key).Append("\":");
+                if (key == "lineSpacing")
+                {
+                    // 行距是小数协议，不能像其它数值字段一样取整，否则定向有效策略会把 1.45 变成 1。
+                    if (double.IsNaN(d)) d = 1.45;
+                    if (d < 1.0) d = 1.0;
+                    if (d > 2.5) d = 2.5;
+                    sb.Append(d.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    int v = double.IsNaN(d) ? 0 : (int)Math.Round(d);
+                    sb.Append(v);
+                }
                 first = false;
             }
             for (int i = 0; i < FlatBoolFields.Length; i++)

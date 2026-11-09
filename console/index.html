@@ -134,6 +134,13 @@ input[type="range"] { width: 100%; height: 30px; }
 .btn-danger { color: #d64545; border-color: #e3b7b7; }
 .btn-danger:hover { background: #fdf1f1; border-color: #d64545; }
 .btn-sm { height: 32px; line-height: 30px; padding: 0 14px; font-size: 13px; border-radius: 6px; }
+/* 邮件式模板工具栏：inline-block + 固定 margin，兼容无 flex gap 的旧内核 */
+.rich-toolbar { margin: 0 0 7px 0; padding: 5px 7px; border: 1px solid #d9e2ec; border-radius: 7px; background: #f5f8fc; line-height: 34px; }
+.rich-toolbar .btn { margin: 2px 4px 2px 0; padding: 0 10px; vertical-align: middle; }
+.rich-toolbar select { display: inline-block; *display: inline; zoom: 1; width: auto; min-width: 112px; height: 32px; padding: 3px 7px; vertical-align: middle; }
+.rich-separator { display: inline-block; *display: inline; zoom: 1; width: 1px; height: 22px; margin: 0 6px; background: #d5dfea; vertical-align: middle; }
+.rich-swatch { display: inline-block; *display: inline; zoom: 1; width: 18px; height: 18px; margin: 0 3px; border: 1px solid #b9c5d3; border-radius: 4px; cursor: pointer; vertical-align: middle; }
+.rich-color { width: 42px; height: 32px; padding: 2px; cursor: pointer; border: 1px solid #cfd8dc; border-radius: 6px; background: #fff; vertical-align: middle; }
 .action-bar { margin-top: 6px; padding-top: 16px; border-top: 1px solid #edf1f7; }
 .action-bar .btn { margin-right: 12px; }
 .save-msg { display: inline-block; margin-left: 10px; font-size: 13px; }
@@ -348,9 +355,37 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="text" id="f_company" maxlength="64" value="" oninput="renderPreview()">
         </div>
         <div class="form-item wide">
-          <label>水印文字模板 <span class="hint">支持真实回车多行，≤256字（含标记）</span></label>
-          <textarea id="f_template" oninput="renderPreview()">{username} | {empId} | {dept} | {ip} | {time}</textarea>
-          <div class="hint" style="margin:4px 0 0;">每行行首可写标记：[size=26] 字号(8~60)、[b] 加粗、[center]/[right]/[left] 对齐，可组合，如 [size=26][b]公司</div>
+          <label>水印文字模板 <span class="hint">支持真实回车多行与配对富文本标记</span></label>
+          <div class="rich-toolbar" id="templateToolbar" onmousedown="rememberTemplateSelection()">
+            <button type="button" class="btn btn-sm" title="加粗/取消加粗（先选中文字）" onclick="templateBold()"><b>B</b></button>
+            <button type="button" class="btn btn-sm" title="选区字号增大 2px" onclick="templateSizeStep(2)">A+</button>
+            <button type="button" class="btn btn-sm" title="选区字号减小 2px" onclick="templateSizeStep(-2)">A-</button>
+            <span class="rich-separator"></span>
+            <input type="color" id="f_richColor" class="rich-color" value="#b22222" title="为选区设置颜色" onchange="applyTemplateColor(this.value)">
+            <span class="rich-swatch" title="红" style="background:#ff0000;" onclick="applyTemplateColor('#ff0000')"></span>
+            <span class="rich-swatch" title="深红" style="background:#b22222;" onclick="applyTemplateColor('#b22222')"></span>
+            <span class="rich-swatch" title="蓝" style="background:#2456e6;" onclick="applyTemplateColor('#2456e6')"></span>
+            <span class="rich-swatch" title="深蓝" style="background:#1f3a93;" onclick="applyTemplateColor('#1f3a93')"></span>
+            <span class="rich-swatch" title="绿" style="background:#1e6b3a;" onclick="applyTemplateColor('#1e6b3a')"></span>
+            <span class="rich-swatch" title="黑" style="background:#000000;" onclick="applyTemplateColor('#000000')"></span>
+            <span class="rich-swatch" title="灰" style="background:#666666;" onclick="applyTemplateColor('#666666')"></span>
+            <span class="rich-separator"></span>
+            <button type="button" class="btn btn-sm" title="光标所在行左对齐" onclick="templateAlign('left')">左</button>
+            <button type="button" class="btn btn-sm" title="光标所在行居中" onclick="templateAlign('center')">中</button>
+            <button type="button" class="btn btn-sm" title="光标所在行右对齐" onclick="templateAlign('right')">右</button>
+            <button type="button" class="btn btn-sm" title="剥除选区内字号/加粗/颜色及行首对齐标记" onclick="clearTemplateFormatting()">清除格式</button>
+            <select id="f_insertVariable" title="插入变量到光标处" onchange="insertTemplateVariable(this)">
+              <option value="">插入变量</option>
+              <option value="{company}">{company} 公司</option>
+              <option value="{username}">{username} 用户名</option>
+              <option value="{dept}">{dept} 部门</option>
+              <option value="{ip}">{ip} IP</option>
+              <option value="{time}">{time} 时间</option>
+              <option value="{hostname}">{hostname} 主机名</option>
+            </select>
+          </div>
+          <textarea id="f_template" maxlength="512" oninput="renderPreview();rememberTemplateSelection();" onmouseup="rememberTemplateSelection()" onkeyup="rememberTemplateSelection()" onselect="rememberTemplateSelection()">{username} | {empId} | {dept} | {ip} | {time}</textarea>
+          <div class="hint" style="margin:4px 0 0;">选中文字后用上方工具栏调样式（字号/加粗/颜色/对齐），无需手写标记；≤512 字（含标记）</div>
         </div>
         <div class="form-item">
           <label>时间格式 <span class="hint">{time} 变量</span></label>
@@ -362,6 +397,20 @@ table.data tr:hover td { background: #f8fbff; }
             <option value="__custom">自定义</option>
           </select>
           <input type="text" id="f_time_custom" maxlength="32" value="yyyy-MM-dd HH:mm" style="display:none;margin-top:8px;" onchange="onTimeCustomChange()">
+        </div>
+        <div class="form-item">
+          <label>行距 <span class="hint">每行最大字号 × 行距</span></label>
+          <select id="f_lineSpacing" onchange="onStyleChange()">
+            <option value="1.0">1.0（紧凑）</option>
+            <option value="1.15">1.15</option>
+            <option value="1.3">1.3</option>
+            <option value="1.45" selected>1.45（默认）</option>
+            <option value="1.6">1.6</option>
+            <option value="1.8">1.8</option>
+            <option value="2.0">2.0</option>
+            <option value="2.25">2.25</option>
+            <option value="2.5">2.5（宽松）</option>
+          </select>
         </div>
       </div>
       <div class="form-row">
@@ -554,7 +603,7 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="card-title">效果预览 (所见即所得)</div>
       <div class="card-desc">模拟终端全屏平铺渲染效果，与客户端 GDI+ 绘制逻辑一致。</div>
       <div class="preview-box"><canvas id="previewCanvas" width="1180" height="380"></canvas></div>
-      <div class="preview-note" id="previewNote"></div>
+      <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
     </div>
 
     <div class="card" id="card-saved">
@@ -1456,6 +1505,27 @@ table.data tr:hover td { background: #f8fbff; }
   window.pnGo = pnGo;   // 导航按钮 onclick 属性需要全局可见
 
   var DEFAULT_TIME_FORMAT = "yyyy-MM-dd HH:mm";
+  var DEFAULT_LINE_SPACING = 1.45;
+  function getLineSpacing() {
+    var el = $("f_lineSpacing");
+    var v = el ? parseFloat(el.value) : DEFAULT_LINE_SPACING;
+    if (isNaN(v) || !v) v = DEFAULT_LINE_SPACING;
+    if (v < 1.0) v = 1.0;
+    if (v > 2.5) v = 2.5;
+    return v;
+  }
+  function setLineSpacingControl(value) {
+    var sel = $("f_lineSpacing");
+    if (!sel) return;
+    var v = parseFloat(value);
+    if (isNaN(v) || !v) v = DEFAULT_LINE_SPACING;
+    if (v < 1.0) v = 1.0;
+    if (v > 2.5) v = 2.5;
+    sel.value = String(DEFAULT_LINE_SPACING);
+    for (var i = 0; i < sel.options.length; i++) {
+      if (parseFloat(sel.options[i].value) === v) { sel.value = sel.options[i].value; break; }
+    }
+  }
   function cleanTimeFormat(fmt) {
     var v = String(fmt === undefined || fmt === null ? "" : fmt).replace(/[\r\n{}]/g, "");
     if (v.length > 32) v = v.substring(0, 32);
@@ -1498,6 +1568,7 @@ table.data tr:hover td { background: #f8fbff; }
     $("f_dept").value = flat.dept || "";
     $("f_template").value = flat.template || "{username} | {empId} | {dept} | {ip} | {time}";
     setTimeFormatControls(flat.timeFormat || DEFAULT_TIME_FORMAT);
+    setLineSpacingControl(flat.lineSpacing || DEFAULT_LINE_SPACING);
     $("f_company").value = flat.company || "";
     $("f_opacity").value = flat.opacity || 22;
     $("f_fontSize").value = flat.fontSize || 16;
@@ -1705,7 +1776,7 @@ table.data tr:hover td { background: #f8fbff; }
       ["company", $("f_company") ? $("f_company").value : "XX公司"],
       ["ip", "10.20.31.105"], ["mac", "A4:BB:6D:3E:82:1C"],
       ["time", timeStr], ["TIME", timeStr],
-      ["deviceId", "PC-DEMO-01"], ["host", "PC-DEMO-01"]
+      ["deviceId", "PC-DEMO-01"], ["host", "PC-DEMO-01"], ["hostname", "PC-DEMO-01"]
     ];
     for (var i = 0; i < rules.length; i++) {
       var re = new RegExp("\\{" + rules[i][0] + "\\}", "gi");
@@ -1723,34 +1794,287 @@ table.data tr:hover td { background: #f8fbff; }
     return { r: r, g: g, b: b };
   }
 
+  /* ── 邮件式模板工具栏：只写配对标记，解析/绘制统一走 parseLineMarks ── */
+  var _templateSelection = null;
+  function trimMark(s) { return String(s || "").replace(/^\s+|\s+$/g, ""); }
+  function readTemplateSelection(ta) {
+    var start = 0, end = 0, got = false;
+    if (ta && typeof ta.selectionStart === "number" && typeof ta.selectionEnd === "number") {
+      start = ta.selectionStart; end = ta.selectionEnd; got = true;
+    } else if (ta && document.selection && ta.createTextRange) {
+      // IE8 兜底：仅当当前 document.selection 属于模板时读取；工具栏按下前已另存选区。
+      try {
+        var sr = document.selection.createRange();
+        if (sr && sr.parentElement() === ta) {
+          var r1 = ta.createTextRange(); r1.setEndPoint("EndToStart", sr); start = r1.text.length;
+          var r2 = ta.createTextRange(); r2.setEndPoint("EndToEnd", sr); end = r2.text.length;
+          got = true;
+        }
+      } catch (e) {}
+    }
+    if (!got && _templateSelection) return { start: _templateSelection.start, end: _templateSelection.end };
+    if (end < start) end = start;
+    return { start: start, end: end };
+  }
+  window.rememberTemplateSelection = function () {
+    var ta = $("f_template");
+    if (ta) _templateSelection = readTemplateSelection(ta);
+    return true;
+  };
+  function currentTemplateSelection() {
+    var ta = $("f_template");
+    return ta ? readTemplateSelection(ta) : { start: 0, end: 0 };
+  }
+  function restoreTemplateSelection(start, end) {
+    var ta = $("f_template");
+    if (!ta) return;
+    if (start < 0) start = 0;
+    if (end < start) end = start;
+    if (end > ta.value.length) end = ta.value.length;
+    if (start > end) start = end;
+    try { ta.focus(); } catch (e) {}
+    try {
+      if (ta.setSelectionRange) ta.setSelectionRange(start, end);
+      else if (ta.createTextRange) {
+        var range = ta.createTextRange();
+        range.collapse(true);
+        range.moveStart("character", start);
+        range.moveEnd("character", end - start);
+        range.select();
+      }
+    } catch (e2) {}
+    _templateSelection = { start: start, end: end };
+  }
+  function replaceTemplateRange(sel, replacement) {
+    var ta = $("f_template");
+    if (!ta || !sel) return;
+    ta.value = ta.value.substring(0, sel.start) + replacement + ta.value.substring(sel.end);
+    restoreTemplateSelection(sel.start, sel.start + replacement.length);
+    renderPreview();
+  }
+  function selectedTemplateText(requireText) {
+    var ta = $("f_template");
+    if (!ta) return null;
+    var sel = currentTemplateSelection();
+    if (requireText && sel.start === sel.end) {
+      consoleToast("请先选中要调整的文字");
+      return null;
+    }
+    sel.text = ta.value.substring(sel.start, sel.end);
+    return sel;
+  }
+  window.templateBold = function () {
+    var sel = selectedTemplateText(true);
+    if (!sel) return;
+    var m = /^\[b\]([\s\S]*)\[\/b\]$/i.exec(sel.text);
+    replaceTemplateRange(sel, m ? m[1] : ("[b]" + sel.text + "[/b]"));
+  };
+  window.templateSizeStep = function (delta) {
+    var sel = selectedTemplateText(true);
+    if (!sel) return;
+    var m = /^\[size=([+-]?\d+)\]([\s\S]*)\[\/size\]$/i.exec(sel.text);
+    var base = m ? parseInt(m[1], 10) : (parseInt($("f_fontSize").value, 10) || 16);
+    var next = base + delta;
+    if (next < 8) next = 8;
+    if (next > 60) next = 60;
+    var inner = m ? m[2] : sel.text;
+    replaceTemplateRange(sel, "[size=" + next + "]" + inner + "[/size]");
+  };
+  window.applyTemplateColor = function (hex) {
+    var sel = selectedTemplateText(true);
+    if (!sel) return;
+    var m = /^\[color=[^\]]*\]([\s\S]*)\[\/color\]$/i.exec(sel.text);
+    var inner = m ? m[1] : sel.text;
+    replaceTemplateRange(sel, "[color=" + hexToRgb(hex) + "]" + inner + "[/color]");
+    try { if (/^#[0-9a-fA-F]{6}$/.test(hex)) $("f_richColor").value = hex; } catch (e) {}
+  };
+  window.templateAlign = function (align) {
+    if (align !== "left" && align !== "center" && align !== "right") return;
+    var ta = $("f_template");
+    if (!ta) return;
+    var sel = currentTemplateSelection();
+    var value = ta.value;
+    var lineStart = sel.start === 0 ? 0 : value.lastIndexOf("\n", sel.start - 1) + 1;
+    var lineEnd = value.indexOf("\n", sel.start);
+    if (lineEnd < 0) lineEnd = value.length;
+    var oldLine = value.substring(lineStart, lineEnd);
+    var newLine = "[" + align + "]" + oldLine.replace(/^(?:\[(?:left|center|right)\])+/i, "");
+    var delta = newLine.length - oldLine.length;
+    ta.value = value.substring(0, lineStart) + newLine + value.substring(lineEnd);
+    var ns = sel.start > lineStart ? sel.start + delta : sel.start;
+    var ne = sel.end > lineStart ? sel.end + delta : sel.end;
+    restoreTemplateSelection(ns, ne);
+    renderPreview();
+  };
+  window.clearTemplateFormatting = function () {
+    var sel = selectedTemplateText(true);
+    if (!sel) return;
+    var clean = sel.text.replace(/\[\/?b\]/gi, "")
+      .replace(/\[size=[^\]]*\]/gi, "").replace(/\[\/size\]/gi, "")
+      .replace(/\[color=[^\]]*\]/gi, "").replace(/\[\/color\]/gi, "")
+      .replace(/(^|\n)(?:\[(?:left|center|right)\])+/gi, "$1");
+    replaceTemplateRange(sel, clean);
+  };
+  window.insertTemplateVariable = function (selectEl) {
+    var variable = selectEl ? selectEl.value : "";
+    if (!variable) return;
+    var sel = selectedTemplateText(false);
+    selectEl.value = "";
+    if (sel) replaceTemplateRange(sel, variable);
+  };
+
   function parseLineMarks(line) {
     var globalSize = parseInt($("f_fontSize").value, 10) || 16;
     if (globalSize < 8) globalSize = 8;
     if (globalSize > 60) globalSize = 60;
+    var globalBold = $("f_isBold").value === "1";
     var text = String(line || "");
-    var size = globalSize;
-    var bold = false;
     var align = "left";
-    while (text.length > 0) {
-      var match = /^\[([^\]]*)\]/.exec(text);
-      if (!match) break;
-      var mark = match[1].toLowerCase();
-      if (mark === "b") {
-        bold = true;
-      } else if (mark === "center" || mark === "right" || mark === "left") {
-        align = mark;
-      } else if (mark.indexOf("size=") === 0) {
-        var sizeText = mark.substring(5);
-        size = globalSize;
-        if (/^[+-]?\d+$/.test(sizeText)) {
-          size = Math.max(8, Math.min(60, parseInt(sizeText, 10)));
-        }
-      } else {
-        break;
-      }
-      text = text.substring(match[0].length);
+    // 行首只连续消费对齐标记；[size]/[b]/[color] 及其他标记一律交行内扫描。
+    while (text.length >= 3 && text.charAt(0) === "[") {
+      var alignClose = text.indexOf("]");
+      if (alignClose <= 1) break;
+      var alignTag = trimMark(text.substring(1, alignClose)).toLowerCase();
+      if (alignTag === "left" || alignTag === "center" || alignTag === "right") align = alignTag;
+      else break;
+      text = text.substring(alignClose + 1);
     }
-    return { text: text, size: size, bold: bold, align: align };
+
+    var runs = [], sizeStack = [], boldStack = [], colorStack = [];
+    var buffer = "";
+    function currentStyle() {
+      var n = colorStack.length;
+      return {
+        size: sizeStack.length ? sizeStack[sizeStack.length - 1] : globalSize,
+        bold: boldStack.length ? boldStack[boldStack.length - 1] : globalBold,
+        color: n >= 3 ? [colorStack[n - 3], colorStack[n - 2], colorStack[n - 1]] : null
+      };
+    }
+    function flushText() {
+      if (!buffer) return;
+      var st = currentStyle();
+      if (runs.length) {
+        var prev = runs[runs.length - 1];
+        var pc = prev.color, nc = st.color;
+        var sameColor = (pc === null && nc === null) ||
+          (pc !== null && nc !== null && pc[0] === nc[0] && pc[1] === nc[1] && pc[2] === nc[2]);
+        if (prev.size === st.size && prev.bold === st.bold && sameColor) {
+          prev.text += buffer;
+          buffer = "";
+          return;
+        }
+      }
+      runs.push({ text: buffer, size: st.size, bold: st.bold, color: st.color });
+      buffer = "";
+    }
+
+    var p = 0;
+    while (p < text.length) {
+      if (text.charAt(p) === "[") {
+        var close = text.indexOf("]", p + 1);
+        var tag = close > p + 1 ? trimMark(text.substring(p + 1, close)).toLowerCase() : null;
+        var consumed = false;
+        if (tag !== null && tag.length > 0 && tag.charAt(0) === "/") {
+          var ct = tag.substring(1);
+          if (ct === "size" || ct === "b" || ct === "color") {
+            flushText();
+            if (ct === "size") { if (sizeStack.length) sizeStack.pop(); }
+            else if (ct === "b") { if (boldStack.length) boldStack.pop(); }
+            else if (colorStack.length >= 3) colorStack.splice(colorStack.length - 3, 3);
+            consumed = true; // 空栈同样静默消费，不产生标记文本
+          }
+        } else if (tag === "b") {
+          flushText();
+          boldStack.push(true);
+          consumed = true;
+        } else if (tag !== null && tag.indexOf("size=") === 0) {
+          var sizeText = trimMark(tag.substring(5));
+          if (/^[+-]?\d+$/.test(sizeText)) {
+            var sv = parseInt(sizeText, 10);
+            if (sv < 8) sv = 8;
+            if (sv > 60) sv = 60;
+            flushText();
+            sizeStack.push(sv);
+          }
+          // 与 Overlay 契约一致：size 解析失败时整个标记静默忽略。
+          consumed = true;
+        } else if (tag !== null && tag.indexOf("color=") === 0) {
+          var cp = tag.substring(6).split(",");
+          if (cp.length === 3 && /^[+-]?\d+$/.test(trimMark(cp[0])) &&
+              /^[+-]?\d+$/.test(trimMark(cp[1])) && /^[+-]?\d+$/.test(trimMark(cp[2]))) {
+            var cr = parseInt(trimMark(cp[0]), 10), cg = parseInt(trimMark(cp[1]), 10), cb = parseInt(trimMark(cp[2]), 10);
+            cr = Math.max(0, Math.min(255, cr));
+            cg = Math.max(0, Math.min(255, cg));
+            cb = Math.max(0, Math.min(255, cb));
+            flushText();
+            colorStack.push(cr, cg, cb);
+            consumed = true;
+          }
+          // color 不是恰好三个整数时，保持 consumed=false，整个标记按普通文本。
+        }
+        if (consumed) { p = close + 1; continue; }
+      }
+      buffer += text.charAt(p);
+      p++;
+    }
+    flushText(); // 行尾未闭合栈自然失效，剩余文本按当前栈顶样式收束
+    return { runs: runs, align: align };
+  }
+
+  function watermarkRunFont(run, fontFamily) {
+    return (run.bold ? "bold " : "") + run.size + 'px "' + fontFamily + '"';
+  }
+  function buildWatermarkLayout(ctx, text, fontFamily, lineSpacing) {
+    var lines = text.split("\n");
+    var globalSize = parseInt($("f_fontSize").value, 10) || 16;
+    if (globalSize < 8) globalSize = 8;
+    if (globalSize > 60) globalSize = 60;
+    var layout = { lines: [], blockW: 0, totalH: 0, fontFamily: fontFamily };
+    for (var i = 0; i < lines.length; i++) {
+      var info = parseLineMarks(lines[i]);
+      var width = 0, maxSize = globalSize; // Overlay 空行/低字号行均以全局字号保底
+      for (var j = 0; j < info.runs.length; j++) {
+        var run = info.runs[j];
+        ctx.font = watermarkRunFont(run, fontFamily);
+        run._width = ctx.measureText(run.text).width;
+        width += run._width;
+        if (run.size > maxSize) maxSize = run.size;
+      }
+      info.width = width;
+      info.height = maxSize * lineSpacing;
+      info.offsetY = layout.totalH;
+      layout.totalH += info.height;
+      if (width > layout.blockW) layout.blockW = width;
+      layout.lines.push(info);
+    }
+    return layout;
+  }
+  function drawWatermarkBlock(ctx, layout, x, y, radians, alpha, rgb) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(radians);
+    ctx.globalAlpha = alpha;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    var globalColor = "rgb(" + rgb.r + "," + rgb.g + "," + rgb.b + ")";
+    for (var i = 0; i < layout.lines.length; i++) {
+      var line = layout.lines[i];
+      var lineX = -layout.blockW / 2;
+      if (line.align === "center") lineX += (layout.blockW - line.width) / 2;
+      else if (line.align === "right") lineX += layout.blockW - line.width;
+      var runX = lineX;
+      for (var j = 0; j < line.runs.length; j++) {
+        var run = line.runs[j];
+        ctx.font = watermarkRunFont(run, layout.fontFamily);
+        ctx.fillStyle = run.color ? ("rgb(" + run.color[0] + "," + run.color[1] + "," + run.color[2] + ")") : globalColor;
+        ctx.fillText(run.text, runX, line.offsetY - layout.totalH / 2 + line.height / 2);
+        runX += run._width;
+      }
+    }
+    ctx.restore();
+  }
+  function currentWatermarkText() {
+    return expandTemplate($("f_template").value || "").split("\\n").join("\n");
   }
 
   window.renderPreview = function () {
@@ -1783,72 +2107,164 @@ table.data tr:hover td { background: #f8fbff; }
 
     var opacity = parseInt($("f_opacity").value, 10) || 22;
     var fontSize = parseInt($("f_fontSize").value, 10) || 16;
-    var bold = $("f_isBold").value === "1";
     var rgb = parseRgb($("f_colorRgb").value);
     var spacingX = parseInt($("f_spacingX").value, 10) || 380;
     var spacingY = parseInt($("f_spacingY").value, 10) || 240;
     var angle = parseInt($("f_angle").value, 10) || 0;
     var adaptive = $("f_adaptive").value === "1";
-    // v2.29.5: 起始位置(预览按 1/3 缩放体现) + 自适应强度
+    var lineSpacing = getLineSpacing();
+    // v2.29.5: 起始位置(小预览按 1/3 缩放体现) + 自适应强度
     var tileOx = Math.round((parseInt($("f_tileX").value, 10) || 0) / 3);
     var tileOy = Math.round((parseInt($("f_tileY").value, 10) || 0) / 3);
     var adaptStrength = parseInt($("f_adaptStrength").value, 10);
     if (isNaN(adaptStrength)) adaptStrength = 80;
 
-    var text = expandTemplate($("f_template").value || "");
-    text = text.split("\\n").join("\n");
-
-    var lines = text.split("\n");
-    var lineInfo = [];
-    var lineWidths = [];
-    var lineH = [];
-    var blockW = 0;
-    var totalLineH = 0;
     var fontFamily = $("f_fontFamily").value || "Microsoft YaHei";
-
-    ctx.save();
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    for (var mi = 0; mi < lines.length; mi++) {
-      lineInfo[mi] = parseLineMarks(lines[mi]);
-      lineH[mi] = lineInfo[mi].size * 1.5;
-      totalLineH += lineH[mi];
-      ctx.font = ((bold || lineInfo[mi].bold) ? "bold " : "") + lineInfo[mi].size + 'px "' + fontFamily + '"';
-      lineWidths[mi] = ctx.measureText(lineInfo[mi].text).width;
-      if (lineWidths[mi] > blockW) blockW = lineWidths[mi];
-    }
-    var startY = -totalLineH / 2;
+    var layout = buildWatermarkLayout(ctx, currentWatermarkText(), fontFamily, lineSpacing);
     var alpha = opacity / 255;
     var rad = angle * Math.PI / 180;
-
     var watermarkOn = $("f_watermark_enabled").value !== "0";
     var col = 0;
     if (watermarkOn) for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
       for (var x = ((col % 2) * spacingX / 2) - spacingX + tileOx; x < W + spacingX; x += spacingX) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(rad);
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = "rgb(" + rgb.r + "," + rgb.g + "," + rgb.b + ")";
-        var lineY = startY;
-        for (var li = 0; li < lines.length; li++) {
-          ctx.font = ((bold || lineInfo[li].bold) ? "bold " : "") + lineInfo[li].size + 'px "' + fontFamily + '"';
-          var lineX = -blockW / 2;
-          if (lineInfo[li].align === "center") lineX += (blockW - lineWidths[li]) / 2;
-          else if (lineInfo[li].align === "right") lineX += blockW - lineWidths[li];
-          ctx.fillText(lineInfo[li].text, lineX, lineY + lineH[li] / 2);
-          lineY += lineH[li];
-        }
-        ctx.restore();
+        drawWatermarkBlock(ctx, layout, x, y, rad, alpha, rgb);
       }
       col++;
     }
-    ctx.restore();
 
     $("previewNote").innerHTML = esc("透明度 " + opacity + "/255 (" + (Math.round(alpha * 1000) / 10) +
-      "%) · 平铺水印 " + (watermarkOn ? "开" : "关") + " · 字号 " + fontSize + "px · 间距 " + spacingX + "×" + spacingY +
-      " · 角度 " + angle + "° · 起始 " + tileOx * 3 + "," + tileOy * 3 +
+      "%) · 平铺水印 " + (watermarkOn ? "开" : "关") + " · 字号 " + fontSize + "px · 行距 " + lineSpacing +
+      " · 间距 " + spacingX + "×" + spacingY + " · 角度 " + angle + "° · 起始 " + tileOx * 3 + "," + tileOy * 3 +
       " · 自适应变色 " + (adaptive ? "开(强度 " + adaptStrength + ")" : "关"));
+  };
+
+  /* ── 1280×640 放大预览：同一 run 布局/绘制，另模拟桌面与右上角标语 ── */
+  function drawZoomBadge(ctx, W, H) {
+    if ($("b_on").value !== "1") return;
+    var size = parseInt($("b_size").value, 10) || 17;
+    if (size < 8) size = 8;
+    if (size > 60) size = 60;
+    var text = ($("b_text").value || "泄露必究，拍照留痕").substring(0, 64);
+    ctx.save();
+    ctx.font = "bold " + size + 'px "Microsoft YaHei"';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    var bw = ctx.measureText(text).width + 32, bh = size + 18;
+    var px = parseInt($("b_mr").value, 10) || 0;
+    var py = parseInt($("b_mt").value, 10) || 0;
+    px = Math.max(0, Math.min(1000, px));
+    py = Math.max(0, Math.min(1000, py));
+    var x = (W - bw) * px / 1000, y = (H - bh) * py / 1000;
+    if (px === 1000) x -= 40;
+    if (py === 0) y += 14;
+    x = Math.max(0, Math.min(W - bw, x));
+    y = Math.max(0, Math.min(H - bh, y));
+    var ba = parseInt($("b_ba").value, 10);
+    if (isNaN(ba)) ba = 0;
+    ba = Math.max(0, Math.min(255, ba));
+    if (ba > 0) {
+      var bgRgb = $("b_bg_mode").value === "custom" ? hexToRgb($("b_bg_color").value) : "22,26,34";
+      ctx.fillStyle = "rgba(" + bgRgb + "," + (ba / 255).toFixed(3) + ")";
+      roundRect(ctx, x, y, bw, bh, 8);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(" + bgRgb + "," + (Math.min(255, ba + 60) / 255).toFixed(3) + ")";
+      ctx.stroke();
+    }
+    var ta = parseInt($("b_ta").value, 10) || 235;
+    ta = Math.max(20, Math.min(235, ta));
+    ctx.fillStyle = "rgba(" + hexToRgb($("b_color").value) + "," + (ta / 255).toFixed(3) + ")";
+    ctx.fillText(text, x + 16, y + bh / 2);
+    ctx.restore();
+  }
+  window.renderZoomPreview = function () {
+    var canvas = $("previewZoomCanvas");
+    if (!canvas || !canvas.getContext) return;
+    var ctx = canvas.getContext("2d");
+    var W = canvas.width, H = canvas.height;
+    var grad = ctx.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, "#f7f9fc");
+    grad.addColorStop(0.55, "#eef2f7");
+    grad.addColorStop(1, "#e3e9f1");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    // 模拟当前浅色桌面/业务窗口，水印最后覆盖在窗口与任务栏上。
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#c4d0de";
+    roundRect(ctx, 70, 54, W - 140, H - 116, 9);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#2456e6";
+    roundRect(ctx, 70, 54, W - 140, 36, 9);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = '14px "Microsoft YaHei"';
+    ctx.textBaseline = "middle";
+    ctx.fillText("业务系统窗口 (1280×640 模拟桌面)", 92, 72);
+    ctx.fillStyle = "#d2dce8";
+    for (var ly = 122; ly < H - 100; ly += 32) ctx.fillRect(98, ly, W - 210 - ((ly / 32) % 4) * 80, 11);
+    ctx.fillStyle = "#d7e0ea";
+    ctx.fillRect(0, H - 38, W, 38);
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(0, H - 38, 142, 38);
+    ctx.fillStyle = "#607188";
+    ctx.font = '13px "Microsoft YaHei"';
+    ctx.fillText("开始", 48, H - 19);
+
+    var opacity = parseInt($("f_opacity").value, 10) || 22;
+    var rgb = parseRgb($("f_colorRgb").value);
+    var spacingX = parseInt($("f_spacingX").value, 10) || 380;
+    var spacingY = parseInt($("f_spacingY").value, 10) || 240;
+    var angle = parseInt($("f_angle").value, 10) || 0;
+    var tileOx = parseInt($("f_tileX").value, 10) || 0;
+    var tileOy = parseInt($("f_tileY").value, 10) || 0;
+    var fontFamily = $("f_fontFamily").value || "Microsoft YaHei";
+    var layout = buildWatermarkLayout(ctx, currentWatermarkText(), fontFamily, getLineSpacing());
+    var watermarkOn = $("f_watermark_enabled").value !== "0";
+    var col = 0;
+    if (watermarkOn) for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
+      for (var x = ((col % 2) * spacingX / 2) - spacingX + tileOx; x < W + spacingX; x += spacingX) {
+        drawWatermarkBlock(ctx, layout, x, y, angle * Math.PI / 180, opacity / 255, rgb);
+      }
+      col++;
+    }
+    drawZoomBadge(ctx, W, H);
+  };
+
+  function zoomKeyHandler(ev) {
+    var e = ev || window.event;
+    if ((e.keyCode || e.which) === 27) closeZoomPreview();
+  }
+  function addZoomKeyListener() {
+    if (document.addEventListener) document.addEventListener("keydown", zoomKeyHandler, false);
+    else if (document.attachEvent) document.attachEvent("onkeydown", zoomKeyHandler);
+  }
+  function removeZoomKeyListener() {
+    if (document.removeEventListener) document.removeEventListener("keydown", zoomKeyHandler, false);
+    else if (document.detachEvent) document.detachEvent("onkeydown", zoomKeyHandler);
+  }
+  window.openZoomPreview = function () {
+    var mask = $("previewZoomMask");
+    if (!mask) return;
+    if (mask.style.display === "none") window._zoomOldBodyOverflow = document.body.style.overflow;
+    mask.style.display = "block";
+    document.body.style.overflow = "hidden";
+    renderZoomPreview();
+    addZoomKeyListener();
+  };
+  window.closeZoomPreview = function () {
+    var mask = $("previewZoomMask");
+    if (!mask) return;
+    mask.style.display = "none";
+    document.body.style.overflow = window._zoomOldBodyOverflow || "";
+    removeZoomKeyListener();
+  };
+  window.zoomMaskClick = function () { closeZoomPreview(); };
+  window.stopZoomEvent = function (ev) {
+    var e = ev || window.event;
+    if (!e) return;
+    e.cancelBubble = true;
+    if (e.stopPropagation) e.stopPropagation();
   };
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -1882,6 +2298,7 @@ table.data tr:hover td { background: #f8fbff; }
         enabled: $("f_watermark_enabled").value !== "0",
         contentPattern: $("f_template").value,
         timeFormat: getSelectedTimeFormat(),
+        lineSpacing: parseFloat($("f_lineSpacing").value) || 1.45,
         company: String($("f_company").value || "").replace(/[\r\n]/g, "").substring(0, 64),
         opacity: Math.round(opacity255 / 255 * 1000) / 1000,
         fontSize: parseInt($("f_fontSize").value, 10) || 16,
@@ -2020,6 +2437,7 @@ table.data tr:hover td { background: #f8fbff; }
         var vw = p.visibleWatermark || {};
         $("f_template").value = vw.contentPattern || "";
         setTimeFormatControls(vw.timeFormat !== undefined ? vw.timeFormat : (p.timeFormat || DEFAULT_TIME_FORMAT));
+        setLineSpacingControl(vw.lineSpacing !== undefined ? vw.lineSpacing : (p.lineSpacing || DEFAULT_LINE_SPACING));
         $("f_company").value = vw.company !== undefined ? vw.company : (p.company || "");
         if (vw.opacity !== undefined && vw.opacity !== null) {
           var op = Number(vw.opacity);
@@ -2592,6 +3010,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["悬停行为", f.badgeHoverAction === "move" ? "移到对角 (move)" : (f.badgeHoverAction === "none" ? "不做处理 (none)" : "隐藏 (hide)")],
         ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
         ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
+        ["行距", f.lineSpacing || DEFAULT_LINE_SPACING],
         ["公司名", f.company || ""],
         ["存证", (f.shot_vault === "off" ? "关" : "开") + " · 配额 " + (f.shot_vault_max_mb || 512) + "MB · 保留 " + (f.shot_vault_days == 0 ? "仅按容量" : (f.shot_vault_days || 90) + "天")],
         ["一键取回", (f.forensic_fetch === "off" ? "关" : "开")]
@@ -3614,6 +4033,18 @@ table.data tr:hover td { background: #f8fbff; }
   else if (window.attachEvent) { window.attachEvent("onload", init); }
 })();
 </script>
+<div id="previewZoomMask" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.58);z-index:9998;overflow:auto;" onclick="zoomMaskClick(event)">
+  <div style="display:table;width:100%;height:100%;">
+    <div style="display:table-cell;vertical-align:middle;text-align:center;">
+      <div style="position:relative;display:inline-block;*display:inline;zoom:1;max-width:96%;box-sizing:border-box;background:#fff;border-radius:12px;padding:20px 22px 22px 22px;box-shadow:0 12px 40px rgba(15,23,42,0.32);text-align:left;" onclick="stopZoomEvent(event)">
+        <button type="button" class="btn btn-sm" title="关闭（ESC）" style="position:absolute;right:10px;top:9px;z-index:2;" onclick="closeZoomPreview()">✕ 关闭</button>
+        <div style="font-size:17px;font-weight:700;margin-bottom:3px;padding-right:90px;">全屏水印效果预览</div>
+        <div style="font-size:12px;color:#8798ad;margin-bottom:12px;">1280 × 640 模拟桌面 · 平铺水印与右上角标语均按当前表单值绘制 · 点击遮罩或按 ESC 关闭</div>
+        <canvas id="previewZoomCanvas" width="1280" height="640" style="display:block;width:1280px;max-width:100%;height:auto;border:1px solid #d9e2ec;border-radius:7px;background:#eef2f7;"></canvas>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="loginMask" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.45);z-index:9999;align-items:center;justify-content:center;">
   <div style="width:330px;background:#fff;border-radius:10px;padding:24px 26px;box-shadow:0 12px 40px rgba(15,23,42,0.25);">
     <div style="font-size:17px;font-weight:700;margin-bottom:4px;">管理员登录</div>

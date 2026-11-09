@@ -16,6 +16,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -368,6 +369,8 @@ namespace NetGuard.Watermark
         private string _watermarkTemplate = "{username} | {dept} | {ip} | {time}";
         // v3.0.8: 时间格式 (策略键 time_format / JSON timeFormat, 默认到分钟); 非法/空格式回退秒级默认
         private string _timeFormat = "yyyy-MM-dd HH:mm";
+        // v3.0.10: 全局行距乘数 1.0~2.5 (策略键 line_spacing / JSON lineSpacing, 默认 1.45 = 旧版 size*1.45)
+        private float _lineSpacing = 1.45f;
         private string _dept = "核心业务研发部";
         private string _company = BakedCompanyDefault();    // 公司名 (模板变量 {company}, 策略键 company); v3.0.9: 烘焙默认 (非空且≤64 取 BakedConfig.Company)
         private string _empId = "";
@@ -1079,6 +1082,8 @@ namespace NetGuard.Watermark
                     else if (key == "template") { if (val.Length > 0) _watermarkTemplate = val; }
                     // v3.0.8: 时间格式 (剥换行双保险, 过滤花括号防 {time} 二次展开)
                     else if (key == "time_format") { val = val.Replace("\r", "").Replace("\n", ""); if (val.Length > 0 && val.Length <= 32 && val.IndexOf('{') < 0 && val.IndexOf('}') < 0) _timeFormat = val; }
+                    // v3.0.10: 全局行距 1.0~2.5 (默认 1.45); 非法/缺值保持现值
+                    else if (key == "line_spacing") { double v; if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) { if (v < 1.0) v = 1.0; if (v > 2.5) v = 2.5; _lineSpacing = (float)v; } }
                     else if (key == "dept") { if (val.Length > 0) _dept = val; }
                     else if (key == "company") { if (val.Length > 0 && val.Length <= 64) _company = val; }
                     else if (key == "emp_id") { _empId = val; }
@@ -1424,6 +1429,17 @@ namespace NetGuard.Watermark
                 string tfmt = MiniJson.ExtractJsonString(json, "timeFormat");
                 tfmt = tfmt.Replace("\r", "").Replace("\n", "");
                 if (tfmt.Length > 0 && tfmt.Length <= 32 && tfmt.IndexOf('{') < 0 && tfmt.IndexOf('}') < 0 && tfmt != _timeFormat) { _timeFormat = tfmt; changed = true; }
+
+                // v3.0.10: 全局行距 lineSpacing 1.0~2.5 (默认 1.45); 非法/缺值保持现值
+                double lsNum = MiniJson.ExtractJsonNumber(json, "lineSpacing");
+                if (!double.IsNaN(lsNum))
+                {
+                    double lsV = lsNum;
+                    if (lsV < 1.0) lsV = 1.0;
+                    if (lsV > 2.5) lsV = 2.5;
+                    float lsF = (float)lsV;
+                    if (lsF != _lineSpacing) { _lineSpacing = lsF; changed = true; }
+                }
 
                 string dept = MiniJson.ExtractJsonString(json, "dept");
                 if (dept.Length > 0 && dept != _dept) { _dept = dept; changed = true; }
@@ -2201,7 +2217,7 @@ namespace NetGuard.Watermark
 
             int safeOpacity = Math.Max(1, Math.Min(255, _opacity));
             string[] lines = displayText.Replace("\\n", "\n").Split(new char[] { '\n' });
-            // v3.0.9: 富文本逐行样式解析 (行首标记 [size=N]/[b]/[left]/[center]/[right], 连续 strip);
+            // v3.0.10: 富文本解析 (行内配对标记 [size=N]/[b]/[color=R,G,B] 栈式 + 行首 [left]/[center]/[right] 对齐);
             // displayText (含标记) 已是整帧/周期签名首项, 标记变化自动触发重绘, 无需新增签名项。
             WmLine[] wl = ParseWmLines(lines);
             // v2.17: resolve against installed fonts (XP has no YaHei; falls back to SimHei/SimSun)
@@ -2226,7 +2242,7 @@ namespace NetGuard.Watermark
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // 消除一切黑边锯齿，丝滑文字抗锯齿！
                 g.Clear(Color.Transparent);   // FIX-B B-1: 复用帧缓冲必须先清空
 
-                // v3.0.9: 逐行行高 (size*1.45)/累计行起点/总高 totalH —— 纯算术, 不依赖 Graphics
+                // v3.0.10: 逐行行高 (行内最大 run 字号 × _lineSpacing)/累计行起点/总高 totalH —— 纯算术, 不依赖 Graphics
                 float totalH = ComputeLineOffsets(wl);
 
                 // ── 右上角标语区域计算 (v2.9) ──
@@ -2466,7 +2482,8 @@ namespace NetGuard.Watermark
               .Append(_opacity).Append(',').Append(_fontSize).Append(',').Append(_isBold).Append(',').Append(fontFamily).Append('\n')
               .Append(_watermarkEnabled).Append('\n')
               .Append(_colorR).Append(',').Append(_colorG).Append(',').Append(_colorB).Append('\n')
-              .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append('\n')
+              .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append(',')
+              .Append(_lineSpacing.ToString(CultureInfo.InvariantCulture)).Append('\n')
               .Append(_tileOriginX).Append(',').Append(_tileOriginY).Append(',').Append(_adaptiveStrength).Append('\n')
               .Append(LuminanceBucket()).Append('\n')
               .Append(_badgeEnabled).Append(',').Append(_badgeText).Append(',').Append(_badgeFontSize).Append('\n')
@@ -2486,7 +2503,8 @@ namespace NetGuard.Watermark
             return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
                    _colorR + "," + _colorG + "," + _colorB + "|" + _spacingX + "|" + _spacingY + "|" +
                    _angle + "|" + _adaptiveColor + "|" + LuminanceBucket() + "|" +
-                   _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength;
+                   _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength + "|" +
+                   _lineSpacing.ToString(CultureInfo.InvariantCulture);
         }
 
         /// <summary>FIX-B B-1: 亮度分桶 (深/浅二值, 与旧实现 lum &lt; 128 判断一致)。</summary>
@@ -2511,9 +2529,13 @@ namespace NetGuard.Watermark
         ///   2. 极深背景 (中位亮度 &lt; 64, 如深蓝/深黑桌面) 自动把有效强度提到 ≥92
         ///      并用更白的目标色 —— 修复"深蓝背景下浅蓝灰水印发糊看不清"的现场反馈。
         /// </summary>
-        private void ComputeAdaptiveInk(out int mainR, out int mainG, out int mainB)
+        /// <summary>
+        /// v3.0.10: 墨色混合公式参数化 —— 把任意 (r,g,b) 按 adaptive_strength 与反差目标色混合
+        /// (关闭 _adaptiveColor 时原样返回入参)。ComputeAdaptiveInk 与 run 级颜色共用。
+        /// </summary>
+        private void MixInk(int r, int g, int b, out int mr, out int mg, out int mb)
         {
-            mainR = _colorR; mainG = _colorG; mainB = _colorB;
+            mr = r; mg = g; mb = b;
             if (!_adaptiveColor) return;
             int lum = _bgLuminance < 0 ? 150 : _bgLuminance;
             bool darkScreen = lum < 128;
@@ -2529,9 +2551,15 @@ namespace NetGuard.Watermark
             }
             if (s < 0) s = 0;
             if (s > 100) s = 100;
-            mainR = (inkR * s + _colorR * (100 - s)) / 100;
-            mainG = (inkG * s + _colorG * (100 - s)) / 100;
-            mainB = (inkB * s + _colorB * (100 - s)) / 100;
+            mr = (inkR * s + r * (100 - s)) / 100;
+            mg = (inkG * s + g * (100 - s)) / 100;
+            mb = (inkB * s + b * (100 - s)) / 100;
+        }
+
+        /// <summary>全局墨色 (v3.0.10: 内部即 MixInk(全局品牌色), 现行为不变)。</summary>
+        private void ComputeAdaptiveInk(out int mainR, out int mainG, out int mainB)
+        {
+            MixInk(_colorR, _colorG, _colorB, out mainR, out mainG, out mainB);
         }
 
         /// <summary>
@@ -2548,15 +2576,28 @@ namespace NetGuard.Watermark
             return r;
         }
 
-        // ── v3.0.9: 富文本逐行样式 (行首标记语法) ──────────────────────────────
-        /// <summary>单行样式: 文本(去标记)/字号/加粗/对齐 + 排版结果(行宽/对齐偏移/行起点/行高)。</summary>
-        private class WmLine
+        // ── v3.0.10: 富文本行内片段 (run) 样式 (行内配对标记语法) ───────────────
+        /// <summary>
+        /// 行内片段: 文本/字号/加粗/颜色 (-1=用全局自适应墨色) + 排版结果 (行内前进量 X/片段宽 W)。
+        /// Brush 为渲染期解析的该片段填充画刷 (BuildInkGroups 按颜色分组时赋值)。
+        /// </summary>
+        private class WmRun
         {
             public string Text = "";
             public float Size = 13f;
             public bool Bold = false;
+            public int Cr = -1, Cg = -1, Cb = -1;  // -1 = 用全局自适应墨色
+            public float X = 0f;   // 行内前进量 (相对行起点的块坐标系 x)
+            public float W = 0f;   // MeasureString 片段宽
+            public Brush Brush = null;  // 渲染期: 所属颜色组的填充画刷 (非自适应 DrawString 用)
+        }
+
+        /// <summary>单行: 片段序列/对齐 + 排版结果(行宽/对齐偏移/行起点/行高)。</summary>
+        private class WmLine
+        {
+            public List<WmRun> Runs = new List<WmRun>();
             public int Align = 0;      // 0=left 1=center 2=right
-            public float W = 0f;       // MeasureString 行宽
+            public float W = 0f;       // 行总宽 (各 run 累加)
             public float X = 0f;       // 对齐 x 偏移 (旋转前的块坐标系)
             public float LineOff = 0f; // 行 y 起点 (累计偏移)
             public float LineHeight = 0f;
@@ -2592,9 +2633,12 @@ namespace NetGuard.Watermark
         }
 
         /// <summary>
-        /// v3.0.9: 行首标记解析 (连续 strip, 无闭合标签): [size=8~60] 行字号 (钳 8~60, 非法/缺数字
-        /// 回退全局 _fontSize), [b] 行加粗 (叠加全局 _isBold), [left]/[center]/[right] 行对齐 (默认 left)。
-        /// 未识别标记与行中出现的 [x] 按普通文本。
+        /// v3.0.10: 行内配对标记 (run) 解析 —— 栈式扫描:
+        ///   [size=N] (压栈, N 钳 8~60; 解析失败标记整体忽略)、[b] (压栈)、[color=R,G,B] (压栈, 各通道钳 0~255; 解析失败按普通文本);
+        ///   [/size]/[/b]/[/color] (弹栈恢复, 空栈忽略不产生文本); 未知标记 (如 [foo]) 与未知闭合标记按普通文本;
+        ///   行首 [left]/[center]/[right] 仍为行级对齐 (连续 strip, 只消费这三个);
+        ///   v3.0.9 兼容: 行首 [size=N]/[b] 无闭合 → 栈未闭合到行尾自动收束, 天然作用于行尾;
+        ///   文本按当前栈顶样式收集为 run 序列, 相邻同样式 run 自动合并。
         /// </summary>
         private WmLine[] ParseWmLines(string[] lines)
         {
@@ -2603,45 +2647,141 @@ namespace NetGuard.Watermark
             {
                 WmLine l = new WmLine();
                 string s = lines[i];
-                l.Size = _fontSize;
-                l.Bold = _isBold;
                 l.Align = 0;
+                // 行首对齐标记: 连续 strip, 只消费 [left]/[center]/[right]; 其余交给行内扫描器
                 while (s.Length >= 3 && s[0] == '[')
                 {
                     int close = s.IndexOf(']');
                     if (close <= 1) break;
                     string tag = s.Substring(1, close - 1).Trim().ToLower();
-                    if (tag == "b") l.Bold = true;
-                    else if (tag == "left") l.Align = 0;
+                    if (tag == "left") l.Align = 0;
                     else if (tag == "center") l.Align = 1;
                     else if (tag == "right") l.Align = 2;
-                    else if (tag.StartsWith("size="))
-                    {
-                        int v;
-                        if (int.TryParse(tag.Substring(5).Trim(), out v))
-                        {
-                            if (v < 8) v = 8;
-                            if (v > 60) v = 60;
-                            l.Size = v;
-                        }
-                        // 非法/缺数字: 保持全局默认
-                    }
                     else break;
                     s = s.Substring(close + 1);
                 }
-                l.Text = s;
+                // 行内配对标记: 栈式扫描 (size/bold/color 三个独立维度栈)
+                List<float> sizeStack = new List<float>();
+                List<bool> boldStack = new List<bool>();
+                List<int> colStack = new List<int>();   // 每 3 项一组 (R,G,B), 栈顶组 = 末尾 3 项
+                StringBuilder sb = new StringBuilder(s.Length);
+                int p = 0;
+                while (p < s.Length)
+                {
+                    if (s[p] == '[')
+                    {
+                        int close = s.IndexOf(']', p + 1);
+                        string tag = (close > p + 1) ? s.Substring(p + 1, close - p - 1).Trim().ToLower() : null;
+                        bool consumed = false;
+                        if (tag != null && tag.Length > 0 && tag[0] == '/')
+                        {
+                            string ct = tag.Substring(1);
+                            if (ct == "size" || ct == "b" || ct == "color")
+                            {
+                                FlushWmText(l, sb, sizeStack, boldStack, colStack);
+                                if (ct == "size") { if (sizeStack.Count > 0) sizeStack.RemoveAt(sizeStack.Count - 1); }
+                                else if (ct == "b") { if (boldStack.Count > 0) boldStack.RemoveAt(boldStack.Count - 1); }
+                                else { if (colStack.Count >= 3) colStack.RemoveRange(colStack.Count - 3, 3); }
+                                consumed = true;
+                            }
+                        }
+                        else if (tag == "b")
+                        {
+                            FlushWmText(l, sb, sizeStack, boldStack, colStack);
+                            boldStack.Add(true);
+                            consumed = true;
+                        }
+                        else if (tag != null && tag.StartsWith("size="))
+                        {
+                            int v;
+                            if (int.TryParse(tag.Substring(5).Trim(), out v))
+                            {
+                                FlushWmText(l, sb, sizeStack, boldStack, colStack);
+                                if (v < 8) v = 8;
+                                if (v > 60) v = 60;
+                                sizeStack.Add((float)v);
+                            }
+                            // size= 标记解析失败也整体消费: 静默忽略 (与控制台 JS 解析器镜像一致)
+                            consumed = true;
+                        }
+                        else if (tag != null && tag.StartsWith("color="))
+                        {
+                            string[] cp = tag.Substring(6).Split(',');
+                            if (cp.Length == 3)
+                            {
+                                int r2, g2, b2;
+                                if (int.TryParse(cp[0].Trim(), out r2) && int.TryParse(cp[1].Trim(), out g2) && int.TryParse(cp[2].Trim(), out b2))
+                                {
+                                    FlushWmText(l, sb, sizeStack, boldStack, colStack);
+                                    if (r2 < 0) r2 = 0; if (r2 > 255) r2 = 255;
+                                    if (g2 < 0) g2 = 0; if (g2 > 255) g2 = 255;
+                                    if (b2 < 0) b2 = 0; if (b2 > 255) b2 = 255;
+                                    colStack.Add(r2); colStack.Add(g2); colStack.Add(b2);
+                                    consumed = true;
+                                }
+                            }
+                            // 解析失败: 按普通文本 (任务指定, JS 镜像一致)
+                        }
+                        if (consumed) { p = close + 1; continue; }
+                        // 未知标记/解析失败: 按普通文本逐字符累计
+                    }
+                    sb.Append(s[p]);
+                    p++;
+                }
+                // 行尾自动收束: 未闭合栈作废, 剩余文本按当前栈顶样式成 run (空 run 跳过)
+                FlushWmText(l, sb, sizeStack, boldStack, colStack);
                 wl[i] = l;
             }
             return wl;
         }
 
-        /// <summary>v3.0.9: 行高 = size*1.45f, 累计行起点 LineOff; 返回总高 totalH (纯算术, 不依赖 Graphics)。</summary>
-        private static float ComputeLineOffsets(WmLine[] wl)
+        /// <summary>v3.0.10: 当前栈顶生效样式 (栈空回退全局默认; 颜色栈空 = -1 全局墨色)。</summary>
+        private void CurWmStyle(List<float> szSt, List<bool> bSt, List<int> cSt,
+                                out float size, out bool bold, out int cr, out int cg, out int cb)
+        {
+            size = (szSt.Count > 0) ? szSt[szSt.Count - 1] : (float)_fontSize;
+            bold = (bSt.Count > 0) ? bSt[bSt.Count - 1] : _isBold;
+            if (cSt.Count >= 3) { cr = cSt[cSt.Count - 3]; cg = cSt[cSt.Count - 2]; cb = cSt[cSt.Count - 1]; }
+            else { cr = -1; cg = -1; cb = -1; }
+        }
+
+        /// <summary>v3.0.10: 清空文本缓冲为 run —— 按当前栈顶样式追加, 相邻同样式 run 合并。</summary>
+        private void FlushWmText(WmLine l, StringBuilder sb, List<float> szSt, List<bool> bSt, List<int> cSt)
+        {
+            if (sb.Length == 0) return;
+            float sz; bool bd; int cr, cg, cb;
+            CurWmStyle(szSt, bSt, cSt, out sz, out bd, out cr, out cg, out cb);
+            string text = sb.ToString();
+            sb.Length = 0;
+            if (l.Runs.Count > 0)
+            {
+                WmRun prev = l.Runs[l.Runs.Count - 1];
+                if (prev.Size == sz && prev.Bold == bd && prev.Cr == cr && prev.Cg == cg && prev.Cb == cb)
+                {
+                    prev.Text += text;
+                    return;
+                }
+            }
+            WmRun r = new WmRun();
+            r.Text = text;
+            r.Size = sz;
+            r.Bold = bd;
+            r.Cr = cr; r.Cg = cg; r.Cb = cb;
+            l.Runs.Add(r);
+        }
+
+        /// <summary>v3.0.10: 行高 = 行内最大 run 字号 × _lineSpacing, 累计行起点 LineOff; 返回总高 totalH (纯算术, 不依赖 Graphics)。</summary>
+        private float ComputeLineOffsets(WmLine[] wl)
         {
             float y = 0f;
             for (int i = 0; i < wl.Length; i++)
             {
-                wl[i].LineHeight = wl[i].Size * 1.45f;
+                float maxRun = _fontSize;   // 空行保底: 沿用全局字号 (旧版空文本行行高行为)
+                for (int j = 0; j < wl[i].Runs.Count; j++)
+                {
+                    if (wl[i].Runs[j].Size > maxRun) maxRun = wl[i].Runs[j].Size;
+                }
+                wl[i].LineHeight = maxRun * _lineSpacing;
                 wl[i].LineOff = y;
                 y += wl[i].LineHeight;
             }
@@ -2649,8 +2789,9 @@ namespace NetGuard.Watermark
         }
 
         /// <summary>
-        /// v3.0.9: 行对齐偏移 —— 行块宽 W = 各行 MeasureString 最大宽; left=0 / center=(W-w)/2 /
-        /// right=W-w, 偏移加在旋转前的块坐标系 (即 AddString/DrawString 的 x)。返回 W。
+        /// v3.0.10: 行对齐偏移 —— 逐 run MeasureString 累加得行宽 l.W 与每 run 行内前进量 r.X;
+        /// 块宽 maxW = 各行最大宽; left=0 / center=(maxW-l.W)/2 / right=maxW-l.W,
+        /// 偏移加在旋转前的块坐标系 (即 AddString/DrawString 的 x)。返回 maxW。
         /// </summary>
         private static float ComputeAlignOffsets(Graphics g, WmFontCache fonts, WmLine[] wl)
         {
@@ -2658,9 +2799,17 @@ namespace NetGuard.Watermark
             for (int i = 0; i < wl.Length; i++)
             {
                 WmLine l = wl[i];
-                SizeF sz = g.MeasureString(l.Text, fonts.Get(l.Size, l.Bold));
-                l.W = sz.Width;
-                if (sz.Width > maxW) maxW = sz.Width;
+                float w = 0f;
+                for (int j = 0; j < l.Runs.Count; j++)
+                {
+                    WmRun r = l.Runs[j];
+                    SizeF sz = g.MeasureString(r.Text, fonts.Get(r.Size, r.Bold));
+                    r.W = sz.Width;
+                    r.X = w;
+                    w += sz.Width;
+                }
+                l.W = w;
+                if (w > maxW) maxW = w;
             }
             for (int i = 0; i < wl.Length; i++)
             {
@@ -2672,18 +2821,149 @@ namespace NetGuard.Watermark
             return maxW;
         }
 
-        /// <summary>v3.0.9: 按逐行样式构建整块文字路径 (emSize/LineOff/对齐偏移逐行生效)。</summary>
+        /// <summary>v3.0.10: 逐 run 构建整块文字路径 (emSize/LineOff/对齐偏移/行内前进量逐 run 生效)。</summary>
         private static GraphicsPath BuildWmPath(Graphics g, WmFontCache fonts, WmLine[] wl)
         {
-            GraphicsPath gp = new GraphicsPath();
+            return AppendWmRuns(new GraphicsPath(), g, fonts, wl, int.MinValue, 0, 0);
+        }
+
+        /// <summary>
+        /// v3.0.10: 把 wl 的 run 追加进 gp —— kr=int.MinValue 表示全部 run; kr&lt;0 表示仅全局墨色 run
+        /// (Cr=-1); kr&gt;=0 表示仅颜色等于 (kr,kg,kb) 的 run。返回 gp 便于链式调用。
+        /// </summary>
+        private static GraphicsPath AppendWmRuns(GraphicsPath gp, Graphics g, WmFontCache fonts, WmLine[] wl,
+                                                 int kr, int kg, int kb)
+        {
             for (int i = 0; i < wl.Length; i++)
             {
                 WmLine l = wl[i];
-                Font f = fonts.Get(l.Size, l.Bold);
-                float emSize = f.Size * (g.DpiX / 72f);
-                gp.AddString(l.Text, f.FontFamily, (int)f.Style, emSize, new PointF(l.X, l.LineOff), StringFormat.GenericDefault);
+                for (int j = 0; j < l.Runs.Count; j++)
+                {
+                    WmRun r = l.Runs[j];
+                    if (kr != int.MinValue)
+                    {
+                        if (kr < 0) { if (r.Cr >= 0) continue; }
+                        else if (r.Cr != kr || r.Cg != kg || r.Cb != kb) continue;
+                    }
+                    Font f = fonts.Get(r.Size, r.Bold);
+                    float emSize = f.Size * (g.DpiX / 72f);
+                    gp.AddString(r.Text, f.FontFamily, (int)f.Style, emSize, new PointF(l.X + r.X, l.LineOff), StringFormat.GenericDefault);
+                }
             }
             return gp;
+        }
+
+        /// <summary>v3.0.10: 块内最大 run 字号 (无 run 返回 0, 调用方用 Math.Max 保底)。</summary>
+        private static float MaxRunSize(WmLine[] wl)
+        {
+            float m = 0f;
+            for (int i = 0; i < wl.Length; i++)
+            {
+                for (int j = 0; j < wl[i].Runs.Count; j++)
+                {
+                    if (wl[i].Runs[j].Size > m) m = wl[i].Runs[j].Size;
+                }
+            }
+            return m;
+        }
+
+        /// <summary>v3.0.10: 按颜色分组的绘制单元 —— 组墨色 (MixInk 后)、填充/描边画刷与 (自适应模式) 该组文字路径。</summary>
+        private class WmInkGroup
+        {
+            public int KeyR = -1, KeyG = -1, KeyB = -1;   // 颜色键: KeyR<0 = 全局墨色组
+            public int InkR, InkG, InkB;                  // MixInk 后的实际墨色
+            public GraphicsPath Gp = null;                // 该组 run 的文字路径 (仅自适应模式构建)
+            public SolidBrush Fill = null;
+            public SolidBrush Dark = null;                // 描边底色 (固定, 与旧实现一致)
+            public SolidBrush Light = null;               // 描边亮色 (固定, 与旧实现一致)
+            public Pen DarkPen = null;
+            public Pen LightPen = null;
+            public void Dispose()
+            {
+                try { if (Fill != null) Fill.Dispose(); } catch { }
+                try { if (Dark != null) Dark.Dispose(); } catch { }
+                try { if (Light != null) Light.Dispose(); } catch { }
+                try { if (DarkPen != null) DarkPen.Dispose(); } catch { }
+                try { if (LightPen != null) LightPen.Dispose(); } catch { }
+                try { if (Gp != null) Gp.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// v3.0.10: 墨色分组构建 —— 按 run 颜色键 (Cr&lt;0 归全局组, 否则 (Cr,Cg,Cb) 各成一组) 去重,
+        /// 每组算 MixInk 墨色 + fill/dark/light 画刷 + 描边 pen (penWidth 按块内最大字号),
+        /// 自适应模式下为每组构建过滤文字路径, 并把每个 run 的 Brush 指到所属组填充画刷。返回组列表
+        /// (组数 = 去重颜色数, 通常 1~3)。
+        /// </summary>
+        private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
+                                                int fillAlpha, int outlineAlpha, bool adaptive)
+        {
+            // 1) 收集去重颜色键 (首次出现顺序)
+            List<int> keys = new List<int>();   // 每组 3 项: R,G,B (全局组 -1,-1,-1)
+            for (int i = 0; i < wl.Length; i++)
+            {
+                for (int j = 0; j < wl[i].Runs.Count; j++)
+                {
+                    WmRun r = wl[i].Runs[j];
+                    int kr = (r.Cr < 0) ? -1 : r.Cr;
+                    int kg = (r.Cr < 0) ? -1 : r.Cg;
+                    int kb = (r.Cr < 0) ? -1 : r.Cb;
+                    bool found = false;
+                    for (int k = 0; k + 2 < keys.Count; k += 3)
+                    {
+                        if (keys[k] == kr && keys[k + 1] == kg && keys[k + 2] == kb) { found = true; break; }
+                    }
+                    if (!found) { keys.Add(kr); keys.Add(kg); keys.Add(kb); }
+                }
+            }
+            if (keys.Count == 0) { keys.Add(-1); keys.Add(-1); keys.Add(-1); }   // 无 run: 保底一组
+            float penWidth = Math.Max(1.2f, MaxRunSize(wl) / 9f);   // v3.0.10: 按块内最大字号, 不再用全局 _fontSize
+            // 2) 每组: MixInk 墨色 + 画刷/pen + (adaptive) 过滤路径
+            List<WmInkGroup> groups = new List<WmInkGroup>();
+            for (int k = 0; k + 2 < keys.Count; k += 3)
+            {
+                int kr = keys[k], kg = keys[k + 1], kb = keys[k + 2];
+                WmInkGroup grp = new WmInkGroup();
+                grp.KeyR = kr; grp.KeyG = kg; grp.KeyB = kb;
+                if (kr < 0) ComputeAdaptiveInk(out grp.InkR, out grp.InkG, out grp.InkB);
+                else MixInk(kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
+                grp.Fill = new SolidBrush(Color.FromArgb(fillAlpha, grp.InkR, grp.InkG, grp.InkB));
+                grp.Dark = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20));
+                grp.Light = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255));
+                grp.DarkPen = new Pen(grp.Dark, penWidth);
+                grp.LightPen = new Pen(grp.Light, penWidth);
+                if (adaptive)
+                {
+                    grp.Gp = AppendWmRuns(new GraphicsPath(), g, fonts, wl, kr, kg, kb);
+                }
+                groups.Add(grp);
+            }
+            // 3) 每个 run 的填充画刷指向所属组 (非自适应 DrawString 直接取用)
+            for (int i = 0; i < wl.Length; i++)
+            {
+                for (int j = 0; j < wl[i].Runs.Count; j++)
+                {
+                    WmRun r = wl[i].Runs[j];
+                    r.Brush = null;
+                    for (int gi = 0; gi < groups.Count; gi++)
+                    {
+                        WmInkGroup grp = groups[gi];
+                        bool hit = (grp.KeyR < 0) ? (r.Cr < 0) : (r.Cr == grp.KeyR && r.Cg == grp.KeyG && r.Cb == grp.KeyB);
+                        if (hit) { r.Brush = grp.Fill; break; }
+                    }
+                }
+            }
+            return groups;
+        }
+
+        /// <summary>v3.0.10: 释放颜色分组 (画刷/pen/路径)。</summary>
+        private static void DisposeInkGroups(List<WmInkGroup> groups)
+        {
+            if (groups == null) return;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                if (groups[i] != null) groups[i].Dispose();
+            }
         }
 
         private bool EnsureWatermarkPeriod(string displayText, WmLine[] wl, string fontFamily, int safeOpacity)
@@ -2705,13 +2985,10 @@ namespace NetGuard.Watermark
                 if (_periodBitmap != null && sig == _periodSig && _periodBitmap.Width == pw * scale && _periodBitmap.Height == ph * scale)
                     return true;   // FIX-B B-1: 周期位图复用 (尺寸固定就不每秒 new)
 
-                // ── 墨色/描边 (与旧实现逐项一致) ──
-                // v2.29.5: 统一走 ComputeAdaptiveInk (支持 adaptive_strength + 极深背景增强)
-                int mainR, mainG, mainB;
-                ComputeAdaptiveInk(out mainR, out mainG, out mainB);
+                // ── 墨色分组/描边 (v3.0.10: 按 run 颜色键分组, 全局组走 ComputeAdaptiveInk, 彩色 run 走 MixInk) ──
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
                 int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-                float penWidth = Math.Max(1.2f, _fontSize / 9f);
+                float penWidth = Math.Max(1.2f, MaxRunSize(wl) / 9f);   // 按块内最大字号 (不再用全局 _fontSize)
 
                 // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
                 WmFontCache wmFonts = new WmFontCache(fontFamily);
@@ -2766,11 +3043,8 @@ namespace NetGuard.Watermark
                                 return false;
 
                             pg.Clear(Color.Transparent);
-                            using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
-                            using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
-                            using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
-                            using (Pen darkPen = new Pen(darkBrush, penWidth))
-                            using (Pen lightPen = new Pen(lightBrush, penWidth))
+                            List<WmInkGroup> groups = BuildInkGroups(pg, wmFonts, wl, safeOpacity2, outlineAlpha, true);
+                            try
                             {
                                 // 周期内两行: 行 0 (x 偏移 0, y 偏移 0), 行 1 (x 偏移 spacingX/2, y 偏移 spacingY)
                                 int[] ox = new int[] { 0, pw / 2 };
@@ -2808,13 +3082,14 @@ namespace NetGuard.Watermark
                                             pg.Transform = baseXform;
                                             pg.TranslateTransform(shiftX, shiftY);
                                             pg.RotateTransform(_angle);
-                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, gp, darkPen, lightPen, fillBrush);
+                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups);
                                         }
                                     }
                                 }
                                 }
                                 finally { try { baseXform.Dispose(); } catch { } }
                             }
+                            finally { DisposeInkGroups(groups); }
                             _periodSig = sig;
                             return true;
                         }
@@ -2849,25 +3124,39 @@ namespace NetGuard.Watermark
         /// <summary>
         /// FIX-B B-1: 原样复刻旧实现的"一块水印"绘制 (自适应=双色描边+填充; 非自适应=DrawString)。
         /// 调用方负责 Translate/Rotate 与 ResetTransform; 本方法只依赖当前变换。
-        /// v3.0.9: 逐行行字体 (WmFontCache 去重)/对齐偏移 X/累计行起点 LineOff 排版。
+        /// v3.0.10: 自适应分支按颜色分组 gp 三段绘制 (每组 gp 用该组墨色的 brush/描边, 组间文字不重叠);
+        /// 非自适应分支逐 run DrawString (run.Brush 已按颜色分组解析)。签名由 (gp, darkPen, lightPen, fillBrush)
+        /// 改为 (groups)。
         /// </summary>
         private static void DrawWatermarkStamp(Graphics target, bool adaptive, WmLine[] wl, WmFontCache fonts,
-                                               GraphicsPath gp, Pen darkPen, Pen lightPen, Brush fillBrush)
+                                               List<WmInkGroup> groups)
         {
             if (adaptive)
             {
-                if (gp == null) return;
-                target.TranslateTransform(1.1f, 1.1f);
-                target.DrawPath(darkPen, gp);
-                target.TranslateTransform(-2.2f, -2.2f);
-                target.DrawPath(lightPen, gp);
-                target.TranslateTransform(1.1f, 1.1f);
-                target.FillPath(fillBrush, gp);
+                if (groups == null) return;
+                for (int gi = 0; gi < groups.Count; gi++)
+                {
+                    WmInkGroup grp = groups[gi];
+                    if (grp == null || grp.Gp == null) continue;
+                    target.TranslateTransform(1.1f, 1.1f);
+                    target.DrawPath(grp.DarkPen, grp.Gp);
+                    target.TranslateTransform(-2.2f, -2.2f);
+                    target.DrawPath(grp.LightPen, grp.Gp);
+                    target.TranslateTransform(1.1f, 1.1f);
+                    target.FillPath(grp.Fill, grp.Gp);
+                }
             }
             else
             {
                 for (int li = 0; li < wl.Length; li++)
-                    target.DrawString(wl[li].Text, fonts.Get(wl[li].Size, wl[li].Bold), fillBrush, wl[li].X, wl[li].LineOff);
+                {
+                    WmLine l = wl[li];
+                    for (int j = 0; j < l.Runs.Count; j++)
+                    {
+                        WmRun r = l.Runs[j];
+                        target.DrawString(r.Text, fonts.Get(r.Size, r.Bold), r.Brush, l.X + r.X, l.LineOff);
+                    }
+                }
             }
         }
 
@@ -2878,12 +3167,9 @@ namespace NetGuard.Watermark
         private void DrawWatermarkTilesByVector(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, WmLine[] wl,
                                                 string fontFamily, int safeOpacity, float totalH)
         {
-            // v2.29.5: 统一走 ComputeAdaptiveInk (支持 adaptive_strength + 极深背景增强)
-            int mainR, mainG, mainB;
-            ComputeAdaptiveInk(out mainR, out mainG, out mainB);
+            // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
             int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
             int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-            float penWidth = Math.Max(1.2f, _fontSize / 9f);
 
             // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
             WmFontCache wmFonts = new WmFontCache(fontFamily);
@@ -2891,49 +3177,37 @@ namespace NetGuard.Watermark
             {
                 // v3.0.9: 对齐偏移在未旋转/平移的块坐标系测量 (与绘制时 AddString/DrawString 的 x 一致)
                 ComputeAlignOffsets(g, wmFonts, wl);
-                GraphicsPath gp = null;
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor);
                 try
                 {
-                    if (_adaptiveColor)
+                    int rowIdx = 0;
+                    int normStartY = NormalizedTileStart(_tileOriginY, _spacingY);   // v3.0.2: 起点归一化
+                    for (int y = normStartY; y < bounds.Height + 180; y += _spacingY)
                     {
-                        // v3.0.9: 逐行 emSize/lineOff/对齐偏移
-                        gp = BuildWmPath(g, wmFonts, wl);
-                    }
-                    using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
-                    using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
-                    using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
-                    using (Pen darkPen = new Pen(darkBrush, penWidth))
-                    using (Pen lightPen = new Pen(lightBrush, penWidth))
-                    {
-                        int rowIdx = 0;
-                        int normStartY = NormalizedTileStart(_tileOriginY, _spacingY);   // v3.0.2: 起点归一化
-                        for (int y = normStartY; y < bounds.Height + 180; y += _spacingY)
+                        int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
+                        for (int x = NormalizedTileStart(_tileOriginX + offsetX, _spacingX); x < bounds.Width + 220; x += _spacingX)
                         {
-                            int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
-                            for (int x = NormalizedTileStart(_tileOriginX + offsetX, _spacingX); x < bounds.Width + 220; x += _spacingX)
+                            // v2.9: 平铺水印在右上角标语区域让位, 避免互相遮挡 (v3.0.8: 多屏标语, 命中任一屏即让位)
+                            // v3.0.9: 块高改用逐行排版总高 totalH (原 lineSpacing*lines.Length)
+                            if (badgeRects != null && badgeRects.Count > 0)
                             {
-                                // v2.9: 平铺水印在右上角标语区域让位, 避免互相遮挡 (v3.0.8: 多屏标语, 命中任一屏即让位)
-                                // v3.0.9: 块高改用逐行排版总高 totalH (原 lineSpacing*lines.Length)
-                                if (badgeRects != null && badgeRects.Count > 0)
+                                Rectangle tileRect = new Rectangle(x - 10, y - 10, _spacingX + 20, (int)totalH + 20);
+                                bool badgeHit = false;
+                                for (int bi = 0; bi < badgeRects.Count; bi++)
                                 {
-                                    Rectangle tileRect = new Rectangle(x - 10, y - 10, _spacingX + 20, (int)totalH + 20);
-                                    bool badgeHit = false;
-                                    for (int bi = 0; bi < badgeRects.Count; bi++)
-                                    {
-                                        if (tileRect.IntersectsWith(badgeRects[bi])) { badgeHit = true; break; }
-                                    }
-                                    if (badgeHit) continue;
+                                    if (tileRect.IntersectsWith(badgeRects[bi])) { badgeHit = true; break; }
                                 }
-                                g.TranslateTransform(x, y);
-                                g.RotateTransform(_angle);
-                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, gp, darkPen, lightPen, fillBrush);
-                                g.ResetTransform();
+                                if (badgeHit) continue;
                             }
-                            rowIdx++;
+                            g.TranslateTransform(x, y);
+                            g.RotateTransform(_angle);
+                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups);
+                            g.ResetTransform();
                         }
+                        rowIdx++;
                     }
                 }
-                finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+                finally { DisposeInkGroups(groups); }
             }
             finally { wmFonts.DisposeAll(); }
         }
@@ -2992,31 +3266,18 @@ namespace NetGuard.Watermark
                                          int safeOpacity, float totalH)
         {
             if (_stampContentBox.IsEmpty) return;
-            float penWidth = Math.Max(1.2f, _fontSize / 9f);
             // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
             WmFontCache wmFonts = new WmFontCache(fontFamily);
             try
             {
                 // v3.0.9: 对齐偏移在未旋转/平移的块坐标系测量 (与绘制时 AddString/DrawString 的 x 一致)
                 ComputeAlignOffsets(g, wmFonts, wl);
-                // v2.29.5: 统一走 ComputeAdaptiveInk (支持 adaptive_strength + 极深背景增强)
-                int mainR, mainG, mainB;
-                ComputeAdaptiveInk(out mainR, out mainG, out mainB);
+                // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
                 int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-                GraphicsPath gp = null;
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor);
                 try
                 {
-                    if (_adaptiveColor)
-                    {
-                        // v3.0.9: 逐行 emSize/lineOff/对齐偏移
-                        gp = BuildWmPath(g, wmFonts, wl);
-                    }
-                    using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(safeOpacity2, mainR, mainG, mainB)))
-                    using (SolidBrush darkBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20)))
-                    using (SolidBrush lightBrush = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255)))
-                    using (Pen darkPen = new Pen(darkBrush, penWidth))
-                    using (Pen lightPen = new Pen(lightBrush, penWidth))
                     using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))
                     {
                         CompositingMode oldMode = g.CompositingMode;
@@ -3062,7 +3323,7 @@ namespace NetGuard.Watermark
                                                 g.SetClip(band, CombineMode.Replace);
                                                 g.TranslateTransform(firstOrigin, y);
                                                 g.RotateTransform(_angle);
-                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, gp, darkPen, lightPen, fillBrush);
+                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups);
                                                 g.ResetTransform();
                                             }
                                             finally
@@ -3079,7 +3340,7 @@ namespace NetGuard.Watermark
                         finally { g.CompositingMode = oldMode; }
                     }
                 }
-                finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+                finally { DisposeInkGroups(groups); }
             }
             finally { wmFonts.DisposeAll(); }
         }
