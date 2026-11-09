@@ -372,7 +372,6 @@ namespace NetGuard.Watermark
         // v3.0.10: 全局行距乘数 1.0~2.5 (策略键 line_spacing / JSON lineSpacing, 默认 1.45 = 旧版 size*1.45)
         private float _lineSpacing = 1.45f;
         private string _dept = "核心业务研发部";
-        private string _company = BakedCompanyDefault();    // 公司名 (模板变量 {company}, 策略键 company); v3.0.9: 烘焙默认 (非空且≤64 取 BakedConfig.Company)
         private string _empId = "";
         private int _opacity = 22; // 默认高雅微透 (0~255)，丝滑抗锯齿
         private int _fontSize = 13;
@@ -456,6 +455,7 @@ namespace NetGuard.Watermark
         private int _periodScale = 1;                    // v3.0: 周期位图超采样倍数 (≤13px 字体取 3)
         private string _lastRenderSig = "";              // 整帧渲染签名 (未变化则整帧短路)
         private RectangleF _stampContentBox = RectangleF.Empty; // 单块文字内容(含描边/旋转)包围盒
+        private List<RectangleF> _wmBorders = null;   // v3.0.11: HTML 表格边框 (块坐标系, 与 wl 同帧; 旧管线为 null)
         private const long MaxPeriodPixels = 4000000;    // 周期位图像素上限 (≈16MB), 超出回退矢量绘制
         // FIX-B B-3 (OVL-08): WDA 调用去重 —— 已应用状态 + 失败 30s 退避
         private string _wdaAppliedPolicy = "";           // ""=未知 / "block" / "none"
@@ -492,6 +492,9 @@ namespace NetGuard.Watermark
         // watermark always renders real glyphs on every OS / locale.
         private static string _fontPrefCached = "\u0001";
         private static string _fontResolvedCached = "SimSun";
+        // v3.0.11: HTML 多字体 run 会交替切换 family, 单槽缓存每换一次都要重枚举已装字体;
+        // 加一个小字典 (≤16 项, 溢出清空) 消除多字体模板下的重复枚举开销。结果与原逻辑一致。
+        private static Dictionary<string, string> _fontResolveCache = new Dictionary<string, string>();
 
         private static string ResolveFontFamily(string preferred)
         {
@@ -499,6 +502,13 @@ namespace NetGuard.Watermark
             {
                 string pref = string.IsNullOrEmpty(preferred) ? "Microsoft YaHei" : preferred;
                 if (pref == _fontPrefCached) return _fontResolvedCached;
+                string cachedHit = null;
+                lock (_fontResolveCache)
+                {
+                    string hit;
+                    if (_fontResolveCache.TryGetValue(pref, out hit)) cachedHit = hit;
+                }
+                if (cachedHit != null) return cachedHit;
                 string[] candidates = new string[] { pref, "Microsoft YaHei", "微软雅黑", "SimHei", "黑体", "SimSun", "宋体" };
                 string pick = null;
                 try
@@ -520,6 +530,11 @@ namespace NetGuard.Watermark
                 if (pick == null) pick = System.Drawing.FontFamily.GenericSansSerif.Name;
                 _fontPrefCached = pref;
                 _fontResolvedCached = pick;
+                lock (_fontResolveCache)
+                {
+                    if (_fontResolveCache.Count >= 16) _fontResolveCache.Clear();
+                    _fontResolveCache[pref] = pick;
+                }
                 return pick;
             }
             catch { return "SimSun"; }
@@ -1085,7 +1100,6 @@ namespace NetGuard.Watermark
                     // v3.0.10: 全局行距 1.0~2.5 (默认 1.45); 非法/缺值保持现值
                     else if (key == "line_spacing") { double v; if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) { if (v < 1.0) v = 1.0; if (v > 2.5) v = 2.5; _lineSpacing = (float)v; } }
                     else if (key == "dept") { if (val.Length > 0) _dept = val; }
-                    else if (key == "company") { if (val.Length > 0 && val.Length <= 64) _company = val; }
                     else if (key == "emp_id") { _empId = val; }
                     else if (key == "color_rgb")
                     {
@@ -1173,22 +1187,6 @@ namespace NetGuard.Watermark
             }
             catch { }
         }
-
-        /// <summary>
-        /// v3.0.9: 公司名烘焙默认 —— BakedConfig.Company 非空且 ≤64 字符时作为 _company 初始值,
-        /// 否则空串。策略解析 (company / company) 现状不变: 非空策略覆盖烘焙值, 空值不清除。
-        /// </summary>
-        private static string BakedCompanyDefault()
-        {
-            try
-            {
-                string c = BakedConfig.Company;
-                if (!string.IsNullOrEmpty(c) && c.Length <= 64) return c;
-            }
-            catch { }
-            return "";
-        }
-
 
         /// <summary>
         /// v2.7 核心: 服务端下发的策略立即原子落盘 (临时文件 + 替换), 断网或重启后仍保持最后策略。
@@ -1443,9 +1441,6 @@ namespace NetGuard.Watermark
 
                 string dept = MiniJson.ExtractJsonString(json, "dept");
                 if (dept.Length > 0 && dept != _dept) { _dept = dept; changed = true; }
-
-                string company = MiniJson.ExtractJsonString(json, "company");
-                if (company.Length > 0 && company.Length <= 64 && company != _company) { _company = company; changed = true; }
 
                 if (MiniJson.HasJsonField(json, "adaptiveColor"))
                 {
@@ -2205,7 +2200,6 @@ namespace NetGuard.Watermark
             displayText = ReplaceVariable(displayText, "empid", curEmpId);
             displayText = ReplaceVariable(displayText, "dept", curDept);
             displayText = ReplaceVariable(displayText, "department", curDept);
-            displayText = ReplaceVariable(displayText, "company", _company);   // v3.0.8: {company} 公司名
             displayText = ReplaceVariable(displayText, "ip", curIp);
             displayText = ReplaceVariable(displayText, "mac", curMac);
             displayText = ReplaceVariable(displayText, "deviceId", curHost);
@@ -2217,9 +2211,21 @@ namespace NetGuard.Watermark
 
             int safeOpacity = Math.Max(1, Math.Min(255, _opacity));
             string[] lines = displayText.Replace("\\n", "\n").Split(new char[] { '\n' });
-            // v3.0.10: 富文本解析 (行内配对标记 [size=N]/[b]/[color=R,G,B] 栈式 + 行首 [left]/[center]/[right] 对齐);
-            // displayText (含标记) 已是整帧/周期签名首项, 标记变化自动触发重绘, 无需新增签名项。
-            WmLine[] wl = ParseWmLines(lines);
+            // v3.0.11: 模板含 '<' 走 HTML 子集引擎 (先建解析树, 布局在拿到 Graphics 后做);
+            // 否则走旧标记管线 (v3.0.10 ParseWmLines 零变化)。displayText (含标记/HTML) 已是
+            // 整帧/周期签名首项, 内容变化自动触发重绘, 无需新增签名项。
+            bool htmlMode = displayText.IndexOf('<') >= 0;
+            HNode htmlRoot = null;
+            WmLine[] wl = null;
+            if (htmlMode)
+            {
+                htmlRoot = ParseHtmlTree(displayText);
+                wl = new WmLine[0];   // 布局在下方 (需 Graphics 测量; 签名短路时直接返回)
+            }
+            else
+            {
+                wl = ParseWmLines(lines);
+            }
             // v2.17: resolve against installed fonts (XP has no YaHei; falls back to SimHei/SimSun)
             string targetFontFamily = ResolveFontFamily(_fontFamily);
 
@@ -2241,6 +2247,16 @@ namespace NetGuard.Watermark
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // 消除一切黑边锯齿，丝滑文字抗锯齿！
                 g.Clear(Color.Transparent);   // FIX-B B-1: 复用帧缓冲必须先清空
+
+                // v3.0.11: HTML 布局 (块坐标已含全部定位; 边框矩形存 _wmBorders, 与文字同帧)
+                List<RectangleF> wmBorders = null;
+                if (htmlMode)
+                {
+                    WmFontCache layoutFonts = new WmFontCache(targetFontFamily);
+                    try { wl = LayoutHtmlBlocks(htmlRoot, g, layoutFonts, out wmBorders); }
+                    finally { layoutFonts.DisposeAll(); }
+                }
+                _wmBorders = wmBorders;
 
                 // v3.0.10: 逐行行高 (行内最大 run 字号 × _lineSpacing)/累计行起点/总高 totalH —— 纯算术, 不依赖 Graphics
                 float totalH = ComputeLineOffsets(wl);
@@ -2586,7 +2602,13 @@ namespace NetGuard.Watermark
             public string Text = "";
             public float Size = 13f;
             public bool Bold = false;
+            // v3.0.11: HTML 行内样式扩展 (旧标记管线不产生这些值, 默认全关 = 行为不变)
+            public bool Italic = false;
+            public bool Underline = false;
+            public bool Strike = false;
+            public string FontFamily = null;   // null = 用全局字体
             public int Cr = -1, Cg = -1, Cb = -1;  // -1 = 用全局自适应墨色
+            public int BgR = -1, BgG = -1, BgB = -1;   // -1 = 无高亮背景
             public float X = 0f;   // 行内前进量 (相对行起点的块坐标系 x)
             public float W = 0f;   // MeasureString 片段宽
             public Brush Brush = null;  // 渲染期: 所属颜色组的填充画刷 (非自适应 DrawString 用)
@@ -2597,36 +2619,53 @@ namespace NetGuard.Watermark
         {
             public List<WmRun> Runs = new List<WmRun>();
             public int Align = 0;      // 0=left 1=center 2=right
+            public bool Abs = false;   // v3.0.11: true = HTML 引擎已填绝对 X/LineOff/LineHeight (跳过对齐/行高重算)
             public float W = 0f;       // 行总宽 (各 run 累加)
             public float X = 0f;       // 对齐 x 偏移 (旋转前的块坐标系)
             public float LineOff = 0f; // 行 y 起点 (累计偏移)
             public float LineHeight = 0f;
         }
 
-        /// <summary>行字体缓存: 按 (size,bold) 去重, 同参数复用同一个 Font; DisposeAll 统一释放。</summary>
+        /// <summary>行字体缓存: 按 (family,size,bold,italic,underline) 去重, 同参数复用同一个 Font; DisposeAll 统一释放。</summary>
         private class WmFontCache
         {
-            private string _family;
-            private List<Font> _items = new List<Font>();
-            public WmFontCache(string family) { _family = family; }
-            public Font Get(float size, bool bold)
+            private class WmFontItem
             {
+                public string Family;
+                public FontStyle Style;
+                public Font Font;
+            }
+            public string DefaultFamily;
+            private List<WmFontItem> _items = new List<WmFontItem>();
+            public WmFontCache(string family) { DefaultFamily = family; }
+            public Font Get(string family, float size, bool bold, bool italic, bool underline)
+            {
+                string fam = string.IsNullOrEmpty(family) ? DefaultFamily : ResolveFontFamily(family);
+                FontStyle st = FontStyle.Regular;
+                if (bold) st |= FontStyle.Bold;
+                if (italic) st |= FontStyle.Italic;
+                if (underline) st |= FontStyle.Underline;
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    Font f = _items[i];
-                    if (f != null && f.Size == size && (((f.Style & FontStyle.Bold) != 0) == bold)) return f;
+                    WmFontItem it = _items[i];
+                    if (it != null && it.Font != null && it.Font.Size == size && it.Style == st &&
+                        string.Equals(it.Family, fam, StringComparison.OrdinalIgnoreCase)) return it.Font;
                 }
                 Font nf = null;
-                try { nf = new Font(_family, size, bold ? FontStyle.Bold : FontStyle.Regular); }
-                catch { nf = new Font(ResolveFontFamily(null), size, bold ? FontStyle.Bold : FontStyle.Regular); }
-                _items.Add(nf);
+                try { nf = new Font(fam, size, st); }
+                catch { nf = new Font(ResolveFontFamily(null), size, st); }
+                WmFontItem ni = new WmFontItem();
+                ni.Family = fam;
+                ni.Style = st;
+                ni.Font = nf;
+                _items.Add(ni);
                 return nf;
             }
             public void DisposeAll()
             {
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    try { if (_items[i] != null) _items[i].Dispose(); } catch { }
+                    try { if (_items[i] != null && _items[i].Font != null) _items[i].Font.Dispose(); } catch { }
                 }
                 _items.Clear();
             }
@@ -2770,12 +2809,896 @@ namespace NetGuard.Watermark
             l.Runs.Add(r);
         }
 
+        // ════════════════════════════════════════════════════════════════════════
+        // v3.0.11: HTML 子集解析 + 布局引擎 (控制台 contentEditable 模板序列化)
+        // 子集契约 (与控制台序列化器一致):
+        //   块级: <p>/<div> (style: text-align / line-height / margin-left)、
+        //         <table> 含 <tr>/<td rowspan="N" colspan="N"> (边框 1px 墨色细线)
+        //   行内: <b>/<strong>、<i>/<em>、<u>、<s>/<strike>/<del>、
+        //         <span style="font-size:NNpx; color:...; font-family:...; background-color:...">、<br>
+        //   实体: &lt; &gt; &amp; &quot; &nbsp; (+ 数字 &#NN;)
+        //   未知标签: unwrap 保文本; 嵌套样式继承 (span 套 span 取内层覆盖)
+        // 输出: WmLine[] (Abs=true, X/LineOff/LineHeight/run.X 全部填好) + 边框矩形列表 (块坐标系)
+        // ════════════════════════════════════════════════════════════════════════
+
+        private const float HtmlBlockGap = 6f;   // 块间垂直间距
+
+        private class HNode
+        {
+            public string Tag = "";                 // 小写标签名; "" = 文本节点
+            public string Text = "";                // 文本节点内容 (已实体解码)
+            public Dictionary<string, string> Attrs = null;   // 属性 (键小写)
+            public List<HNode> Children = new List<HNode>();
+            public HNode Parent = null;
+            public bool IsTextNode() { return Tag.Length == 0; }
+        }
+
+        private static bool HtmlTagKnown(string tag)
+        {
+            return tag == "p" || tag == "div" || tag == "table" || tag == "tr" || tag == "td" ||
+                   tag == "b" || tag == "strong" || tag == "i" || tag == "em" || tag == "u" ||
+                   tag == "s" || tag == "strike" || tag == "del" || tag == "span" || tag == "br";
+        }
+
+        private static bool HtmlIsInlineTag(string tag)
+        {
+            return tag == "b" || tag == "strong" || tag == "i" || tag == "em" || tag == "u" ||
+                   tag == "s" || tag == "strike" || tag == "del" || tag == "span" || tag == "br";
+        }
+
+        /// <summary>v3.0.11: 实体解码 (&lt; &gt; &amp; &quot; &nbsp; 与数字 &#NN;)。</summary>
+        private static string HtmlDecodeEntities(string s)
+        {
+            if (s.IndexOf('&') < 0) return s;
+            StringBuilder sb = new StringBuilder(s.Length);
+            int i = 0;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == '&')
+                {
+                    int semi = s.IndexOf(';', i + 1);
+                    if (semi > i + 1 && semi - i <= 12)
+                    {
+                        string ent = s.Substring(i + 1, semi - i - 1);
+                        if (ent == "lt") { sb.Append('<'); i = semi + 1; continue; }
+                        if (ent == "gt") { sb.Append('>'); i = semi + 1; continue; }
+                        if (ent == "amp") { sb.Append('&'); i = semi + 1; continue; }
+                        if (ent == "quot") { sb.Append('"'); i = semi + 1; continue; }
+                        if (ent == "nbsp") { sb.Append('\u00A0'); i = semi + 1; continue; }
+                        if (ent.Length > 1 && ent[0] == '#')
+                        {
+                            int code;
+                            if (int.TryParse(ent.Substring(1), out code) && code > 0 && code <= 0x10FFFF)
+                            {
+                                sb.Append((char)code);
+                                i = semi + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                sb.Append(c);
+                i++;
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>v3.0.11: 文本缓冲落为文本节点 (实体解码; 相邻文本节点合并)。</summary>
+        private static void FlushHtmlText(HNode parent, StringBuilder tb)
+        {
+            if (tb.Length == 0) return;
+            string txt = HtmlDecodeEntities(tb.ToString());
+            tb.Length = 0;
+            if (txt.Length == 0) return;
+            if (parent.Children.Count > 0)
+            {
+                HNode last = parent.Children[parent.Children.Count - 1];
+                if (last.IsTextNode()) { last.Text += txt; return; }
+            }
+            HNode t = new HNode();
+            t.Text = txt;
+            t.Parent = parent;
+            parent.Children.Add(t);
+        }
+
+        /// <summary>v3.0.11: 属性串解析 (name[="value"] 序列, 键小写; 重复键取首个)。</summary>
+        private static Dictionary<string, string> ParseHtmlAttrs(string s)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            int i = 0;
+            while (i < s.Length)
+            {
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '/')) i++;
+                int ns = i;
+                while (i < s.Length && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '/') i++;
+                string name = s.Substring(ns, i - ns).ToLower();
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                string val = "";
+                if (i < s.Length && s[i] == '=')
+                {
+                    i++;
+                    while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                    if (i < s.Length && (s[i] == '"' || s[i] == '\''))
+                    {
+                        char q = s[i];
+                        i++;
+                        int vs = i;
+                        while (i < s.Length && s[i] != q) i++;
+                        val = s.Substring(vs, i - vs);
+                        if (i < s.Length) i++;
+                    }
+                    else
+                    {
+                        int vs = i;
+                        while (i < s.Length && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '/') i++;
+                        val = s.Substring(vs, i - vs);
+                    }
+                }
+                if (name.Length > 0 && !d.ContainsKey(name)) d.Add(name, val);
+                if (i < s.Length && s[i] == '/') i++;
+            }
+            return d;
+        }
+
+        /// <summary>
+        /// v3.0.11: 标签汤扫描 → 节点树。白名单外标签 unwrap (只消费标签, 内容进父级);
+        /// 未知闭合标签忽略; <br> 恒为空节点; 自闭合标签不压栈。
+        /// </summary>
+        private static HNode ParseHtmlTree(string html)
+        {
+            HNode root = new HNode();
+            root.Tag = "#root";
+            List<HNode> stack = new List<HNode>();
+            stack.Add(root);
+            StringBuilder tb = new StringBuilder();
+            int pos = 0;
+            while (pos < html.Length)
+            {
+                char c = html[pos];
+                if (c == '<')
+                {
+                    int gt = html.IndexOf('>', pos + 1);
+                    if (gt > pos + 1)
+                    {
+                        string raw = html.Substring(pos + 1, gt - pos - 1);
+                        FlushHtmlText(stack[stack.Count - 1], tb);
+                        if (raw.Length > 0 && raw[0] == '/')
+                        {
+                            string name = raw.Substring(1).Trim().ToLower();
+                            int cut = name.IndexOf(' ');
+                            if (cut > 0) name = name.Substring(0, cut);
+                            if (name.Length > 0 && HtmlTagKnown(name))
+                            {
+                                for (int k = stack.Count - 1; k >= 1; k--)
+                                {
+                                    if (stack[k].Tag == name)
+                                    {
+                                        // 标签汤恢复: 被弹出的中间节点子内容并入新栈顶, 不丢文本
+                                        HNode top = stack[k - 1];
+                                        for (int m = k; m < stack.Count; m++)
+                                        {
+                                            for (int t2 = 0; t2 < stack[m].Children.Count; t2++)
+                                                top.Children.Add(stack[m].Children[t2]);
+                                        }
+                                        stack.RemoveRange(k, stack.Count - k);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            string name = raw;
+                            int sp = 0;
+                            while (sp < name.Length && name[sp] != ' ' && name[sp] != '\t' && name[sp] != '\r' && name[sp] != '\n' && name[sp] != '/') sp++;
+                            string tag = name.Substring(0, sp).ToLower();
+                            string rest = name.Substring(sp).Trim();
+                            bool selfClose = false;
+                            if (rest.EndsWith("/")) { rest = rest.Substring(0, rest.Length - 1).TrimEnd(); selfClose = true; }
+                            if (HtmlTagKnown(tag))
+                            {
+                                HNode n = new HNode();
+                                n.Tag = tag;
+                                n.Parent = stack[stack.Count - 1];
+                                if (rest.Length > 0) n.Attrs = ParseHtmlAttrs(rest);
+                                stack[stack.Count - 1].Children.Add(n);
+                                if (!selfClose && tag != "br") stack.Add(n);
+                            }
+                        }
+                        pos = gt + 1;
+                        continue;
+                    }
+                }
+                tb.Append(c);
+                pos++;
+            }
+            FlushHtmlText(stack[stack.Count - 1], tb);
+            return root;
+        }
+
+        /// <summary>v3.0.11: style="k:v;k:v" 解析 (键小写, 值保原文; 非法项跳过)。</summary>
+        private static Dictionary<string, string> ParseHtmlStyle(string style)
+        {
+            if (string.IsNullOrEmpty(style)) return null;
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            string[] items = style.Split(';');
+            for (int i = 0; i < items.Length; i++)
+            {
+                string it = items[i].Trim();
+                if (it.Length == 0) continue;
+                int col = it.IndexOf(':');
+                if (col <= 0) continue;
+                string k = it.Substring(0, col).Trim().ToLower();
+                string v = it.Substring(col + 1).Trim();
+                if (k.Length == 0) continue;
+                if (!d.ContainsKey(k)) d.Add(k, v);
+            }
+            return d;
+        }
+
+        /// <summary>v3.0.11: 沿祖先链取第一个 style 属性中的指定 CSS 属性 (块级继承)。</summary>
+        private static string HtmlCssProp(HNode n, string prop)
+        {
+            for (HNode cur = n; cur != null; cur = cur.Parent)
+            {
+                if (cur.Attrs != null && cur.Attrs.ContainsKey("style"))
+                {
+                    Dictionary<string, string> st = ParseHtmlStyle(cur.Attrs["style"]);
+                    if (st != null && st.ContainsKey(prop)) return st[prop];
+                }
+            }
+            return null;
+        }
+
+        /// <summary>v3.0.11: CSS px 数值解析 ("13px"/"13" → 13; 非法返回 def)。</summary>
+        private static float ParseCssPx(string v, float def)
+        {
+            if (string.IsNullOrEmpty(v)) return def;
+            string t = v.Trim().ToLower();
+            if (t.EndsWith("px")) t = t.Substring(0, t.Length - 2).Trim();
+            if (t.Length == 0) return def;
+            double dv;
+            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) return (float)dv;
+            return def;
+        }
+
+        /// <summary>v3.0.11: CSS 颜色解析 (#rgb / #rrggbb / rgb(r,g,b)); 失败返回 false。</summary>
+        private static bool TryParseCssColor(string v, out int r, out int g, out int b)
+        {
+            r = 0; g = 0; b = 0;
+            if (string.IsNullOrEmpty(v)) return false;
+            string t = v.Trim().ToLower();
+            if (t.Length == 4 && t[0] == '#')
+            {
+                int c;
+                if (!int.TryParse(t.Substring(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out c)) return false;
+                r = ((c >> 8) & 0xF) * 17;
+                g = ((c >> 4) & 0xF) * 17;
+                b = (c & 0xF) * 17;
+                return true;
+            }
+            if (t.Length == 7 && t[0] == '#')
+            {
+                int c;
+                if (!int.TryParse(t.Substring(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out c)) return false;
+                r = (c >> 16) & 0xFF;
+                g = (c >> 8) & 0xFF;
+                b = c & 0xFF;
+                return true;
+            }
+            if (t.StartsWith("rgb(") && t.EndsWith(")"))
+            {
+                string[] parts = t.Substring(4, t.Length - 5).Split(',');
+                if (parts.Length == 3)
+                {
+                    int r2, g2, b2;
+                    if (int.TryParse(parts[0].Trim(), out r2) && int.TryParse(parts[1].Trim(), out g2) && int.TryParse(parts[2].Trim(), out b2)
+                        && r2 >= 0 && r2 <= 255 && g2 >= 0 && g2 <= 255 && b2 >= 0 && b2 <= 255)
+                    {
+                        r = r2; g = g2; b = b2;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>v3.0.11: CSS font-family 解析 (取首项 + 剥引号)。</summary>
+        private static string CleanCssFamily(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return "";
+            int c = v.IndexOf(',');
+            string f = (c > 0) ? v.Substring(0, c) : v;
+            f = f.Trim();
+            if (f.Length >= 2 && ((f[0] == '"' && f[f.Length - 1] == '"') || (f[0] == '\'' && f[f.Length - 1] == '\'')))
+                f = f.Substring(1, f.Length - 2).Trim();
+            return f;
+        }
+
+        /// <summary>v3.0.11: td rowspan/colspan (int 钳 1~8, 非法/缺省回退)。</summary>
+        private static int HtmlSpan(HNode n, string attr, int def)
+        {
+            if (n.Attrs != null && n.Attrs.ContainsKey(attr))
+            {
+                int v;
+                if (int.TryParse(n.Attrs[attr].Trim(), out v))
+                {
+                    if (v < 1) v = 1;
+                    if (v > 8) v = 8;
+                    return v;
+                }
+            }
+            return def;
+        }
+
+        /// <summary>v3.0.11: text-align 白名单 (left/center/right; 其余按 left)。</summary>
+        private static int ParseHtmlAlign(string v)
+        {
+            if (v == null) return 0;
+            string t = v.Trim().ToLower();
+            if (t == "center") return 1;
+            if (t == "right") return 2;
+            return 0;
+        }
+
+        /// <summary>v3.0.11: HTML line-height 解析 (数字=乘数 0.6~4; px=绝对行高 8~300; 无=全局 _lineSpacing)。</summary>
+        private float HtmlLineHeight(string lh, float maxRun)
+        {
+            if (lh == null) return maxRun * _lineSpacing;
+            string t = lh.Trim().ToLower();
+            if (t.EndsWith("px"))
+            {
+                float px = ParseCssPx(t, maxRun);
+                if (px < 8f) px = 8f;
+                if (px > 300f) px = 300f;
+                return px;
+            }
+            double mul;
+            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out mul))
+            {
+                if (mul < 0.6) mul = 0.6;
+                if (mul > 4.0) mul = 4.0;
+                return maxRun * (float)mul;
+            }
+            return maxRun * _lineSpacing;
+        }
+
+        /// <summary>v3.0.11: 行内样式栈 (HTML 布局用; 默认值来自全局策略)。</summary>
+        private class HtmlRunStyle
+        {
+            public float Size = 13f;
+            public bool Bold = false;
+            public bool Italic = false;
+            public bool Underline = false;
+            public bool Strike = false;
+            public string Family = null;   // null = 全局字体
+            public int Cr = -1, Cg = -1, Cb = -1;
+            public int BgR = -1, BgG = -1, BgB = -1;
+            public HtmlRunStyle Clone()
+            {
+                HtmlRunStyle s = new HtmlRunStyle();
+                s.Size = Size; s.Bold = Bold; s.Italic = Italic; s.Underline = Underline; s.Strike = Strike;
+                s.Family = Family; s.Cr = Cr; s.Cg = Cg; s.Cb = Cb; s.BgR = BgR; s.BgG = BgG; s.BgB = BgB;
+                return s;
+            }
+        }
+
+        private HtmlRunStyle NewHtmlRunStyle()
+        {
+            HtmlRunStyle s = new HtmlRunStyle();
+            s.Size = _fontSize;
+            s.Bold = _isBold;
+            return s;
+        }
+
+        /// <summary>v3.0.11: 相邻 run 合并判定 (全样式字段一致)。</summary>
+        private static bool HtmlRunSameStyle(WmRun prev, HtmlRunStyle s)
+        {
+            return prev.Size == s.Size && prev.Bold == s.Bold && prev.Italic == s.Italic &&
+                   prev.Underline == s.Underline && prev.Strike == s.Strike &&
+                   prev.FontFamily == s.Family &&
+                   prev.Cr == s.Cr && prev.Cg == s.Cg && prev.Cb == s.Cb &&
+                   prev.BgR == s.BgR && prev.BgG == s.BgG && prev.BgB == s.BgB;
+        }
+
+        /// <summary>v3.0.11: 行构建器 —— 文本缓冲 + run 列表; FlushRun 按当前样式落 run (相邻同样式合并)。</summary>
+        private class HtmlLineBuilder
+        {
+            public StringBuilder Sb = new StringBuilder();
+            public HtmlRunStyle Cur = new HtmlRunStyle();
+            public List<WmRun> Runs = new List<WmRun>();
+            public bool HasContent() { return Runs.Count > 0 || Sb.Length > 0; }
+            public void FlushRun()
+            {
+                if (Sb.Length == 0) return;
+                string t = Sb.ToString();
+                Sb.Length = 0;
+                if (Runs.Count > 0)
+                {
+                    WmRun prev = Runs[Runs.Count - 1];
+                    if (HtmlRunSameStyle(prev, Cur))
+                    {
+                        prev.Text += t;
+                        return;
+                    }
+                }
+                WmRun r = new WmRun();
+                r.Text = t;
+                r.Size = Cur.Size;
+                r.Bold = Cur.Bold;
+                r.Italic = Cur.Italic;
+                r.Underline = Cur.Underline;
+                r.Strike = Cur.Strike;
+                r.FontFamily = Cur.Family;
+                r.Cr = Cur.Cr; r.Cg = Cur.Cg; r.Cb = Cur.Cb;
+                r.BgR = Cur.BgR; r.BgG = Cur.BgG; r.BgB = Cur.BgB;
+                Runs.Add(r);
+            }
+            public void Break(List<WmLine> lines)
+            {
+                FlushRun();
+                WmLine l = new WmLine();
+                l.Abs = true;
+                for (int i = 0; i < Runs.Count; i++) l.Runs.Add(Runs[i]);
+                lines.Add(l);
+                Runs.Clear();
+            }
+            public void BreakIfContent(List<WmLine> lines)
+            {
+                if (!HasContent()) return;
+                Break(lines);
+            }
+        }
+
+        /// <summary>
+        /// v3.0.11: 行内流展平 —— 文本/行内标记 → runs (栈式样式继承), <br> 断行;
+        /// 嵌套 <p>/<div>/<table> 在行内流中断行降级 (嵌套表格不画边框, 局限见报告)。
+        /// </summary>
+        private static void FlattenHtmlNodes(List<HNode> nodes, HtmlRunStyle style, HtmlLineBuilder lb, List<WmLine> lines)
+        {
+            lb.Cur = style;
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                HNode n = nodes[i];
+                if (n.IsTextNode())
+                {
+                    lb.Sb.Append(n.Text);
+                    continue;
+                }
+                string tag = n.Tag;
+                if (tag == "br")
+                {
+                    lb.Break(lines);
+                    continue;
+                }
+                if (tag == "b" || tag == "strong")
+                {
+                    lb.FlushRun();
+                    HtmlRunStyle s2 = style.Clone();
+                    s2.Bold = true;
+                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    lb.FlushRun();
+                    lb.Cur = style;
+                    continue;
+                }
+                if (tag == "i" || tag == "em")
+                {
+                    lb.FlushRun();
+                    HtmlRunStyle s2 = style.Clone();
+                    s2.Italic = true;
+                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    lb.FlushRun();
+                    lb.Cur = style;
+                    continue;
+                }
+                if (tag == "u")
+                {
+                    lb.FlushRun();
+                    HtmlRunStyle s2 = style.Clone();
+                    s2.Underline = true;
+                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    lb.FlushRun();
+                    lb.Cur = style;
+                    continue;
+                }
+                if (tag == "s" || tag == "strike" || tag == "del")
+                {
+                    lb.FlushRun();
+                    HtmlRunStyle s2 = style.Clone();
+                    s2.Strike = true;
+                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    lb.FlushRun();
+                    lb.Cur = style;
+                    continue;
+                }
+                if (tag == "span")
+                {
+                    lb.FlushRun();
+                    HtmlRunStyle s2 = style.Clone();
+                    ApplySpanStyle(n, s2);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    lb.FlushRun();
+                    lb.Cur = style;
+                    continue;
+                }
+                if (tag == "p" || tag == "div")
+                {
+                    lb.BreakIfContent(lines);
+                    FlattenHtmlNodes(n.Children, style, lb, lines);
+                    lb.BreakIfContent(lines);
+                    continue;
+                }
+                if (tag == "table")
+                {
+                    lb.BreakIfContent(lines);
+                    FlattenHtmlTableText(n, style, lb, lines);
+                    lb.BreakIfContent(lines);
+                    continue;
+                }
+                // td/tr 等不应出现在行内流 (解析器保证), 兜底递归
+                FlattenHtmlNodes(n.Children, style, lb, lines);
+            }
+        }
+
+        /// <summary>v3.0.11: <span style> 应用到行内样式 (font-size 钳 8~60; 内层覆盖外层)。</summary>
+        private static void ApplySpanStyle(HNode n, HtmlRunStyle s)
+        {
+            if (n.Attrs == null || !n.Attrs.ContainsKey("style")) return;
+            Dictionary<string, string> st = ParseHtmlStyle(n.Attrs["style"]);
+            if (st == null) return;
+            string v;
+            if (st.TryGetValue("font-size", out v))
+            {
+                float px = ParseCssPx(v, s.Size);
+                if (px < 8f) px = 8f;
+                if (px > 60f) px = 60f;
+                s.Size = px;
+            }
+            if (st.TryGetValue("color", out v))
+            {
+                int r, g, b;
+                if (TryParseCssColor(v, out r, out g, out b)) { s.Cr = r; s.Cg = g; s.Cb = b; }
+            }
+            if (st.TryGetValue("font-family", out v))
+            {
+                string f = CleanCssFamily(v);
+                if (f.Length > 0) s.Family = f;
+            }
+            if (st.TryGetValue("background-color", out v))
+            {
+                int r, g, b;
+                if (TryParseCssColor(v, out r, out g, out b)) { s.BgR = r; s.BgG = g; s.BgB = b; }
+            }
+        }
+
+        /// <summary>v3.0.11: td 内嵌套表格降级 —— 各单元格文本按格断行 (不画嵌套边框, 布局限制)。</summary>
+        private static void FlattenHtmlTableText(HNode table, HtmlRunStyle style, HtmlLineBuilder lb, List<WmLine> lines)
+        {
+            for (int i = 0; i < table.Children.Count; i++)
+            {
+                HNode tr = table.Children[i];
+                if (tr.IsTextNode() || tr.Tag != "tr") continue;
+                for (int j = 0; j < tr.Children.Count; j++)
+                {
+                    HNode td = tr.Children[j];
+                    if (td.IsTextNode() || td.Tag != "td") continue;
+                    FlattenHtmlNodes(td.Children, style, lb, lines);
+                    lb.BreakIfContent(lines);
+                }
+            }
+        }
+
+        /// <summary>v3.0.11: 收集 <tr> 下的 <td> (其余节点忽略; 未知标签已被解析器 unwrap)。</summary>
+        private static List<HNode> CollectTds(HNode tr)
+        {
+            List<HNode> tds = new List<HNode>();
+            for (int i = 0; i < tr.Children.Count; i++)
+            {
+                HNode n = tr.Children[i];
+                if (!n.IsTextNode() && n.Tag == "td") tds.Add(n);
+            }
+            return tds;
+        }
+
+        /// <summary>v3.0.11: 逐 run MeasureString 填 r.W/r.X, 返回行宽 (HTML 布局专用)。</summary>
+        private static float MeasureRuns(Graphics g, WmFontCache fonts, WmLine l)
+        {
+            float w = 0f;
+            for (int j = 0; j < l.Runs.Count; j++)
+            {
+                WmRun r = l.Runs[j];
+                Font f = fonts.Get(r.FontFamily, r.Size, r.Bold, r.Italic, r.Underline);
+                SizeF sz = g.MeasureString(r.Text, f);
+                r.W = sz.Width;
+                r.X = w;
+                w += sz.Width;
+            }
+            l.W = w;
+            return w;
+        }
+
+        /// <summary>
+        /// v3.0.11: 段落块布局 —— 行内样式展平为 runs, 按 <br> 分行; 行高/对齐/缩进块内局部计算
+        /// (行高 = 行内最大 run 字号 × 行距; 对齐相对块宽; margin-left 缩进)。
+        /// </summary>
+        private float LayoutHtmlParagraph(List<HNode> nodes, HNode styleSrc, Graphics g, WmFontCache fonts,
+                                          List<WmLine> outLines, float y0)
+        {
+            HNode src = styleSrc;
+            if (src == null && nodes.Count > 0) src = nodes[0].Parent;
+            int align = ParseHtmlAlign(HtmlCssProp(src, "text-align"));
+            float marginLeft = 0f;
+            string ml = HtmlCssProp(src, "margin-left");
+            if (ml != null)
+            {
+                float v = ParseCssPx(ml, 0f);
+                if (v < 0f) v = 0f;
+                if (v > 400f) v = 400f;
+                marginLeft = v;
+            }
+            string lh = HtmlCssProp(src, "line-height");
+            List<WmLine> plines = new List<WmLine>();
+            HtmlLineBuilder lb = new HtmlLineBuilder();
+            FlattenHtmlNodes(nodes, NewHtmlRunStyle(), lb, plines);
+            lb.BreakIfContent(plines);
+            float blockW = 0f;
+            for (int i = 0; i < plines.Count; i++)
+            {
+                WmLine l = plines[i];
+                float w = MeasureRuns(g, fonts, l);
+                if (w > blockW) blockW = w;
+                float maxRun = _fontSize;
+                for (int j = 0; j < l.Runs.Count; j++) { if (l.Runs[j].Size > maxRun) maxRun = l.Runs[j].Size; }
+                l.LineHeight = (lh == null) ? maxRun * _lineSpacing : HtmlLineHeight(lh, maxRun);
+            }
+            float y = y0;
+            for (int i = 0; i < plines.Count; i++)
+            {
+                WmLine l = plines[i];
+                l.Align = align;
+                float xoff = (align == 1) ? (blockW - l.W) / 2f : (align == 2) ? (blockW - l.W) : 0f;
+                l.X = marginLeft + xoff;
+                l.LineOff = y;
+                outLines.Add(l);
+                y += l.LineHeight;
+            }
+            return y;
+        }
+
+        private class HtmlCell
+        {
+            public HNode Node;
+            public int Row = 0, Col = 0, RowSpan = 1, ColSpan = 1;
+            public List<WmLine> Lines = new List<WmLine>();
+            public float ContentW = 0f, ContentH = 0f;
+            public float CellX = 0f, CellY = 0f, CellW = 0f, CellH = 0f;
+            public int Align = 0;
+        }
+
+        /// <summary>
+        /// v3.0.11: 表格块布局 —— rowspan/colspan 网格化 (每行找第一个空位放置, 占位 span 区域);
+        /// 列宽 = 各列单元格内容最大行宽 + 8px 内边距×2 (跨列格宽均摊到所跨各列);
+        /// 单元格高 = 行内容高 (行内最大字号×行距) + 8px 内边距×2; 行高 = 该行各单元格最大高
+        /// (跨行格不足时差额补到最后一行); 文字垂直顶部对齐, 水平按单元格 text-align。
+        /// 产出: 单元格文本行 (Abs 定位) + 边框矩形 (块坐标系, 含合并格)。
+        /// </summary>
+        private float LayoutHtmlTable(HNode table, Graphics g, WmFontCache fonts,
+                                      List<WmLine> outLines, List<RectangleF> borders, float y0)
+        {
+            List<List<HNode>> rows = new List<List<HNode>>();
+            for (int i = 0; i < table.Children.Count; i++)
+            {
+                HNode c = table.Children[i];
+                if (c.IsTextNode()) continue;
+                if (c.Tag == "tr") { rows.Add(CollectTds(c)); }
+                else if (c.Tag == "td")
+                {
+                    List<HNode> one = new List<HNode>();
+                    one.Add(c);
+                    rows.Add(one);
+                }
+            }
+            int nRows = rows.Count;
+            if (nRows == 0) return y0;
+            // 1) 网格放置
+            List<HtmlCell> cells = new List<HtmlCell>();
+            List<List<int>> grid = new List<List<int>>();
+            for (int r = 0; r < nRows; r++)
+            {
+                List<HNode> tds = rows[r];
+                int col = 0;
+                for (int t = 0; t < tds.Count; t++)
+                {
+                    while (true)
+                    {
+                        while (grid.Count <= r) grid.Add(new List<int>());
+                        while (grid[r].Count <= col) grid[r].Add(-1);
+                        if (grid[r][col] < 0) break;
+                        col++;
+                    }
+                    HtmlCell cell = new HtmlCell();
+                    cell.Node = tds[t];
+                    cell.Row = r;
+                    cell.Col = col;
+                    cell.RowSpan = HtmlSpan(tds[t], "rowspan", 1);
+                    cell.ColSpan = HtmlSpan(tds[t], "colspan", 1);
+                    for (int rr = r; rr < r + cell.RowSpan; rr++)
+                    {
+                        while (grid.Count <= rr) grid.Add(new List<int>());
+                        while (grid[rr].Count < col + cell.ColSpan) grid[rr].Add(-1);
+                        for (int cc = col; cc < col + cell.ColSpan; cc++) grid[rr][cc] = cells.Count;
+                    }
+                    cells.Add(cell);
+                    col += cell.ColSpan;
+                }
+            }
+            int nCols = 0;
+            for (int i = 0; i < grid.Count; i++) { if (grid[i].Count > nCols) nCols = grid[i].Count; }
+            // 2) 单元格内容展平 + 测量 (内容宽 = 行内最大 run 宽和; 内容高 = 各行行高之和)
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                cell.Align = ParseHtmlAlign(HtmlCssProp(cell.Node, "text-align"));
+                string clh = HtmlCssProp(cell.Node, "line-height");
+                List<WmLine> clines = new List<WmLine>();
+                HtmlLineBuilder lb = new HtmlLineBuilder();
+                FlattenHtmlNodes(cell.Node.Children, NewHtmlRunStyle(), lb, clines);
+                lb.BreakIfContent(clines);
+                cell.Lines = clines;
+                float cw = 0f, ch = 0f;
+                for (int i = 0; i < clines.Count; i++)
+                {
+                    WmLine l = clines[i];
+                    float w = MeasureRuns(g, fonts, l);
+                    if (w > cw) cw = w;
+                    float maxRun = _fontSize;
+                    for (int j = 0; j < l.Runs.Count; j++) { if (l.Runs[j].Size > maxRun) maxRun = l.Runs[j].Size; }
+                    l.LineHeight = (clh == null) ? maxRun * _lineSpacing : HtmlLineHeight(clh, maxRun);
+                    ch += l.LineHeight;
+                }
+                cell.ContentW = cw;
+                cell.ContentH = ch;
+            }
+            // 3) 列宽 (跨列均摊); 4) 行高 (跨行不足补最后一行)
+            float[] colW = new float[nCols];
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                float cellW = cell.ContentW + 16f;
+                float per = cellW / (float)cell.ColSpan;
+                for (int cc = cell.Col; cc < cell.Col + cell.ColSpan; cc++)
+                {
+                    if (per > colW[cc]) colW[cc] = per;
+                }
+            }
+            float[] rowH = new float[nRows];
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                if (cell.RowSpan != 1) continue;
+                float h = cell.ContentH + 16f;
+                if (h > rowH[cell.Row]) rowH[cell.Row] = h;
+            }
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                if (cell.RowSpan <= 1) continue;
+                float sum = 0f;
+                for (int rr = cell.Row; rr < cell.Row + cell.RowSpan; rr++) sum += rowH[rr];
+                float need = cell.ContentH + 16f;
+                if (sum < need) rowH[cell.Row + cell.RowSpan - 1] += need - sum;
+            }
+            // 5) 位置: 列累计 x / 行累计 y (表格左上 = (0, y0))
+            float[] colX = new float[nCols];
+            float curX = 0f;
+            for (int cc = 0; cc < nCols; cc++) { colX[cc] = curX; curX += colW[cc]; }
+            float[] rowY = new float[nRows];
+            float curY = 0f;
+            for (int rr = 0; rr < nRows; rr++) { rowY[rr] = curY; curY += rowH[rr]; }
+            float tableH = curY;
+            // 6) 边框矩形 (含合并格) + 单元格内容定位 (顶部对齐, 左右 8px 内边距)
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                float w = 0f;
+                for (int cc = cell.Col; cc < cell.Col + cell.ColSpan; cc++) w += colW[cc];
+                float h = 0f;
+                for (int rr = cell.Row; rr < cell.Row + cell.RowSpan; rr++) h += rowH[rr];
+                cell.CellX = colX[cell.Col];
+                cell.CellY = rowY[cell.Row];
+                cell.CellW = w;
+                cell.CellH = h;
+                borders.Add(new RectangleF(cell.CellX, y0 + cell.CellY, w, h));
+            }
+            for (int c = 0; c < cells.Count; c++)
+            {
+                HtmlCell cell = cells[c];
+                float innerW = cell.CellW - 16f;
+                if (innerW < 0f) innerW = 0f;
+                float ly = y0 + cell.CellY + 8f;
+                for (int i = 0; i < cell.Lines.Count; i++)
+                {
+                    WmLine l = cell.Lines[i];
+                    float xoff = (cell.Align == 1) ? (innerW - l.W) / 2f : (cell.Align == 2) ? (innerW - l.W) : 0f;
+                    if (xoff < 0f) xoff = 0f;
+                    l.Align = cell.Align;
+                    l.X = cell.CellX + 8f + xoff;
+                    l.LineOff = ly;
+                    outLines.Add(l);
+                    ly += l.LineHeight;
+                }
+            }
+            return y0 + tableH;
+        }
+
+        /// <summary>v3.0.11: HTML 布局总入口 —— 顶层分块 (table / p / div / 隐式行内段), 块间 6px 垂直堆叠。</summary>
+        private WmLine[] LayoutHtmlBlocks(HNode root, Graphics g, WmFontCache fonts, out List<RectangleF> borders)
+        {
+            borders = new List<RectangleF>();
+            List<WmLine> outLines = new List<WmLine>();
+            float y = 0f;
+            bool anyBlock = false;
+            List<HNode> inlineBuf = new List<HNode>();
+            for (int i = 0; i < root.Children.Count; i++)
+            {
+                HNode n = root.Children[i];
+                if (n.IsTextNode() || HtmlIsInlineTag(n.Tag))
+                {
+                    if (n.IsTextNode() && n.Text.Trim().Length == 0 && inlineBuf.Count == 0) continue;   // 块间空白
+                    inlineBuf.Add(n);
+                    continue;
+                }
+                if (inlineBuf.Count > 0)
+                {
+                    if (anyBlock) y += HtmlBlockGap;
+                    anyBlock = true;
+                    y = LayoutHtmlParagraph(inlineBuf, null, g, fonts, outLines, y);
+                    inlineBuf.Clear();
+                }
+                if (n.Tag == "table")
+                {
+                    if (anyBlock) y += HtmlBlockGap;
+                    anyBlock = true;
+                    y = LayoutHtmlTable(n, g, fonts, outLines, borders, y);
+                }
+                else if (n.Children.Count > 0)
+                {
+                    // p/div 及错位块级节点 (tr/td 等): 子内容按段落布局
+                    if (anyBlock) y += HtmlBlockGap;
+                    anyBlock = true;
+                    y = LayoutHtmlParagraph(n.Children, n, g, fonts, outLines, y);
+                }
+            }
+            if (inlineBuf.Count > 0)
+            {
+                if (anyBlock) y += HtmlBlockGap;
+                anyBlock = true;
+                y = LayoutHtmlParagraph(inlineBuf, null, g, fonts, outLines, y);
+            }
+            // 尾垫行: 记录整块总高 (Abs 行, 无 run, 供 ComputeLineOffsets 返回 totalH)
+            WmLine tail = new WmLine();
+            tail.Abs = true;
+            tail.LineOff = y;
+            tail.LineHeight = 0f;
+            outLines.Add(tail);
+            WmLine[] result = new WmLine[outLines.Count];
+            for (int i = 0; i < outLines.Count; i++) result[i] = outLines[i];
+            return result;
+        }
+
         /// <summary>v3.0.10: 行高 = 行内最大 run 字号 × _lineSpacing, 累计行起点 LineOff; 返回总高 totalH (纯算术, 不依赖 Graphics)。</summary>
         private float ComputeLineOffsets(WmLine[] wl)
         {
             float y = 0f;
             for (int i = 0; i < wl.Length; i++)
             {
+                if (wl[i].Abs)   // v3.0.11: HTML 引擎行 (LineOff/LineHeight 已定, 跳过重算)
+                {
+                    float bottom = wl[i].LineOff + wl[i].LineHeight;
+                    if (bottom > y) y = bottom;
+                    continue;
+                }
                 float maxRun = _fontSize;   // 空行保底: 沿用全局字号 (旧版空文本行行高行为)
                 for (int j = 0; j < wl[i].Runs.Count; j++)
                 {
@@ -2799,11 +3722,12 @@ namespace NetGuard.Watermark
             for (int i = 0; i < wl.Length; i++)
             {
                 WmLine l = wl[i];
+                if (l.Abs) continue;   // v3.0.11: HTML 行已定位 (X/W/r.X 由布局引擎填好)
                 float w = 0f;
                 for (int j = 0; j < l.Runs.Count; j++)
                 {
                     WmRun r = l.Runs[j];
-                    SizeF sz = g.MeasureString(r.Text, fonts.Get(r.Size, r.Bold));
+                    SizeF sz = g.MeasureString(r.Text, fonts.Get(r.FontFamily, r.Size, r.Bold, r.Italic, r.Underline));
                     r.W = sz.Width;
                     r.X = w;
                     w += sz.Width;
@@ -2814,6 +3738,7 @@ namespace NetGuard.Watermark
             for (int i = 0; i < wl.Length; i++)
             {
                 WmLine l = wl[i];
+                if (l.Abs) continue;   // v3.0.11: HTML 行 X 已定
                 if (l.Align == 1) l.X = (maxW - l.W) / 2f;
                 else if (l.Align == 2) l.X = maxW - l.W;
                 else l.X = 0f;
@@ -2845,7 +3770,7 @@ namespace NetGuard.Watermark
                         if (kr < 0) { if (r.Cr >= 0) continue; }
                         else if (r.Cr != kr || r.Cg != kg || r.Cb != kb) continue;
                     }
-                    Font f = fonts.Get(r.Size, r.Bold);
+                    Font f = fonts.Get(r.FontFamily, r.Size, r.Bold, r.Italic, r.Underline);
                     float emSize = f.Size * (g.DpiX / 72f);
                     gp.AddString(r.Text, f.FontFamily, (int)f.Style, emSize, new PointF(l.X + r.X, l.LineOff), StringFormat.GenericDefault);
                 }
@@ -2878,6 +3803,8 @@ namespace NetGuard.Watermark
             public SolidBrush Light = null;               // 描边亮色 (固定, 与旧实现一致)
             public Pen DarkPen = null;
             public Pen LightPen = null;
+            public GraphicsPath BorderGp = null;   // v3.0.11: 表格边框路径 (仅第一组; 1px 细线)
+            public Pen BorderPen = null;
             public void Dispose()
             {
                 try { if (Fill != null) Fill.Dispose(); } catch { }
@@ -2886,6 +3813,8 @@ namespace NetGuard.Watermark
                 try { if (DarkPen != null) DarkPen.Dispose(); } catch { }
                 try { if (LightPen != null) LightPen.Dispose(); } catch { }
                 try { if (Gp != null) Gp.Dispose(); } catch { }
+                try { if (BorderGp != null) BorderGp.Dispose(); } catch { }
+                try { if (BorderPen != null) BorderPen.Dispose(); } catch { }
             }
         }
 
@@ -2896,7 +3825,8 @@ namespace NetGuard.Watermark
         /// (组数 = 去重颜色数, 通常 1~3)。
         /// </summary>
         private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
-                                                int fillAlpha, int outlineAlpha, bool adaptive)
+                                                int fillAlpha, int outlineAlpha, bool adaptive,
+                                                List<RectangleF> borders)
         {
             // 1) 收集去重颜色键 (首次出现顺序)
             List<int> keys = new List<int>();   // 每组 3 项: R,G,B (全局组 -1,-1,-1)
@@ -2935,6 +3865,18 @@ namespace NetGuard.Watermark
                 if (adaptive)
                 {
                     grp.Gp = AppendWmRuns(new GraphicsPath(), g, fonts, wl, kr, kg, kb);
+                }
+                // v3.0.11: 表格边框路径只挂第一组 (1px 细线, 组墨色)。刻意不进文字 gp:
+                // FillPath 会把闭合矩形填实盖住单元格内容, 边框必须独立成路径只描不填。
+                if (groups.Count == 0 && borders != null && borders.Count > 0)
+                {
+                    grp.BorderGp = new GraphicsPath();
+                    for (int bi = 0; bi < borders.Count; bi++)
+                    {
+                        RectangleF b = borders[bi];
+                        if (b.Width > 0f && b.Height > 0f) grp.BorderGp.AddRectangle(b);
+                    }
+                    grp.BorderPen = new Pen(Color.FromArgb(fillAlpha, grp.InkR, grp.InkG, grp.InkB), 1f);
                 }
                 groups.Add(grp);
             }
@@ -3026,6 +3968,12 @@ namespace NetGuard.Watermark
                                 float blockH = (wl.Length > 0) ? wl[wl.Length - 1].LineOff + wl[wl.Length - 1].LineHeight : 0f;
                                 ink = new RectangleF(0f, 0f, blockW, blockH);
                             }
+                            // v3.0.11: 表格边框并入内容盒 (边框矩形为块坐标系, 与文字同帧)
+                            if (_wmBorders != null)
+                            {
+                                for (int bi = 0; bi < _wmBorders.Count; bi++)
+                                    ink = RectangleF.Union(ink, _wmBorders[bi]);
+                            }
                             if (ink.Width <= 0f || ink.Height <= 0f)
                             {
                                 pg.Clear(Color.Transparent);
@@ -3043,7 +3991,7 @@ namespace NetGuard.Watermark
                                 return false;
 
                             pg.Clear(Color.Transparent);
-                            List<WmInkGroup> groups = BuildInkGroups(pg, wmFonts, wl, safeOpacity2, outlineAlpha, true);
+                            List<WmInkGroup> groups = BuildInkGroups(pg, wmFonts, wl, safeOpacity2, outlineAlpha, true, _wmBorders);
                             try
                             {
                                 // 周期内两行: 行 0 (x 偏移 0, y 偏移 0), 行 1 (x 偏移 spacingX/2, y 偏移 spacingY)
@@ -3082,7 +4030,7 @@ namespace NetGuard.Watermark
                                             pg.Transform = baseXform;
                                             pg.TranslateTransform(shiftX, shiftY);
                                             pg.RotateTransform(_angle);
-                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups);
+                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
                                         }
                                     }
                                 }
@@ -3129,21 +4077,26 @@ namespace NetGuard.Watermark
         /// 改为 (groups)。
         /// </summary>
         private static void DrawWatermarkStamp(Graphics target, bool adaptive, WmLine[] wl, WmFontCache fonts,
-                                               List<WmInkGroup> groups)
+                                               List<WmInkGroup> groups, List<RectangleF> borders)
         {
+            // v3.0.11: 高亮背景 (run 背景色 × 全局 alpha 30%) 先于文字; 删除线与表格边框后于文字。
+            // 旧标记管线的 run 无背景/删除线 (字段默认关), borders 为 null —— 行为与 v3.0.10 完全一致。
+            DrawWmHighlights(target, wl);
             if (adaptive)
             {
-                if (groups == null) return;
-                for (int gi = 0; gi < groups.Count; gi++)
+                if (groups != null)
                 {
-                    WmInkGroup grp = groups[gi];
-                    if (grp == null || grp.Gp == null) continue;
-                    target.TranslateTransform(1.1f, 1.1f);
-                    target.DrawPath(grp.DarkPen, grp.Gp);
-                    target.TranslateTransform(-2.2f, -2.2f);
-                    target.DrawPath(grp.LightPen, grp.Gp);
-                    target.TranslateTransform(1.1f, 1.1f);
-                    target.FillPath(grp.Fill, grp.Gp);
+                    for (int gi = 0; gi < groups.Count; gi++)
+                    {
+                        WmInkGroup grp = groups[gi];
+                        if (grp == null || grp.Gp == null) continue;
+                        target.TranslateTransform(1.1f, 1.1f);
+                        target.DrawPath(grp.DarkPen, grp.Gp);
+                        target.TranslateTransform(-2.2f, -2.2f);
+                        target.DrawPath(grp.LightPen, grp.Gp);
+                        target.TranslateTransform(1.1f, 1.1f);
+                        target.FillPath(grp.Fill, grp.Gp);
+                    }
                 }
             }
             else
@@ -3154,8 +4107,59 @@ namespace NetGuard.Watermark
                     for (int j = 0; j < l.Runs.Count; j++)
                     {
                         WmRun r = l.Runs[j];
-                        target.DrawString(r.Text, fonts.Get(r.Size, r.Bold), r.Brush, l.X + r.X, l.LineOff);
+                        target.DrawString(r.Text, fonts.Get(r.FontFamily, r.Size, r.Bold, r.Italic, r.Underline), r.Brush, l.X + r.X, l.LineOff);
                     }
+                }
+            }
+            DrawWmStrikes(target, wl);
+            if (groups != null)
+            {
+                for (int gi = 0; gi < groups.Count; gi++)
+                {
+                    WmInkGroup grp = groups[gi];
+                    if (grp == null || grp.BorderGp == null || grp.BorderPen == null) continue;
+                    target.DrawPath(grp.BorderPen, grp.BorderGp);
+                }
+            }
+        }
+
+        /// <summary>v3.0.11: 高亮背景矩形 (run BgR>=0; 覆盖整行高; alpha = 组 fill alpha 的 30%)。</summary>
+        private static void DrawWmHighlights(Graphics target, WmLine[] wl)
+        {
+            for (int li = 0; li < wl.Length; li++)
+            {
+                WmLine l = wl[li];
+                for (int j = 0; j < l.Runs.Count; j++)
+                {
+                    WmRun r = l.Runs[j];
+                    if (r.BgR < 0 || r.W <= 0f) continue;
+                    int a = 80;
+                    if (r.Brush is SolidBrush)
+                    {
+                        int fillA = ((SolidBrush)r.Brush).Color.A;
+                        a = fillA * 30 / 100;
+                    }
+                    if (a < 1) a = 1;
+                    if (a > 255) a = 255;
+                    using (SolidBrush hb = new SolidBrush(Color.FromArgb(a, r.BgR, r.BgG, r.BgB)))
+                        target.FillRectangle(hb, l.X + r.X, l.LineOff, r.W, l.LineHeight);
+                }
+            }
+        }
+
+        /// <summary>v3.0.11: 删除线 (run 文字中线, 颜色同 run 墨色, 1px)。</summary>
+        private static void DrawWmStrikes(Graphics target, WmLine[] wl)
+        {
+            for (int li = 0; li < wl.Length; li++)
+            {
+                WmLine l = wl[li];
+                for (int j = 0; j < l.Runs.Count; j++)
+                {
+                    WmRun r = l.Runs[j];
+                    if (!r.Strike || r.W <= 0f || !(r.Brush is SolidBrush)) continue;
+                    float midY = l.LineOff + r.Size * 0.52f;
+                    using (Pen sp = new Pen(((SolidBrush)r.Brush).Color, 1f))
+                        target.DrawLine(sp, l.X + r.X, midY, l.X + r.X + r.W, midY);
                 }
             }
         }
@@ -3177,7 +4181,7 @@ namespace NetGuard.Watermark
             {
                 // v3.0.9: 对齐偏移在未旋转/平移的块坐标系测量 (与绘制时 AddString/DrawString 的 x 一致)
                 ComputeAlignOffsets(g, wmFonts, wl);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor, _wmBorders);
                 try
                 {
                     int rowIdx = 0;
@@ -3201,7 +4205,7 @@ namespace NetGuard.Watermark
                             }
                             g.TranslateTransform(x, y);
                             g.RotateTransform(_angle);
-                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups);
+                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
                             g.ResetTransform();
                         }
                         rowIdx++;
@@ -3275,7 +4279,7 @@ namespace NetGuard.Watermark
                 // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
                 int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor, _wmBorders);
                 try
                 {
                     using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))
@@ -3323,7 +4327,7 @@ namespace NetGuard.Watermark
                                                 g.SetClip(band, CombineMode.Replace);
                                                 g.TranslateTransform(firstOrigin, y);
                                                 g.RotateTransform(_angle);
-                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups);
+                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmBorders);
                                                 g.ResetTransform();
                                             }
                                             finally

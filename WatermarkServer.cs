@@ -380,7 +380,6 @@ namespace NetGuard.Server
                 "  \"dept\": \"核心业务研发部\",\n" +
                 "  \"timeFormat\": \"yyyy-MM-dd HH:mm\",\n" +
                 "  \"lineSpacing\": 1.45,\n" +
-                "  \"company\": \"\",\n" +
                 "  \"opacity\": 22,\n" +
                 "  \"fontSize\": 13,\n" +
                 "  \"fontFamily\": \"Microsoft YaHei\",\n" +
@@ -3738,7 +3737,6 @@ namespace NetGuard.Server
                 if (lineSpacingKv < 1.0) lineSpacingKv = 1.0;
                 if (lineSpacingKv > 2.5) lineSpacingKv = 2.5;
                 sb.AppendLine("line_spacing=" + lineSpacingKv.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
-                KvPut(sb, "company", ExtractJsonVal(json, "company"));
                 // v3.0.2: emp_id 死键移除 —— flat 投影从不含 empId, 此行恒不输出;
                 // 终端工号由 {empId} 占位符本地派生 (心跳上报链路不变)
                 int n;
@@ -4940,9 +4938,9 @@ namespace NetGuard.Server
             if (template.Length == 0) template = ExtractJsonString(currentFlat, "contentPattern");
             if (template.Length == 0) template = ExtractJsonString(currentFlat, "template");
             if (template.Length == 0) template = "{username} | {empId} | {dept} | {ip} | {time}";
-            if (template.Length > 512) template = template.Substring(0, 512);
+            if (template.Length > 4000) template = template.Substring(0, 4000);
             string dept = PolicyVal(policyJson, currentFlat, "dept", "核心业务研发部");
-            // 新字符串键同样在写入 flat 前钳制; 显式空 company 用于清除公司名。
+            // 新字符串键同样在写入 flat 前钳制。
             string timeFormat;
             if (HasJsonField(policyJson, "timeFormat")) timeFormat = ExtractJsonString(policyJson, "timeFormat");
             else if (HasJsonField(currentFlat, "timeFormat")) timeFormat = ExtractJsonString(currentFlat, "timeFormat");
@@ -4962,12 +4960,6 @@ namespace NetGuard.Server
             }
             if (lineSpacing < 1.0) lineSpacing = 1.0;
             if (lineSpacing > 2.5) lineSpacing = 2.5;
-            string company;
-            if (HasJsonField(policyJson, "company")) company = ExtractJsonString(policyJson, "company");
-            else if (HasJsonField(currentFlat, "company")) company = ExtractJsonString(currentFlat, "company");
-            else company = "";
-            company = company.Replace("\r", "").Replace("\n", "");
-            if (company.Length > 64) company = company.Substring(0, 64);
 
             // 2) 透明度: 控制台用 0.01~0.50 小数, 终端协议用 1~255 整数 —— 量纲自适应。
             //    旧版 ExtractJsonVal 只认 "key":"value" 字符串形态, 数字字段永远匹配失败
@@ -5168,7 +5160,6 @@ namespace NetGuard.Server
             sbFlat.Append("  \"dept\": ").Append(JsonQuote(dept)).Append(",\n");
             sbFlat.Append("  \"timeFormat\": ").Append(JsonQuote(timeFormat)).Append(",\n");
             sbFlat.Append("  \"lineSpacing\": ").Append(lineSpacing.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)).Append(",\n");
-            sbFlat.Append("  \"company\": ").Append(JsonQuote(company)).Append(",\n");
             sbFlat.Append("  \"opacity\": ").Append(opacity255).Append(",\n");
             sbFlat.Append("  \"fontSize\": ").Append(fontSize).Append(",\n");
             sbFlat.Append("  \"fontFamily\": ").Append(JsonQuote(fontFamily)).Append(",\n");
@@ -5216,7 +5207,7 @@ namespace NetGuard.Server
         //   旧版全量 flat 仍然兼容: 所有字段都与旧全局不同时, 等价于全量。
         // ══════════════════════════════════════════════════════════════
         private static readonly string[] FlatStringFields = new string[] {
-            "template", "dept", "timeFormat", "company", "fontFamily", "colorRgb", "screenshotPolicy",
+            "template", "dept", "timeFormat", "fontFamily", "colorRgb", "screenshotPolicy",
             "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };

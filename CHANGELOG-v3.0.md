@@ -2,6 +2,29 @@
 
 版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
 
+## v3.0.11（2026-11-09）：邮件式所见即所得编辑器（插表格）+ HTML 子集渲染引擎 + 删除 company
+
+需求：模板编辑要像邮件写信（截图规格）——工具栏（字体/字号/B/I/U/S/颜色/高亮/对齐/列表/缩进/行距）**直接在编辑器里排版、可插入表格**，变量（{mac}/{time} 等）像填充项一样插入、终端渲染时展开；不再用文本框写标记。company 功能整体删除（用户确认）。
+
+- **控制台 contentEditable 编辑器**（:381-452 工具栏 + :121-149 样式）：撤销/重做、清除格式、字体下拉（execCommand fontName）、字号下拉 8~60px（Range 包裹 span，不用 execCommand fontSize 的 1~7 档）、**B/I/U/S**、颜色+高亮（取色器+7 色板）、对齐、有序/无序列表、缩进（块 margin-left）、块行距（块 line-height，与平铺 line_spacing 键分离）、**插入表格**（行×列网格选择器 2~10×1~6 默认 2×3；插入后加/删行、加/删列、**纵向合并**——设当前 td rowspan 并删下行同列 td；光标不在表格时操作钮禁用）、插入变量下拉（{username}/{dept}/{ip}/{mac}/{time}/{hostname}/{empId}）。粘贴拦截为纯文本；`defaultParagraphSeparator=div`；contentEditable 不支持（老 IE）降级为只读 textarea。
+- **序列化/加载**（:2268-2482）：DOM→紧凑 HTML 子集（白名单：div(text-align/line-height/margin-left)、table/tr/td(rowspan/colspan，边框不入库存)、b/i/u/s、span(font-size/color/font-family/background-color)、br；ul/ol→`• `/`1. ` 文本前缀；font 标签归一为 span；标签间空白剥除；文本转义；JS 侧 4000 截断）；旧文本模板自动转换（[b]/[size=N]/[color=]/行首对齐/\n→HTML）；4500 字截断验证。**富文本下发前弹确认**："旧终端会显示标签原文，请确认全网已升级 v3.0.11"（:2999-3003）。
+- **预览 DOM 化**：小预览/放大预览水印部分改为 DOM 渲染（序列化→展开变量样例→克隆块按 spacingX/Y 平铺 + rotate/opacity，全局字号/颜色/行距继承、span 样式优先；:2682-2795/:2835-2892/:4703）；旧浏览器降级路径保留 canvas（parseLineMarks/buildWatermarkLayout/drawWatermarkBlock 保留）。
+- **客户端 HTML 子集引擎**（Overlay +1061 行）：`ParseHtmlTree` 标签汤解析（白名单 unwrap、实体解码含 &#NN;、闭合失配恢复不丢文本）→ 块布局（段落对齐/行距/缩进 + **表格 rowspan/colspan 网格化**、列宽=内容自适应+8px 内边距、单元格顶对齐、1px 墨色细边框收集为 BorderGp 独立描线不填充）→ 现有 run 管线（WmRun 加 Italic/Underline/Strike/FontFamily/背景色；字体缓存键扩 (family,size,bold,italic,underline)；下划线 FontStyle 原生、删除线手绘、高亮=文字下方背景矩形）。绘制顺序：高亮背景→文字三段→删除线→边框（DrawWatermarkStamp :4079）。边框并入内容盒（:3971-3976）。2×3 rowspan 布局经独立副本程序推演验证（网格放置/列宽/行高/边框坐标）。
+- **兼容**：模板不含 `<` 走 v3.0.10 标记管线（零变化）；`WmLine.Abs` 标志让 HTML 行跳过重算，后续管线零改动。
+- **company 整体删除**：Overlay（字段/KV/JSON/烘焙默认/变量展开）、Server（默认 JSON/KV/flat 读写/FlatStringFields）、控制台（表单项/变量选项/帮助/收集/回显/预览行）、build_all.bat（NG_COMPANY 烘焙段）、ConfigBaked.cs（Company 字段）——旧策略中的 company 键被两端静默忽略。
+- **template 钳制 512→4000**（Server :4941；表格 HTML 吃预算）。
+- 不做：图片/链接/表情（水印不需要）；无自动换行（行=`<br>`/块边界）。
+
+### 重大变更（如实说明）
+- **模板格式升级为 HTML 子集**：旧终端（<v3.0.11）收到富文本/表格模板会**显示标签原文**——控制台保存时弹确认提醒；混合版本期请全网升级终端后再用编辑器改模板。
+- 编辑器要求 IE9+/Chromium（奇安信可用）；IE8 降级为只读 textarea+canvas 预览。
+- 表格列宽=内容自适应（不做拖拽调宽）；td 内嵌套表格不画嵌套边框；行内 font-family 缺失回退全局字体。
+
+### 验证（2026-11-09）
+- 双运行时编译 0 error（Overlay .NET 3.5 csc + 独立副本程序验证表格网格算法；Server .NET 3.5+.NET 8）；console node --check + Acorn ES5 通过；jsdom 全套编辑器测试（插表/纵向合并/序列化往返/旧模板转换/粘贴拦截/降级）ALL PASS。
+- 端到端实测（干净数据目录，烘焙 172.16.91.29 构建）：**截图同款 2×3 rowspan 表格模板**下发 → KV 单行完整 HTML（rowspan 保留）、flat 转义、effective 正确；4500 字模板→落库恰 4000；company 全删回归（默认 KV 无 company 键、POST 携带 company 被忽略、两文件 grep 零残留）；lineSpacing=1.6 跨模板更新保持；P1 闸门（{bad→400、空 offline→400）通过；纯文本模板照常。
+- **现场验收项**：编辑器操作体验（插表/合并/工具栏手感）、放大预览与终端渲染一致性（DOM 预览 vs GDI+ 终端）、截图布局复刻（2×3 合并单元格 + 细边框）。
+
 ## v3.0.10（2026-11-09）：邮件式富文本工具栏 + 行内片段样式（含颜色）+ 放大预览
 
 需求：水印要像邮件编辑器——**工具栏（字号/加粗/颜色/段落对齐/行距）选中文字直接调样式**，不手写标记；目标排版 `{company} | {username} | {dept} \n {ip} {time}` 中 `{company}` 片段行内变大加粗；另要清晰的放大预览。
