@@ -499,3 +499,17 @@ v2.28 起 `.ngs` 加密截图就存储在**安装目录**而非 C 盘固定路�
 - 同源代码同时发布 win-x64 自包含版用于本机冒烟（已验证 v2.29 全部端点 + NG_LOG_DIR/NG_DATA_ROOT 行为与 .NET 3.5 版一致）。
 
 麒麟交付物：`release\NetGuard-server-linux-arm64-v3.0.zip`（内含 NetGuardServer、start_server.sh、netguard-server.service、index.html、login.html 五个文件）。
+
+### 17.6 编译机搬家（v3.0.13 便携离线构建）
+
+`build_server_linux.bat` 支持把整套编译环境随仓库一起拷到**任何一台 Windows 电脑**离线编译，零安装：
+
+| 拷什么 | 从 | 到（仓库本地，已 gitignore，勿提交） |
+|---|---|---|
+| .NET 8 SDK（约 727MB） | `%LOCALAPPDATA%\Microsoft\dotnet` | `<仓库>\dotnet\` |
+| NuGet 包缓存（约 471MB，含 linux-arm64 运行时包） | `%USERPROFILE%\.nuget\packages` | `<仓库>\nuget-cache\` |
+
+- 脚本探测顺序：**NG_DOTNET 环境变量 → 仓库 `dotnet\` → LOCALAPPDATA → ProgramFiles → 遍历用户 → PATH**；
+- NuGet 缓存：**NG_NUGET_PACKAGES 环境变量 → 仓库 `nuget-cache\` → 默认用户目录**（无缓存时首次发布需联网下载 linux-arm64 运行时包，缓存就位后全程离线）；
+- 也可以用环境变量显式指路：`set NG_DOTNET=D:\dotnet\dotnet.exe` + `set NG_NUGET_PACKAGES=D:\nuget-cache`。
+- 脚本为纯 ASCII（英文注释），任何 Windows 代码页下双击即可运行；每步有进度、全部退出路径 pause。

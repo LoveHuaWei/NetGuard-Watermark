@@ -11,6 +11,17 @@ rem v3.0.3: double-click friendly - dotnet searched in several known locations
 rem         (elevated "run as administrator" no longer breaks discovery), every
 rem         exit path pauses so the window never flashes away silently, and the
 rem         ship-to-Kylin zip is produced automatically.
+rem v3.0.13 PORTABLE BUILD MACHINE (compile-machine move):
+rem         1) SDK probe order: NG_DOTNET env var, then repo-local dotnet folder
+rem            "dotnet", then LOCALAPPDATA, ProgramFiles, every user profile, PATH.
+rem            Copy an existing "%LOCALAPPDATA%\Microsoft\dotnet" folder into the
+rem            repo-local folder "dotnet" and this script finds it with zero install.
+rem         2) NuGet cache: NG_NUGET_PACKAGES env var, then repo-local folder
+rem            "nuget-cache", then default user profile. Copy "%USERPROFILE%\.nuget\packages"
+rem            into the repo-local folder "nuget-cache" and the linux-arm64 publish runs
+rem            fully OFFLINE (otherwise the first publish downloads runtime packs,
+rem            which needs internet). Never commit "dotnet" or "nuget-cache" folders
+rem            (gitignored, about 1.2 GB machine-local copies).
 rem ============================================================================
 setlocal EnableExtensions EnableDelayedExpansion
 title NetGuard Linux server package builder (v3.0)
@@ -22,10 +33,11 @@ echo  NetGuard v3.0 - Kylin V10 (linux-arm64) server package builder
 echo ======================================================================
 echo.
 
-rem -- locate dotnet: elevated runs point LOCALAPPDATA at the admin profile,
-rem    so also check ProgramFiles and every user profile before giving up --
+rem -- locate dotnet (v3.0.13 portable order, see header) --
 set "DOTNET="
-if exist "%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" set "DOTNET=%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe"
+if defined NG_DOTNET if exist "%NG_DOTNET%" set "DOTNET=%NG_DOTNET%"
+if not defined DOTNET if exist "%ROOT%dotnet\dotnet.exe" set "DOTNET=%ROOT%dotnet\dotnet.exe"
+if not defined DOTNET if exist "%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" set "DOTNET=%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe"
 if not defined DOTNET if exist "%ProgramFiles%\dotnet\dotnet.exe" set "DOTNET=%ProgramFiles%\dotnet\dotnet.exe"
 if not defined DOTNET (
     for /d %%U in ("%SystemDrive%\Users\*") do (
@@ -38,16 +50,29 @@ if not defined DOTNET (
 )
 if not defined DOTNET (
     color 0C
-    echo [X] .NET 8 SDK not found - searched LOCALAPPDATA, ProgramFiles, all user profiles, PATH.
+    echo [X] .NET 8 SDK not found - searched NG_DOTNET, repo-local dotnet folder,
+    echo     LOCALAPPDATA, ProgramFiles, all user profiles, PATH.
     echo     Install it once - the exact two commands are in README section 17.5.
-    echo     Summary: download https://dot.net/v1/dotnet-install.ps1 then run it with
-    echo     -Channel 8.0 -InstallDir pointing to any folder this script can find.
+    echo     Portable option: copy an existing "%LOCALAPPDATA%\Microsoft\dotnet"
+    echo     folder into the repo-local folder "dotnet" - or set NG_DOTNET to the
+    echo     full path of dotnet.exe.
+    echo     Offline build also needs the NuGet cache: copy "%USERPROFILE%\.nuget\packages"
+    echo     into the repo-local folder "nuget-cache" - or set NG_NUGET_PACKAGES.
     echo.
     pause
     exit /b 1
 )
 echo [1/5] .NET SDK found: %DOTNET%
 for /f "delims=" %%V in ('"%DOTNET%" --version 2^>nul') do echo       SDK version: %%V
+
+rem -- v3.0.13 portable NuGet cache (see header for the offline recipe) --
+if not defined NG_NUGET_PACKAGES if exist "%ROOT%nuget-cache" set "NG_NUGET_PACKAGES=%ROOT%nuget-cache"
+if defined NG_NUGET_PACKAGES (
+    set "NUGET_PACKAGES=%NG_NUGET_PACKAGES%"
+    echo       NuGet cache portable: %NG_NUGET_PACKAGES%
+) else (
+    echo       NuGet cache: default user profile - %USERPROFILE%\.nuget\packages
+)
 echo.
 
 echo [2/5] Publishing linux-arm64 self-contained single-file (1-3 min)...
