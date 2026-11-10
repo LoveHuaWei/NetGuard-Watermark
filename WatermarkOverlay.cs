@@ -2978,14 +2978,28 @@ namespace NetGuard.Watermark
                                 {
                                     if (stack[k].Tag == name)
                                     {
-                                        // 标签汤恢复: 被弹出的中间节点子内容并入新栈顶, 不丢文本
-                                        HNode top = stack[k - 1];
-                                        for (int m = k; m < stack.Count; m++)
+                                        if (k == stack.Count - 1)
                                         {
-                                            for (int t2 = 0; t2 < stack[m].Children.Count; t2++)
-                                                top.Children.Add(stack[m].Children[t2]);
+                                            // v3.0.11.2: 正常闭合只弹栈, 节点保留在树中。
+                                            // 旧逻辑把闭合节点本身剔除、子内容上提且不摘除原引用,
+                                            // 导致 td/tr/table/div 逐层复制、树爆炸, 表格网格完全错乱。
+                                            stack.RemoveAt(stack.Count - 1);
                                         }
-                                        stack.RemoveRange(k, stack.Count - k);
+                                        else
+                                        {
+                                            // 标签汤恢复: 未闭合的中间节点子内容并入匹配节点
+                                            // (匹配节点保留), 空壳节点从其父节点摘除。
+                                            for (int m = k + 1; m < stack.Count; m++)
+                                            {
+                                                for (int t2 = 0; t2 < stack[m].Children.Count; t2++)
+                                                {
+                                                    stack[m].Children[t2].Parent = stack[k];
+                                                    stack[k].Children.Add(stack[m].Children[t2]);
+                                                }
+                                                if (stack[m].Parent != null) stack[m].Parent.Children.Remove(stack[m]);
+                                            }
+                                            stack.RemoveRange(k + 1, stack.Count - k - 1);
+                                        }
                                         break;
                                     }
                                 }
@@ -3677,52 +3691,14 @@ namespace NetGuard.Watermark
             return y0 + tableH;
         }
 
-        /// <summary>v3.0.11: HTML 布局总入口 —— 顶层分块 (table / p / div / 隐式行内段), 块间 6px 垂直堆叠。</summary>
+        /// <summary>v3.0.11.2: HTML 布局总入口 —— 顶层容器分块 (table / p / div / 隐式行内段), 块间 6px 垂直堆叠。</summary>
         private WmLine[] LayoutHtmlBlocks(HNode root, Graphics g, WmFontCache fonts,
                                           out List<WmBorder> borders, out List<WmCellBg> cellBgs)
         {
             borders = new List<WmBorder>();
             cellBgs = new List<WmCellBg>();
             List<WmLine> outLines = new List<WmLine>();
-            float y = 0f;
-            bool anyBlock = false;
-            List<HNode> inlineBuf = new List<HNode>();
-            for (int i = 0; i < root.Children.Count; i++)
-            {
-                HNode n = root.Children[i];
-                if (n.IsTextNode() || HtmlIsInlineTag(n.Tag))
-                {
-                    if (n.IsTextNode() && n.Text.Trim().Length == 0 && inlineBuf.Count == 0) continue;   // 块间空白
-                    inlineBuf.Add(n);
-                    continue;
-                }
-                if (inlineBuf.Count > 0)
-                {
-                    if (anyBlock) y += HtmlBlockGap;
-                    anyBlock = true;
-                    y = LayoutHtmlParagraph(inlineBuf, null, g, fonts, outLines, y);
-                    inlineBuf.Clear();
-                }
-                if (n.Tag == "table")
-                {
-                    if (anyBlock) y += HtmlBlockGap;
-                    anyBlock = true;
-                    y = LayoutHtmlTable(n, g, fonts, outLines, borders, cellBgs, y);
-                }
-                else if (n.Children.Count > 0)
-                {
-                    // p/div 及错位块级节点 (tr/td 等): 子内容按段落布局
-                    if (anyBlock) y += HtmlBlockGap;
-                    anyBlock = true;
-                    y = LayoutHtmlParagraph(n.Children, n, g, fonts, outLines, y);
-                }
-            }
-            if (inlineBuf.Count > 0)
-            {
-                if (anyBlock) y += HtmlBlockGap;
-                anyBlock = true;
-                y = LayoutHtmlParagraph(inlineBuf, null, g, fonts, outLines, y);
-            }
+            float y = LayoutHtmlContainer(root, g, fonts, outLines, borders, cellBgs, 0f);
             // 尾垫行: 记录整块总高 (Abs 行, 无 run, 供 ComputeLineOffsets 返回 totalH)
             WmLine tail = new WmLine();
             tail.Abs = true;
@@ -3732,6 +3708,142 @@ namespace NetGuard.Watermark
             WmLine[] result = new WmLine[outLines.Count];
             for (int i = 0; i < outLines.Count; i++) result[i] = outLines[i];
             return result;
+        }
+
+        /// <summary>v3.0.11.2: 容器子块单元 (段落块 / 表格或嵌套容器块)。</summary>
+        private class HtmlBlockItem
+        {
+            public List<HNode> Inline = null;   // 段落块: 连续文本/行内节点
+            public HNode Node = null;           // 块级节点: table / p / div (及错位 tr/td)
+            public static HtmlBlockItem Paragraph(List<HNode> nodes)
+            {
+                HtmlBlockItem it = new HtmlBlockItem();
+                it.Inline = nodes;
+                return it;
+            }
+            public static HtmlBlockItem Block(HNode n)
+            {
+                HtmlBlockItem it = new HtmlBlockItem();
+                it.Node = n;
+                return it;
+            }
+        }
+
+        /// <summary>
+        /// v3.0.11.2: 容器子块递归布局 —— div/p 内的 table 走 LayoutHtmlTable, 嵌套 div/p 递归,
+        /// 文字段走段落; 子块按序垂直堆叠 (块间 6px)。两遍: 先按 x=0 布局各子块量出宽度,
+        /// 再按容器 text-align 把每个子块在容器宽 (blockW) 内水平定位。text-align/line-height
+        /// 沿祖先链继承 (HtmlCssProp), 容器样式自动成为子块默认样式。
+        /// </summary>
+        private float LayoutHtmlContainer(HNode container, Graphics g, WmFontCache fonts,
+                                          List<WmLine> outLines, List<WmBorder> borders, List<WmCellBg> cellBgs,
+                                          float y0)
+        {
+            // 1) 收集子块 (块间空白文本跳过)
+            List<HtmlBlockItem> items = new List<HtmlBlockItem>();
+            List<HNode> inlineBuf = new List<HNode>();
+            for (int i = 0; i < container.Children.Count; i++)
+            {
+                HNode n = container.Children[i];
+                if (n.IsTextNode() || HtmlIsInlineTag(n.Tag))
+                {
+                    if (n.IsTextNode() && n.Text.Trim().Length == 0 && inlineBuf.Count == 0) continue;
+                    inlineBuf.Add(n);
+                    continue;
+                }
+                if (inlineBuf.Count > 0)
+                {
+                    items.Add(HtmlBlockItem.Paragraph(inlineBuf));
+                    inlineBuf = new List<HNode>();
+                }
+                if (n.Tag == "table" || n.Children.Count > 0) items.Add(HtmlBlockItem.Block(n));
+            }
+            if (inlineBuf.Count > 0) items.Add(HtmlBlockItem.Paragraph(inlineBuf));
+
+            // 2) 第一遍: 各子块在 x=0 布局到临时缓冲, 量块宽/块高
+            List<List<WmLine>> blockLines = new List<List<WmLine>>();
+            List<List<WmBorder>> blockBorders = new List<List<WmBorder>>();
+            List<List<WmCellBg>> blockBgs = new List<List<WmCellBg>>();
+            List<float> blockWs = new List<float>();
+            List<float> blockHs = new List<float>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                HtmlBlockItem it = items[i];
+                List<WmLine> tl = new List<WmLine>();
+                List<WmBorder> tb = new List<WmBorder>();
+                List<WmCellBg> tbg = new List<WmCellBg>();
+                if (it.Inline != null)
+                {
+                    LayoutHtmlParagraph(it.Inline, container, g, fonts, tl, 0f);
+                }
+                else if (it.Node.Tag == "table")
+                {
+                    LayoutHtmlTable(it.Node, g, fonts, tl, tb, tbg, 0f);
+                }
+                else
+                {
+                    // 嵌套 p/div (及错位 tr/td): 递归容器布局
+                    LayoutHtmlContainer(it.Node, g, fonts, tl, tb, tbg, 0f);
+                }
+                float w = 0f, h = 0f;
+                for (int li = 0; li < tl.Count; li++)
+                {
+                    WmLine l = tl[li];
+                    float right = l.X + l.W;
+                    if (right > w) w = right;
+                    float bottom = l.LineOff + l.LineHeight;
+                    if (bottom > h) h = bottom;
+                }
+                for (int bi = 0; bi < tb.Count; bi++)
+                {
+                    if (tb[bi].Rect.Right > w) w = tb[bi].Rect.Right;
+                    if (tb[bi].Rect.Bottom > h) h = tb[bi].Rect.Bottom;
+                }
+                blockLines.Add(tl);
+                blockBorders.Add(tb);
+                blockBgs.Add(tbg);
+                blockWs.Add(w);
+                blockHs.Add(h);
+            }
+
+            // 3) 第二遍: 容器宽 = 最宽子块; 按容器 text-align 水平定位, 按序垂直堆叠
+            float containerW = 0f;
+            for (int i = 0; i < blockWs.Count; i++) { if (blockWs[i] > containerW) containerW = blockWs[i]; }
+            int align = ParseHtmlAlign(HtmlCssProp(container, "text-align"));
+            float y = y0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0) y += HtmlBlockGap;
+                float dx = 0f;
+                if (align == 1) dx = (containerW - blockWs[i]) / 2f;
+                else if (align == 2) dx = containerW - blockWs[i];
+                if (dx < 0f) dx = 0f;
+                float dy = y;
+                List<WmLine> tl = blockLines[i];
+                for (int li = 0; li < tl.Count; li++)
+                {
+                    WmLine l = tl[li];
+                    l.X += dx;
+                    l.LineOff += dy;
+                    outLines.Add(l);
+                }
+                List<WmBorder> tb = blockBorders[i];
+                for (int bi = 0; bi < tb.Count; bi++)
+                {
+                    WmBorder bd = tb[bi];
+                    bd.Rect = new RectangleF(bd.Rect.X + dx, bd.Rect.Y + dy, bd.Rect.Width, bd.Rect.Height);
+                    borders.Add(bd);
+                }
+                List<WmCellBg> tbg = blockBgs[i];
+                for (int bi = 0; bi < tbg.Count; bi++)
+                {
+                    WmCellBg bg = tbg[bi];
+                    bg.Rect = new RectangleF(bg.Rect.X + dx, bg.Rect.Y + dy, bg.Rect.Width, bg.Rect.Height);
+                    cellBgs.Add(bg);
+                }
+                y += blockHs[i];
+            }
+            return y;
         }
 
         /// <summary>v3.0.10: 行高 = 行内最大 run 字号 × _lineSpacing, 累计行起点 LineOff; 返回总高 totalH (纯算术, 不依赖 Graphics)。</summary>
@@ -4131,7 +4243,11 @@ namespace NetGuard.Watermark
                                             if (shiftX + _stampContentBox.Left >= pw) continue;
                                             if (shiftY + _stampContentBox.Top >= ph) continue;
                                             pg.Transform = baseXform;
-                                            pg.TranslateTransform(shiftX, shiftY);
+                                            // v3.0.11.2: 平移必须用 MatrixOrder.Append (在缩放之前、按世界坐标应用)。
+                                            // 旧代码 Prepend 会把 shift 落在设备坐标 (×scale 的位图坐标), 超采样
+                                            // (scale=3) 时环绕副本/奇数行的实际屏幕偏移只有预期的 1/scale ——
+                                            // 间距 380 变 126.7 (≈现场测得的 ~115px), 副本重叠、左侧密集右侧空白。
+                                            pg.TranslateTransform(shiftX, shiftY, System.Drawing.Drawing2D.MatrixOrder.Append);
                                             pg.RotateTransform(_angle);
                                             DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
                                         }
