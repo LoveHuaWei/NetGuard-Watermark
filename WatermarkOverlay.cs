@@ -406,12 +406,19 @@ namespace NetGuard.Watermark
         // 标语悬停暂时隐藏 (策略键 badge_hide_on_hover, 默认开启): 鼠标移入标语底纹区域时
         // 暂时隐藏标语 (底纹+文字), 平铺水印铺回该角; 移开恢复。Overlay 窗口 WS_EX_TRANSPARENT
         // 鼠标穿透收不到鼠标消息, 由 _badgeHoverTimer 每 200ms 轮询 GetCursorPos 判定。
+        // v3.0.13: 该字段降级为"旧策略兼容回退" —— 仅当策略从未下发过 badge_hover_action 键
+        // 时经 EffectiveHoverAction() 生效 (false=等效 none, true=等效 hide); 新策略下被忽略,
+        // 不再作为悬停行为总开关门控 hover tick。
         private bool _badgeHideOnHover = true;
         // v3.0.9: 标语悬停行为 (策略键 badge_hover_action / JSON badgeHoverAction, 默认 hide):
         //   hide = 悬停暂时隐藏标语、水印铺回该角 (历史行为);
         //   move = 悬停时标语绘制/让位改用对角镜像位置 (悬停判定锚仍用源位置, 防振荡);
         //   none = 悬停无任何动作。非法值一律按 hide。
+        // v3.0.13: 一旦策略下发过该键即成为悬停行为唯一裁决者 (见 EffectiveHoverAction)。
         private string _badgeHoverAction = "hide";
+        // v3.0.13: 策略是否曾下发 badge_hover_action / badgeHoverAction 键 (粘性标记, 判定
+        // 新策略 vs 旧策略; 一经置位不再复位, 与其余策略字段的热重载持久语义一致)。
+        private bool _badgeHoverActionSeen = false;
         // v3.0.8: 标语每显示器一份 (策略键 badge_per_monitor / JSON badgePerMonitor, 默认开启);
         // 关闭时回退旧版"虚拟屏单份"逻辑。仅影响区域计算/绘制, 与悬停隐藏相互独立。
         private bool _badgePerMonitor = true;
@@ -704,11 +711,13 @@ namespace NetGuard.Watermark
             _badgeHoverTimer.Tick += delegate(object s, EventArgs e)
             {
                 BeatUi("badge-hover");
-                // v3.0.9: none 模式悬停无任何动作 (tick 检测到进出也不翻转/不重绘);
-                // _badgeHideOnHover 仍是悬停行为总开关 (false = 所有悬停行为停用)。
-                if (!_badgeHideOnHover || _badgeHoverAction == "none" || _badgeRectCache == null || _badgeRectCache.Count == 0)
+                // v3.0.13: 悬停行为由 EffectiveHoverAction() 单一裁决:
+                //   none = 不判定/不翻转/不重绘 (tick 检测到进出也保持静止);
+                //   hide/move = 照常翻转 _badgeHoverHidden 并重绘。
+                // _badgeHideOnHover 不再门控本 tick (旧策略回退语义由 EffectiveHoverAction 内部消化)。
+                if (EffectiveHoverAction() == "none" || _badgeRectCache == null || _badgeRectCache.Count == 0)
                 {
-                    // 功能关闭或无标语区域: 若仍处于隐藏态则恢复显示
+                    // none 模式或无标语区域: 若仍处于隐藏态则恢复显示 (hide/move 热切 none 的收尾)
                     if (_badgeHoverHidden)
                     {
                         _badgeHoverHidden = false;
@@ -1127,7 +1136,8 @@ namespace NetGuard.Watermark
                     // v3.0.8: 标语每显示器一份 (1/true=开启; 默认开启, 仅 0/false 关闭)
                     else if (key == "badge_per_monitor") _badgePerMonitor = (val == "1" || val.ToLower() == "true");
                     // v3.0.9: 标语悬停行为 (hide/move/none, 非法值一律按 hide)
-                    else if (key == "badge_hover_action") _badgeHoverAction = NormalizeBadgeHoverAction(val);
+                    // v3.0.13: 收到该键即粘性标记新策略, _badgeHoverAction 成为唯一裁决者
+                    else if (key == "badge_hover_action") { _badgeHoverAction = NormalizeBadgeHoverAction(val); _badgeHoverActionSeen = true; }
                     else if (key == "badge_text") { if (val.Length > 0 && val.Length <= 64) _badgeText = val; }
                     else if (key == "badge_font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _badgeFontSize = v; }
                     else if (key == "badge_color")
@@ -1213,6 +1223,19 @@ namespace NetGuard.Watermark
             string v = (value == null ? "" : value).Trim().ToLower();
             if (v == "move" || v == "none") return v;
             return "hide";
+        }
+
+        /// <summary>
+        /// v3.0.13: 悬停行为单一裁决者 (hover tick / 布局 / 绘制共用此值, 消除双开关冗余)。
+        ///   新策略 (曾下发 badge_hover_action / badgeHoverAction 键, _badgeHoverActionSeen=true):
+        ///     _badgeHoverAction (hide/move/none) 独裁, _badgeHideOnHover 被完全忽略;
+        ///   旧策略 (从未下发过该键): 按 _badgeHideOnHover 回退映射 —— false=等效 none,
+        ///     true=等效 hide (旧字段默认 true, 与旧版"默认隐藏"行为一致)。
+        /// </summary>
+        private string EffectiveHoverAction()
+        {
+            if (_badgeHoverActionSeen) return _badgeHoverAction;
+            return _badgeHideOnHover ? "hide" : "none";
         }
 
         /// <summary>
@@ -1472,9 +1495,11 @@ namespace NetGuard.Watermark
                     if (bpm != _badgePerMonitor) { _badgePerMonitor = bpm; changed = true; }
                 }
                 // v3.0.9: 标语悬停行为 (JSON 字段 badgeHoverAction, hide/move/none; 非法值回退 hide)
+                // v3.0.13: 收到该字段即粘性标记新策略, _badgeHoverAction 成为唯一裁决者
                 if (MiniJson.HasJsonField(json, "badgeHoverAction"))
                 {
                     string bha = NormalizeBadgeHoverAction(MiniJson.ExtractJsonString(json, "badgeHoverAction"));
+                    if (!_badgeHoverActionSeen) { _badgeHoverActionSeen = true; changed = true; }
                     if (bha != _badgeHoverAction) { _badgeHoverAction = bha; changed = true; }
                 }
                 string btxt = MiniJson.ExtractJsonString(json, "badgeText");
@@ -2270,7 +2295,7 @@ namespace NetGuard.Watermark
                 // 单份逻辑。Screen.AllScreens 每次重绘最多调用一次 (约 1 次/秒), 开销可忽略。
                 // v3.0.9: move 模式悬停中 (badgeMoveActive) 时 badgeRects 用对角镜像位置 (绘制+让位),
                 // badgeSourceRects 始终存源位置 (hover tick 判定锚), 防止"标语移走后判定锚跟着动"的振荡。
-                bool badgeMoveActive = _badgeHoverAction == "move" && _badgeHoverHidden;
+                bool badgeMoveActive = EffectiveHoverAction() == "move" && _badgeHoverHidden;
                 List<Rectangle> badgeSourceRects = new List<Rectangle>();
                 List<Rectangle> badgeRects = new List<Rectangle>();
                 if (_badgeEnabled && _badgeText != null && _badgeText.Length > 0)
@@ -2311,7 +2336,7 @@ namespace NetGuard.Watermark
                     _badgeRectCache = badgeSourceRects;
                 }
                 // 让位集合: hide 模式悬停中=取消让位铺回; move 模式悬停中=镜像 rects (水印在源角铺回、对角让位)
-                List<Rectangle> badgeSkipRects = (_badgeHoverHidden && _badgeHoverAction != "move") ? null : badgeRects;
+                List<Rectangle> badgeSkipRects = (_badgeHoverHidden && EffectiveHoverAction() != "move") ? null : badgeRects;
 
                 // ── FIX-B B-1: 周期位图渲染 + TextureBrush 一次平铺 ──
                 if (_watermarkEnabled)
@@ -2343,7 +2368,7 @@ namespace NetGuard.Watermark
                 // v3.0.8: 多屏标语 —— 底纹+文字按 badgeRects 逐屏绘制; 与单 rect 无关的
                 // bPadX/bPadY/bgr/描边色等提到循环外只算一次, 循环内只做 per-rect 的坐标绘制。
                 // v3.0.9: hide 模式悬停中跳过绘制; move 模式悬停中照常绘制 (badgeRects 已是对角镜像位置)。
-                if (badgeRects.Count > 0 && !(_badgeHoverHidden && _badgeHoverAction == "hide"))
+                if (badgeRects.Count > 0 && !(_badgeHoverHidden && EffectiveHoverAction() == "hide"))
                 {
                     Font bfont = null;
                     try
@@ -2512,7 +2537,8 @@ namespace NetGuard.Watermark
               .Append(_badgeBgAlpha).Append(',').Append(_badgeTextAlpha).Append('\n')
               .Append(_badgeBgR).Append(',').Append(_badgeBgG).Append(',').Append(_badgeBgB).Append('\n')
               .Append(_badgeHideOnHover).Append(',').Append(_badgeHoverHidden).Append(',').Append(_badgePerMonitor).Append(',')
-              .Append(_badgeHoverAction);
+              .Append(_badgeHoverAction).Append(',')
+              .Append(_badgeHoverActionSeen);   // v3.0.13: 新旧策略语义切换 (粘性标记翻转) 也触发重绘
             return sb.ToString();
         }
 
@@ -3160,6 +3186,16 @@ namespace NetGuard.Watermark
             return 0;
         }
 
+        /// <summary>v3.0.11.3: td vertical-align 白名单 (top/middle/bottom; center→middle, inherit/非法按 top)。</summary>
+        private static int ParseHtmlVertAlign(string v)
+        {
+            if (v == null) return 0;
+            string t = v.Trim().ToLower();
+            if (t == "middle" || t == "center") return 1;
+            if (t == "bottom") return 2;
+            return 0;   // top / inherit / 其他值一律顶部
+        }
+
         /// <summary>v3.0.11: HTML line-height 解析 (数字=乘数 0.6~4; px=绝对行高 8~300; 无=全局 _lineSpacing)。</summary>
         private float HtmlLineHeight(string lh, float maxRun)
         {
@@ -3492,13 +3528,15 @@ namespace NetGuard.Watermark
             public float ContentW = 0f, ContentH = 0f;
             public float CellX = 0f, CellY = 0f, CellW = 0f, CellH = 0f;
             public int Align = 0;
+            public int VertAlign = 0;   // v3.0.11.3: 0=top 1=middle 2=bottom (td vertical-align)
         }
 
         /// <summary>
         /// v3.0.11: 表格块布局 —— rowspan/colspan 网格化 (每行找第一个空位放置, 占位 span 区域);
         /// 列宽 = 各列单元格内容最大行宽 + 8px 内边距×2 (跨列格宽均摊到所跨各列);
         /// 单元格高 = 行内容高 (行内最大字号×行距) + 8px 内边距×2; 行高 = 该行各单元格最大高
-        /// (跨行格不足时差额补到最后一行); 文字垂直顶部对齐, 水平按单元格 text-align。
+        /// (跨行格不足时差额补到最后一行); 文字水平按单元格 text-align,
+        /// 垂直按 td vertical-align (top/middle/bottom, 缺省 top; v3.0.11.3)。
         /// v3.0.11.1: 表格属性 —— <table style> border-width (数字 px, 钳 0~4, 缺省 1) /
         /// border-color (#rrggbb, 缺省 = 组墨色) 作用于该表全部边框矩形; <td style>
         /// background-color (#rrggbb, 缺省 = 无) 产出单元格背景矩形 (整格含内边距)。
@@ -3561,6 +3599,7 @@ namespace NetGuard.Watermark
             {
                 HtmlCell cell = cells[c];
                 cell.Align = ParseHtmlAlign(HtmlCssProp(cell.Node, "text-align"));
+                cell.VertAlign = ParseHtmlVertAlign(HtmlCssProp(cell.Node, "vertical-align"));
                 string clh = HtmlCssProp(cell.Node, "line-height");
                 List<WmLine> clines = new List<WmLine>();
                 HtmlLineBuilder lb = new HtmlLineBuilder();
@@ -3675,7 +3714,16 @@ namespace NetGuard.Watermark
                 HtmlCell cell = cells[c];
                 float innerW = cell.CellW - 16f;
                 if (innerW < 0f) innerW = 0f;
-                float ly = y0 + cell.CellY + 8f;
+                // v3.0.11.3: 文字行起始 y —— top=顶+8 内边距(缺省, 旧行为不变);
+                // middle=内容块在整格内垂直居中 (跨行格 = 整个合并区域居中); bottom=底-8;
+                // ContentH=0 (空格格) 回退 top 语义。
+                float ly;
+                if (cell.VertAlign == 1 && cell.ContentH > 0f)
+                    ly = y0 + cell.CellY + (cell.CellH - cell.ContentH) / 2f;
+                else if (cell.VertAlign == 2 && cell.ContentH > 0f)
+                    ly = y0 + cell.CellY + cell.CellH - cell.ContentH - 8f;
+                else
+                    ly = y0 + cell.CellY + 8f;
                 for (int i = 0; i < cell.Lines.Count; i++)
                 {
                     WmLine l = cell.Lines[i];

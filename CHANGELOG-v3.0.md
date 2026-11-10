@@ -2,6 +2,24 @@
 
 版本主号升为 3.0（原 v2.29.x 系列的 `CHANGELOG-v2.29.md` 已随 v3.0.3 工程清理移除）。
 
+## v3.0.14（2026-11-10）：修复标语悬停双开关冗余（用户实测 bug）
+
+**现象**：控制台有两个下拉框都控制悬停——v3.0.6"鼠标悬停时隐藏"（badge_hide_on_hover 总开关）与 v3.0.9"悬停时"（badge_hover_action）。用户把"悬停时"设为"移到对角"后**没反应**：总开关关闭时 hover tick 早退分支把 move 一起关死了。
+
+- **渲染端**（Overlay）：新增 `EffectiveHoverAction()` 单一裁决者——新策略（曾下发 badge_hover_action 键）由 action 独裁（hide/move/none），`_badgeHideOnHover` 完全忽略；旧策略（无 action 键）按 hide_on_hover 回退（false→none、true/缺省→hide）。hover tick 早退删除 `_badgeHideOnHover` 门控；布局三处（badgeMoveActive/让位集合/绘制条件）改用 Effective；`_badgeHoverActionSeen` 粘性标记入渲染签名。8 组合兼容矩阵全推演：修复前被压制的 #1（总开关关+action=hide）与 #3（**用户实测 bug**：总开关关+action=move）恢复生效，其余 6 组合与旧行为逐位一致。
+- **控制台**：删除 `b_hover_hide` 控件（HTML/回显/收集/载入/有效预览全部触点）；`b_hover_action` 成为唯一控件（label"鼠标悬停时"，选项 隐藏/移到对角/不响应，默认隐藏）；新策略**不再发送 badgeHideOnHover**；回显/载入/有效预览统一走 `resolveBadgeHoverAction()` 回退（与渲染端 EffectiveHoverAction 语义逐条对齐：action 优先 → 无 action 且旧键 false→不响应 → 其余→隐藏）。
+- 服务端零改动：badge_hide_on_hover 键保留在 flat/KV 链路（旧客户端兼容），新策略不再产生该键。
+- jsdom 两批全过（控件删除/回退 4 场景/回归）；.NET 3.5 编译 0 error。
+
+## v3.0.13（2026-11-10）：单元格水平/垂直对齐 + 横向合并 + 字体标签澄清
+
+- **单元格垂直对齐**（渲染端）：td `vertical-align`（top/middle/bottom，center→middle，缺省 top 旧行为不变）——middle=内容块整格垂直居中（**跨行格在整个合并区域居中**）、bottom=底-8px；`ParseHtmlVertAlign` 白名单 + `HtmlCell.VertAlign` + 定位三分支；副本 dump 三模板（top 逐位兼容/middle/bottom）数值与公式精确吻合。
+- **单元格水平对齐修复**：渲染端 td text-align 本就支持，但**序列化白名单此前只放行背景色**（对齐样式存不下来）——白名单新增 td `text-align`（left/center/right）与 `vertical-align`（top/middle/bottom）；编辑器对齐按钮在单元格内**同时写当前 td 的 text-align**。
+- **垂直对齐控件**：表格属性组新增"垂直对齐"下拉（顶部/居中/底部，作用于当前 td，读回同步，缺省显示顶部）；**新插入表格默认 vertical-align:middle**（新表即得居中美观，旧模板不受影响）。
+- **横向合并**：表格操作组新增"横向合并"按钮（设当前 td colspan 并删右侧相邻格，与纵向合并对称；边界 toast 提示）。
+- **字体标签澄清**（用户反馈"与编辑器重复"）：全局 `f_fontSize`/`f_fontFamily` 改名"**默认字号/默认字体**"+hint（"作用于未设置样式的文字与平铺缩放基准；行内样式在编辑器工具栏设置"）——不删除（渲染端周期超采样阈值/标语依赖全局值）。
+- jsdom 全套（9 项：默认居中/对齐写入/回退/合并/白名单/回归）+ node --check + Acorn ES5 通过；.NET 3.5 编译 0 error。
+
 ## v3.0.11.2（2026-11-10）：修复 HTML 表格渲染严重错乱（三个叠加 bug）
 
 真机取证（视觉模型像素级分析屏幕截图）+ 副本布局 dump 程序交叉定位，三个叠加 bug 全部修复并实证：

@@ -411,9 +411,9 @@ table.data tr:hover td { background: #f8fbff; }
               <span id="richHighlightSwatches" class="rich-palette"></span>
             </div>
             <div class="rich-toolbar-row">
-              <button type="button" class="btn btn-sm" title="当前块左对齐" onclick="templateAlign('left')">左对齐</button>
-              <button type="button" class="btn btn-sm" title="当前块居中" onclick="templateAlign('center')">居中</button>
-              <button type="button" class="btn btn-sm" title="当前块右对齐" onclick="templateAlign('right')">右对齐</button>
+              <button type="button" class="btn btn-sm" title="当前块及所在单元格左对齐" onclick="templateAlign('left')">左对齐</button>
+              <button type="button" class="btn btn-sm" title="当前块及所在单元格居中" onclick="templateAlign('center')">居中</button>
+              <button type="button" class="btn btn-sm" title="当前块及所在单元格右对齐" onclick="templateAlign('right')">右对齐</button>
               <span class="rich-separator"></span>
               <button type="button" class="btn btn-sm" title="无序列表" onclick="templateCommand('insertUnorderedList')">无序列表</button>
               <button type="button" class="btn btn-sm" title="有序列表" onclick="templateCommand('insertOrderedList')">有序列表</button>
@@ -450,6 +450,7 @@ table.data tr:hover td { background: #f8fbff; }
               <button type="button" class="btn btn-sm" onclick="templateTableAction('addColumn')" disabled>加列</button>
               <button type="button" class="btn btn-sm" onclick="templateTableAction('deleteColumn')" disabled>删列</button>
               <button type="button" class="btn btn-sm" title="当前单元格与下一行同列单元格纵向合并" onclick="templateTableAction('mergeDown')" disabled>纵向合并</button>
+              <button type="button" class="btn btn-sm" title="当前单元格与右侧相邻单元格横向合并" onclick="templateTableAction('mergeRight')" disabled>横向合并</button>
               <span class="rich-separator"></span>
               边框粗度
               <select id="f_tableBorderWidth" title="光标所在表格的边框粗度" onchange="applyTemplateTableBorderWidth(this)" disabled>
@@ -460,6 +461,10 @@ table.data tr:hover td { background: #f8fbff; }
               <input type="color" id="f_tableBorderColor" class="rich-color" value="#000000" title="边框颜色（当前跟随终端墨色）" onchange="applyTemplateTableBorderColor(this.value)" disabled>
               <span id="tableBorderColorSwatches" class="rich-palette"></span>
               <button type="button" class="btn btn-sm" title="清除边框颜色，跟随终端水印墨色" onclick="clearTemplateTableBorderColor()" disabled>跟随墨色</button>
+              垂直对齐
+              <select id="f_tableCellVerticalAlign" title="当前单元格垂直对齐" onchange="applyTemplateCellVerticalAlign(this)" disabled>
+                <option value="top">顶部</option><option value="middle">居中</option><option value="bottom">底部</option>
+              </select>
               单元格背景
               <input type="color" id="f_tableCellBackground" class="rich-color" value="#ffffff" title="当前单元格背景（当前无）" onchange="applyTemplateCellBackground(this.value)" disabled>
               <span id="tableCellBackgroundSwatches" class="rich-palette"></span>
@@ -522,11 +527,11 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="range" id="f_opacity" min="5" max="255" step="1" value="22" oninput="onStyleChange()">
         </div>
         <div class="form-item">
-          <label>字号 (8~60)</label>
+          <label>默认字号 (8~60) <span class="hint">未单独设置样式的文字与平铺缩放基准；行内样式请在编辑器工具栏设置</span></label>
           <input type="number" id="f_fontSize" min="8" max="60" value="16" oninput="onStyleChange()">
         </div>
         <div class="form-item">
-          <label>字体</label>
+          <label>默认字体 <span class="hint">未单独设置字体的文字使用此字体；行内字体请在编辑器工具栏设置</span></label>
           <select id="f_fontFamily" onchange="onStyleChange()">
             <option value="Microsoft YaHei">微软雅黑</option>
             <option value="SimSun">宋体 SimSun</option>
@@ -604,21 +609,13 @@ table.data tr:hover td { background: #f8fbff; }
           </select>
         </div>
         <div class="form-item">
-          <label>鼠标悬停时暂时隐藏</label>
-          <select id="b_hover_hide" onchange="updateBadgePreview()">
-            <option value="1">开启 (悬停时隐藏)</option>
-            <option value="0">关闭 (始终显示)</option>
-          </select>
-          <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域暂时隐藏，移开恢复。</div>
-        </div>
-        <div class="form-item">
-          <label>悬停时</label>
+          <label>鼠标悬停时</label>
           <select id="b_hover_action" onchange="updateBadgePreview()">
-            <option value="hide" selected>隐藏 (hide)</option>
-            <option value="move">移到对角 (move)</option>
-            <option value="none">不做处理 (none)</option>
+            <option value="hide" selected>隐藏</option>
+            <option value="move">移到对角</option>
+            <option value="none">不响应</option>
           </select>
-          <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域时的行为</div>
+          <div class="hint" style="margin:4px 0 0;">鼠标移入标语区域时的行为：隐藏=暂时隐藏移开恢复；移到对角=移到对角位置移开回位；不响应=无动作</div>
         </div>
         <div class="form-item">
           <label>每个显示器各显示一份</label>
@@ -1646,6 +1643,16 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 表单 ── */
+  function resolveBadgeHoverAction(policy) {
+    var p = policy || {};
+    var raw = p.badgeHoverAction;
+    if (raw !== undefined && raw !== null) {
+      var action = String(raw).replace(/^\s+|\s+$/g, "").toLowerCase();
+      if (action) return action === "move" || action === "none" ? action : "hide";
+    }
+    return p.badgeHideOnHover === false ? "none" : "hide";
+  }
+
   function fillFormFromFlat(flat) {
     $("f_name").value = "当前生效策略";
     $("f_dept").value = flat.dept || "";
@@ -1673,10 +1680,7 @@ table.data tr:hover td { background: #f8fbff; }
     $("f_watermark_enabled").value = (flat.watermarkEnabled === false) ? "0" : "1";
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
-    $("b_hover_hide").value = (flat.badgeHideOnHover === false) ? "0" : "1";
-    var hoverAction = String(flat.badgeHoverAction || "hide").toLowerCase();
-    if (hoverAction !== "move" && hoverAction !== "none") hoverAction = "hide";
-    $("b_hover_action").value = hoverAction;
+    $("b_hover_action").value = resolveBadgeHoverAction(flat);
     $("b_per_monitor").value = (flat.badgePerMonitor === false) ? "0" : "1";
     $("b_text").value = flat.badgeText || "泄露必究，拍照留痕";
     $("b_size").value = flat.badgeFontSize || 17;
@@ -1779,7 +1783,6 @@ table.data tr:hover td { background: #f8fbff; }
 
   function buildBadgeFields(obj) {
     obj.badgeEnabled = $("b_on").value === "1";
-    obj.badgeHideOnHover = $("b_hover_hide").value === "1";
     obj.badgeHoverAction = $("b_hover_action").value;
     obj.badgePerMonitor = $("b_per_monitor").value === "1";
     obj.badgeText = ($("b_text").value || "").replace(/^\s+|\s+$/g, "").substring(0, 32) || "泄露必究，拍照留痕";
@@ -2073,7 +2076,10 @@ table.data tr:hover td { background: #f8fbff; }
     if (!restoreTemplateSelection()) return;
     templateExec("justify" + align.charAt(0).toUpperCase() + align.substring(1));
     normalizeTemplateAlignAttributes();
+    var cell = currentTemplateCell();
+    if (cell) cell.style.textAlign = align;
     rememberCurrentTemplateRange();
+    updateTemplateTableTools();
     scheduleTemplatePreview();
   };
   function currentTemplateRange() {
@@ -2202,7 +2208,7 @@ table.data tr:hover td { background: #f8fbff; }
     var html = '<table border="1" style="border-collapse:collapse">';
     for (var r = 0; r < rows; r++) {
       html += "<tr>";
-      for (var c = 0; c < cols; c++) html += '<td>&nbsp;</td>';
+      for (var c = 0; c < cols; c++) html += '<td style="vertical-align:middle">&nbsp;</td>';
       html += "</tr>";
     }
     html += "</table>";
@@ -2235,9 +2241,11 @@ table.data tr:hover td { background: #f8fbff; }
     var width = templateBorderWidthValue(tableStyles["border-width"] || "");
     var borderColor = normalizeTemplateColor(tableStyles["border-color"] || "");
     var background = normalizeTemplateColor(cellStyles["background-color"] || "");
+    var verticalAlign = templateCellVerticalAlignValue(cellStyles["vertical-align"] || "") || "top";
     $("f_tableBorderWidth").value = width ? String(parseInt(width, 10)) : "1";
     $("f_tableBorderColor").value = borderColor || "#000000";
     $("f_tableBorderColor").title = borderColor ? ("边框颜色：" + borderColor) : "边框颜色（当前跟随终端墨色）";
+    $("f_tableCellVerticalAlign").value = verticalAlign;
     $("f_tableCellBackground").value = background || "#ffffff";
     $("f_tableCellBackground").title = background ? ("单元格背景：" + background) : "当前单元格背景（当前无）";
   }
@@ -2295,6 +2303,14 @@ table.data tr:hover td { background: #f8fbff; }
   window.clearTemplateTableBorderColor = function () { setTemplateTableColor("border", ""); };
   window.applyTemplateCellBackground = function (hex) { setTemplateTableColor("background", hex); };
   window.clearTemplateCellBackground = function () { setTemplateTableColor("background", ""); };
+  window.applyTemplateCellVerticalAlign = function (selectEl) {
+    var value = templateCellVerticalAlignValue(selectEl ? selectEl.value : "");
+    if (!value) { updateTemplateTableTools(); return; }
+    var target = templateTablePropertyTarget();
+    if (!target) return;
+    target.cell.style.verticalAlign = value;
+    finishTemplateTablePropertyChange();
+  };
   window.templateTableAction = function (action) {
     if (!restoreTemplateSelection()) return;
     var cell = currentTemplateCell();
@@ -2339,6 +2355,11 @@ table.data tr:hover td { background: #f8fbff; }
       target = rows[i + 1].cells[index];
       if (!target) { consoleToast("下一行没有同列单元格"); return; }
       cell.rowSpan = (parseInt(cell.getAttribute("rowspan"), 10) || 1) + (parseInt(target.getAttribute("rowspan"), 10) || 1);
+      target.parentNode.removeChild(target);
+    } else if (action === "mergeRight") {
+      target = row.cells[index + 1];
+      if (!target) { consoleToast("当前单元格右侧没有可合并单元格"); return; }
+      cell.colSpan = (parseInt(cell.getAttribute("colspan"), 10) || 1) + (parseInt(target.getAttribute("colspan"), 10) || 1);
       target.parentNode.removeChild(target);
     } else return;
     placeTemplateCaret(nextCell);
@@ -2406,9 +2427,17 @@ table.data tr:hover td { background: #f8fbff; }
     value = normalizeTemplateColor(map["border-color"] || ""); if (value) out.push("border-color:" + value);
     return out.join(";");
   }
+  function templateCellVerticalAlignValue(value) {
+    value = trimMark(value).toLowerCase();
+    return value === "top" || value === "middle" || value === "bottom" ? value : "";
+  }
   function templateCellStyle(node) {
-    var background = normalizeTemplateColor(templateStyleMap(node)["background-color"] || "");
-    return background ? "background-color:" + background : "";
+    var map = templateStyleMap(node), out = [], value;
+    value = trimMark(map["text-align"] || "").toLowerCase();
+    if (value === "left" || value === "center" || value === "right") out.push("text-align:" + value);
+    value = templateCellVerticalAlignValue(map["vertical-align"] || ""); if (value) out.push("vertical-align:" + value);
+    value = normalizeTemplateColor(map["background-color"] || ""); if (value) out.push("background-color:" + value);
+    return out.join(";");
   }
   function templateEscapeText(text) {
     return String(text || "").split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
@@ -3243,10 +3272,7 @@ table.data tr:hover td { background: #f8fbff; }
         $("f_adaptStrength").value = (vw.adaptiveStrength === 0 || vw.adaptiveStrength) ? vw.adaptiveStrength : 80;
         syncPickerFromText();
         if (p.adaptiveColor !== undefined) $("f_adaptive").value = p.adaptiveColor ? "1" : "0";
-        $("b_hover_hide").value = (p.badgeHideOnHover === false) ? "0" : "1";
-        var savedHoverAction = String(p.badgeHoverAction || "hide").toLowerCase();
-        if (savedHoverAction !== "move" && savedHoverAction !== "none") savedHoverAction = "hide";
-        $("b_hover_action").value = savedHoverAction;
+        $("b_hover_action").value = resolveBadgeHoverAction(p);
         $("b_per_monitor").value = (p.badgePerMonitor === false) ? "0" : "1";
         if ($("v_vault")) $("v_vault").value = (p.shot_vault === "off" || p.shot_vault === false) ? "off" : "on";
         if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
@@ -3779,6 +3805,7 @@ table.data tr:hover td { background: #f8fbff; }
     api("GET", q, null, function (err, data) {
       if (err || !data) { box.innerHTML = '<div style="color:#c0392b;">预览失败: ' + esc(err || "未知错误") + '</div>'; return; }
       var f = data.flat || {};
+      var effectiveHoverAction = resolveBadgeHoverAction(f);
       var rows = [
         ["命中来源", data.source === "targeted" ? "定向策略" : "全网默认"],
         ["策略", (data.policyName || "") + " (" + (data.policyId || "") + ")"],
@@ -3792,8 +3819,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
-        ["悬停隐藏标语", f.badgeHideOnHover === false ? "关" : "开"],
-        ["悬停行为", f.badgeHoverAction === "move" ? "移到对角 (move)" : (f.badgeHoverAction === "none" ? "不做处理 (none)" : "隐藏 (hide)")],
+        ["悬停行为", effectiveHoverAction === "move" ? "移到对角" : (effectiveHoverAction === "none" ? "不响应" : "隐藏")],
         ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
         ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
         ["行距", f.lineSpacing || DEFAULT_LINE_SPACING],
