@@ -549,11 +549,19 @@ table.data tr:hover td { background: #f8fbff; }
           </select>
         </div>
         <div class="form-item">
+          <label>文字描边</label>
+          <select id="f_outline" onchange="onStyleChange()">
+            <option value="0" selected>关闭 (默认)</option>
+            <option value="1">开启</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">关闭=细字干净（推荐）；开启=反差描边，复杂背景更清晰但笔画显粗</div>
+        </div>
+        <div class="form-item">
           <label>颜色</label>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
             <input type="color" id="f_colorPicker" value="#788291" title="点击选色（也可用下方预设色板）" style="width:46px;height:34px;padding:2px;cursor:pointer;border:1px solid #cfd8dc;border-radius:6px;background:#fff;" oninput="onColorPicked()">
             <span id="colorSwatches" style="display:inline-flex;gap:4px;"></span>
-            <input type="text" id="f_colorRgb" value="120,130,145" style="width:104px;" title="RGB 文本（与取色器双向同步，可手输精确值）" oninput="onStyleChange()">
+            <input type="text" id="f_colorRgb" value="120,130,145" style="width:104px;" title="RGB 文本（与取色器双向同步，可手输精确值）" oninput="onStyleChange()" onblur="normalizeColorRgbInput()">
           </div>
         </div>
         <div class="form-item">
@@ -1389,7 +1397,7 @@ table.data tr:hover td { background: #f8fbff; }
         var u = data.users[i];
         h += '<span style="display:inline-block;margin:2px 8px 2px 0;padding:3px 10px;border:1px solid #d8dee6;border-radius:12px;background:#f6f8fa;font-size:13px;">'
            + esc(u)
-           + (data.users.length > 1 ? '<a href="javascript:void(0)" style="color:#c0392b;margin-left:8px;" onclick="adminDel(\'' + esc(u) + '\')">删除</a>' : "")
+           + (data.users.length > 1 ? '<a href="javascript:void(0)" style="color:#c0392b;margin-left:8px;" onclick="adminDel(\'' + jsArgEsc(u) + '\')">删除</a>' : "")
            + '</span>';
       }
       wrap.innerHTML = h;
@@ -1667,6 +1675,7 @@ table.data tr:hover td { background: #f8fbff; }
     for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === ff) { found = true; break; } }
     sel.value = found ? ff : "Microsoft YaHei";
     $("f_isBold").value = flat.isBold ? "1" : "0";
+    $("f_outline").value = flat.wmOutline === true ? "1" : "0";
     $("f_colorRgb").value = flat.colorRgb || "120,130,145";
     $("f_angle").value = (flat.angle === 0 || flat.angle) ? flat.angle : -22;
     $("f_spacingX").value = flat.spacingX || 380;
@@ -1816,7 +1825,8 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   window.dispatchBadgePolicy = function () {
-    var obj = buildPolicyObject();
+    // 独立模块只提交 badge 字段，未保存的平铺/模板修改不得搭车全网生效。
+    var obj = buildBadgeFields({});
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("badgeMsg", "标语下发失败: " + err, false); return; }
       setMsg("badgeMsg", "✔ 右上角标语已全网下发 (平铺水印参数未改动)", true);
@@ -1865,19 +1875,35 @@ table.data tr:hover td { background: #f8fbff; }
     ];
     for (var i = 0; i < rules.length; i++) {
       var re = new RegExp("\\{" + rules[i][0] + "\\}", "gi");
-      out = out.replace(re, rules[i][1]);
+      var replacement = rules[i][1];
+      // replacement 函数返回字面量，部门中的 $& / $' 等不再被 replace 当作捕获语法。
+      out = out.replace(re, function () { return replacement; });
     }
     return out;
   }
 
   function parseRgb(text) {
     var parts = String(text || "120,130,145").split(",");
-    var r = parseInt(parts[0], 10) || 120;
-    var g = parseInt(parts[1], 10) || 130;
-    var b = parseInt(parts[2], 10);
+    var r = parseInt(parts[0], 10), g = parseInt(parts[1], 10), b = parseInt(parts[2], 10);
+    if (isNaN(r)) r = 120;
+    if (isNaN(g)) g = 130;
     if (isNaN(b)) b = 145;
     return { r: r, g: g, b: b };
   }
+  window.normalizeColorRgbInput = function () {
+    var el = $("f_colorRgb");
+    if (!el) return;
+    var parts = String(el.value || "").replace(/\s/g, "").split(",");
+    var values = [], valid = parts.length === 3;
+    for (var i = 0; i < 3 && valid; i++) {
+      var n = parseInt(parts[i], 10);
+      if (isNaN(n) || !/^[+-]?\d+$/.test(parts[i])) valid = false;
+      else values.push(Math.max(0, Math.min(255, n)));
+    }
+    // 任一段不是完整整数则整段回退默认；数值合法但越界时逐段钳到 0~255。
+    el.value = valid ? values.join(",") : "120,130,145";
+    onStyleChange();
+  };
 
   /* ── contentEditable 邮件式编辑器：Range 操作 + 紧凑 HTML 白名单序列化 ── */
   var templateEditorSupported = !!(document.documentElement && document.documentElement.contentEditable !== undefined);
@@ -2311,55 +2337,177 @@ table.data tr:hover td { background: #f8fbff; }
     target.cell.style.verticalAlign = value;
     finishTemplateTablePropertyChange();
   };
+  /* 表格操作统一使用逻辑网格：grid[row][col] 指向占据该坐标的原始单元格，
+     origins 只记录每行真实存在的 td/th，避免把 rowspan/colspan 的占位当成新格。 */
+  function templateCellSpan(cell, attr) {
+    var n = parseInt(cell.getAttribute(attr), 10);
+    return isNaN(n) || n < 1 ? 1 : n;
+  }
+  function templateSetCellSpan(cell, attr, value) {
+    if (value > 1) cell.setAttribute(attr, String(value));
+    else cell.removeAttribute(attr);
+  }
+  function templateBuildTableGrid(table) {
+    var rows = table.getElementsByTagName("tr"), grid = [], origins = [], width = 0;
+    for (var r = 0; r < rows.length; r++) {
+      if (!grid[r]) grid[r] = [];
+      origins[r] = [];
+      for (var i = 0; i < rows[r].cells.length; i++) {
+        var cell = rows[r].cells[i], c = 0;
+        while (grid[r][c]) c++;
+        var rs = templateCellSpan(cell, "rowspan"), cs = templateCellSpan(cell, "colspan");
+        var info = { cell: cell, row: r, col: c, rowSpan: rs, colSpan: cs };
+        origins[r].push(info);
+        for (var rr = r; rr < Math.min(rows.length, r + rs); rr++) {
+          if (!grid[rr]) grid[rr] = [];
+          for (var cc = c; cc < c + cs; cc++) grid[rr][cc] = cell;
+        }
+        if (c + cs > width) width = c + cs;
+      }
+    }
+    return { rows: rows, grid: grid, origins: origins, width: width };
+  }
+  function templateTableCellInfo(model, cell) {
+    for (var r = 0; r < model.origins.length; r++) {
+      for (var i = 0; i < model.origins[r].length; i++) {
+        if (model.origins[r][i].cell === cell) return model.origins[r][i];
+      }
+    }
+    return null;
+  }
+  function templateCellListHas(list, cell) {
+    for (var i = 0; i < list.length; i++) if (list[i] === cell) return true;
+    return false;
+  }
+  function templateGridOriginAt(model, rowIndex, col) {
+    var list = model.origins[rowIndex] || [];
+    for (var i = 0; i < list.length; i++) {
+      if (col >= list[i].col && col < list[i].col + list[i].colSpan) return list[i].cell;
+    }
+    return null;
+  }
+  function templateGridCaretCell(model, rowIndex, col) {
+    if (rowIndex < 0 || rowIndex >= model.rows.length) return null;
+    var safeCol = Math.max(0, Math.min(col, Math.max(0, model.width - 1)));
+    var target = model.grid[rowIndex] && model.grid[rowIndex][safeCol];
+    if (target) return target;
+    var row = model.rows[rowIndex];
+    return row.cells.length ? row.cells[0] : null;
+  }
+  function templateAppendCellContent(fromCell, toCell) {
+    if (!fromCell || !toCell || fromCell === toCell) return;
+    while (fromCell.firstChild) toCell.appendChild(fromCell.firstChild);
+  }
+
   window.templateTableAction = function (action) {
     if (!restoreTemplateSelection()) return;
     var cell = currentTemplateCell();
     if (!cell) { consoleToast("请先把光标放入表格单元格"); return; }
     var row = cell.parentNode, table = templateClosest(cell, "table");
-    var index = cell.cellIndex, rows, i, target, nextCell = cell;
     if (!table || !row) return;
+    var model = templateBuildTableGrid(table), info = templateTableCellInfo(model, cell);
+    if (!info) return;
+    var currentRow = info.row, currentCol = info.col;
+    var rows = model.rows, i, j, target, targetInfo, nextCell = cell;
+
     if (action === "addRow") {
-      var newRow = document.createElement("tr");
-      for (i = 0; i < row.cells.length; i++) newRow.appendChild(document.createElement("td")).innerHTML = "&nbsp;";
-      row.parentNode.insertBefore(newRow, row.nextSibling);
-      nextCell = newRow.cells[Math.min(index, newRow.cells.length - 1)];
+      // 追加一行并复制末行的真实 DOM 结构；上方跨行格延长一格，其余新格清空文本。
+      var lastIndex = rows.length - 1, lastRow = rows[lastIndex];
+      var newRow = lastRow.cloneNode(true);
+      for (i = 0; i < newRow.cells.length; i++) {
+        newRow.cells[i].innerHTML = "&nbsp;";
+        newRow.cells[i].removeAttribute("rowspan");
+      }
+      lastRow.parentNode.insertBefore(newRow, lastRow.nextSibling);
+      for (i = 0; i < lastIndex; i++) {
+        for (j = 0; j < model.origins[i].length; j++) {
+          var spanInfo = model.origins[i][j];
+          if (spanInfo.row + spanInfo.rowSpan > lastIndex) {
+            templateSetCellSpan(spanInfo.cell, "rowspan", spanInfo.rowSpan + 1);
+          }
+        }
+      }
+      model = templateBuildTableGrid(table);
+      nextCell = templateGridOriginAt(model, lastIndex + 1, currentCol) ||
+                 (newRow.cells.length ? newRow.cells[0] : cell);
     } else if (action === "deleteRow") {
-      rows = table.getElementsByTagName("tr");
       if (rows.length <= 1) { consoleToast("表格至少保留一行"); return; }
-      var rowIndex = -1;
-      for (i = 0; i < rows.length; i++) if (rows[i] === row) rowIndex = i;
-      nextCell = (rows[rowIndex + 1] || rows[rowIndex - 1]).cells[Math.min(index, (rows[rowIndex + 1] || rows[rowIndex - 1]).cells.length - 1)];
+      // 只缩短从上方跨入被删行的 rowspan；本行自己的格随 DOM 一起删除。
+      for (i = 0; i < currentRow; i++) {
+        for (j = 0; j < model.origins[i].length; j++) {
+          var above = model.origins[i][j];
+          if (above.row + above.rowSpan > currentRow) {
+            templateSetCellSpan(above.cell, "rowspan", above.rowSpan - 1);
+          }
+        }
+      }
       row.parentNode.removeChild(row);
+      model = templateBuildTableGrid(table);
+      nextCell = templateGridCaretCell(model, Math.min(currentRow, model.rows.length - 1), currentCol);
     } else if (action === "addColumn") {
-      rows = table.getElementsByTagName("tr");
+      var expanded = [];
       for (i = 0; i < rows.length; i++) {
-        target = rows[i].cells[Math.min(index, rows[i].cells.length - 1)];
-        var td = document.createElement("td"); td.innerHTML = "&nbsp;";
-        rows[i].insertBefore(td, target ? target.nextSibling : null);
+        target = model.grid[i] && model.grid[i][currentCol];
+        targetInfo = target ? templateTableCellInfo(model, target) : null;
+        if (targetInfo && targetInfo.colSpan > 1) {
+          // 新列落在横向合并格内部时，扩展该格而不是把新 td 插到错误物理列。
+          if (!templateCellListHas(expanded, target)) {
+            templateSetCellSpan(target, "colspan", targetInfo.colSpan + 1);
+            expanded.push(target);
+          }
+          if (i === currentRow) nextCell = target;
+        } else {
+          var td = document.createElement("td"); td.innerHTML = "&nbsp;";
+          var before = null;
+          for (j = 0; j < model.origins[i].length; j++) {
+            if (model.origins[i][j].col > currentCol) { before = model.origins[i][j].cell; break; }
+          }
+          rows[i].insertBefore(td, before);
+          if (i === currentRow) nextCell = td;
+        }
       }
-      nextCell = row.cells[index + 1] || cell;
     } else if (action === "deleteColumn") {
-      rows = table.getElementsByTagName("tr");
-      var maxCols = 0;
-      for (i = 0; i < rows.length; i++) if (rows[i].cells.length > maxCols) maxCols = rows[i].cells.length;
-      if (maxCols <= 1) { consoleToast("表格至少保留一列"); return; }
+      if (model.width <= 1) { consoleToast("表格至少保留一列"); return; }
+      var removed = [];
       for (i = 0; i < rows.length; i++) {
-        target = rows[i].cells[Math.min(index, rows[i].cells.length - 1)];
-        if (target) rows[i].removeChild(target);
+        target = model.grid[i] && model.grid[i][currentCol];
+        if (!target || templateCellListHas(removed, target)) continue;
+        removed.push(target);
+        targetInfo = templateTableCellInfo(model, target);
+        if (targetInfo && targetInfo.colSpan > 1) {
+          templateSetCellSpan(target, "colspan", targetInfo.colSpan - 1);
+        } else {
+          // 删除独立格前把内容并入逻辑左格，避免删列额外丢失文本。
+          var left = currentCol > 0 && model.grid[i] ? model.grid[i][currentCol - 1] : null;
+          if (left && left !== target) templateAppendCellContent(target, left);
+          if (target.parentNode) target.parentNode.removeChild(target);
+        }
       }
-      nextCell = row.cells[Math.min(index, row.cells.length - 1)];
+      model = templateBuildTableGrid(table);
+      nextCell = templateGridCaretCell(model, currentRow, Math.min(currentCol, model.width - 1));
     } else if (action === "mergeDown") {
-      rows = table.getElementsByTagName("tr");
-      for (i = 0; i < rows.length - 1; i++) if (rows[i] === row) break;
-      if (i >= rows.length - 1) { consoleToast("当前单元格下方没有可合并行"); return; }
-      target = rows[i + 1].cells[index];
-      if (!target) { consoleToast("下一行没有同列单元格"); return; }
-      cell.rowSpan = (parseInt(cell.getAttribute("rowspan"), 10) || 1) + (parseInt(target.getAttribute("rowspan"), 10) || 1);
+      var belowRow = info.row + info.rowSpan;
+      if (belowRow >= rows.length) { consoleToast("当前单元格下方没有可合并行"); return; }
+      target = model.grid[belowRow] && model.grid[belowRow][info.col];
+      targetInfo = target ? templateTableCellInfo(model, target) : null;
+      if (!targetInfo || targetInfo.row !== belowRow || targetInfo.col !== info.col) {
+        consoleToast("下一行没有同列单元格"); return;
+      }
+      if (targetInfo.colSpan !== info.colSpan) { consoleToast("请先对齐上下单元格的列宽再合并"); return; }
+      templateAppendCellContent(target, cell);
+      templateSetCellSpan(cell, "rowspan", info.rowSpan + targetInfo.rowSpan);
       target.parentNode.removeChild(target);
     } else if (action === "mergeRight") {
-      target = row.cells[index + 1];
-      if (!target) { consoleToast("当前单元格右侧没有可合并单元格"); return; }
-      cell.colSpan = (parseInt(cell.getAttribute("colspan"), 10) || 1) + (parseInt(target.getAttribute("colspan"), 10) || 1);
+      var rightCol = info.col + info.colSpan;
+      target = model.grid[info.row] && model.grid[info.row][rightCol];
+      targetInfo = target ? templateTableCellInfo(model, target) : null;
+      if (!targetInfo || targetInfo.row !== info.row || targetInfo.col !== rightCol) {
+        consoleToast("当前单元格右侧没有可合并单元格"); return;
+      }
+      if (targetInfo.rowSpan !== info.rowSpan) { consoleToast("请先对齐左右单元格的行高再合并"); return; }
+      // 右格内容搬到左格后再移除右格，文本与行内格式均保留。
+      templateAppendCellContent(target, cell);
+      templateSetCellSpan(cell, "colspan", info.colSpan + targetInfo.colSpan);
       target.parentNode.removeChild(target);
     } else return;
     placeTemplateCaret(nextCell);
@@ -2469,11 +2617,20 @@ table.data tr:hover td { background: #f8fbff; }
     }
     return out;
   }
+  function templateInlineWhitespace(node) {
+    var prev = node.previousSibling, next = node.nextSibling;
+    while (prev && prev.nodeType === 8) prev = prev.previousSibling;
+    while (next && next.nodeType === 8) next = next.nextSibling;
+    if (!prev || !next || prev.nodeType !== 1 || next.nodeType !== 1) return false;
+    var inline = /^(?:b|strong|i|em|u|s|strike|del|span|font|br)$/i;
+    return inline.test(String(prev.tagName || "")) && inline.test(String(next.tagName || ""));
+  }
   function templateSerializeNode(node) {
     if (!node) return "";
     if (node.nodeType === 3) {
       var text = node.nodeValue || "";
-      if (/^[ \t\r\n]+$/.test(text)) return "";
+      // 同一块内两个行内元素之间的空白折叠为一个空格；块间缩进/换行仍剥除。
+      if (/^[ \t\r\n]+$/.test(text)) return templateInlineWhitespace(node) ? " " : "";
       return templateEscapeText(text);
     }
     if (node.nodeType !== 1) return "";
@@ -2523,32 +2680,90 @@ table.data tr:hover td { background: #f8fbff; }
     holder.innerHTML = String(html || "");
     return templateSerializeChildren(holder);
   }
+  function truncateTemplateHtml(html, limit) {
+    // 逐文本节点构造前缀；每次纳入完整节点后重新走白名单序列化，因而不会截断标签或实体。
+    var source = document.createElement("div"), target = document.createElement("div");
+    var best = "", stopped = false;
+    try {
+      source.innerHTML = String(html || "");
+      function fits() {
+        var candidate = templateSerializeChildren(target);
+        if (candidate.length > limit) return false;
+        best = candidate;
+        return true;
+      }
+      function appendPrefix(src, dst) {
+        for (var i = 0; i < src.childNodes.length; i++) {
+          if (stopped) return;
+          var node = src.childNodes[i], copy;
+          if (node.nodeType === 3) {
+            copy = document.createTextNode(node.nodeValue || "");
+            dst.appendChild(copy);
+            if (!fits()) { dst.removeChild(copy); stopped = true; return; }
+          } else if (node.nodeType === 1) {
+            copy = node.cloneNode(false);
+            dst.appendChild(copy);
+            if (String(node.tagName || "").toUpperCase() === "BR") {
+              if (!fits()) { dst.removeChild(copy); stopped = true; return; }
+            } else {
+              appendPrefix(node, copy);
+              if (!stopped) {
+                if (!fits()) { dst.removeChild(copy); stopped = true; return; }
+              } else {
+                // 若空壳本身也超限则移除；best 始终保留最后一个可序列化的平衡前缀。
+                if (templateSerializeChildren(target).length > limit) dst.removeChild(copy);
+                return;
+              }
+            }
+          }
+        }
+      }
+      appendPrefix(source, target);
+      // 第一个完整文本节点就超限时没有安全截点：保留整体，由调用方提示用户缩短。
+      if (!best && String(html || "")) return null;
+      return best;
+    } catch (e) {
+      return null;   // DOM 不可用时宁可保留整体并提示，也不返回不平衡 HTML。
+    }
+  }
   function serializeTemplateEditor(notify) {
     var out;
     if (!templateEditorSupported) out = String($("f_template").value || "");
     else out = templateSerializeChildren($("templateEditor"));
     if (out.length > 4000) {
-      out = out.substring(0, 4000);
+      var clipped = truncateTemplateHtml(out, 4000);
       var now = new Date().getTime();
+      if (clipped !== null) out = clipped;
       if (notify !== false && (now - _templateClampToastAt > 1000)) {
         _templateClampToastAt = now;
-        consoleToast("模板序列化后超过 4000 字，已截断到 4000 字");
+        consoleToast(clipped === null ? "模板超过 4000 字且无法在安全节点边界截断，请缩短模板" :
+          "模板序列化后超过 4000 字，已在完整文本节点边界截断");
       }
     }
     return out;
+  }
+  function templateStrictLegacyInteger(value) {
+    var text = trimMark(value), n = parseInt(text, 10);
+    return !isNaN(n) && String(n) === text ? n : null;
   }
   function templateLegacyInline(line) {
     var out = esc(line);
     out = out.replace(/\[b\]/gi, "<b>").replace(/\[\/b\]/gi, "</b>");
     out = out.replace(/\[size=([^\]]+)\]/gi, function (all, size) {
-      var n = parseInt(size, 10); if (isNaN(n)) return "";
+      var n = templateStrictLegacyInteger(size);
+      if (n === null) return all;   // 与终端一致：非法 size 的整个标记按普通文本保留。
       if (n < 8) n = 8; if (n > 60) n = 60;
       return '<span style="font-size:' + n + 'px">';
     }).replace(/\[\/size\]/gi, "</span>");
     out = out.replace(/\[color=([^\]]+)\]/gi, function (all, rgb) {
-      var parts = String(rgb).split(",");
-      if (parts.length !== 3) return "";
-      var hex = rgbToHex(trimMark(parts[0]) + "," + trimMark(parts[1]) + "," + trimMark(parts[2]));
+      var parts = String(rgb).split(","), values = [];
+      if (parts.length !== 3) return all;
+      for (var i = 0; i < 3; i++) {
+        var n = templateStrictLegacyInteger(parts[i]);
+        if (n === null) return all; // 非法 color 不删除、不转黑，保留用户原文。
+        values.push(n);
+      }
+      var hex = rgbToHex(values.join(","));
       return '<span style="color:' + hex + '">';
     }).replace(/\[\/color\]/gi, "</span>");
     return out;
@@ -2604,8 +2819,13 @@ table.data tr:hover td { background: #f8fbff; }
     if (!templateEditorSupported) { $("f_template").value = raw.substring(0, 4000); return; }
     if (raw.indexOf("<") < 0) raw = convertLegacyTemplate(raw);
     else if (/\[(?:size=|b\]|color=|left\]|center\]|right\])/i.test(raw)) raw = convertLegacyMarksInHtml(raw);
-    var ed = $("templateEditor");
-    ed.innerHTML = sanitizeTemplateHtml(raw).substring(0, 4000);
+    var ed = $("templateEditor"), clean = sanitizeTemplateHtml(raw);
+    if (clean.length > 4000) {
+      var clipped = truncateTemplateHtml(clean, 4000);
+      if (clipped === null) consoleToast("模板超过 4000 字且无法在安全节点边界截断，请缩短模板");
+      else { clean = clipped; consoleToast("模板超过 4000 字，已在完整文本节点边界截断"); }
+    }
+    ed.innerHTML = clean;
     _templateRange = null;
     updateTemplateTableTools();
   }
@@ -3097,13 +3317,21 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   /* ── 策略对象 ── */
-  function buildPolicyObject() {
-    var opacity255 = parseInt($("f_opacity").value, 10) || 22;
-    var colorRgb = String($("f_colorRgb").value || "120,130,145").replace(/\s/g, "");
+  function buildVaultFields(obj) {
     var vMax = $("v_max") ? parseInt($("v_max").value, 10) : 512;
     if (isNaN(vMax) || vMax < 50) vMax = 512;
     var vDays = $("v_days") ? parseInt($("v_days").value, 10) : 90;
     if (isNaN(vDays) || vDays < 0) vDays = 90;
+    obj.shot_vault = $("v_vault") ? $("v_vault").value : "on";
+    obj.shot_vault_max_mb = vMax;
+    obj.shot_vault_days = vDays;
+    obj.forensic_fetch = $("v_fetch") ? $("v_fetch").value : "on";
+    obj.shot_auto_sync = $("v_sync") ? $("v_sync").value : "off";
+    return obj;
+  }
+  function buildPolicyObject() {
+    var opacity255 = parseInt($("f_opacity").value, 10) || 22;
+    var colorRgb = String($("f_colorRgb").value || "120,130,145").replace(/\s/g, "");
     var obj = {
       id: "pol-console-current",
       name: $("f_name").value || "控制台策略",
@@ -3111,6 +3339,7 @@ table.data tr:hover td { background: #f8fbff; }
       enabled: true,
       visibleWatermark: {
         enabled: $("f_watermark_enabled").value !== "0",
+        wmOutline: $("f_outline").value === "1",
         contentPattern: serializeTemplateEditor(),
         timeFormat: getSelectedTimeFormat(),
         lineSpacing: parseFloat($("f_lineSpacing").value) || 1.45,
@@ -3131,15 +3360,10 @@ table.data tr:hover td { background: #f8fbff; }
       screenshotPolicy: state.screenshotPolicy || "watermark",
       // v2.26: 背景自适应开关此前没进 POST, 是死开关; 这里补上
       adaptiveColor: $("f_adaptive").value === "1",
-      // v2.26: 存证/取回策略, 此前只写在文档里
-      shot_vault: $("v_vault") ? $("v_vault").value : "on",
-      shot_vault_max_mb: vMax,
-      shot_vault_days: vDays,
-      forensic_fetch: $("v_fetch") ? $("v_fetch").value : "on",
-      shot_auto_sync: $("v_sync") ? $("v_sync").value : "off",
       source: "web-console-v27",
       updatedAt: formatNow()
     };
+    buildVaultFields(obj);
     buildBadgeFields(obj);
     return obj;
   }
@@ -3151,10 +3375,16 @@ table.data tr:hover td { background: #f8fbff; }
            " " + p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
   }
 
+  function confirmRichTemplateDispatch(obj) {
+    var template = obj && obj.visibleWatermark ? obj.visibleWatermark.contentPattern : "";
+    if (!template && obj) template = obj.template || "";
+    if (String(template || "").indexOf("<") < 0) return true;
+    return window.confirm("模板已使用富文本/表格格式，旧版本终端会显示标签原文——请确认全网终端已升级到 v3.0.11，是否继续下发？");
+  }
+
   window.dispatchPolicy = function () {
     var obj = buildPolicyObject();
-    if (obj.visibleWatermark.contentPattern.indexOf("<") >= 0 &&
-        !window.confirm("模板已使用富文本/表格格式，旧版本终端会显示标签原文——请确认全网终端已升级到 v3.0.11，是否继续下发？")) return;
+    if (!confirmRichTemplateDispatch(obj)) return;
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("policyMsg", "下发失败: " + err, false); return; }
       setMsg("policyMsg", "✔ 已保存并全网下发 (策略版本 v" + (state.policyRev + 1) + ")；定向策略字段优先，可用「有效策略预览」确认", true);
@@ -3233,9 +3463,9 @@ table.data tr:hover td { background: #f8fbff; }
           '<td class="td-sub">' + esc((p.visibleWatermark && p.visibleWatermark.contentPattern) || "-") + "</td>" +
           "<td>" + shotChip(p.screenshotPolicy) + "</td>" +
           '<td class="td-sub">' + esc(p.updatedAt || "-") + "</td>" +
-          '<td><button class="btn btn-sm" onclick="applySavedPolicy(\'' + esc(p.id) + '\')">载入</button> ' +
-          '<button class="btn btn-sm btn-primary" onclick="applySavedPolicy(\'' + esc(p.id) + '\', true)">载入并下发</button> ' +
-          '<button class="btn btn-sm btn-danger" onclick="deleteSavedPolicy(\'' + esc(p.id) + '\')">删除</button></td>' +
+          '<td><button class="btn btn-sm" onclick="applySavedPolicy(\'' + jsArgEsc(p.id) + '\')">载入</button> ' +
+          '<button class="btn btn-sm btn-primary" onclick="applySavedPolicy(\'' + jsArgEsc(p.id) + '\', true)">载入并下发</button> ' +
+          '<button class="btn btn-sm btn-danger" onclick="deleteSavedPolicy(\'' + jsArgEsc(p.id) + '\')">删除</button></td>' +
           "</tr>";
       }
       tbody.innerHTML = html;
@@ -3248,39 +3478,33 @@ table.data tr:hover td { background: #f8fbff; }
       for (var i = 0; i < res.data.length; i++) {
         var p = res.data[i];
         if (p.id !== id) continue;
-        $("f_name").value = p.name || "";
-        $("f_dept").value = p.dept || "";
-        var vw = p.visibleWatermark || {};
-        loadTemplateEditor(vw.contentPattern || "");
-        setTimeFormatControls(vw.timeFormat !== undefined ? vw.timeFormat : (p.timeFormat || DEFAULT_TIME_FORMAT));
-        setLineSpacingControl(vw.lineSpacing !== undefined ? vw.lineSpacing : (p.lineSpacing || DEFAULT_LINE_SPACING));
+        // 保存策略先投影为 /api/policy/get 的 flat 形状，再共用唯一完整回填映射。
+        var flat = {}, k, vw = p.visibleWatermark || {};
+        for (k in p) if (Object.prototype.hasOwnProperty.call(p, k)) flat[k] = p[k];
+        if (vw.contentPattern !== undefined) flat.template = vw.contentPattern;
+        if (vw.timeFormat !== undefined) flat.timeFormat = vw.timeFormat;
+        if (vw.lineSpacing !== undefined) flat.lineSpacing = vw.lineSpacing;
         if (vw.opacity !== undefined && vw.opacity !== null) {
           var op = Number(vw.opacity);
           if (op > 0 && op <= 1) op = Math.round(op * 255);
-          $("f_opacity").value = op;
+          flat.opacity = op;
         }
-        $("f_fontSize").value = vw.fontSize || 16;
-        $("f_fontFamily").value = vw.fontFamily || "Microsoft YaHei";
-        $("f_isBold").value = (vw.fontWeight === "bold") ? "1" : "0";
-        $("f_colorRgb").value = vw.colorRgb || "120,130,145";
-        $("f_angle").value = (vw.rotation === 0 || vw.rotation) ? vw.rotation : -22;
-        $("f_spacingX").value = vw.spacingX || 380;
-        $("f_spacingY").value = vw.spacingY || 240;
-        // v2.29.5
-        $("f_tileX").value = (vw.tileOffsetX === 0 || vw.tileOffsetX) ? vw.tileOffsetX : -100;
-        $("f_tileY").value = (vw.tileOffsetY === 0 || vw.tileOffsetY) ? vw.tileOffsetY : 40;
-        $("f_adaptStrength").value = (vw.adaptiveStrength === 0 || vw.adaptiveStrength) ? vw.adaptiveStrength : 80;
-        syncPickerFromText();
-        if (p.adaptiveColor !== undefined) $("f_adaptive").value = p.adaptiveColor ? "1" : "0";
-        $("b_hover_action").value = resolveBadgeHoverAction(p);
-        $("b_per_monitor").value = (p.badgePerMonitor === false) ? "0" : "1";
-        if ($("v_vault")) $("v_vault").value = (p.shot_vault === "off" || p.shot_vault === false) ? "off" : "on";
-        if ($("v_max")) $("v_max").value = p.shot_vault_max_mb || 512;
-        if ($("v_days")) $("v_days").value = (p.shot_vault_days === 0 || p.shot_vault_days) ? p.shot_vault_days : 90;
-        if ($("v_fetch")) $("v_fetch").value = (p.forensic_fetch === "off" || p.forensic_fetch === false) ? "off" : "on";
-        if ($("v_sync")) $("v_sync").value = (p.shot_auto_sync === "on" || p.shot_auto_sync === true) ? "on" : "off";
+        if (vw.fontSize !== undefined) flat.fontSize = vw.fontSize;
+        if (vw.fontFamily !== undefined) flat.fontFamily = vw.fontFamily;
+        if (vw.fontWeight !== undefined) flat.isBold = vw.fontWeight === "bold";
+        else if (vw.isBold !== undefined) flat.isBold = vw.isBold;
+        if (vw.wmOutline !== undefined) flat.wmOutline = vw.wmOutline;
+        if (vw.colorRgb !== undefined) flat.colorRgb = vw.colorRgb;
+        if (vw.rotation !== undefined) flat.angle = vw.rotation;
+        if (vw.spacingX !== undefined) flat.spacingX = vw.spacingX;
+        if (vw.spacingY !== undefined) flat.spacingY = vw.spacingY;
+        if (vw.tileOffsetX !== undefined) flat.tileOffsetX = vw.tileOffsetX;
+        if (vw.tileOffsetY !== undefined) flat.tileOffsetY = vw.tileOffsetY;
+        if (vw.adaptiveStrength !== undefined) flat.adaptiveStrength = vw.adaptiveStrength;
+        if (p.watermarkEnabled === undefined && vw.enabled !== undefined) flat.watermarkEnabled = vw.enabled;
+        fillFormFromFlat(flat);
+        $("f_name").value = p.name || "";   // 共用回填默认显示“当前生效策略”，载入时恢复保存名。
         if (p.screenshotPolicy) { state.screenshotPolicy = p.screenshotPolicy; selectShotUI(p.screenshotPolicy); }
-        onStyleChange();
         setMsg("policyMsg", "已载入策略「" + (p.name || p.id) + "」" + (dispatchAfter ? "，正在下发…" : "，修改后点击下发生效"), true);
         if (dispatchAfter) window.setTimeout(function () { dispatchPolicy(); }, 80);
         return;
@@ -3308,9 +3532,10 @@ table.data tr:hover td { background: #f8fbff; }
 
   window.dispatchScreenshotPolicy = function () {
     var mode = state.selectedShot || state.screenshotPolicy;
-    var obj = buildPolicyObject();
-    obj.screenshotPolicy = mode;
-    obj.applyScreenshotToTargeted = $("shotApplyTargeted") ? $("shotApplyTargeted").checked : true;
+    var obj = {
+      screenshotPolicy: mode,
+      applyScreenshotToTargeted: $("shotApplyTargeted") ? $("shotApplyTargeted").checked : true
+    };
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("shotMsg", "下发失败: " + err, false); return; }
       setMsg("shotMsg", "✔ 「" + SHOT_LABEL[mode] + "」已全网下发；定向策略字段优先，可在「有效策略预览」确认", true);
@@ -3320,7 +3545,7 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   window.dispatchVaultPolicy = function () {
-    var obj = buildPolicyObject();
+    var obj = buildVaultFields({});
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("shotMsg2", "下发失败: " + err, false); return; }
       setMsg("shotMsg2", "✔ 存证策略已全网下发", true);
@@ -3632,6 +3857,7 @@ table.data tr:hover td { background: #f8fbff; }
     for (var k in pol) if (Object.prototype.hasOwnProperty.call(pol, k)) obj[k] = pol[k];
     obj.id = pid;
     obj.targetScope = groupDispatchState.token;
+    if (!confirmRichTemplateDispatch(obj)) return;
     $("gdMsg").innerHTML = "下发中…";
     api("POST", "/api/policies", obj, function (err) {
       if (err) { $("gdMsg").innerHTML = "下发失败: " + esc(String(err)); return; }
@@ -3712,7 +3938,7 @@ table.data tr:hover td { background: #f8fbff; }
           "<td>v" + (t.rev || 0) + "</td>" +
           "<td>" + (t.hits || 0) + " 次</td>" +
           '<td class="td-sub">' + esc(t.updatedAt || "-") + "</td>" +
-          '<td><button class="btn btn-danger" onclick="untargetPolicy(\'' + esc(t.id) + '\')">解除定向</button></td>' +
+          '<td><button class="btn btn-danger" onclick="untargetPolicy(\'' + jsArgEsc(t.id) + '\')">解除定向</button></td>' +
           "</tr>";
       }
       tbody.innerHTML = html;
@@ -3785,6 +4011,7 @@ table.data tr:hover td { background: #f8fbff; }
       if (!obj.visibleWatermark) obj.visibleWatermark = {};
       obj.visibleWatermark.enabled = wmOn;
     }
+    if (!confirmRichTemplateDispatch(obj)) return;
     api("POST", "/api/policies", obj, function (err) {
       if (err) { setMsg("tgtMsg", "定向下发失败: " + err, false); return; }
       setMsg("tgtMsg", "✔ 定向策略已下发, 清单内终端下一心跳生效", true);
@@ -3820,6 +4047,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
         ["悬停行为", effectiveHoverAction === "move" ? "移到对角" : (effectiveHoverAction === "none" ? "不响应" : "隐藏")],
+        ["文字描边", f.wmOutline === true ? "开 (反差描边)" : "关 (细字)"],
         ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
         ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
         ["行距", f.lineSpacing || DEFAULT_LINE_SPACING],
@@ -4214,24 +4442,38 @@ table.data tr:hover td { background: #f8fbff; }
     return (n / 1048576).toFixed(2) + " MB";
   }
 
-  function copyText(t) {
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(t);
-        consoleToast("已复制到剪贴板");
-        return;
-      }
-    } catch (e) {}
-    try {   // 旧内核 (IE/奇安信) 兜底: 临时 textarea + execCommand
-      var ta = document.createElement("textarea");
+  function copyTextLegacy(t) {
+    var ta = null;
+    try {   // 旧内核及现代 clipboard 权限拒绝后的共同兜底
+      ta = document.createElement("textarea");
       ta.value = t;
       ta.style.position = "fixed"; ta.style.left = "-9999px";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      consoleToast("已复制到剪贴板");
-    } catch (e2) { window.prompt("请手动复制以下内容:", t); }
+      var ok = document.execCommand("copy");
+      document.body.removeChild(ta); ta = null;
+      if (ok === false) throw new Error("execCommand(copy) rejected");
+      consoleToast("剪贴板接口不可用，已用兼容方式复制");
+      return true;
+    } catch (e2) {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      consoleToast("自动复制失败，请手动复制");
+      window.prompt("请手动复制以下内容:", t);
+      return false;
+    }
+  }
+  function copyText(t) {
+    var pending = null;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) pending = navigator.clipboard.writeText(t);
+    } catch (e) {}
+    if (pending && typeof pending.then === "function") {
+      try {
+        pending.then(function () { consoleToast("已复制到剪贴板"); }, function () { copyTextLegacy(t); });
+      } catch (e2) { copyTextLegacy(t); }
+      return;
+    }
+    copyTextLegacy(t);
   }
   window.copyText = copyText;
 

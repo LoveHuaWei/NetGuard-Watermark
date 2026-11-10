@@ -422,11 +422,18 @@ namespace NetGuard.Watermark
         // v3.0.8: 标语每显示器一份 (策略键 badge_per_monitor / JSON badgePerMonitor, 默认开启);
         // 关闭时回退旧版"虚拟屏单份"逻辑。仅影响区域计算/绘制, 与悬停隐藏相互独立。
         private bool _badgePerMonitor = true;
-        private volatile bool _badgeHoverHidden = false;         // 当前悬停隐藏态 (仅 UI 线程读写)
+        // v3.0.16: 每屏独立悬停态 —— 与 _badgeRectCache 同长同序 (按 Screen.AllScreens 顺序),
+        // 悬停 tick 逐屏翻转; 布局/绘制/让位逐屏消费。null=无标语区域。
+        private List<bool> _badgeHoverHiddenPer = null;          // 仅 UI 线程读写
         private List<Rectangle> _badgeRectCache = null;          // 最近一次重绘的标语区域列表 (位图本地坐标; null=无标语)
         // 背景自适应变色: 依据屏幕背景亮度自动切换深色/浅色墨水，并附加反向描边光晕,
         // 保证水印在任何明暗背景下都不会完全融入背景 (目视可见) 且不干扰正常阅读。
         private bool _adaptiveColor = true;
+        // v3.0.17: 平铺水印描边开关 (策略键 wm_outline / JSON wmOutline, 默认关)。
+        // 自适应双色描边 alpha 有 35 下限, 低透明度 (如 22) 时描边比填充还显眼, 造成
+        // "字体发粗/中空"观感; 关闭后自适应绘制只保留单遍填充, 内容盒 pad 同步收窄。
+        // 仅影响平铺水印, 右上角标语的反差描边是独立模块不受此开关影响。
+        private bool _wmOutline = false;
         private bool _watermarkEnabled = true;
         // v2.26: 由后台线程每 3 秒采样; 只读缓存, 绝不在 UI 线程做 420 次 GetPixel。
         private volatile int _bgLuminance = -1; // 最近一次采样的屏幕背景中位亮度 (0~255), -1 表示未采样
@@ -713,22 +720,40 @@ namespace NetGuard.Watermark
                 BeatUi("badge-hover");
                 // v3.0.13: 悬停行为由 EffectiveHoverAction() 单一裁决:
                 //   none = 不判定/不翻转/不重绘 (tick 检测到进出也保持静止);
-                //   hide/move = 照常翻转 _badgeHoverHidden 并重绘。
+                //   hide/move = 照常翻转每屏悬停态并重绘。
                 // _badgeHideOnHover 不再门控本 tick (旧策略回退语义由 EffectiveHoverAction 内部消化)。
                 if (EffectiveHoverAction() == "none" || _badgeRectCache == null || _badgeRectCache.Count == 0)
                 {
-                    // none 模式或无标语区域: 若仍处于隐藏态则恢复显示 (hide/move 热切 none 的收尾)
-                    if (_badgeHoverHidden)
+                    // none 模式或无标语区域: 任一屏仍处悬停态则全部复位并恢复显示 (hide/move 热切 none 的收尾)
+                    bool anyHidden = false;
+                    if (_badgeHoverHiddenPer != null)
                     {
-                        _badgeHoverHidden = false;
+                        for (int bi = 0; bi < _badgeHoverHiddenPer.Count; bi++)
+                        {
+                            if (_badgeHoverHiddenPer[bi]) { anyHidden = true; break; }
+                        }
+                    }
+                    if (anyHidden)
+                    {
+                        if (_badgeHoverHiddenPer != null)
+                            for (int bi = 0; bi < _badgeHoverHiddenPer.Count; bi++) _badgeHoverHiddenPer[bi] = false;
                         _lastRenderSig = "";
                         SafeRedrawLayeredWatermark();
                     }
                     return;
                 }
+                // v3.0.16: 每屏独立悬停 —— 逐 rect 判定, 只翻转各自 per[i]; 任一变化则清签名
+                // 并一次重绘 (不逐屏重绘)。判定锚仍为源位置 rect, 防振荡语义不变。
+                // 显示器热插拔/策略变化后 rects 数量可能已变, 此处同步重建 per 列表 (默认全 false)。
+                if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != _badgeRectCache.Count)
+                {
+                    List<bool> per = new List<bool>(_badgeRectCache.Count);
+                    for (int bi = 0; bi < _badgeRectCache.Count; bi++) per.Add(false);
+                    _badgeHoverHiddenPer = per;
+                }
                 // GetCursorPos 返回绝对屏幕坐标 (多屏可为负), 标语缓存 rect 为位图本地坐标
                 // (原点=虚拟屏左上角), 相减换算; 失败按"不在区域内"处理。
-                bool inside = false;
+                bool changed = false;
                 try
                 {
                     POINT pt = new POINT(0, 0);
@@ -736,17 +761,21 @@ namespace NetGuard.Watermark
                     {
                         Rectangle vs = SystemInformation.VirtualScreen;
                         int lx = pt.x - vs.X, ly = pt.y - vs.Y;
-                        // v3.0.8: 多屏标语 —— 命中任一屏的标语区域即视为悬停
+                        // v3.0.16: 逐屏判定 —— 鼠标在 2 号屏标语上时只影响 2 号屏, 1 号屏照常显示
                         for (int bi = 0; bi < _badgeRectCache.Count; bi++)
                         {
-                            if (_badgeRectCache[bi].Contains(lx, ly)) { inside = true; break; }
+                            bool inside = _badgeRectCache[bi].Contains(lx, ly);
+                            if (inside != _badgeHoverHiddenPer[bi])
+                            {
+                                _badgeHoverHiddenPer[bi] = inside;
+                                changed = true;
+                            }
                         }
                     }
                 }
-                catch { inside = false; }
-                if (inside != _badgeHoverHidden)
+                catch { }
+                if (changed)
                 {
-                    _badgeHoverHidden = inside;
                     _lastRenderSig = "";
                     SafeRedrawLayeredWatermark();
                 }
@@ -1117,7 +1146,10 @@ namespace NetGuard.Watermark
                         if (rgb.Length == 3)
                         {
                             int r, g2, b;
-                            if (int.TryParse(rgb[0].Trim(), out r) && int.TryParse(rgb[1].Trim(), out g2) && int.TryParse(rgb[2].Trim(), out b))
+                            // P2-2: 各通道钳 0~255 (照 badge_color 钳制写法) —— 越界值经 Color.FromArgb
+                            // 抛 ArgumentException, 与 P0-1 同款整帧冻结; 非法值保持现值不变。
+                            if (int.TryParse(rgb[0].Trim(), out r) && int.TryParse(rgb[1].Trim(), out g2) && int.TryParse(rgb[2].Trim(), out b)
+                                && r >= 0 && r <= 255 && g2 >= 0 && g2 <= 255 && b >= 0 && b <= 255)
                             {
                                 _colorR = r; _colorG = g2; _colorB = b;
                             }
@@ -1165,6 +1197,7 @@ namespace NetGuard.Watermark
                         else if (val.Length == 0) { _badgeBgR = -1; _badgeBgG = -1; _badgeBgB = -1; }
                     }
                     else if (key == "adaptive_color") _adaptiveColor = (val == "1" || val.ToLower() == "true");
+                    else if (key == "wm_outline") _wmOutline = (val == "1" || val.ToLower() == "true");
                     else if (key == "watermark_enabled") _watermarkEnabled = (val == "1" || val.ToLower() == "true");
                     else if (key == "policy_rev") { int v; if (int.TryParse(val, out v) && v >= 0) _appliedRev = v; }
                     else if (key == "policy_hash") _appliedHash = val;
@@ -1418,7 +1451,9 @@ namespace NetGuard.Watermark
                     if (parts.Length == 3)
                     {
                         int r, g2, b;
-                        if (int.TryParse(parts[0].Trim(), out r) && int.TryParse(parts[1].Trim(), out g2) && int.TryParse(parts[2].Trim(), out b))
+                        // P2-2: 各通道钳 0~255 (照 KV 通道同款写法), 越界/非法值不应用 (与 P0-1 同款冻结根因)
+                        if (int.TryParse(parts[0].Trim(), out r) && int.TryParse(parts[1].Trim(), out g2) && int.TryParse(parts[2].Trim(), out b)
+                            && r >= 0 && r <= 255 && g2 >= 0 && g2 <= 255 && b >= 0 && b <= 255)
                         {
                             if (r != _colorR || g2 != _colorG || b != _colorB) { _colorR = r; _colorG = g2; _colorB = b; changed = true; }
                         }
@@ -1475,6 +1510,12 @@ namespace NetGuard.Watermark
                 {
                     bool wm = MiniJson.ExtractJsonBool(json, "watermarkEnabled");
                     if (wm != _watermarkEnabled) { _watermarkEnabled = wm; changed = true; }
+                }
+                // v3.0.17: 平铺水印描边开关 (JSON wmOutline, 默认关; 关闭=自适应只填不描)
+                if (MiniJson.HasJsonField(json, "wmOutline"))
+                {
+                    bool wo = MiniJson.ExtractJsonBool(json, "wmOutline");
+                    if (wo != _wmOutline) { _wmOutline = wo; changed = true; }
                 }
 
                 // ── 右上角标语模块 (v2.9): 独立 JSON 字段, 不影响平铺水印任何参数 ──
@@ -2293,9 +2334,10 @@ namespace NetGuard.Watermark
                 // v3.0.8: badge_per_monitor 开启时按 Screen.AllScreens 逐屏各算一份 (每屏位图本地
                 // 坐标 = 屏 Bounds - 虚拟屏原点; 比例换算/钳制改用该屏宽高); 关闭时保持旧版虚拟屏
                 // 单份逻辑。Screen.AllScreens 每次重绘最多调用一次 (约 1 次/秒), 开销可忽略。
-                // v3.0.9: move 模式悬停中 (badgeMoveActive) 时 badgeRects 用对角镜像位置 (绘制+让位),
+                // v3.0.16: move 模式按"每屏独立悬停态"逐屏替换镜像位置 —— 悬停屏换该屏自己的
+                // 1000-posX/1000-posY (margin 分支换该屏对角), 未悬停屏保持源位置; 不再全局替换。
                 // badgeSourceRects 始终存源位置 (hover tick 判定锚), 防止"标语移走后判定锚跟着动"的振荡。
-                bool badgeMoveActive = EffectiveHoverAction() == "move" && _badgeHoverHidden;
+                string hovAction = EffectiveHoverAction();
                 List<Rectangle> badgeSourceRects = new List<Rectangle>();
                 List<Rectangle> badgeRects = new List<Rectangle>();
                 if (_badgeEnabled && _badgeText != null && _badgeText.Length > 0)
@@ -2308,35 +2350,68 @@ namespace NetGuard.Watermark
                         int bPadX = 16, bPadY = 9;
                         int bw = (int)ts.Width + bPadX * 2 + 6, bh = (int)ts.Height + bPadY * 2;
                         badgeSourceRects = ComputeBadgeRects(bounds, bw, bh, _badgePosX, _badgePosY);
-                        if (badgeMoveActive)
+                        badgeRects = new List<Rectangle>(badgeSourceRects);
+                        if (hovAction == "move" && _badgeHoverHiddenPer != null)
                         {
                             // 镜像公式: 比例定位 0~1000 取 1000-p; margin 分支用哨兵 -2 换到对角 margin
-                            badgeRects = ComputeBadgeRects(bounds, bw, bh,
+                            List<Rectangle> mirrored = ComputeBadgeRects(bounds, bw, bh,
                                 _badgePosX < 0 ? -2 : 1000 - _badgePosX,
                                 _badgePosY < 0 ? -2 : 1000 - _badgePosY);
-                        }
-                        else
-                        {
-                            badgeRects = badgeSourceRects;
+                            // 逐屏替换: 只把悬停屏换成该屏自己的镜像 rect (mirrored 与源按 Screen 顺序同长)
+                            if (mirrored.Count == badgeSourceRects.Count)
+                            {
+                                for (int bi = 0; bi < badgeRects.Count; bi++)
+                                {
+                                    if (bi < _badgeHoverHiddenPer.Count && _badgeHoverHiddenPer[bi])
+                                        badgeRects[bi] = mirrored[bi];
+                                }
+                            }
                         }
                     }
                     catch { badgeSourceRects.Clear(); badgeRects.Clear(); }
                     finally { if (bf != null) bf.Dispose(); }
                 }
 
-                // 悬停隐藏: 缓存标语区域供 hover 定时器判定; badge 禁用/文字为空时清空缓存并复位隐藏态
+                // 悬停状态维护: 缓存标语区域供 hover 定时器判定; badge 禁用/文字为空时清空缓存并复位;
+                // per 列表与源 rects 数量不一致 (显示器热插拔/策略变化导致重算) 时同步重建 (默认全 false)。
                 // v3.0.9: 缓存永远存源位置 rects (镜像 rects 只用于本次重绘的绘制+让位)
                 if (badgeRects.Count == 0)
                 {
                     _badgeRectCache = null;
-                    _badgeHoverHidden = false;
+                    _badgeHoverHiddenPer = null;
                 }
                 else
                 {
                     _badgeRectCache = badgeSourceRects;
+                    if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != badgeSourceRects.Count)
+                    {
+                        List<bool> per = new List<bool>(badgeSourceRects.Count);
+                        for (int bi = 0; bi < badgeSourceRects.Count; bi++) per.Add(false);
+                        _badgeHoverHiddenPer = per;
+                    }
                 }
-                // 让位集合: hide 模式悬停中=取消让位铺回; move 模式悬停中=镜像 rects (水印在源角铺回、对角让位)
-                List<Rectangle> badgeSkipRects = (_badgeHoverHidden && EffectiveHoverAction() != "move") ? null : badgeRects;
+                // 让位集合: 逐屏组装, 集合内容/顺序与绘制 rects 完全一致 ——
+                //   hide  + 悬停屏 = 不入集合 (水印铺回该角, 其余屏照常让位);
+                //   move  + 悬停屏 = 该屏镜像 rect (对角让位, 水印在源角铺回);
+                //   未悬停屏 (含 none 模式) = 源 rect (水印让位)。
+                List<Rectangle> badgeSkipRects = null;
+                if (badgeRects.Count > 0)
+                {
+                    badgeSkipRects = new List<Rectangle>(badgeRects.Count);
+                    if (hovAction == "hide")
+                    {
+                        for (int bi = 0; bi < badgeRects.Count; bi++)
+                        {
+                            bool hidden = _badgeHoverHiddenPer != null && bi < _badgeHoverHiddenPer.Count && _badgeHoverHiddenPer[bi];
+                            if (!hidden) badgeSkipRects.Add(badgeRects[bi]);
+                        }
+                    }
+                    else
+                    {
+                        // move: badgeRects[bi] 已是"悬停屏=镜像 / 未悬停屏=源"; none: 全部源 rect
+                        for (int bi = 0; bi < badgeRects.Count; bi++) badgeSkipRects.Add(badgeRects[bi]);
+                    }
+                }
 
                 // ── FIX-B B-1: 周期位图渲染 + TextureBrush 一次平铺 ──
                 if (_watermarkEnabled)
@@ -2349,9 +2424,17 @@ namespace NetGuard.Watermark
                             using (TextureBrush tb = new TextureBrush(_periodBitmap, WrapMode.Tile))
                             {
                                 // 与旧实现 x 起点 -100 / y 起点 40 对齐; 周期 = spacingX × 2*spacingY
-                                tb.TranslateTransform((float)_tileOriginX, (float)_tileOriginY);
+                                // P1-1: 先缩后移 (M = S×T, 图案点 p → p/s + t), 锚点落在 1x 坐标 t,
+                                // 与矢量路径/让位清除/左缘修复的坐标系一致。旧顺序 M = T×S 把锚点映射到
+                                // t/s (默认字号 ≤13 → scale=3 的所有部署必现), 让位清除框与实际图案
+                                // 错位 t·(1-1/s) 像素。这是 b46919a 环绕副本修复的同族残留 —— 两处矩阵
+                                // 不同: 周期位图内 pg 平移用 Append 是因为 pg 已带默认 Prepend 的
+                                // ScaleTransform(s); 此处 brush 无预置变换, 缩放 Prepend 再平移 Append
+                                // 得到同样结构 (平移按 1x 世界坐标应用)。
+                                // s=1 时跳过缩放调用, M = T 与现状逐位一致。
                                 if (_periodScale > 1)
-                                    tb.ScaleTransform(1f / _periodScale, 1f / _periodScale, System.Drawing.Drawing2D.MatrixOrder.Append); // v3.0: 超采样缩回
+                                    tb.ScaleTransform(1f / _periodScale, 1f / _periodScale, System.Drawing.Drawing2D.MatrixOrder.Prepend); // v3.0: 超采样缩回 (先缩)
+                                tb.TranslateTransform((float)_tileOriginX, (float)_tileOriginY, System.Drawing.Drawing2D.MatrixOrder.Append);  // 后移 (1x 世界坐标)
                                 g.FillRectangle(tb, 0, 0, bounds.Width, bounds.Height);
                             }
                             ClearSkippedWatermarkTiles(g, bounds, badgeSkipRects, totalH);
@@ -2367,8 +2450,9 @@ namespace NetGuard.Watermark
                 // ── 右上角标语绘制 (v2.9): 独立模块, 平铺水印已在此区域让位 ──
                 // v3.0.8: 多屏标语 —— 底纹+文字按 badgeRects 逐屏绘制; 与单 rect 无关的
                 // bPadX/bPadY/bgr/描边色等提到循环外只算一次, 循环内只做 per-rect 的坐标绘制。
-                // v3.0.9: hide 模式悬停中跳过绘制; move 模式悬停中照常绘制 (badgeRects 已是对角镜像位置)。
-                if (badgeRects.Count > 0 && !(_badgeHoverHidden && EffectiveHoverAction() == "hide"))
+                // v3.0.16: 每屏独立悬停态 —— hide+悬停屏只跳过本屏绘制, 其余屏照常绘制;
+                // move 悬停屏 badgeRects 已是该屏对角镜像位置, 照常绘制。
+                if (badgeRects.Count > 0)
                 {
                     Font bfont = null;
                     try
@@ -2391,6 +2475,9 @@ namespace NetGuard.Watermark
                         int boR = blum >= 128 ? 15 : 250, boG = blum >= 128 ? 18 : 250, boB = blum >= 128 ? 24 : 252;
                         for (int bi = 0; bi < badgeRects.Count; bi++)
                         {
+                            // v3.0.16: hide + 该屏悬停 → 只跳过本屏 (其余屏照常画, 不再整体隐藏)
+                            if (hovAction == "hide" && _badgeHoverHiddenPer != null
+                                && bi < _badgeHoverHiddenPer.Count && _badgeHoverHiddenPer[bi]) continue;
                             Rectangle badgeRect = badgeRects[bi];
                             using (GraphicsPath rp = RoundedRectPath(badgeRect, 8f))
                             using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, _badgeBgAlpha)), bgr, bgg, bgb)))
@@ -2526,7 +2613,7 @@ namespace NetGuard.Watermark
               .Append(_opacity).Append(',').Append(_fontSize).Append(',').Append(_isBold).Append(',').Append(fontFamily).Append('\n')
               .Append(_watermarkEnabled).Append('\n')
               .Append(_colorR).Append(',').Append(_colorG).Append(',').Append(_colorB).Append('\n')
-              .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append(',')
+              .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append(',').Append(_wmOutline).Append(',')
               .Append(_lineSpacing.ToString(CultureInfo.InvariantCulture)).Append('\n')
               .Append(_tileOriginX).Append(',').Append(_tileOriginY).Append(',').Append(_adaptiveStrength).Append('\n')
               .Append(LuminanceBucket()).Append('\n')
@@ -2536,9 +2623,18 @@ namespace NetGuard.Watermark
               .Append(_badgePosX).Append(',').Append(_badgePosY).Append('\n')   // v3.0.2: 比例定位入签名
               .Append(_badgeBgAlpha).Append(',').Append(_badgeTextAlpha).Append('\n')
               .Append(_badgeBgR).Append(',').Append(_badgeBgG).Append(',').Append(_badgeBgB).Append('\n')
-              .Append(_badgeHideOnHover).Append(',').Append(_badgeHoverHidden).Append(',').Append(_badgePerMonitor).Append(',')
+              .Append(_badgeHideOnHover).Append(',').Append(_badgePerMonitor).Append(',')
               .Append(_badgeHoverAction).Append(',')
               .Append(_badgeHoverActionSeen);   // v3.0.13: 新旧策略语义切换 (粘性标记翻转) 也触发重绘
+            // v3.0.16: 每屏悬停态列表入签名 (与 _badgeRectCache 同长同序, '1'/'0' 逗号分隔) ——
+            // 任一屏状态翻转 (渲染结果变化) 必改变签名, 签名短路语义与单 bool 时代等价。
+            if (_badgeHoverHiddenPer != null)
+            {
+                for (int i = 0; i < _badgeHoverHiddenPer.Count; i++)
+                {
+                    sb.Append(',').Append(_badgeHoverHiddenPer[i] ? '1' : '0');
+                }
+            }
             return sb.ToString();
         }
 
@@ -2547,17 +2643,19 @@ namespace NetGuard.Watermark
         {
             return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
                    _colorR + "," + _colorG + "," + _colorB + "|" + _spacingX + "|" + _spacingY + "|" +
-                   _angle + "|" + _adaptiveColor + "|" + LuminanceBucket() + "|" +
+                   _angle + "|" + _adaptiveColor + "|" + _wmOutline + "|" + LuminanceBucket() + "|" +
                    _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength + "|" +
                    _lineSpacing.ToString(CultureInfo.InvariantCulture);
         }
 
-        /// <summary>FIX-B B-1: 亮度分桶 (深/浅二值, 与旧实现 lum &lt; 128 判断一致)。</summary>
+        /// <summary>FIX-B B-1: 亮度分桶 (P2-1: 三档, 与 MixInk 的 64/128 双阈值对齐 —— &lt;64 极深 / 64~127 深 / ≥128 浅)。</summary>
         private int LuminanceBucket()
         {
             int lum = _bgLuminance;
             if (lum < 0) return -1;
-            return lum < 128 ? 0 : 1;
+            if (lum < 64) return 0;
+            if (lum < 128) return 1;
+            return 2;
         }
 
         /// <summary>
@@ -2901,6 +2999,8 @@ namespace NetGuard.Watermark
                             int code;
                             if (int.TryParse(ent.Substring(1), out code) && code > 0 && code <= 0x10FFFF)
                             {
+                                // P2-6: 超 BMP 实体码 (代理区/高位区) 不处理代理对, 统一钳制为替换字符 U+FFFD
+                                if (code > 0xFFFF) code = 0xFFFD;
                                 sb.Append((char)code);
                                 i = semi + 1;
                                 continue;
@@ -3091,6 +3191,17 @@ namespace NetGuard.Watermark
                     Dictionary<string, string> st = ParseHtmlStyle(cur.Attrs["style"]);
                     if (st != null && st.ContainsKey(prop)) return st[prop];
                 }
+            }
+            return null;
+        }
+
+        /// <summary>v3.0.11: 仅读节点自身 style 中的 CSS 属性, 不沿祖先链 —— 用于 background-color 等非继承属性。</summary>
+        private static string HtmlOwnCssProp(HNode n, string prop)
+        {
+            if (n.Attrs != null && n.Attrs.ContainsKey("style"))
+            {
+                Dictionary<string, string> st = ParseHtmlStyle(n.Attrs["style"]);
+                if (st != null && st.ContainsKey(prop)) return st[prop];
             }
             return null;
         }
@@ -3308,9 +3419,11 @@ namespace NetGuard.Watermark
         /// <summary>
         /// v3.0.11: 行内流展平 —— 文本/行内标记 → runs (栈式样式继承), <br> 断行;
         /// 嵌套 <p>/<div>/<table> 在行内流中断行降级 (嵌套表格不画边框, 局限见报告)。
+        /// P2-9: depth 上限 128, 超限降级为纯文本 (防畸形嵌套把调用栈打爆)。
         /// </summary>
-        private static void FlattenHtmlNodes(List<HNode> nodes, HtmlRunStyle style, HtmlLineBuilder lb, List<WmLine> lines)
+        private static void FlattenHtmlNodes(List<HNode> nodes, HtmlRunStyle style, HtmlLineBuilder lb, List<WmLine> lines, int depth)
         {
+            if (depth > 128) { FlattenHtmlNodesTextOnly(nodes, lb); return; }   // P2-9: 深度超限 → 纯文本
             lb.Cur = style;
             for (int i = 0; i < nodes.Count; i++)
             {
@@ -3331,7 +3444,7 @@ namespace NetGuard.Watermark
                     lb.FlushRun();
                     HtmlRunStyle s2 = style.Clone();
                     s2.Bold = true;
-                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines, depth + 1);
                     lb.FlushRun();
                     lb.Cur = style;
                     continue;
@@ -3341,7 +3454,7 @@ namespace NetGuard.Watermark
                     lb.FlushRun();
                     HtmlRunStyle s2 = style.Clone();
                     s2.Italic = true;
-                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines, depth + 1);
                     lb.FlushRun();
                     lb.Cur = style;
                     continue;
@@ -3351,7 +3464,7 @@ namespace NetGuard.Watermark
                     lb.FlushRun();
                     HtmlRunStyle s2 = style.Clone();
                     s2.Underline = true;
-                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines, depth + 1);
                     lb.FlushRun();
                     lb.Cur = style;
                     continue;
@@ -3361,7 +3474,7 @@ namespace NetGuard.Watermark
                     lb.FlushRun();
                     HtmlRunStyle s2 = style.Clone();
                     s2.Strike = true;
-                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines, depth + 1);
                     lb.FlushRun();
                     lb.Cur = style;
                     continue;
@@ -3371,7 +3484,7 @@ namespace NetGuard.Watermark
                     lb.FlushRun();
                     HtmlRunStyle s2 = style.Clone();
                     ApplySpanStyle(n, s2);
-                    FlattenHtmlNodes(n.Children, s2, lb, lines);
+                    FlattenHtmlNodes(n.Children, s2, lb, lines, depth + 1);
                     lb.FlushRun();
                     lb.Cur = style;
                     continue;
@@ -3379,7 +3492,7 @@ namespace NetGuard.Watermark
                 if (tag == "p" || tag == "div")
                 {
                     lb.BreakIfContent(lines);
-                    FlattenHtmlNodes(n.Children, style, lb, lines);
+                    FlattenHtmlNodes(n.Children, style, lb, lines, depth + 1);
                     lb.BreakIfContent(lines);
                     continue;
                 }
@@ -3391,7 +3504,22 @@ namespace NetGuard.Watermark
                     continue;
                 }
                 // td/tr 等不应出现在行内流 (解析器保证), 兜底递归
-                FlattenHtmlNodes(n.Children, style, lb, lines);
+                FlattenHtmlNodes(n.Children, style, lb, lines, depth + 1);
+            }
+        }
+
+        /// <summary>P2-9: 深度超限降级 —— 迭代式收集子树纯文本 (标签全弃, 文档序, 自身不递归)。</summary>
+        private static void FlattenHtmlNodesTextOnly(List<HNode> nodes, HtmlLineBuilder lb)
+        {
+            List<HNode> pending = new List<HNode>();
+            for (int i = nodes.Count - 1; i >= 0; i--) pending.Add(nodes[i]);
+            while (pending.Count > 0)
+            {
+                HNode n = pending[pending.Count - 1];
+                pending.RemoveAt(pending.Count - 1);
+                if (n == null) continue;
+                if (n.IsTextNode()) { lb.Sb.Append(n.Text); continue; }
+                for (int i = n.Children.Count - 1; i >= 0; i--) pending.Add(n.Children[i]);
             }
         }
 
@@ -3437,7 +3565,7 @@ namespace NetGuard.Watermark
                 {
                     HNode td = tr.Children[j];
                     if (td.IsTextNode() || td.Tag != "td") continue;
-                    FlattenHtmlNodes(td.Children, style, lb, lines);
+                    FlattenHtmlNodes(td.Children, style, lb, lines, 0);   // 单元格内容 = 全新行内流, 深度从 0 计
                     lb.BreakIfContent(lines);
                 }
             }
@@ -3494,7 +3622,7 @@ namespace NetGuard.Watermark
             string lh = HtmlCssProp(src, "line-height");
             List<WmLine> plines = new List<WmLine>();
             HtmlLineBuilder lb = new HtmlLineBuilder();
-            FlattenHtmlNodes(nodes, NewHtmlRunStyle(), lb, plines);
+            FlattenHtmlNodes(nodes, NewHtmlRunStyle(), lb, plines, 0);   // 段落块 = 全新行内流, 深度从 0 计
             lb.BreakIfContent(plines);
             float blockW = 0f;
             for (int i = 0; i < plines.Count; i++)
@@ -3582,6 +3710,14 @@ namespace NetGuard.Watermark
                     cell.Col = col;
                     cell.RowSpan = HtmlSpan(tds[t], "rowspan", 1);
                     cell.ColSpan = HtmlSpan(tds[t], "colspan", 1);
+                    // P0-1: rowspan 钳制到实际剩余行数 (effSpan = max(1, min(RowSpan, nRows-Row)))。
+                    // 不钳制时网格占位把 grid 扩到 nRows 之外, 后续 rowH[Row..Row+RowSpan-1] /
+                    // rowH[Row+RowSpan-1] (行高补差) 与 CellH 行高求和全部越界 IndexOutOfRange ——
+                    // 帧缓冲已 Clear 而 UpdateLayeredWindow 未执行, 屏幕永久冻结旧画面。
+                    // colspan 无同类越界: colW/nCols 由 grid 各行实际宽度导出, 且网格放置循环已把
+                    // grid[Row].Count 扩到 Col+ColSpan (下方 while grid[rr].Count < col+ColSpan),
+                    // 列宽均摊/格宽求和上界恒 < nCols, 故 colspan 保持原值。
+                    cell.RowSpan = Math.Max(1, Math.Min(cell.RowSpan, nRows - r));
                     for (int rr = r; rr < r + cell.RowSpan; rr++)
                     {
                         while (grid.Count <= rr) grid.Add(new List<int>());
@@ -3603,7 +3739,7 @@ namespace NetGuard.Watermark
                 string clh = HtmlCssProp(cell.Node, "line-height");
                 List<WmLine> clines = new List<WmLine>();
                 HtmlLineBuilder lb = new HtmlLineBuilder();
-                FlattenHtmlNodes(cell.Node.Children, NewHtmlRunStyle(), lb, clines);
+                FlattenHtmlNodes(cell.Node.Children, NewHtmlRunStyle(), lb, clines, 0);   // 单元格内容 = 全新行内流, 深度从 0 计
                 lb.BreakIfContent(clines);
                 cell.Lines = clines;
                 float cw = 0f, ch = 0f;
@@ -3693,9 +3829,11 @@ namespace NetGuard.Watermark
                 bd.Cr = tbr; bd.Cg = tbg; bd.Cb = tbb;
                 borders.Add(bd);
                 // v3.0.11.1: td background-color → 单元格背景矩形 (整格含内边距, 与边框矩形同几何)
+                // P2-4: 只读 td 自身 style 的 background-color (CSS 中 background 不继承 ——
+                // 祖先 div/table 的底色不该把整表染红; text-align/line-height 仍走 HtmlCssProp 继承链)
                 if (cellBgs != null)
                 {
-                    string bgsv = HtmlCssProp(cell.Node, "background-color");
+                    string bgsv = HtmlOwnCssProp(cell.Node, "background-color");
                     if (bgsv != null)
                     {
                         int r3, g3, b3;
@@ -3746,7 +3884,7 @@ namespace NetGuard.Watermark
             borders = new List<WmBorder>();
             cellBgs = new List<WmCellBg>();
             List<WmLine> outLines = new List<WmLine>();
-            float y = LayoutHtmlContainer(root, g, fonts, outLines, borders, cellBgs, 0f);
+            float y = LayoutHtmlContainer(root, g, fonts, outLines, borders, cellBgs, 0f, 0);   // 顶层容器深度 0
             // 尾垫行: 记录整块总高 (Abs 行, 无 run, 供 ComputeLineOffsets 返回 totalH)
             WmLine tail = new WmLine();
             tail.Abs = true;
@@ -3782,11 +3920,19 @@ namespace NetGuard.Watermark
         /// 文字段走段落; 子块按序垂直堆叠 (块间 6px)。两遍: 先按 x=0 布局各子块量出宽度,
         /// 再按容器 text-align 把每个子块在容器宽 (blockW) 内水平定位。text-align/line-height
         /// 沿祖先链继承 (HtmlCssProp), 容器样式自动成为子块默认样式。
+        /// P2-9: depth 上限 128, 超限降级为纯文本段落 (防畸形嵌套容器把调用栈打爆)。
         /// </summary>
         private float LayoutHtmlContainer(HNode container, Graphics g, WmFontCache fonts,
                                           List<WmLine> outLines, List<WmBorder> borders, List<WmCellBg> cellBgs,
-                                          float y0)
+                                          float y0, int depth)
         {
+            // P2-9: 深度超限 → 子树全部文本按普通段落布局 (样式取容器继承链, 边框/底色放弃)
+            if (depth > 128)
+            {
+                List<HNode> flat = new List<HNode>();
+                CollectHtmlTextNodes(container.Children, flat);
+                return LayoutHtmlParagraph(flat, container, g, fonts, outLines, y0);
+            }
             // 1) 收集子块 (块间空白文本跳过)
             List<HtmlBlockItem> items = new List<HtmlBlockItem>();
             List<HNode> inlineBuf = new List<HNode>();
@@ -3831,7 +3977,7 @@ namespace NetGuard.Watermark
                 else
                 {
                     // 嵌套 p/div (及错位 tr/td): 递归容器布局
-                    LayoutHtmlContainer(it.Node, g, fonts, tl, tb, tbg, 0f);
+                    LayoutHtmlContainer(it.Node, g, fonts, tl, tb, tbg, 0f, depth + 1);
                 }
                 float w = 0f, h = 0f;
                 for (int li = 0; li < tl.Count; li++)
@@ -3892,6 +4038,21 @@ namespace NetGuard.Watermark
                 y += blockHs[i];
             }
             return y;
+        }
+
+        /// <summary>P2-9: 深度超限降级 —— 迭代式收集子树全部文本节点 (文档序, 自身不递归)。</summary>
+        private static void CollectHtmlTextNodes(List<HNode> nodes, List<HNode> flat)
+        {
+            List<HNode> pending = new List<HNode>();
+            for (int i = nodes.Count - 1; i >= 0; i--) pending.Add(nodes[i]);
+            while (pending.Count > 0)
+            {
+                HNode n = pending[pending.Count - 1];
+                pending.RemoveAt(pending.Count - 1);
+                if (n == null) continue;
+                if (n.IsTextNode()) { flat.Add(n); continue; }
+                for (int i = n.Children.Count - 1; i >= 0; i--) pending.Add(n.Children[i]);
+            }
         }
 
         /// <summary>v3.0.10: 行高 = 行内最大 run 字号 × _lineSpacing, 累计行起点 LineOff; 返回总高 totalH (纯算术, 不依赖 Graphics)。</summary>
@@ -4237,6 +4398,19 @@ namespace NetGuard.Watermark
                                 for (int bi = 0; bi < _wmBorders.Count; bi++)
                                     ink = RectangleF.Union(ink, _wmBorders[bi].Rect);
                             }
+                            // P2-7: run 高亮背景矩形 (高=LineHeight, 块坐标系, 与 DrawWmHighlights 同几何)
+                            // 一并并入内容盒 —— 高亮矩形常比文字路径宽/高 (整行高亮), 不并入会被周期位图
+                            // 边缘裁掉, 且让位清除区 (ClearSkippedWatermarkTiles 按 _stampContentBox) 漏清残留。
+                            for (int li = 0; li < wl.Length; li++)
+                            {
+                                WmLine hl = wl[li];
+                                for (int j = 0; j < hl.Runs.Count; j++)
+                                {
+                                    WmRun hr = hl.Runs[j];
+                                    if (hr.BgR < 0 || hr.W <= 0f) continue;
+                                    ink = RectangleF.Union(ink, new RectangleF(hl.X + hr.X, hl.LineOff, hr.W, hl.LineHeight));
+                                }
+                            }
                             if (ink.Width <= 0f || ink.Height <= 0f)
                             {
                                 pg.Clear(Color.Transparent);
@@ -4244,7 +4418,9 @@ namespace NetGuard.Watermark
                                 _periodSig = sig;
                                 return true;
                             }
-                            float pad = _adaptiveColor ? (float)Math.Ceiling(penWidth + 1.1f + 3f) : 3f;
+                            // v3.0.17: 描边关闭时不画描边两遍, 自适应 pad 降为 3f (与矢量回退一致),
+                            // 内容盒/让位清除区/左缘修复区同步收窄。
+                            float pad = (_adaptiveColor && _wmOutline) ? (float)Math.Ceiling(penWidth + 1.1f + 3f) : 3f;
                             RectangleF exp = RectangleF.FromLTRB(ink.Left - pad, ink.Top - pad, ink.Right + pad, ink.Bottom + pad);
                             _stampContentBox = RotateBounds(exp, _angle);
                             // FIX-B B-1: 周期预合成与逐块绘制在"块几乎不重叠"时视觉一致 (仅抗锯齿边缘
@@ -4297,7 +4473,7 @@ namespace NetGuard.Watermark
                                             // 间距 380 变 126.7 (≈现场测得的 ~115px), 副本重叠、左侧密集右侧空白。
                                             pg.TranslateTransform(shiftX, shiftY, System.Drawing.Drawing2D.MatrixOrder.Append);
                                             pg.RotateTransform(_angle);
-                                            DrawWatermarkStamp(pg, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
+                                            DrawWatermarkStamp(pg, _adaptiveColor, _wmOutline, wl, wmFonts, groups, _wmCellBgs);
                                         }
                                     }
                                 }
@@ -4344,8 +4520,11 @@ namespace NetGuard.Watermark
         /// 改为 (groups)。
         /// v3.0.11.1: 绘制顺序 = 单元格背景 (td bg × 全局 alpha 30%) → run 高亮背景 → 文字 →
         /// 删除线 → 表格边框 (groups[0].BorderDraws, per-table 粗度/颜色分桶)。
+        /// v3.0.17: outline=false 时自适应分支跳过两遍描边 (dark/light DrawPath 及其平移),
+        /// 只做单遍 FillPath —— 字又细又实, 消除低透明度下描边 alpha 下限 35 造成的发粗/中空感;
+        /// outline=true 与旧实现逐位一致。非自适应分支 (DrawString) 本无描边, 不受影响。
         /// </summary>
-        private static void DrawWatermarkStamp(Graphics target, bool adaptive, WmLine[] wl, WmFontCache fonts,
+        private static void DrawWatermarkStamp(Graphics target, bool adaptive, bool outline, WmLine[] wl, WmFontCache fonts,
                                                List<WmInkGroup> groups, List<WmCellBg> cellBgs)
         {
             // v3.0.11: 高亮背景 (run 背景色 × 全局 alpha 30%) 先于文字; 删除线与表格边框后于文字。
@@ -4360,11 +4539,14 @@ namespace NetGuard.Watermark
                     {
                         WmInkGroup grp = groups[gi];
                         if (grp == null || grp.Gp == null) continue;
-                        target.TranslateTransform(1.1f, 1.1f);
-                        target.DrawPath(grp.DarkPen, grp.Gp);
-                        target.TranslateTransform(-2.2f, -2.2f);
-                        target.DrawPath(grp.LightPen, grp.Gp);
-                        target.TranslateTransform(1.1f, 1.1f);
+                        if (outline)
+                        {
+                            target.TranslateTransform(1.1f, 1.1f);
+                            target.DrawPath(grp.DarkPen, grp.Gp);
+                            target.TranslateTransform(-2.2f, -2.2f);
+                            target.DrawPath(grp.LightPen, grp.Gp);
+                            target.TranslateTransform(1.1f, 1.1f);
+                        }
                         target.FillPath(grp.Fill, grp.Gp);
                     }
                 }
@@ -4501,7 +4683,7 @@ namespace NetGuard.Watermark
                             }
                             g.TranslateTransform(x, y);
                             g.RotateTransform(_angle);
-                            DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
+                            DrawWatermarkStamp(g, _adaptiveColor, _wmOutline, wl, wmFonts, groups, _wmCellBgs);
                             g.ResetTransform();
                         }
                         rowIdx++;
@@ -4589,6 +4771,7 @@ namespace NetGuard.Watermark
                             {
                                 int offsetX = (rowIdx % 2 == 0) ? 0 : (_spacingX / 2);
                                 int firstOrigin = NormalizedTileStart(_tileOriginX + offsetX, _spacingX);
+                                // 归一化后起点恒 ≤0 (NormalizedTileStart 归一到 (-spacing, 0]), 此分支为 v3.0.2 前的兼容残留
                                 if (firstOrigin > 0)
                                 {
                                     // 残影右边界 = 上一列块内容右边界 (可能与本行第一列内容重叠)
@@ -4623,7 +4806,7 @@ namespace NetGuard.Watermark
                                                 g.SetClip(band, CombineMode.Replace);
                                                 g.TranslateTransform(firstOrigin, y);
                                                 g.RotateTransform(_angle);
-                                                DrawWatermarkStamp(g, _adaptiveColor, wl, wmFonts, groups, _wmCellBgs);
+                                                DrawWatermarkStamp(g, _adaptiveColor, _wmOutline, wl, wmFonts, groups, _wmCellBgs);
                                                 g.ResetTransform();
                                             }
                                             finally

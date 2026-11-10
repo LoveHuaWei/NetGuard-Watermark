@@ -384,6 +384,7 @@ namespace NetGuard.Server
                 "  \"fontSize\": 13,\n" +
                 "  \"fontFamily\": \"Microsoft YaHei\",\n" +
                 "  \"isBold\": false,\n" +
+                "  \"wmOutline\": false,\n" +
                 "  \"colorRgb\": \"120,130,145\",\n" +
                 "  \"spacingX\": 380,\n" +
                 "  \"tileOffsetX\": -100,\n" +
@@ -1372,7 +1373,7 @@ namespace NetGuard.Server
                 byte[] initialData = null;
                 lock (_configLock)
                 {
-                    initialData = Encoding.UTF8.GetBytes(_currentConfigJson + "\n");
+                    initialData = Encoding.UTF8.GetBytes(InjectPolicyMeta(_currentConfigJson) + "\n");
                 }
                 stream.Write(initialData, 0, initialData.Length);
 
@@ -1803,9 +1804,52 @@ namespace NetGuard.Server
         private const int ResolveCacheTtlMs = 10000;
         private const int ResolveCacheMax = 5000; // 每类缓存键上限，超限整体清空（有界内存）
 
-        private static TargetedPolicy ResolveTargetedPolicyCached(string deviceId, string username, string ip)
+        // 终端身份在心跳、KV 拉取、有效策略预览与注册表解析中共用。
+        // deviceId 是稳定设备标识，host: 规则只匹配心跳/查询里的 hostname，二者不得混用。
+        private sealed class EndpointIdentity
         {
-            string key = (deviceId ?? "") + "|" + (username ?? "") + "|" + (ip ?? "");
+            public string DeviceId;
+            public string Hostname;
+            public string Username;
+            public string ReportedIp;
+            public string RemoteIp;
+            public string EffectiveIp { get { return string.IsNullOrEmpty(ReportedIp) ? RemoteIp : ReportedIp; } }
+        }
+
+        private static string IdentityPart(string value)
+        {
+            return value == null ? "" : value.Trim();
+        }
+
+        private static EndpointIdentity MakeEndpointIdentity(string deviceId, string hostname,
+            string username, string reportedIp, string remoteIp)
+        {
+            EndpointIdentity identity = new EndpointIdentity();
+            identity.DeviceId = IdentityPart(deviceId);
+            identity.Hostname = IdentityPart(hostname);
+            identity.Username = IdentityPart(username);
+            identity.ReportedIp = IdentityPart(reportedIp);
+            identity.RemoteIp = IdentityPart(remoteIp);
+            return identity;
+        }
+
+        private static EndpointIdentity EndpointIdentityFromJson(string json, string remoteIp)
+        {
+            return MakeEndpointIdentity(ExtractJsonVal(json, "deviceId"), ExtractJsonVal(json, "hostname"),
+                ExtractJsonVal(json, "username"), ExtractJsonVal(json, "ip"), remoteIp);
+        }
+
+        private static EndpointIdentity EndpointIdentityFromRequest(HttpListenerRequest request, string remoteIp)
+        {
+            return MakeEndpointIdentity(request.QueryString["deviceId"], request.QueryString["hostname"],
+                request.QueryString["username"], request.QueryString["ip"], remoteIp);
+        }
+
+        private static TargetedPolicy ResolveTargetedPolicyCached(EndpointIdentity identity)
+        {
+            if (identity == null) identity = MakeEndpointIdentity("", "", "", "", "");
+            string key = (identity.DeviceId ?? "") + "|" + (identity.Hostname ?? "") + "|" +
+                         (identity.Username ?? "") + "|" + (identity.ReportedIp ?? "") + "|" + (identity.RemoteIp ?? "");
             int ver = _policyDataVersion;
             try
             {
@@ -1818,7 +1862,7 @@ namespace NetGuard.Server
                 }
             }
             catch { }
-            TargetedPolicy hit = ResolveTargetedPolicy(deviceId, username, ip);
+            TargetedPolicy hit = ResolveTargetedPolicy(identity);
             try
             {
                 lock (_resolveCacheLock)
@@ -2031,6 +2075,15 @@ namespace NetGuard.Server
             return sb.ToString();
         }
 
+        // 双引号是否被转义取决于其前连续反斜杠的奇偶，而不是仅看前一个字符。
+        // 例如 JSON 字符串里的 C:\\ 末尾有两个反斜杠，随后的引号应当正常闭合。
+        private static bool IsJsonQuoteEscaped(string text, int quotePos)
+        {
+            int slashes = 0;
+            for (int i = quotePos - 1; i >= 0 && text[i] == '\\'; i--) slashes++;
+            return (slashes & 1) != 0;
+        }
+
         // 提取 "key": [ ... ] 的原始数组文本（字符串感知的括号配平）
         private static string ExtractRawJsonArray(string json, string key)
         {
@@ -2051,7 +2104,7 @@ namespace NetGuard.Server
                 for (int i = start; i < json.Length; i++)
                 {
                     char c = json[i];
-                    if (inStr) { if (c == '"' && prev != '\\') inStr = false; }
+                    if (inStr) { if (c == '"' && !IsJsonQuoteEscaped(json, i)) inStr = false; }
                     else if (c == '"') inStr = true;
                     else if (c == '[') depth++;
                     else if (c == ']')
@@ -2521,15 +2574,12 @@ namespace NetGuard.Server
                         }
                         body = "{" + qs.ToString() + "}";
                     }
-                    RecordClientHeartbeat(body, clientIp);
+                    EndpointIdentity heartbeatIdentity = EndpointIdentityFromJson(body, clientIp);
+                    RecordClientHeartbeat(body, heartbeatIdentity);
 
-                    // v2.8 定向策略: 按终端身份 (deviceId/username/ip) 返回对应策略,
-                    // 未命中任何定向策略的终端仍拿全网默认配置 —— 行为与旧版完全一致
-                    // FIX-B B-6b: 走 10s 结果缓存（命中语义不变）
-                    TargetedPolicy hit = ResolveTargetedPolicyCached(
-                        ExtractJsonVal(body, "deviceId"),
-                        ExtractJsonVal(body, "username"),
-                        ExtractJsonVal(body, "ip"));
+                    // v2.8 定向策略: 注册表与本次心跳响应共用同一份身份对象，
+                    // 尤其 hostname 不得被 deviceId 顶替。
+                    TargetedPolicy hit = ResolveTargetedPolicyCached(heartbeatIdentity);
                     byte[] responseBytes = hit != null ? hit.FlatBytes : _cachedConfigBytes;
                     if (hit != null) hit.Hits++;
                     response.ContentType = "application/json; charset=utf-8";
@@ -2542,12 +2592,9 @@ namespace NetGuard.Server
                 // v2.26 有效策略预览 (管理员): 输入 deviceId/username/ip, 返回命中规则与最终字段
                 else if (path == "/api/effective" && request.HttpMethod == "GET")
                 {
-                    string edev = request.QueryString["deviceId"] ?? "";
-                    string eusr = request.QueryString["username"] ?? "";
-                    string eip = request.QueryString["ip"] ?? "";
-                    if (eip.Length == 0) eip = clientIp;
+                    EndpointIdentity effectiveIdentity = EndpointIdentityFromRequest(request, clientIp);
                     // FIX-B B-6b: 有效策略预览/管理端查询同样走结果缓存
-                    TargetedPolicy etp = ResolveTargetedPolicyCached(edev, eusr, eip);
+                    TargetedPolicy etp = ResolveTargetedPolicyCached(effectiveIdentity);
                     string eflat; int erev; string ehash; string esrc; string epid; string epname; string escope;
                     if (etp != null)
                     {
@@ -2600,10 +2647,8 @@ namespace NetGuard.Server
                 }
                 else if (path == "/api/policy" && request.HttpMethod == "GET")
                 {
-                    TargetedPolicy hit = ResolveTargetedPolicyCached(
-                        request.QueryString["deviceId"],
-                        request.QueryString["username"],
-                        clientIp);
+                    EndpointIdentity policyIdentity = EndpointIdentityFromRequest(request, clientIp);
+                    TargetedPolicy hit = ResolveTargetedPolicyCached(policyIdentity);
                     if (hit != null) hit.Hits++;
                     // FIX-B B-6c: KV 文本按策略版本预生成，命中缓存时零 JSON 解析
                     byte[] kvBytes = hit != null ? hit.KvBytes : _globalKvBytes;
@@ -2622,6 +2667,7 @@ namespace NetGuard.Server
                     // FIX C7: 策略 body 限 4MB（禁止无上限 ReadToEnd）
                     string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
                     if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!IsValidJsonObject(body)) { ReplyError(context, 400, "invalid json"); return; }
                     if (!string.IsNullOrEmpty(body))
                     {
                         string updAdmin = CurrentAdminUser(request);
@@ -2765,12 +2811,27 @@ namespace NetGuard.Server
                         ClearLoginFails(clientIp); // FIX C14
                         NgInfo("AUTH", "管理员登录成功", new string[] { "user=" + lu, "ip=" + clientIp });
                         // FIX C8: 同时下发 HttpOnly Cookie，浏览器直接打开 /api/shots/evidence/file 下载直链时也能通过鉴权
-                        response.AddHeader("Set-Cookie", "ng_admin=" + token + "; Path=/; HttpOnly");
+                        response.AddHeader("Set-Cookie", "ng_admin=" + token + "; Path=/; HttpOnly; SameSite=Strict");
                         response.ContentType = "application/json; charset=utf-8";
                         byte[] lok = Encoding.UTF8.GetBytes("{\"token\":\"" + token + "\",\"user\":\"" + JsonEscape(lu) + "\"}");
                         response.ContentLength64 = lok.Length;
                         response.OutputStream.Write(lok, 0, lok.Length);
                     }
+                }
+                else if (path == "/api/logout" && request.HttpMethod == "POST")
+                {
+                    string logoutToken = ReadAdminToken(request);
+                    string logoutAdmin = CurrentAdminUser(request);
+                    if (!string.IsNullOrEmpty(logoutToken))
+                    {
+                        lock (_adminLock) { _sessions.Remove(logoutToken); }
+                    }
+                    response.AddHeader("Set-Cookie", "ng_admin=; Path=/; HttpOnly; SameSite=Strict; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0");
+                    NgInfo("AUTH", "管理员已退出登录", new string[] { "user=" + logoutAdmin, "ip=" + clientIp });
+                    byte[] outBuf = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = outBuf.Length;
+                    response.OutputStream.Write(outBuf, 0, outBuf.Length);
                 }
                 else if (path == "/api/admin/list" && request.HttpMethod == "GET")
                 {
@@ -2791,7 +2852,7 @@ namespace NetGuard.Server
                     // FIX C7: body 限 64KB
                     string ab = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
                     if (ab == null) { ReplyError(context, 413, "body too large"); return; }
-                    string result = HandleAdminSave(ab, request.Headers["X-Admin-User"]);
+                    string result = HandleAdminSave(ab, CurrentAdminUser(request));
                     string adminAction = ExtractJsonString(ab, "action");
                     string adminTarget = ExtractJsonString(ab, "user");
                     if (result == "OK")
@@ -2854,6 +2915,7 @@ namespace NetGuard.Server
                     // FIX C7: 分组定义 body 限 1MB
                     string gbody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 1024 * 1024) : "";
                     if (gbody == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!IsValidJsonObject(gbody)) { ReplyError(context, 400, "invalid json"); return; }
                     string gtext = ExtractJsonString(gbody, "groups");
                     SaveGroupsText(gtext);
                     NgInfo("POLICY", "终端分组定义已保存", new string[] { "groups=" + _groups.Count, "operator=" + CurrentAdminUser(request) });
@@ -3096,7 +3158,7 @@ namespace NetGuard.Server
                         if (_pendingFetch.TryGetValue(pdev, out t))
                         {
                             if ((DateTime.Now - t.Created).TotalMinutes > 10) { _pendingFetch.Remove(pdev); }
-                            else
+                            else if (!t.Consumed && !t.UploadInProgress)
                             {
                                 ppath = t.Path;
                                 if (!string.IsNullOrEmpty(ppath))
@@ -3131,24 +3193,46 @@ namespace NetGuard.Server
                     string uData = ExtractJsonVal(ub, "data");
                     string uErr = "";
                     bool uOk = false;
-                    // FIX C7: 没有该设备未过期的取件任务 → 403（阻止任意上传污染 evidence 目录）
-                    if (!string.IsNullOrEmpty(uData))
+                    FetchTask uploadTask = null;
+                    if (string.IsNullOrEmpty(uData)) { ReplyError(context, 400, "missing data field"); return; }
+                    if (string.IsNullOrEmpty(uSha)) { ReplyError(context, 400, "missing sha256 field"); return; }
+                    if (string.IsNullOrEmpty(uPath)) { ReplyError(context, 400, "missing path field"); return; }
+                    int taskErrorStatus = 0;
+                    string taskError = "";
+                    lock (_fetchLock)
                     {
-                        bool hasPendingTask = false;
-                        lock (_fetchLock)
+                        FetchTask ftCheck;
+                        if (_pendingFetch.TryGetValue(uDev, out ftCheck) && ftCheck != null)
                         {
-                            FetchTask ftCheck;
-                            if (_pendingFetch.TryGetValue(uDev, out ftCheck) && ftCheck != null
-                                && (DateTime.Now - ftCheck.Created).TotalMinutes <= 10) hasPendingTask = true;
+                            if ((DateTime.Now - ftCheck.Created).TotalMinutes > 10)
+                            {
+                                _pendingFetch.Remove(uDev);
+                                taskErrorStatus = 403; taskError = "no pending fetch task";
+                            }
+                            else if (ftCheck.Consumed)
+                            {
+                                taskErrorStatus = 400; taskError = "fetch task already consumed";
+                            }
+                            else if (ftCheck.UploadInProgress)
+                            {
+                                taskErrorStatus = 409; taskError = "fetch task upload already in progress";
+                            }
+                            else if (!FetchPathsEqual(ftCheck.Path, uPath))
+                            {
+                                taskErrorStatus = 400; taskError = "path does not match pending fetch task";
+                            }
+                            else
+                            {
+                                uploadTask = ftCheck;
+                                uploadTask.UploadInProgress = true;
+                            }
                         }
-                        if (!hasPendingTask) { ReplyError(context, 403, "no pending fetch task"); return; }
+                        else
+                        {
+                            taskErrorStatus = 403; taskError = "no pending fetch task";
+                        }
                     }
-                    else
-                    {
-                        // v3.0.5 (E2E P2): body 缺 data 字段时旧实现返回 200+空 error,
-                        // 客户端无法区分"无任务"与"请求无效"—— 明确 400
-                        ReplyError(context, 400, "missing data field"); return;
-                    }
+                    if (taskErrorStatus != 0) { ReplyError(context, taskErrorStatus, taskError); return; }
                     try
                     {
                         if (!string.IsNullOrEmpty(uData))
@@ -3163,7 +3247,7 @@ namespace NetGuard.Server
                                     // FIX C7: 取件任务已在上方统一校验（无待取件任务直接 403）
                                     {
                                         byte[] png = DecryptVaultBlob(blob, out uErr);
-                                        if (png != null && !string.IsNullOrEmpty(uSha))
+                                        if (png != null)
                                         {
                                             // FIX C7: 客户端 WatermarkService.FetchTick 上报的是**密文 .ngs** 的 sha256，
                                             //   这里同时接受"解密后 PNG"与"原始密文"两种 sha256，两者都不匹配才拒绝
@@ -3188,14 +3272,8 @@ namespace NetGuard.Server
                                                 {
                                                     TrimEvidenceDir(2L * 1024 * 1024 * 1024); // evidence quota 2GB
                                                     uOk = true;
-                                                    string reqBy = "admin";
-                                                    lock (_fetchLock)
-                                                    {
-                                                        FetchTask ft;
-                                                        if (_pendingFetch.TryGetValue(uDev, out ft) && ft != null && !string.IsNullOrEmpty(ft.RequestedBy))
-                                                            reqBy = ft.RequestedBy;
-                                                        _pendingFetch.Remove(uDev);
-                                                    }
+                                                    string reqBy = uploadTask != null && !string.IsNullOrEmpty(uploadTask.RequestedBy)
+                                                        ? uploadTask.RequestedBy : "admin";
                                                     NgInfo("EVIDENCE", "存证密文已接收并解密落盘", new string[] { "file=" + Path.GetFileName(dest), "bytes=" + png.Length, "device=" + uDev, "clientSha256=" + uSha });
                                                     // 取件留痕: 审计日志记一条, 便于事后核对"谁取走了哪张证"
                                                     try
@@ -3216,8 +3294,17 @@ namespace NetGuard.Server
                         }
                     }
                     catch (Exception ux) { uErr = ux.Message; }
+                    lock (_fetchLock)
+                    {
+                        if (uploadTask != null)
+                        {
+                            uploadTask.UploadInProgress = false;
+                            if (uOk) uploadTask.Consumed = true; // 成功后才一次性消费；失败可由客户端修正后重试
+                        }
+                    }
                     if (!uOk && !string.IsNullOrEmpty(uErr))
                         NgWarn("EVIDENCE", "存证回传失败", new string[] { "device=" + uDev, "error=" + uErr, "ip=" + clientIp });
+                    if (!uOk) response.StatusCode = 400;
                     byte[] ub2 = Encoding.UTF8.GetBytes("{\"success\":" + (uOk ? "true" : "false") +
                         ",\"error\":\"" + JsonEscape(uErr) + "\"}");
                     response.ContentType = "application/json; charset=utf-8";
@@ -3292,6 +3379,7 @@ namespace NetGuard.Server
                     //   ≤v2.25 旧客户端（它们整文件上传，积压数小时可达数 MB），避免 413 后无限重试。
                     string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 4 * 1024 * 1024) : "";
                     if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!IsValidJsonArrayOrObject(body)) { ReplyError(context, 400, "invalid audit json"); return; }
                     bool tooMany;
                     int stored = AppendAuditEvents(body, out tooMany);
                     // FIX C1（兼容旧客户端）: 事件数超限不再回 413 —— 旧客户端收到 4xx 会把整文件
@@ -3608,19 +3696,29 @@ namespace NetGuard.Server
             return token;
         }
 
-        // FIX C8: 优先 X-Admin-Token 头；没有时接受登录时下发的 HttpOnly Cookie `ng_admin`。
-        //         这样浏览器直接打开 /api/shots/evidence/file?id=... 的下载直链也能通过鉴权。
+        // 管理 API 只信 X-Admin-Token。HttpOnly Cookie 仅用于证据图片 GET 直链，
+        // 不能用于 POST/DELETE 或普通管理查询，从分发点压缩 CSRF 与 Cookie 重放面。
         private static string ReadAdminToken(HttpListenerRequest request)
         {
+            if (request == null) return null;
             string token = request.Headers["X-Admin-Token"];
             if (!String.IsNullOrEmpty(token)) return token;
             try
             {
+                string path = request.Url == null ? "" : request.Url.AbsolutePath.ToLowerInvariant();
+                if (request.HttpMethod != "GET" || path != "/api/shots/evidence/file") return null;
                 System.Net.Cookie c = request.Cookies["ng_admin"];
                 if (c != null && !String.IsNullOrEmpty(c.Value)) return c.Value;
             }
             catch { }
             return null;
+        }
+
+        private static bool AdminAccountExistsLocked(string user)
+        {
+            foreach (AdminAccount a in _admins)
+                if (a != null && string.Equals(a.User, user, StringComparison.Ordinal)) return true;
+            return false;
         }
 
         private static bool CheckAdminToken(HttpListenerRequest request)
@@ -3630,8 +3728,13 @@ namespace NetGuard.Server
             lock (_adminLock)
             {
                 AdminSession sess;
-                if (_sessions.TryGetValue(token, out sess) && sess.ExpiresUtc > DateTime.UtcNow)
+                if (_sessions.TryGetValue(token, out sess) && sess != null)
                 {
+                    if (sess.ExpiresUtc <= DateTime.UtcNow || !AdminAccountExistsLocked(sess.User))
+                    {
+                        _sessions.Remove(token);
+                        return false;
+                    }
                     sess.ExpiresUtc = DateTime.UtcNow.AddHours(12); // 滑动续期
                     return true;
                 }
@@ -3644,17 +3747,26 @@ namespace NetGuard.Server
         {
             try
             {
-                string token = ReadAdminToken(request); // FIX C8: 头或 Cookie 都接受
+                string token = ReadAdminToken(request);
                 if (string.IsNullOrEmpty(token)) return "";
                 lock (_adminLock)
                 {
                     AdminSession sess;
-                    if (_sessions.TryGetValue(token, out sess) && sess.ExpiresUtc > DateTime.UtcNow)
-                        return sess.User;
+                    if (_sessions.TryGetValue(token, out sess) && sess != null && sess.ExpiresUtc > DateTime.UtcNow &&
+                        AdminAccountExistsLocked(sess.User)) return sess.User;
+                    if (sess != null) _sessions.Remove(token);
                 }
             }
             catch { }
             return "";
+        }
+
+        private static void RevokeAdminSessionsLocked(string user)
+        {
+            List<string> revoked = new List<string>();
+            foreach (KeyValuePair<string, AdminSession> kv in _sessions)
+                if (kv.Value != null && string.Equals(kv.Value.User, user, StringComparison.Ordinal)) revoked.Add(kv.Key);
+            for (int i = 0; i < revoked.Count; i++) _sessions.Remove(revoked[i]);
         }
 
         // 返回 "OK" 或错误描述
@@ -3675,6 +3787,7 @@ namespace NetGuard.Server
                     if (Sha256Hex(hit.Salt + ":" + oldPw) != hit.Hash) return "旧密码错误";
                     hit.Salt = NewSalt();
                     hit.Hash = Sha256Hex(hit.Salt + ":" + newPw);
+                    RevokeAdminSessionsLocked(user);
                 }
                 SaveAdmins();
                 return "OK";
@@ -3707,6 +3820,7 @@ namespace NetGuard.Server
                     foreach (AdminAccount a in _admins) if (a.User == user) { hit = a; break; }
                     if (hit == null) return "账户不存在";
                     _admins.Remove(hit);
+                    RevokeAdminSessionsLocked(user);
                 }
                 SaveAdmins();
                 return "OK";
@@ -3757,16 +3871,28 @@ namespace NetGuard.Server
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
                 string wm = ExtractJsonVal(json, "watermarkEnabled");
                 if (wm.Length > 0) sb.AppendLine("watermark_enabled=" + ((wm == "1" || wm.ToLower() == "true") ? "1" : "0"));
+                string wmOutline = ExtractJsonVal(json, "wmOutline");
+                if (wmOutline.Length > 0) sb.AppendLine("wm_outline=" + ((wmOutline == "1" || wmOutline.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "screenshot_policy", ExtractJsonVal(json, "screenshotPolicy"));
                 string anti = ExtractJsonVal(json, "antiCapture");
                 if (anti.Length > 0) sb.AppendLine("anti_capture=" + ((anti == "1" || anti.ToLower() == "true") ? "1" : "0"));
                 string be = ExtractJsonVal(json, "badgeEnabled");
                 if (be.Length > 0) sb.AppendLine("badge_enabled=" + ((be == "1" || be.ToLower() == "true") ? "1" : "0"));
-                string bhh = ExtractJsonVal(json, "badgeHideOnHover");
-                if (bhh.Length > 0) sb.AppendLine("badge_hide_on_hover=" + ((bhh == "1" || bhh.ToLower() == "true") ? "1" : "0"));
-                string bha = ExtractJsonVal(json, "badgeHoverAction").ToLower();
-                if (bha != "move" && bha != "none") bha = "hide";
-                KvPut(sb, "badge_hover_action", bha);
+                bool hasBadgeHoverAction = HasJsonField(json, "badgeHoverAction");
+                if (hasBadgeHoverAction)
+                {
+                    string bha = ExtractJsonVal(json, "badgeHoverAction").Trim().ToLowerInvariant();
+                    if (bha != "move" && bha != "none") bha = "hide";
+                    // 新控制台只发 action；旧客户端只认布尔。none=不隐藏，hide/move=隐藏。
+                    sb.AppendLine("badge_hide_on_hover=" + (bha == "none" ? "0" : "1"));
+                    sb.AppendLine("badge_hover_action=" + bha);
+                }
+                else
+                {
+                    // 旧 flat 没有 action 时不得注入新键，保留旧布尔语义。
+                    string bhh = ExtractJsonVal(json, "badgeHideOnHover");
+                    if (bhh.Length > 0) sb.AppendLine("badge_hide_on_hover=" + ((bhh == "1" || bhh.ToLower() == "true") ? "1" : "0"));
+                }
                 string bpm = ExtractJsonVal(json, "badgePerMonitor");
                 if (bpm.Length > 0) sb.AppendLine("badge_per_monitor=" + ((bpm == "1" || bpm.ToLower() == "true") ? "1" : "0"));
                 KvPut(sb, "badge_text", ExtractJsonVal(json, "badgeText"));
@@ -3778,7 +3904,8 @@ namespace NetGuard.Server
                 n = ParseIntRange(ExtractJsonVal(json, "badgePosY"), 0, 1000, -1); if (n >= 0) sb.AppendLine("badge_pos_y=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "badgeBgAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_bg_alpha=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "badgeTextAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("badge_text_alpha=" + n);
-                KvPut(sb, "badge_bg_color", ExtractJsonVal(json, "badgeBgColorRgb"));
+                // 空值必须下行：客户端据此清除 HKLM 自定义底纹并恢复自动反差。
+                sb.AppendLine("badge_bg_color=" + ExtractJsonVal(json, "badgeBgColorRgb").Replace("\r", "").Replace("\n", ""));
                 // v2.26: 存证/取回策略此前只存在于文档，未进入下发链路；这里补上
                 KvPut(sb, "shot_vault", ExtractJsonVal(json, "shot_vault"));
                 n = ParseIntRange(ExtractJsonVal(json, "shot_vault_max_mb"), 50, 10240, -1); if (n >= 0) sb.AppendLine("shot_vault_max_mb=" + n);
@@ -3979,14 +4106,15 @@ namespace NetGuard.Server
             return matched;
         }
 
-        private static void RecordClientHeartbeat(string json, string clientIp)
+        private static void RecordClientHeartbeat(string json, EndpointIdentity identity)
         {
             try
             {
-                string devId = ExtractJsonVal(json, "deviceId");
-                string hostname = ExtractJsonVal(json, "hostname");
-                string ip = ExtractJsonVal(json, "ip");
-                if (string.IsNullOrEmpty(ip)) ip = clientIp;
+                if (identity == null) identity = EndpointIdentityFromJson(json, "");
+                string devId = identity.DeviceId;
+                string hostname = identity.Hostname;
+                string ip = identity.EffectiveIp;
+                string clientIp = identity.RemoteIp;
                 string mac = ExtractJsonVal(json, "mac");
                 string username = ExtractJsonVal(json, "username");
                 string empId = ExtractJsonVal(json, "empId");
@@ -4013,11 +4141,8 @@ namespace NetGuard.Server
                 string sanIp = Sanitize(ip, clientIp);
                 string sanUser = Sanitize(username, "User");
                 string resolvedGroup = ResolveGroupNameCached(sanIp, sanHost);
-                string resolvedPolicyId = ResolvePolicyIdFor(
-                    string.IsNullOrEmpty(devId) ? sanDev : devId,
-                    string.IsNullOrEmpty(username) ? sanUser : username,
-                    sanIp);
-                TargetedPolicy tpNow = ResolveTargetedPolicyCached(sanDev, sanUser, sanIp);
+                string resolvedPolicyId = ResolvePolicyIdFor(identity);
+                TargetedPolicy tpNow = ResolveTargetedPolicyCached(identity);
                 int resolvedRev = tpNow != null ? tpNow.Rev : _policyRev;
 
                 HeartbeatLogTick();
@@ -4173,12 +4298,14 @@ namespace NetGuard.Server
         //        host:PC-BM-* , 用于把"某部门整段 IP / 整批机器名"一次纳入一条策略。
         //        匹配优先级(由特异到宽泛): 精确 deviceId > 精确 username > 精确 ip >
         //        部门标签 (v2.29.2) > ip 前缀 > host 前缀; 同一层级内按策略定义顺序, 先定义先命中。
-        private static TargetedPolicy ResolveTargetedPolicy(string deviceId, string username, string ip)
+        private static TargetedPolicy ResolveTargetedPolicy(EndpointIdentity identity)
         {
-            string d = (deviceId ?? "").Trim().ToLowerInvariant();
-            string u = (username ?? "").Trim().ToLowerInvariant();
-            string i = (ip ?? "").Trim().ToLowerInvariant();
-            if (d.Length == 0 && u.Length == 0 && i.Length == 0) return null;
+            if (identity == null) return null;
+            string d = (identity.DeviceId ?? "").Trim().ToLowerInvariant();
+            string h = (identity.Hostname ?? "").Trim().ToLowerInvariant();
+            string u = (identity.Username ?? "").Trim().ToLowerInvariant();
+            string i = (identity.EffectiveIp ?? "").Trim().ToLowerInvariant();
+            if (d.Length == 0 && h.Length == 0 && u.Length == 0 && i.Length == 0) return null;
             List<TargetedPolicy> snapshot;
             lock (_targetedLock)
             {
@@ -4193,6 +4320,7 @@ namespace NetGuard.Server
                     TargetedPolicy tp = snapshot[k];
                     if (tp.ScopeArr == null || tp.ScopeArr.Length == 0) continue;
                     if (pass == 0 && d.Length > 0 && Array.IndexOf(tp.ScopeArr, d) >= 0) return tp;
+                    if (pass == 0 && h.Length > 0 && Array.IndexOf(tp.ScopeArr, "host:" + h) >= 0) return tp;
                     if (pass == 1 && u.Length > 0 && Array.IndexOf(tp.ScopeArr, u) >= 0) return tp;
                     if (pass == 2 && i.Length > 0 && Array.IndexOf(tp.ScopeArr, i) >= 0) return tp;
                 }
@@ -4202,7 +4330,7 @@ namespace NetGuard.Server
             // ip/host 前缀: "某个部门"比"某段 IP"是更强的管理意图。
             if (d.Length > 0)
             {
-                string deptTag = LookupDeptTag(deviceId);
+                string deptTag = LookupDeptTag(identity.DeviceId);
                 if (deptTag.Length > 0)
                 {
                     string deptToken = "dept:" + deptTag.Trim().ToLowerInvariant();
@@ -4238,13 +4366,8 @@ namespace NetGuard.Server
                 if (bestIp != null) return bestIp;
             }
             // 第 5 轮: 计算机名前缀 (host:PC-BM- 或 host:PC-BM-*)
-            string host = "";
-            try
-            {
-                // deviceId 通常就是计算机名; 复用同一标识做 host 前缀匹配
-                host = d;
-            }
-            catch { }
+            // 只使用 hostname；deviceId 可能是 GUID/MAC，不能冒充主机名。
+            string host = h;
             if (host.Length > 0)
             {
                 TargetedPolicy bestHost = null;
@@ -4542,10 +4665,10 @@ namespace NetGuard.Server
         // 该终端当前应达到的策略版本 (达标率/policySynced 判定基准)
 
         // 控制台策略 id -> 命中的定向策略 id (未命中回退全网默认 id)
-        private static string ResolvePolicyIdFor(string deviceId, string username, string ip)
+        private static string ResolvePolicyIdFor(EndpointIdentity identity)
         {
             // FIX-B B-6b: 走 10s 结果缓存，避免心跳写锁内重复遍历定向策略
-            TargetedPolicy tp = ResolveTargetedPolicyCached(deviceId, username, ip);
+            TargetedPolicy tp = ResolveTargetedPolicyCached(identity);
             return tp != null ? tp.Id : "pol-default-01";
         }
 
@@ -4590,7 +4713,7 @@ namespace NetGuard.Server
                     char c = inner[i];
                     if (inStr)
                     {
-                        if (c == '"' && prev != '\\') inStr = false;
+                        if (c == '"' && !IsJsonQuoteEscaped(inner, i)) inStr = false;
                     }
                     else if (c == '"') { inStr = true; if (depth == 0) start = i; }
                     else if (c == '{')
@@ -4627,7 +4750,7 @@ namespace NetGuard.Server
                 for (int i = objStart; i < json.Length; i++)
                 {
                     char c = json[i];
-                    if (inStr) { if (c == '"' && prev != '\\') inStr = false; }
+                    if (inStr) { if (c == '"' && !IsJsonQuoteEscaped(json, i)) inStr = false; }
                     else if (c == '"') inStr = true;
                     else if (c == '{') depth++;
                     else if (c == '}')
@@ -4811,6 +4934,7 @@ namespace NetGuard.Server
         #region Console Policy Persistence (UI 双存储: 终端扁平配置 + 控制台策略原件)
 
         private static string _uiPoliciesJson = "[]";
+        private static readonly object _uiPoliciesLock = new object();
         private static readonly string UiPoliciesFile = DataPath("watermark_policy_ui.json");
 
         // 启动时恢复上次控制台保存的策略 (解决"刷新后变回默认配置"问题)
@@ -4830,23 +4954,40 @@ namespace NetGuard.Server
 
         private static void SaveUiPolicies(string rawPolicyJson)
         {
-            // 规范化为数组存储: 控制台提交的是单个策略对象, GET /api/policies 必须返回数组,
-            // 否则前端把对象当数组渲染会白屏
-            string normalized = rawPolicyJson == null ? "[]" : rawPolicyJson.Trim();
-            if (normalized.StartsWith("{"))
+            // 控制台每次提交一个策略对象：按 id upsert，不能把现有策略库整体覆盖成 [body]。
+            string normalized = rawPolicyJson == null ? "" : rawPolicyJson.Trim();
+            if (!normalized.StartsWith("{")) return;
+            lock (_uiPoliciesLock)
             {
-                normalized = "[" + normalized + "]";
+                List<string> policies = SplitTopLevelJsonObjects(
+                    string.IsNullOrEmpty(_uiPoliciesJson) ? "[]" : _uiPoliciesJson);
+                string id = ExtractJsonString(normalized, "id");
+                bool replaced = false;
+                for (int i = 0; i < policies.Count; i++)
+                {
+                    if (!string.Equals(ExtractJsonString(policies[i], "id"), id, StringComparison.OrdinalIgnoreCase)) continue;
+                    policies[i] = normalized;
+                    replaced = true;
+                    break;
+                }
+                if (!replaced) policies.Add(normalized);
+                _uiPoliciesJson = "[" + string.Join(",", policies.ToArray()) + "]";
+                try { WriteFileAtomic(UiPoliciesFile, _uiPoliciesJson); } // FIX C14: 原子写
+                catch { }
             }
-            else if (!normalized.StartsWith("["))
+        }
+
+        // 删除路径已经得到完整的新数组，直接替换；普通保存绝不走这个入口。
+        private static void ReplaceUiPolicies(string arrayJson)
+        {
+            string normalized = string.IsNullOrEmpty(arrayJson) ? "[]" : arrayJson.Trim();
+            if (!normalized.StartsWith("[")) normalized = "[]";
+            lock (_uiPoliciesLock)
             {
-                normalized = "[]";
+                _uiPoliciesJson = normalized;
+                try { WriteFileAtomic(UiPoliciesFile, normalized); }
+                catch { }
             }
-            _uiPoliciesJson = normalized;
-            try
-            {
-                WriteFileAtomic(UiPoliciesFile, normalized); // FIX C14: 原子写
-            }
-            catch { }
         }
 
         // 从控制台策略数组中删除指定 id 的策略 (括号配平拆分, 防止嵌套对象误删)
@@ -4869,7 +5010,7 @@ namespace NetGuard.Server
                     char c = inner[i];
                     if (inStr)
                     {
-                        if (c == '"' && prev != '\\') inStr = false;
+                        if (c == '"' && !IsJsonQuoteEscaped(inner, i)) inStr = false;
                     }
                     else
                     {
@@ -4903,7 +5044,7 @@ namespace NetGuard.Server
                 if (!found) return false;
 
                 string rebuilt = "[" + string.Join(",", kept.ToArray()) + "]";
-                SaveUiPolicies(rebuilt);
+                ReplaceUiPolicies(rebuilt);
                 return true;
             }
             catch { return false; }
@@ -5061,30 +5202,49 @@ namespace NetGuard.Server
             else if (HasJsonField(currentFlat, "adaptiveColor")) adaptive = ExtractJsonBool(currentFlat, "adaptiveColor");
             else adaptive = true;
 
+            string visibleWatermark = ExtractRawJsonObject(policyJson, "visibleWatermark");
             bool watermarkEnabled;
             if (HasJsonField(policyJson, "watermarkEnabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermarkEnabled");
             else if (HasJsonField(policyJson, "watermark_enabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermark_enabled");
-            else if (HasJsonField(policyJson, "visibleWatermark") && HasJsonField(ExtractJsonVal(policyJson, "visibleWatermark"), "enabled"))
-                watermarkEnabled = ExtractJsonBool(ExtractJsonVal(policyJson, "visibleWatermark"), "enabled");
+            else if (!string.IsNullOrEmpty(visibleWatermark) && HasJsonField(visibleWatermark, "enabled"))
+                watermarkEnabled = ExtractJsonBool(visibleWatermark, "enabled");
             else if (HasJsonField(currentFlat, "watermarkEnabled")) watermarkEnabled = ExtractJsonBool(currentFlat, "watermarkEnabled");
             else watermarkEnabled = true;
+
+            // 平铺文字描边默认关闭: 旧策略缺键时保持细字单遍填充。
+            bool wmOutline;
+            if (HasJsonField(policyJson, "wmOutline")) wmOutline = ExtractJsonBool(policyJson, "wmOutline");
+            else if (HasJsonField(currentFlat, "wmOutline")) wmOutline = ExtractJsonBool(currentFlat, "wmOutline");
+            else wmOutline = false;
 
             // 7) 右上角标语模块 (v2.9): 与平铺水印相互独立的第二个模块, 字段缺失时回退旧值/默认
             bool badgeEnabled;
             if (HasJsonField(policyJson, "badgeEnabled")) badgeEnabled = ExtractJsonBool(policyJson, "badgeEnabled");
             else if (HasJsonField(currentFlat, "badgeEnabled")) badgeEnabled = ExtractJsonBool(currentFlat, "badgeEnabled");
             else badgeEnabled = true;
-            bool badgeHideOnHover;
-            if (HasJsonField(policyJson, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(policyJson, "badgeHideOnHover");
-            else if (HasJsonField(currentFlat, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(currentFlat, "badgeHideOnHover");
-            else badgeHideOnHover = true;
+            bool policyHasBadgeAction = HasJsonField(policyJson, "badgeHoverAction");
+            bool currentHasBadgeAction = HasJsonField(currentFlat, "badgeHoverAction");
             string badgeHoverAction;
-            if (HasJsonField(policyJson, "badgeHoverAction")) badgeHoverAction = ExtractJsonString(policyJson, "badgeHoverAction");
-            else if (HasJsonField(currentFlat, "badgeHoverAction")) badgeHoverAction = ExtractJsonString(currentFlat, "badgeHoverAction");
+            if (policyHasBadgeAction) badgeHoverAction = ExtractJsonString(policyJson, "badgeHoverAction");
+            else if (currentHasBadgeAction) badgeHoverAction = ExtractJsonString(currentFlat, "badgeHoverAction");
             else badgeHoverAction = "hide";
             badgeHoverAction = badgeHoverAction.Trim().ToLowerInvariant();
             if (badgeHoverAction.Length > 16) badgeHoverAction = badgeHoverAction.Substring(0, 16);
             if (badgeHoverAction != "move" && badgeHoverAction != "none") badgeHoverAction = "hide";
+            bool badgeHideOnHover;
+            if (policyHasBadgeAction || currentHasBadgeAction)
+            {
+                // action 是新控制台真值来源，同时生成旧客户端所需的布尔键。
+                badgeHideOnHover = badgeHoverAction != "none";
+            }
+            else
+            {
+                // 兼容完全没有 action 的旧 flat：保留旧布尔，不强制改回 hide。
+                if (HasJsonField(policyJson, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(policyJson, "badgeHideOnHover");
+                else if (HasJsonField(currentFlat, "badgeHideOnHover")) badgeHideOnHover = ExtractJsonBool(currentFlat, "badgeHideOnHover");
+                else badgeHideOnHover = true;
+                badgeHoverAction = badgeHideOnHover ? "hide" : "none";
+            }
             bool badgePerMonitor;
             if (HasJsonField(policyJson, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(policyJson, "badgePerMonitor");
             else if (HasJsonField(currentFlat, "badgePerMonitor")) badgePerMonitor = ExtractJsonBool(currentFlat, "badgePerMonitor");
@@ -5175,6 +5335,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"screenshotPolicy\": ").Append(JsonQuote(screenshotPolicy)).Append(",\n");
             sbFlat.Append("  \"adaptiveColor\": ").Append(adaptive ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"watermarkEnabled\": ").Append(watermarkEnabled ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"wmOutline\": ").Append(wmOutline ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHideOnHover\": ").Append(badgeHideOnHover ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHoverAction\": ").Append(JsonQuote(badgeHoverAction)).Append(",\n");
@@ -5219,19 +5380,54 @@ namespace NetGuard.Server
             "shot_vault_max_mb", "shot_vault_days"
         };
         private static readonly string[] FlatBoolFields = new string[] {
-            "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "badgeEnabled", "badgeHideOnHover", "badgePerMonitor"
+            "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "wmOutline", "badgeEnabled", "badgeHideOnHover", "badgePerMonitor"
         };
+        // BuildFlatConfigFromPolicy 的缺省值统一表：历史 flat/差异策略缺键时不能落 0/false。
+        private static string DefaultFlatValue(string key)
+        {
+            switch (key)
+            {
+                case "opacity": return "31";                 // 0.12 * 255，同 BuildFlatConfigFromPolicy
+                case "fontSize": return "16";
+                case "lineSpacing": return "1.45";
+                case "spacingX": return "380";
+                case "spacingY": return "240";
+                case "angle": return "-22";
+                case "tileOffsetX": return "-100";
+                case "tileOffsetY": return "40";
+                case "adaptiveStrength": return "80";
+                case "badgeFontSize": return "17";
+                case "badgeMarginRight": return "40";
+                case "badgeMarginTop": return "14";
+                case "badgePosX": return "1000";
+                case "badgePosY": return "0";
+                case "badgeBgAlpha": return "80";
+                case "badgeTextAlpha": return "235";
+                case "shot_vault_max_mb": return "512";
+                case "shot_vault_days": return "90";
+                case "isBold": return "false";
+                case "antiCapture": return "false";         // 默认 screenshotPolicy=audit
+                case "adaptiveColor": return "true";
+                case "watermarkEnabled": return "true";
+                case "wmOutline": return "false";
+                case "badgeEnabled": return "true";
+                case "badgeHideOnHover": return "true";
+                case "badgePerMonitor": return "true";
+            }
+            return "";
+        }
+
         private static bool FlatBoolValue(string json, string key)
         {
-            // 新键默认 true: 旧全局/历史 flat 缺字段时不能按普通 bool 的缺省 false 处理。
-            if ((key == "badgeHideOnHover" || key == "badgePerMonitor") && !HasJsonField(json, key)) return true;
-            return ExtractJsonBool(json, key);
+            if (HasJsonField(json, key)) return ExtractJsonBool(json, key);
+            string def = DefaultFlatValue(key);
+            return def == "true" || def == "1";
         }
 
         /// <summary>把"差异 JSON"覆盖到当前全局 flat 上, 生成该定向策略的有效 flat。</summary>
         private static string BuildEffectiveFlat(string overrideJson, string baseFlat)
         {
-            if (string.IsNullOrEmpty(overrideJson)) return baseFlat;
+            if (string.IsNullOrEmpty(overrideJson)) overrideJson = "{}";
             if (string.IsNullOrEmpty(baseFlat)) baseFlat = "{}";
             StringBuilder sb = new StringBuilder();
             sb.Append("{");
@@ -5239,6 +5435,8 @@ namespace NetGuard.Server
             for (int i = 0; i < FlatStringFields.Length; i++)
             {
                 string key = FlatStringFields[i];
+                if (key == "badgeHoverAction" && !HasJsonField(overrideJson, key) && !HasJsonField(baseFlat, key))
+                    continue; // 旧 flat 没有 action 就保持缺键，KV 不注入新行为
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(src, key)));
@@ -5250,6 +5448,12 @@ namespace NetGuard.Server
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
                 double d = ExtractJsonNumber(src, key);
                 if (double.IsNaN(d)) d = ExtractJsonNumber(baseFlat, key);
+                if (double.IsNaN(d))
+                {
+                    string def = DefaultFlatValue(key);
+                    if (!double.TryParse(def, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out d)) d = 0;
+                }
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":");
                 if (key == "lineSpacing")
@@ -5271,7 +5475,15 @@ namespace NetGuard.Server
             {
                 string key = FlatBoolFields[i];
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
-                bool b = FlatBoolValue(src, key);
+                bool b;
+                if (key == "badgeHideOnHover")
+                {
+                    string actionSrc = HasJsonField(overrideJson, "badgeHoverAction") ? overrideJson : baseFlat;
+                    if (HasJsonField(actionSrc, "badgeHoverAction"))
+                        b = ExtractJsonString(actionSrc, "badgeHoverAction").Trim().ToLowerInvariant() != "none";
+                    else b = FlatBoolValue(src, key);
+                }
+                else b = FlatBoolValue(src, key);
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(b ? "true" : "false");
                 first = false;
@@ -5534,6 +5746,43 @@ namespace NetGuard.Server
             if (!SkipJsonValue(json, ref pos, 0)) return false;
             SkipJsonWhitespace(json, ref pos);
             return pos == json.Length;
+        }
+
+        // 审计上报只接受一个事件对象，或“每个元素均为事件对象”的完整数组。
+        // 不接受标量、混合数组、残缺对象或尾随垃圾，避免污染查询响应。
+        private static bool IsValidJsonArrayOrObject(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return false;
+            int pos = 0;
+            SkipJsonWhitespace(json, ref pos);
+            if (pos >= json.Length) return false;
+            if (json[pos] == '{') return IsValidJsonObject(json);
+            if (json[pos] != '[') return false;
+            pos++;
+            SkipJsonWhitespace(json, ref pos);
+            if (pos < json.Length && json[pos] == ']')
+            {
+                pos++;
+                SkipJsonWhitespace(json, ref pos);
+                return pos == json.Length;
+            }
+            while (pos < json.Length)
+            {
+                if (json[pos] != '{') return false;
+                if (!SkipJsonValue(json, ref pos, 0)) return false;
+                SkipJsonWhitespace(json, ref pos);
+                if (pos >= json.Length) return false;
+                if (json[pos] == ']')
+                {
+                    pos++;
+                    SkipJsonWhitespace(json, ref pos);
+                    return pos == json.Length;
+                }
+                if (json[pos] != ',') return false;
+                pos++;
+                SkipJsonWhitespace(json, ref pos);
+            }
+            return false;
         }
 
         private static void SkipJsonWhitespace(string json, ref int pos)
@@ -6022,7 +6271,14 @@ namespace NetGuard.Server
         //   服务端用同一把烘焙密钥解密 -> 控制台直接下载 PNG。
         //   走客户端出站通道, 无需给 5000 台客户端开任何入站端口/防火墙规则。
         // ══════════════════════════════════════════════════════════════
-        private class FetchTask { public string Path; public DateTime Created; public string RequestedBy; }
+        private class FetchTask
+        {
+            public string Path;
+            public DateTime Created;
+            public string RequestedBy;
+            public bool UploadInProgress;
+            public bool Consumed;
+        }
         private static readonly Dictionary<string, FetchTask> _pendingFetch =
             new Dictionary<string, FetchTask>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _fetchLock = new object();
@@ -6273,6 +6529,25 @@ namespace NetGuard.Server
             return "clipboard";
         }
 
+        private static string NormalizeFetchPath(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path)) return "";
+                string local = path.Trim().Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                if (local.Length == 0) return "";
+                return Path.GetFullPath(local).Replace('\\', '/').TrimEnd('/');
+            }
+            catch { return ""; }
+        }
+
+        private static bool FetchPathsEqual(string left, string right)
+        {
+            string a = NormalizeFetchPath(left);
+            string b = NormalizeFetchPath(right);
+            return a.Length > 0 && b.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static string EvidenceShotId(string path, string fallback)
         {
             string normalized = string.IsNullOrEmpty(path) ? fallback : path.Replace('\\', '/');
@@ -6481,7 +6756,7 @@ namespace NetGuard.Server
                 char c = inner[i];
                 if (inStr)
                 {
-                    if (c == '"' && prev != '\\') inStr = false;
+                    if (c == '"' && !IsJsonQuoteEscaped(inner, i)) inStr = false;
                 }
                 else
                 {
@@ -6793,7 +7068,7 @@ namespace NetGuard.Server
                     sb.AppendFormat("\"group\":\"{0}\",", JsonEscape(kvp.Group));
                     sb.AppendFormat("\"agentVersion\":\"{0}\",", agentVer);
                     sb.AppendFormat("\"status\":\"{0}\",", status);
-                    sb.AppendFormat("\"policyId\":\"{0}\",", string.IsNullOrEmpty(kvp.PolicyId) ? "pol-default-01" : kvp.PolicyId);
+                    sb.AppendFormat("\"policyId\":\"{0}\",", JsonEscape(string.IsNullOrEmpty(kvp.PolicyId) ? "pol-default-01" : kvp.PolicyId));
                     // v2.8: 策略版本达标判定 —— 终端回报 appliedRev 达到其**应得**版本
                     // (全网默认 _policyRev 或命中的定向策略 rev) 即视为已同步
                     bool policyMatched = (ExpectedRevOf(kvp) <= 0) || (kvp.AppliedRev >= ExpectedRevOf(kvp));
