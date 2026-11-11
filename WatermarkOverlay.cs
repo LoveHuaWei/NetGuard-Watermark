@@ -326,6 +326,415 @@ namespace NetGuard.Watermark
         }
     }
 
+    internal enum DisplayAffinityState { Unknown, NonBlock, Block }
+
+    internal enum SampleRejection
+    {
+        None, StaleTopology, AffinityEpochChanged, ProtectedOrUnknown,
+        NonInteractive, CaptureFailed
+    }
+
+    internal struct AffinitySessionSnapshot
+    {
+        public readonly long Epoch;
+        public readonly bool Interactive;
+        public readonly DisplayAffinityState ActualAffinity;
+        public readonly string ScreenshotPolicy;
+
+        public AffinitySessionSnapshot(long epoch, bool interactive,
+            DisplayAffinityState actualAffinity, string screenshotPolicy)
+        {
+            Epoch = epoch;
+            Interactive = interactive;
+            ActualAffinity = actualAffinity;
+            ScreenshotPolicy = screenshotPolicy;
+        }
+    }
+
+    internal sealed class AffinitySessionTracker
+    {
+        private readonly object _sync = new object();
+        private long _epoch;
+        private bool _interactive = true;
+        private DisplayAffinityState _actualAffinity = DisplayAffinityState.Unknown;
+
+        public AffinitySessionSnapshot Snapshot()
+        {
+            lock (_sync)
+            {
+                return new AffinitySessionSnapshot(_epoch, _interactive, _actualAffinity, "");
+            }
+        }
+
+        public void OnAffinityApplied(DisplayAffinityState actualState)
+        {
+            lock (_sync)
+            {
+                _actualAffinity = actualState;
+                _epoch++;
+            }
+        }
+
+        public void OnAffinityUnknown()
+        {
+            lock (_sync)
+            {
+                _actualAffinity = DisplayAffinityState.Unknown;
+                _epoch++;
+            }
+        }
+
+        public void OnSessionChanged(bool interactive)
+        {
+            lock (_sync)
+            {
+                if (_interactive == interactive) return;
+                _interactive = interactive;
+                _epoch++;
+            }
+        }
+    }
+
+    internal sealed class SamplingSnapshot
+    {
+        public readonly TopologySnapshot Topology;
+        public readonly AffinitySessionSnapshot Affinity;
+
+        public SamplingSnapshot(TopologySnapshot topology, AffinitySessionSnapshot affinity)
+        {
+            Topology = topology;
+            Affinity = affinity;
+        }
+    }
+
+    internal sealed class MonitorSampleResult
+    {
+        public MonitorKey Key;
+        public long Generation;
+        public long StartEpoch;
+        public long EndEpoch;
+        public bool Interactive;
+        public DisplayAffinityState StartAffinity;
+        public DisplayAffinityState EndAffinity;
+        public bool CaptureSucceeded;
+        public int Luminance;
+        public string Error;
+    }
+
+    internal static class SampleTrust
+    {
+        public static SampleRejection Validate(MonitorSampleResult result, SamplingSnapshot current)
+        {
+            if (current == null || current.Topology == null) return SampleRejection.StaleTopology;
+            if (result == null || result.Generation != current.Topology.Generation ||
+                !ContainsKey(current.Topology, result.Key)) return SampleRejection.StaleTopology;
+            if (result.StartEpoch != result.EndEpoch || result.StartEpoch != current.Affinity.Epoch)
+                return SampleRejection.AffinityEpochChanged;
+            if (!result.Interactive || !current.Affinity.Interactive) return SampleRejection.NonInteractive;
+            if (result.StartAffinity != DisplayAffinityState.NonBlock ||
+                result.EndAffinity != DisplayAffinityState.NonBlock ||
+                current.Affinity.ActualAffinity != DisplayAffinityState.NonBlock)
+                return SampleRejection.ProtectedOrUnknown;
+            if (!result.CaptureSucceeded || result.Luminance < 0 || result.Luminance > 255)
+                return SampleRejection.CaptureFailed;
+            return SampleRejection.None;
+        }
+
+        internal static bool ContainsKey(TopologySnapshot topology, MonitorKey key)
+        {
+            if (topology == null) return false;
+            for (int i = 0; i < topology.Monitors.Count; i++)
+            {
+                if (topology.Monitors[i].Equals(key)) return true;
+            }
+            return false;
+        }
+    }
+
+    internal interface IMonitorPixelSampler
+    {
+        bool TryCapture(MonitorKey monitor, Bitmap reusable128x72,
+            out int medianLuminance, out string error);
+    }
+
+    internal sealed class MonitorSamplingWorker : IDisposable
+    {
+        private readonly object _runSync = new object();
+        private readonly IMonitorPixelSampler _sampler;
+        private readonly Func<SamplingSnapshot> _currentSnapshot;
+        private readonly MonitorBucketCache _cache = new MonitorBucketCache();
+        private readonly Bitmap _bitmap = new Bitmap(128, 72, PixelFormat.Format24bppRgb);
+        private bool _disposed;
+
+        internal event Action<MonitorKey> BucketChanged;
+        internal event Action<MonitorKey, int> SampleCommitted;
+        internal MonitorBucketCache Cache { get { return _cache; } }
+
+        public MonitorSamplingWorker(IMonitorPixelSampler sampler, Func<SamplingSnapshot> currentSnapshot)
+        {
+            if (sampler == null) throw new ArgumentNullException("sampler");
+            if (currentSnapshot == null) throw new ArgumentNullException("currentSnapshot");
+            _sampler = sampler;
+            _currentSnapshot = currentSnapshot;
+        }
+
+        public void RunOnce()
+        {
+            lock (_runSync)
+            {
+                if (_disposed) return;
+                SamplingSnapshot listed = _currentSnapshot();
+                if (listed == null || listed.Topology == null) return;
+                for (int i = 0; i < listed.Topology.Monitors.Count; i++)
+                {
+                    MonitorKey key = listed.Topology.Monitors[i];
+                    SamplingSnapshot start = _currentSnapshot();
+                    if (start == null || start.Topology == null) continue;
+                    MonitorSampleResult result = new MonitorSampleResult();
+                    result.Key = key;
+                    result.Generation = start.Topology.Generation;
+                    result.StartEpoch = start.Affinity.Epoch;
+                    result.Interactive = start.Affinity.Interactive;
+                    result.StartAffinity = start.Affinity.ActualAffinity;
+                    result.Luminance = 0;
+                    result.Error = "";
+                    if (start.Affinity.Interactive && start.Affinity.ActualAffinity == DisplayAffinityState.NonBlock)
+                    {
+                        try
+                        {
+                            int luminance;
+                            string error;
+                            result.CaptureSucceeded = _sampler.TryCapture(key, _bitmap, out luminance, out error);
+                            result.Luminance = luminance;
+                            result.Error = error;
+                        }
+                        catch (Exception ex)
+                        {
+                            result.CaptureSucceeded = false;
+                            result.Error = ex.GetType().Name;
+                        }
+                    }
+                    else
+                    {
+                        result.CaptureSucceeded = false;
+                        result.Error = start.Affinity.Interactive ? "protected or unknown" : "noninteractive";
+                    }
+
+                    SamplingSnapshot current = _currentSnapshot();
+                    if (current == null || current.Topology == null) continue;
+                    result.EndEpoch = current.Affinity.Epoch;
+                    result.EndAffinity = current.Affinity.ActualAffinity;
+                    result.Interactive = result.Interactive && current.Affinity.Interactive;
+                    SampleRejection rejection = SampleTrust.Validate(result, current);
+                    if (rejection == SampleRejection.None)
+                    {
+                        bool changed = _cache.UpdateTrusted(key, result.Luminance);
+                        try { if (SampleCommitted != null) SampleCommitted(key, result.Luminance); } catch { }
+                        if (changed)
+                        {
+                            try { if (BucketChanged != null) BucketChanged(key); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        _cache.Prune(current.Topology);
+                        if (SampleTrust.ContainsKey(current.Topology, key)) _cache.MarkSampleFailed(key);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_runSync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _bitmap.Dispose();
+                IDisposable sampler = _sampler as IDisposable;
+                if (sampler != null) sampler.Dispose();
+            }
+        }
+    }
+
+    internal sealed class BackgroundSamplingCoordinator : IDisposable
+    {
+        private readonly object _runSync = new object();
+        private readonly MonitorSamplingWorker _watermarkWorker;
+        private readonly IMonitorPixelSampler _badgeSampler;
+        private readonly Func<SamplingSnapshot> _currentSnapshot;
+        private readonly Func<bool> _adaptiveColor;
+        private readonly Func<bool> _automaticBadge;
+        private readonly Action<int> _commitBadgeLuminance;
+        private readonly Bitmap _badgeBitmap = new Bitmap(128, 72, PixelFormat.Format24bppRgb);
+        private bool _disposed;
+
+        public BackgroundSamplingCoordinator(MonitorSamplingWorker watermarkWorker,
+            IMonitorPixelSampler badgeSampler, Func<SamplingSnapshot> currentSnapshot,
+            Func<bool> adaptiveColor, Func<bool> automaticBadge, Action<int> commitBadgeLuminance)
+        {
+            if (watermarkWorker == null) throw new ArgumentNullException("watermarkWorker");
+            if (badgeSampler == null) throw new ArgumentNullException("badgeSampler");
+            if (currentSnapshot == null) throw new ArgumentNullException("currentSnapshot");
+            if (adaptiveColor == null) throw new ArgumentNullException("adaptiveColor");
+            if (automaticBadge == null) throw new ArgumentNullException("automaticBadge");
+            if (commitBadgeLuminance == null) throw new ArgumentNullException("commitBadgeLuminance");
+            _watermarkWorker = watermarkWorker;
+            _badgeSampler = badgeSampler;
+            _currentSnapshot = currentSnapshot;
+            _adaptiveColor = adaptiveColor;
+            _automaticBadge = automaticBadge;
+            _commitBadgeLuminance = commitBadgeLuminance;
+        }
+
+        public void RunOnce()
+        {
+            lock (_runSync)
+            {
+                if (_disposed) return;
+                if (_adaptiveColor()) _watermarkWorker.RunOnce();
+                if (_automaticBadge()) SampleWholeScreenBadgeLuminance();
+            }
+        }
+
+        private void SampleWholeScreenBadgeLuminance()
+        {
+            SamplingSnapshot start = _currentSnapshot();
+            if (start == null || start.Topology == null || !start.Affinity.Interactive ||
+                start.Affinity.ActualAffinity != DisplayAffinityState.NonBlock) return;
+            MonitorKey wholeScreen = new MonitorKey("WHOLE_SCREEN", start.Topology.VirtualBounds);
+            int luminance;
+            string error;
+            bool captured;
+            try { captured = _badgeSampler.TryCapture(wholeScreen, _badgeBitmap, out luminance, out error); }
+            catch { return; }
+            SamplingSnapshot current = _currentSnapshot();
+            if (!captured || luminance < 0 || luminance > 255 || current == null || current.Topology == null ||
+                current.Topology.Generation != start.Topology.Generation ||
+                current.Affinity.Epoch != start.Affinity.Epoch || !current.Affinity.Interactive ||
+                current.Affinity.ActualAffinity != DisplayAffinityState.NonBlock) return;
+            _commitBadgeLuminance(luminance);
+        }
+
+        public void Dispose()
+        {
+            lock (_runSync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _badgeBitmap.Dispose();
+                _watermarkWorker.Dispose();
+                IDisposable sampler = _badgeSampler as IDisposable;
+                if (sampler != null) sampler.Dispose();
+            }
+        }
+    }
+
+    internal sealed class GdiMonitorPixelSampler : IMonitorPixelSampler
+    {
+        private const uint SRCCOPY = 0x00CC0020;
+        private const int HALFTONE = 4;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+            IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
+
+        public bool TryCapture(MonitorKey monitor, Bitmap reusable128x72,
+            out int medianLuminance, out string error)
+        {
+            medianLuminance = 0;
+            error = "";
+            if (reusable128x72 == null || reusable128x72.Width != 128 || reusable128x72.Height != 72 ||
+                reusable128x72.PixelFormat != PixelFormat.Format24bppRgb ||
+                monitor.Bounds.Width <= 0 || monitor.Bounds.Height <= 0)
+            {
+                error = "invalid capture dimensions";
+                return false;
+            }
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero)
+            {
+                error = "GetDC failed";
+                return false;
+            }
+            try
+            {
+                using (Graphics g = Graphics.FromImage(reusable128x72))
+                {
+                    IntPtr dstDc = g.GetHdc();
+                    try
+                    {
+                        if (SetStretchBltMode(dstDc, HALFTONE) == 0 || !SetBrushOrgEx(dstDc, 0, 0, IntPtr.Zero) ||
+                            !StretchBlt(dstDc, 0, 0, 128, 72, screenDc, monitor.Bounds.X, monitor.Bounds.Y,
+                                monitor.Bounds.Width, monitor.Bounds.Height, SRCCOPY))
+                        {
+                            error = "StretchBlt failed";
+                            return false;
+                        }
+                    }
+                    finally { g.ReleaseHdc(dstDc); }
+                }
+                BitmapData bd = reusable128x72.LockBits(new Rectangle(0, 0, 128, 72),
+                    ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int stride = bd.Stride;
+                    if (bd.Width != 128 || bd.Height != 72 || stride <= 0)
+                    {
+                        error = "LockBits layout failed";
+                        return false;
+                    }
+                    int bytes = stride * 72;
+                    byte[] buf = new byte[bytes];
+                    Marshal.Copy(bd.Scan0, buf, 0, bytes);
+                    List<int> lums = new List<int>(40);
+                    for (int gy = 0; gy < 5; gy++)
+                    {
+                        int py = (gy * 2 + 1) * 72 / 10;
+                        for (int gx = 0; gx < 8; gx++)
+                        {
+                            int px = (gx * 2 + 1) * 128 / 16;
+                            int off = py * stride + px * 3;
+                            if (off + 2 >= bytes) continue;
+                            int b = buf[off];
+                            int gg = buf[off + 1];
+                            int r = buf[off + 2];
+                            lums.Add((r * 299 + gg * 587 + b * 114) / 1000);
+                        }
+                    }
+                    if (lums.Count != 40)
+                    {
+                        error = "sample points unavailable";
+                        return false;
+                    }
+                    lums.Sort();
+                    medianLuminance = lums[lums.Count / 2];
+                    return true;
+                }
+                finally { reusable128x72.UnlockBits(bd); }
+            }
+            catch (Exception ex)
+            {
+                medianLuminance = 0;
+                error = ex.GetType().Name;
+                return false;
+            }
+            finally { ReleaseDC(IntPtr.Zero, screenDc); }
+        }
+    }
+
     public class WatermarkForm : Form
     {
         // Window Extended Styles
@@ -721,7 +1130,10 @@ namespace NetGuard.Watermark
         // v3.0.16: 每屏独立悬停态。持久状态按 MonitorKey 保存, Screen.AllScreens 枚举顺序
         // 不再拥有悬停/标语区域身份; List 仅是按 canonical topology 生成的当帧渲染投影。
         private readonly TopologyTracker _topologyTracker = new TopologyTracker();
-        private readonly MonitorBucketCache _monitorBucketCache = new MonitorBucketCache();
+        private readonly MonitorBucketCache _monitorBucketCache;
+        private readonly AffinitySessionTracker _affinitySessionTracker = new AffinitySessionTracker();
+        private readonly MonitorSamplingWorker _monitorSamplingWorker;
+        private readonly BackgroundSamplingCoordinator _samplingCoordinator;
         private readonly Dictionary<MonitorKey, bool> _badgeHoverByMonitorKey = new Dictionary<MonitorKey, bool>();
         private readonly Dictionary<MonitorKey, Rectangle> _badgeRectByMonitorKey = new Dictionary<MonitorKey, Rectangle>();
         private List<MonitorKey> _badgeMonitorKeyCache = null;       // 与 _badgeRectCache 同序的 canonical key 投影
@@ -858,6 +1270,34 @@ namespace NetGuard.Watermark
 
         public WatermarkForm()
         {
+            _monitorSamplingWorker = new MonitorSamplingWorker(new GdiMonitorPixelSampler(), CurrentSamplingSnapshot);
+            _monitorBucketCache = _monitorSamplingWorker.Cache;
+            _samplingCoordinator = new BackgroundSamplingCoordinator(_monitorSamplingWorker,
+                new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
+                delegate { return _adaptiveColor; }, delegate { return _badgeBgR < 0; },
+                delegate(int luminance) { _bgLuminance = luminance; });
+            _monitorSamplingWorker.SampleCommitted += delegate(MonitorKey key, int luminance)
+            {
+                // The global value remains only the legacy single-monitor input. Multi-monitor
+                // watermark buckets live exclusively in MonitorBucketCache.
+                TopologySnapshot topology = _topologyTracker.Current;
+                if (topology != null && topology.Monitors.Count == 1 && topology.Monitors[0].Equals(key))
+                    _bgLuminance = luminance;
+            };
+            _monitorSamplingWorker.BucketChanged += delegate(MonitorKey key)
+            {
+                try
+                {
+                    if (!this.IsHandleCreated) return;
+                    this.BeginInvoke((MethodInvoker)delegate
+                    {
+                        _lastRenderSig = "";
+                        SafeRedrawLayeredWatermark();
+                    });
+                }
+                catch { }
+            };
+
             // 0. 开启高 DPI 感知 (Windows 7/8/10/11 通用，防止 125%/150% 缩放导致虚拟全屏像素错位)
             try { SetProcessDPIAware(); } catch { }
 
@@ -899,7 +1339,7 @@ namespace NetGuard.Watermark
                 {
                     if (e.Reason == SessionSwitchReason.SessionUnlock)
                     {
-                        _uiSessionLocked = false;
+                        PublishSessionState(true);
                         Interlocked.Exchange(ref _uiWatchdogSuppressUntilTicks, DateTime.Now.Ticks + 15L * TimeSpan.TicksPerSecond);
                         BeatUi("unlock");
                     }
@@ -908,13 +1348,13 @@ namespace NetGuard.Watermark
                              e.Reason == SessionSwitchReason.RemoteDisconnect)
                     {
                         // 锁屏/RDP 断开时桌面线程可能长时间不泵消息, 看门狗不得误杀
-                        _uiSessionLocked = true;
+                        PublishSessionState(false);
                         BeatUi("session-locked");
                     }
                     else if (e.Reason == SessionSwitchReason.ConsoleConnect ||
                              e.Reason == SessionSwitchReason.RemoteConnect)
                     {
-                        _uiSessionLocked = false;
+                        PublishSessionState(true);
                         Interlocked.Exchange(ref _uiWatchdogSuppressUntilTicks, DateTime.Now.Ticks + 15L * TimeSpan.TicksPerSecond);
                         BeatUi("session-connected");
                     }
@@ -948,7 +1388,7 @@ namespace NetGuard.Watermark
                 {
                     while (true)
                     {
-                        try { SampleBackgroundLuminance(); } catch { }
+                        try { _samplingCoordinator.RunOnce(); } catch { }
                         // FIX-B B-2: 采样周期 3 秒 -> 10 秒 (背景亮度是慢变量, 10 秒足够)
                         try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
                     }
@@ -1113,6 +1553,30 @@ namespace NetGuard.Watermark
             });
         }
 
+        private SamplingSnapshot CurrentSamplingSnapshot()
+        {
+            AffinitySessionSnapshot affinity = _affinitySessionTracker.Snapshot();
+            return new SamplingSnapshot(_topologyTracker.Current, new AffinitySessionSnapshot(
+                affinity.Epoch, affinity.Interactive, affinity.ActualAffinity, _screenshotPolicy));
+        }
+
+        private void PublishSessionState(bool interactive)
+        {
+            try
+            {
+                // Preserve the watchdog's immediate lock view, but publish sampling epochs on UI.
+                _uiSessionLocked = !interactive;
+                if (Thread.CurrentThread.ManagedThreadId != _uiThreadId)
+                {
+                    if (!this.IsHandleCreated) return;
+                    this.BeginInvoke((MethodInvoker)delegate { _affinitySessionTracker.OnSessionChanged(interactive); });
+                    return;
+                }
+                _affinitySessionTracker.OnSessionChanged(interactive);
+            }
+            catch { }
+        }
+
         /// <summary>v2.26: 显示器/会话变化统一回 UI 线程处理, 避免跨线程 SetBounds/UpdateLayeredWindow。</summary>
         private void OnDisplaySettingsChanged()
         {
@@ -1243,6 +1707,15 @@ namespace NetGuard.Watermark
             Interlocked.Exchange(ref _uiWatchdogArmedTicks, DateTime.Now.Ticks);
             BeatUi("loaded");
 
+            // Prime real pixels only while the loaded policy permits an actually unprotected window.
+            // A block startup keeps the explicit per-monitor fallback and never weakens WDA.
+            _affinitySessionTracker.OnSessionChanged(!_uiSessionLocked);
+            if (_screenshotPolicy != "block" && !_wdaBlocked && _wdaAppliedPolicy.Length == 0)
+            {
+                _affinitySessionTracker.OnAffinityApplied(DisplayAffinityState.NonBlock);
+                try { _samplingCoordinator.RunOnce(); } catch { }
+            }
+
             // v2.7: 按服务端截图管控策略启用/解除硬件级防截屏 (block=捕获变黑, 其余=截图自带水印)
             EnforceScreenshotPolicy();
 
@@ -1260,6 +1733,7 @@ namespace NetGuard.Watermark
             try { if (_topmostGuardTimer != null) _topmostGuardTimer.Stop(); } catch { }
             try { if (_heartbeatTimer != null) _heartbeatTimer.Stop(); } catch { }
             try { if (_badgeHoverTimer != null) _badgeHoverTimer.Stop(); } catch { }
+            try { if (_samplingCoordinator != null) _samplingCoordinator.Dispose(); } catch { }
             base.OnFormClosed(e);
         }
 
@@ -2110,12 +2584,14 @@ namespace NetGuard.Watermark
                         _wdaBlocked = false;
                         _wdaEffective = true;
                         _wdaAppliedPolicy = "none";
+                        _affinitySessionTracker.OnAffinityApplied(DisplayAffinityState.NonBlock);
                         _wdaRetryAt = DateTime.MinValue;
                         AppendAuditLog("overlay_wda.log", "block->audit cleared");
                     }
                     else
                     {
                         _wdaAppliedPolicy = "block";
+                        _affinitySessionTracker.OnAffinityUnknown();
                         _wdaRetryAt = DateTime.Now.AddSeconds(30);
                         DateTime markerAt = GetWdaRestartMarkerTime();
                         bool canRestart = (markerAt == DateTime.MinValue) || ((DateTime.Now - markerAt).TotalMinutes >= 10);
@@ -2156,11 +2632,13 @@ namespace NetGuard.Watermark
                         if (wdaOk)
                         {
                             _wdaAppliedPolicy = "block";
+                            _affinitySessionTracker.OnAffinityApplied(DisplayAffinityState.Block);
                             _wdaRetryAt = DateTime.MinValue;
                         }
                         else
                         {
                             _wdaAppliedPolicy = "";
+                            _affinitySessionTracker.OnAffinityUnknown();
                             _wdaRetryAt = DateTime.Now.AddSeconds(30);   // FIX-B B-3: 失败 30s 退避
                             if ((DateTime.Now - _lastWdaUnsupportedLog).TotalMinutes >= 10)
                             {
@@ -2176,11 +2654,13 @@ namespace NetGuard.Watermark
                         if (wdaOk)
                         {
                             _wdaAppliedPolicy = "none";
+                            _affinitySessionTracker.OnAffinityApplied(DisplayAffinityState.NonBlock);
                             _wdaRetryAt = DateTime.MinValue;
                         }
                         else
                         {
                             _wdaAppliedPolicy = "";
+                            _affinitySessionTracker.OnAffinityUnknown();
                             _wdaRetryAt = DateTime.Now.AddSeconds(30);
                         }
                     }
@@ -2544,83 +3024,9 @@ namespace NetGuard.Watermark
             return Regex.Replace(template, "\\{" + Regex.Escape(varName) + "\\}", delegate(Match m) { return val; }, RegexOptions.IgnoreCase);
         }
 
-        /// <summary>
-        /// FIX-B B-2: 只有"自动配色/自动底色"才需要背景亮度, 其余配置完全跳过采样 (零开销)。
-        /// </summary>
-        private bool NeedBackgroundSample()
-        {
-            try { return _adaptiveColor || (_badgeBgR < 0); }
-            catch { return true; }
-        }
-
-        /// <summary>
-        /// FIX-B B-2: 背景亮度采样 —— 一次 StretchBlt 把虚拟屏缩到 128×72 小位图 (HALFTONE),
-        /// 再用 LockBits 批量读 40 个采样点算中位亮度。替代原来每点 4.15ms 的 GetPixel(屏幕DC),
-        /// 避免长时间持有 GDI 显示表面锁、与 Word 等前台应用的 GDI 重绘抢锁。
-        /// </summary>
-        private void SampleBackgroundLuminance()
-        {
-            try
-            {
-                if (!NeedBackgroundSample()) return;   // FIX-B B-2: 不需要自动配色时彻底跳过
-                Rectangle bounds = SystemInformation.VirtualScreen;
-                if (bounds.Width <= 0 || bounds.Height <= 0) return;
-                const int tw = 128, th = 72;
-                using (Bitmap small = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
-                {
-                    IntPtr screenDc = GetDC(IntPtr.Zero);
-                    if (screenDc == IntPtr.Zero) return;
-                    try
-                    {
-                        using (Graphics g = Graphics.FromImage(small))
-                        {
-                            IntPtr dstDc = g.GetHdc();
-                            try
-                            {
-                                SetStretchBltMode(dstDc, HALFTONE);
-                                SetBrushOrgEx(dstDc, 0, 0, IntPtr.Zero);
-                                // 一次缩图拷贝 (整屏只碰一次显示表面)
-                                if (!StretchBlt(dstDc, 0, 0, tw, th, screenDc, bounds.X, bounds.Y, bounds.Width, bounds.Height, SRCCOPY))
-                                    return;
-                            }
-                            finally { g.ReleaseHdc(dstDc); }
-                        }
-                        BitmapData bd = small.LockBits(new Rectangle(0, 0, tw, th), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                        try
-                        {
-                            int stride = bd.Stride;
-                            if (stride <= 0) return;                       // 本方法创建的位图应自上而下, 异常布局直接放弃
-                            int bytes = stride * th;
-                            byte[] buf = new byte[bytes];
-                            Marshal.Copy(bd.Scan0, buf, 0, bytes);
-                            List<int> lums = new List<int>(40);
-                            for (int gy = 0; gy < 5; gy++)
-                            {
-                                int py = (gy * 2 + 1) * th / 10;
-                                for (int gx = 0; gx < 8; gx++)
-                                {
-                                    int px = (gx * 2 + 1) * tw / 16;
-                                    int off = py * stride + px * 3;        // 24bpp: B,G,R 顺序
-                                    if (off + 2 >= bytes) continue;
-                                    int b = buf[off];
-                                    int gg = buf[off + 1];
-                                    int r = buf[off + 2];
-                                    lums.Add((r * 299 + gg * 587 + b * 114) / 1000);
-                                }
-                            }
-                            if (lums.Count > 0)
-                            {
-                                lums.Sort();
-                                _bgLuminance = lums[lums.Count / 2];
-                            }
-                        }
-                        finally { small.UnlockBits(bd); }
-                    }
-                    finally { ReleaseDC(IntPtr.Zero, screenDc); }
-                }
-            }
-            catch { }
-        }
+        // Background sampling is split between MonitorSamplingWorker (per-monitor watermarks)
+        // and BackgroundSamplingCoordinator.SampleWholeScreenBadgeLuminance (legacy badge input).
+        // Both use GdiMonitorPixelSampler's existing 128x72 HALFTONE/40-point median algorithm.
 
         /// <summary>
         /// FIX OVL-11: 重绘异常兜底 —— 单帧失败 (内存不足/显卡驱动异常/虚拟屏异常大) 只记限流
