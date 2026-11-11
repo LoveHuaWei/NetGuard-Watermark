@@ -30,6 +30,302 @@ using Microsoft.Win32;
 
 namespace NetGuard.Watermark
 {
+    internal struct MonitorKey : IEquatable<MonitorKey>
+    {
+        public readonly string DeviceName;
+        public readonly Rectangle Bounds;
+
+        public MonitorKey(string deviceName, Rectangle bounds)
+        {
+            if (string.IsNullOrEmpty(deviceName)) throw new ArgumentException("Monitor device name is required.", "deviceName");
+            DeviceName = deviceName;
+            Bounds = bounds;
+        }
+
+        public string CacheKey()
+        {
+            return DeviceName.Length.ToString(CultureInfo.InvariantCulture) + ":" + DeviceName + "|" +
+                Bounds.X.ToString(CultureInfo.InvariantCulture) + "," +
+                Bounds.Y.ToString(CultureInfo.InvariantCulture) + "," +
+                Bounds.Width.ToString(CultureInfo.InvariantCulture) + "," +
+                Bounds.Height.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public bool Equals(MonitorKey other)
+        {
+            return string.Equals(DeviceName, other.DeviceName, StringComparison.OrdinalIgnoreCase) && Bounds.Equals(other.Bounds);
+        }
+
+        public override bool Equals(object obj)
+        {
+            return obj is MonitorKey && Equals((MonitorKey)obj);
+        }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hash = StringComparer.OrdinalIgnoreCase.GetHashCode(DeviceName);
+                hash = hash * 31 + Bounds.X;
+                hash = hash * 31 + Bounds.Y;
+                hash = hash * 31 + Bounds.Width;
+                hash = hash * 31 + Bounds.Height;
+                return hash;
+            }
+        }
+
+        public static bool operator ==(MonitorKey left, MonitorKey right) { return left.Equals(right); }
+        public static bool operator !=(MonitorKey left, MonitorKey right) { return !left.Equals(right); }
+    }
+
+    internal sealed class TopologySnapshot
+    {
+        public readonly System.Collections.ObjectModel.ReadOnlyCollection<MonitorKey> Monitors;
+        public readonly Rectangle VirtualBounds;
+        public readonly long Generation;
+        public readonly string Signature;
+
+        private TopologySnapshot(List<MonitorKey> monitors, Rectangle virtualBounds, long generation)
+        {
+            Monitors = monitors.AsReadOnly();
+            VirtualBounds = virtualBounds;
+            Generation = generation;
+            StringBuilder signature = new StringBuilder();
+            AppendSignaturePart(signature, VirtualBounds.X.ToString(CultureInfo.InvariantCulture) + "," +
+                VirtualBounds.Y.ToString(CultureInfo.InvariantCulture) + "," +
+                VirtualBounds.Width.ToString(CultureInfo.InvariantCulture) + "," +
+                VirtualBounds.Height.ToString(CultureInfo.InvariantCulture));
+            for (int i = 0; i < monitors.Count; i++) AppendSignaturePart(signature, monitors[i].CacheKey());
+            Signature = signature.ToString();
+        }
+
+        public Rectangle ToFrameLocal(MonitorKey monitor)
+        {
+            return new Rectangle(monitor.Bounds.X - VirtualBounds.X, monitor.Bounds.Y - VirtualBounds.Y,
+                monitor.Bounds.Width, monitor.Bounds.Height);
+        }
+
+        public static TopologySnapshot Create(IList<MonitorKey> monitors, long generation)
+        {
+            if (monitors == null || monitors.Count == 0) return null;
+            List<MonitorKey> canonical = new List<MonitorKey>(monitors.Count);
+            long left = long.MaxValue, top = long.MaxValue, right = long.MinValue, bottom = long.MinValue;
+            for (int i = 0; i < monitors.Count; i++)
+            {
+                MonitorKey key = monitors[i];
+                if (string.IsNullOrEmpty(key.DeviceName) || key.Bounds.Width <= 0 || key.Bounds.Height <= 0) return null;
+                canonical.Add(key);
+                left = Math.Min(left, (long)key.Bounds.X);
+                top = Math.Min(top, (long)key.Bounds.Y);
+                right = Math.Max(right, (long)key.Bounds.X + key.Bounds.Width);
+                bottom = Math.Max(bottom, (long)key.Bounds.Y + key.Bounds.Height);
+            }
+            long width = right - left, height = bottom - top;
+            if (left < Int32.MinValue || left > Int32.MaxValue || top < Int32.MinValue || top > Int32.MaxValue ||
+                right < Int32.MinValue || right > Int32.MaxValue || bottom < Int32.MinValue || bottom > Int32.MaxValue ||
+                width <= 0 || width > Int32.MaxValue || height <= 0 || height > Int32.MaxValue) return null;
+
+            canonical.Sort(delegate(MonitorKey a, MonitorKey b)
+            {
+                int result = StringComparer.OrdinalIgnoreCase.Compare(a.DeviceName, b.DeviceName);
+                if (result != 0) return result;
+                result = a.Bounds.X.CompareTo(b.Bounds.X);
+                if (result != 0) return result;
+                result = a.Bounds.Y.CompareTo(b.Bounds.Y);
+                if (result != 0) return result;
+                result = a.Bounds.Width.CompareTo(b.Bounds.Width);
+                if (result != 0) return result;
+                result = a.Bounds.Height.CompareTo(b.Bounds.Height);
+                if (result != 0) return result;
+                return StringComparer.Ordinal.Compare(a.DeviceName, b.DeviceName);
+            });
+            int write = 0;
+            for (int read = 0; read < canonical.Count; read++)
+            {
+                if (write > 0 && canonical[write - 1].Equals(canonical[read])) continue;
+                canonical[write] = canonical[read];
+                write++;
+            }
+            if (write < canonical.Count) canonical.RemoveRange(write, canonical.Count - write);
+            return new TopologySnapshot(canonical, new Rectangle((int)left, (int)top, (int)width, (int)height), generation);
+        }
+
+        private static void AppendSignaturePart(StringBuilder target, string value)
+        {
+            target.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value).Append('|');
+        }
+    }
+
+    internal sealed class TopologyTracker
+    {
+        private TopologySnapshot _current;
+        public TopologySnapshot Current { get { return _current; } }
+
+        public TopologySnapshot Publish(IList<MonitorKey> monitors)
+        {
+            long generation = _current == null ? 1L : _current.Generation + 1L;
+            TopologySnapshot candidate = TopologySnapshot.Create(monitors, generation);
+            if (candidate == null) return _current;
+            if (_current != null && string.Equals(_current.Signature, candidate.Signature, StringComparison.Ordinal)) return _current;
+            _current = candidate;
+            return _current;
+        }
+    }
+
+    internal enum BucketSource { Sample, LastKnownGood, Fallback }
+
+    internal struct MonitorBucketState
+    {
+        public readonly int Bucket;
+        public readonly int Luminance;
+        public readonly BucketSource Source;
+
+        public MonitorBucketState(int bucket, int luminance, BucketSource source)
+        {
+            Bucket = bucket;
+            Luminance = luminance;
+            Source = source;
+        }
+    }
+
+    internal sealed class MonitorBucketCache
+    {
+        private sealed class Entry
+        {
+            public int Luminance;
+            public BucketSource Source;
+        }
+
+        private readonly object _sync = new object();
+        private readonly Dictionary<MonitorKey, Entry> _entries = new Dictionary<MonitorKey, Entry>();
+
+        public bool UpdateTrusted(MonitorKey key, int luminance)
+        {
+            int median = Math.Max(0, Math.Min(255, luminance));
+            int bucket = BucketFor(median);
+            lock (_sync)
+            {
+                int previousBucket = ResolveLocked(key).Bucket;
+                Entry entry;
+                if (!_entries.TryGetValue(key, out entry))
+                {
+                    entry = new Entry();
+                    _entries.Add(key, entry);
+                }
+                entry.Luminance = median;
+                entry.Source = BucketSource.Sample;
+                return previousBucket != bucket;
+            }
+        }
+
+        public void MarkSampleFailed(MonitorKey key)
+        {
+            lock (_sync)
+            {
+                Entry entry;
+                if (_entries.TryGetValue(key, out entry)) entry.Source = BucketSource.LastKnownGood;
+            }
+        }
+
+        public MonitorBucketState Resolve(MonitorKey key)
+        {
+            lock (_sync) { return ResolveLocked(key); }
+        }
+
+        public bool Contains(MonitorKey key)
+        {
+            lock (_sync) { return _entries.ContainsKey(key); }
+        }
+
+        public int Count { get { lock (_sync) { return _entries.Count; } } }
+
+        public void Prune(TopologySnapshot topology)
+        {
+            if (topology == null) return;
+            HashSet<MonitorKey> present = new HashSet<MonitorKey>();
+            for (int i = 0; i < topology.Monitors.Count; i++) present.Add(topology.Monitors[i]);
+            lock (_sync)
+            {
+                List<MonitorKey> removed = null;
+                foreach (MonitorKey key in _entries.Keys)
+                {
+                    if (present.Contains(key)) continue;
+                    if (removed == null) removed = new List<MonitorKey>();
+                    removed.Add(key);
+                }
+                if (removed == null) return;
+                for (int i = 0; i < removed.Count; i++) _entries.Remove(removed[i]);
+            }
+        }
+
+        public string RenderSignature(TopologySnapshot topology)
+        {
+            if (topology == null) return "";
+            StringBuilder signature = new StringBuilder();
+            lock (_sync)
+            {
+                for (int i = 0; i < topology.Monitors.Count; i++)
+                {
+                    MonitorKey key = topology.Monitors[i];
+                    MonitorBucketState state = ResolveLocked(key);
+                    AppendSignaturePart(signature, key.CacheKey());
+                    signature.Append(state.Bucket.ToString(CultureInfo.InvariantCulture)).Append('|');
+                }
+            }
+            return signature.ToString();
+        }
+
+        private MonitorBucketState ResolveLocked(MonitorKey key)
+        {
+            Entry entry;
+            if (!_entries.TryGetValue(key, out entry)) return new MonitorBucketState(2, 150, BucketSource.Fallback);
+            return new MonitorBucketState(BucketFor(entry.Luminance), entry.Luminance, entry.Source);
+        }
+
+        private static int BucketFor(int luminance)
+        {
+            if (luminance < 64) return 0;
+            if (luminance < 128) return 1;
+            return 2;
+        }
+
+        private static void AppendSignaturePart(StringBuilder target, string value)
+        {
+            target.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value).Append('|');
+        }
+    }
+
+    internal static class WatermarkRenderSignatures
+    {
+        public const string RendererVersion = "smart-v1";
+
+        public static string Frame(string contentStyle, TopologySnapshot topology,
+            MonitorBucketCache buckets, string badgeGeometryAndState)
+        {
+            StringBuilder signature = new StringBuilder();
+            AppendSignaturePart(signature, RendererVersion);
+            AppendSignaturePart(signature, topology == null ? "" : topology.Signature);
+            AppendSignaturePart(signature, buckets == null ? "" : buckets.RenderSignature(topology));
+            AppendSignaturePart(signature, contentStyle);
+            AppendSignaturePart(signature, badgeGeometryAndState);
+            return signature.ToString();
+        }
+
+        public static string Period(string contentStyle, int bucket)
+        {
+            StringBuilder signature = new StringBuilder();
+            AppendSignaturePart(signature, contentStyle);
+            signature.Append(bucket.ToString(CultureInfo.InvariantCulture));
+            return signature.ToString();
+        }
+
+        private static void AppendSignaturePart(StringBuilder target, string value)
+        {
+            if (value == null) { target.Append("-1:"); return; }
+            target.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value).Append('|');
+        }
+    }
+
     public class WatermarkForm : Form
     {
         // Window Extended Styles
@@ -422,10 +718,15 @@ namespace NetGuard.Watermark
         // v3.0.8: 标语每显示器一份 (策略键 badge_per_monitor / JSON badgePerMonitor, 默认开启);
         // 关闭时回退旧版"虚拟屏单份"逻辑。仅影响区域计算/绘制, 与悬停隐藏相互独立。
         private bool _badgePerMonitor = true;
-        // v3.0.16: 每屏独立悬停态 —— 与 _badgeRectCache 同长同序 (按 Screen.AllScreens 顺序),
-        // 悬停 tick 逐屏翻转; 布局/绘制/让位逐屏消费。null=无标语区域。
-        private List<bool> _badgeHoverHiddenPer = null;          // 仅 UI 线程读写
-        private List<Rectangle> _badgeRectCache = null;          // 最近一次重绘的标语区域列表 (位图本地坐标; null=无标语)
+        // v3.0.16: 每屏独立悬停态。持久状态按 MonitorKey 保存, Screen.AllScreens 枚举顺序
+        // 不再拥有悬停/标语区域身份; List 仅是按 canonical topology 生成的当帧渲染投影。
+        private readonly TopologyTracker _topologyTracker = new TopologyTracker();
+        private readonly MonitorBucketCache _monitorBucketCache = new MonitorBucketCache();
+        private readonly Dictionary<MonitorKey, bool> _badgeHoverByMonitorKey = new Dictionary<MonitorKey, bool>();
+        private readonly Dictionary<MonitorKey, Rectangle> _badgeRectByMonitorKey = new Dictionary<MonitorKey, Rectangle>();
+        private List<MonitorKey> _badgeMonitorKeyCache = null;       // 与 _badgeRectCache 同序的 canonical key 投影
+        private List<bool> _badgeHoverHiddenPer = null;              // 仅 UI 线程; 每屏字典/单屏旧逻辑的渲染投影
+        private List<Rectangle> _badgeRectCache = null;              // 最近一次重绘的标语区域列表 (位图本地坐标; null=无标语)
         // 背景自适应变色: 依据屏幕背景亮度自动切换深色/浅色墨水，并附加反向描边光晕,
         // 保证水印在任何明暗背景下都不会完全融入背景 (目视可见) 且不干扰正常阅读。
         private bool _adaptiveColor = true;
@@ -733,23 +1034,23 @@ namespace NetGuard.Watermark
                             if (_badgeHoverHiddenPer[bi]) { anyHidden = true; break; }
                         }
                     }
+                    if (!anyHidden)
+                    {
+                        foreach (bool hidden in _badgeHoverByMonitorKey.Values)
+                        {
+                            if (hidden) { anyHidden = true; break; }
+                        }
+                    }
                     if (anyHidden)
                     {
+                        List<MonitorKey> keys = new List<MonitorKey>(_badgeHoverByMonitorKey.Keys);
+                        for (int ki = 0; ki < keys.Count; ki++) _badgeHoverByMonitorKey[keys[ki]] = false;
                         if (_badgeHoverHiddenPer != null)
                             for (int bi = 0; bi < _badgeHoverHiddenPer.Count; bi++) _badgeHoverHiddenPer[bi] = false;
                         _lastRenderSig = "";
                         SafeRedrawLayeredWatermark();
                     }
                     return;
-                }
-                // v3.0.16: 每屏独立悬停 —— 逐 rect 判定, 只翻转各自 per[i]; 任一变化则清签名
-                // 并一次重绘 (不逐屏重绘)。判定锚仍为源位置 rect, 防振荡语义不变。
-                // 显示器热插拔/策略变化后 rects 数量可能已变, 此处同步重建 per 列表 (默认全 false)。
-                if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != _badgeRectCache.Count)
-                {
-                    List<bool> per = new List<bool>(_badgeRectCache.Count);
-                    for (int bi = 0; bi < _badgeRectCache.Count; bi++) per.Add(false);
-                    _badgeHoverHiddenPer = per;
                 }
                 // GetCursorPos 返回绝对屏幕坐标 (多屏可为负), 标语缓存 rect 为位图本地坐标
                 // (原点=虚拟屏左上角), 相减换算; 失败按"不在区域内"处理。
@@ -759,15 +1060,36 @@ namespace NetGuard.Watermark
                     POINT pt = new POINT(0, 0);
                     if (GetCursorPos(ref pt))
                     {
-                        Rectangle vs = SystemInformation.VirtualScreen;
+                        TopologySnapshot topology = _topologyTracker.Current;
+                        Rectangle vs = topology == null ? SystemInformation.VirtualScreen : topology.VirtualBounds;
                         int lx = pt.x - vs.X, ly = pt.y - vs.Y;
-                        // v3.0.16: 逐屏判定 —— 鼠标在 2 号屏标语上时只影响 2 号屏, 1 号屏照常显示
-                        for (int bi = 0; bi < _badgeRectCache.Count; bi++)
+                        if (_badgeMonitorKeyCache != null)
                         {
-                            bool inside = _badgeRectCache[bi].Contains(lx, ly);
-                            if (inside != _badgeHoverHiddenPer[bi])
+                            // 只按稳定 key 更新所属显示器; 枚举重排不会搬动其他显示器的悬停态。
+                            for (int ki = 0; ki < _badgeMonitorKeyCache.Count; ki++)
                             {
-                                _badgeHoverHiddenPer[bi] = inside;
+                                MonitorKey key = _badgeMonitorKeyCache[ki];
+                                Rectangle rect;
+                                if (!_badgeRectByMonitorKey.TryGetValue(key, out rect)) continue;
+                                bool hidden;
+                                if (!_badgeHoverByMonitorKey.TryGetValue(key, out hidden)) hidden = false;
+                                bool inside = rect.Contains(lx, ly);
+                                if (inside != hidden)
+                                {
+                                    _badgeHoverByMonitorKey[key] = inside;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // badge_per_monitor=false 保留旧版虚拟屏单份语义; index 0 不代表显示器身份。
+                            if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != 1)
+                                _badgeHoverHiddenPer = new List<bool>(new bool[] { false });
+                            bool inside = _badgeRectCache[0].Contains(lx, ly);
+                            if (inside != _badgeHoverHiddenPer[0])
+                            {
+                                _badgeHoverHiddenPer[0] = inside;
                                 changed = true;
                             }
                         }
@@ -776,6 +1098,7 @@ namespace NetGuard.Watermark
                 catch { }
                 if (changed)
                 {
+                    SyncBadgeHoverProjection(_badgeMonitorKeyCache);
                     _lastRenderSig = "";
                     SafeRedrawLayeredWatermark();
                 }
@@ -811,11 +1134,46 @@ namespace NetGuard.Watermark
             catch { }
         }
 
+        private TopologySnapshot PublishTopology()
+        {
+            List<MonitorKey> monitors = new List<MonitorKey>();
+            Screen[] screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++) monitors.Add(new MonitorKey(screens[i].DeviceName, screens[i].Bounds));
+            TopologySnapshot previous = _topologyTracker.Current;
+            TopologySnapshot topology = _topologyTracker.Publish(monitors);
+            if (topology == null) return null;
+            if (!Object.ReferenceEquals(previous, topology)) _lastRenderSig = "";
+
+            _monitorBucketCache.Prune(topology);
+            HashSet<MonitorKey> present = new HashSet<MonitorKey>();
+            for (int i = 0; i < topology.Monitors.Count; i++) present.Add(topology.Monitors[i]);
+            List<MonitorKey> removed = null;
+            foreach (MonitorKey key in _badgeHoverByMonitorKey.Keys)
+            {
+                if (present.Contains(key)) continue;
+                if (removed == null) removed = new List<MonitorKey>();
+                removed.Add(key);
+            }
+            if (removed != null)
+                for (int i = 0; i < removed.Count; i++) _badgeHoverByMonitorKey.Remove(removed[i]);
+            removed = null;
+            foreach (MonitorKey key in _badgeRectByMonitorKey.Keys)
+            {
+                if (present.Contains(key)) continue;
+                if (removed == null) removed = new List<MonitorKey>();
+                removed.Add(key);
+            }
+            if (removed != null)
+                for (int i = 0; i < removed.Count; i++) _badgeRectByMonitorKey.Remove(removed[i]);
+            return topology;
+        }
+
         private void UpdateVirtualScreenBounds()
         {
             try
             {
-                Rectangle bounds = SystemInformation.VirtualScreen;
+                TopologySnapshot topology = PublishTopology();
+                Rectangle bounds = topology == null ? SystemInformation.VirtualScreen : topology.VirtualBounds;
                 if (bounds.Width > 0 && bounds.Height > 0)
                 {
                     this.SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
@@ -1278,16 +1636,32 @@ namespace NetGuard.Watermark
         ///                                     下 margin 用 _badgeMarginTop, 与源角对称);
         ///   posX/posY ∈ [0,1000]            = 千分比定位 (move 镜像时调用方已传 1000-p)。
         /// </summary>
-        private List<Rectangle> ComputeBadgeRects(Rectangle bounds, int bw, int bh, int posX, int posY)
+        private List<Rectangle> ComputeBadgeRects(Rectangle bounds, int bw, int bh, int posX, int posY,
+            out List<MonitorKey> monitorKeys)
         {
             List<Rectangle> rects = new List<Rectangle>();
+            monitorKeys = null;
             try
             {
                 if (_badgePerMonitor)
                 {
-                    foreach (Screen s in Screen.AllScreens)
+                    monitorKeys = new List<MonitorKey>();
+                    TopologySnapshot topology = _topologyTracker.Current;
+                    if (topology != null)
                     {
-                        Rectangle mon = new Rectangle(s.Bounds.X - bounds.X, s.Bounds.Y - bounds.Y, s.Bounds.Width, s.Bounds.Height);
+                        for (int i = 0; i < topology.Monitors.Count; i++) monitorKeys.Add(topology.Monitors[i]);
+                    }
+                    else
+                    {
+                        Screen[] screens = Screen.AllScreens;
+                        for (int i = 0; i < screens.Length; i++) monitorKeys.Add(new MonitorKey(screens[i].DeviceName, screens[i].Bounds));
+                    }
+                    for (int i = 0; i < monitorKeys.Count; i++)
+                    {
+                        MonitorKey key = monitorKeys[i];
+                        Rectangle mon = topology == null
+                            ? new Rectangle(key.Bounds.X - bounds.X, key.Bounds.Y - bounds.Y, key.Bounds.Width, key.Bounds.Height)
+                            : topology.ToFrameLocal(key);
                         int bx = posX < 0 ? (posX == -2 ? _badgeMarginRight : mon.Width - bw - _badgeMarginRight) : (int)Math.Round((mon.Width - bw) * (posX / 1000.0));
                         int by = posY < 0 ? (posY == -2 ? mon.Height - bh - _badgeMarginTop : _badgeMarginTop) : (int)Math.Round((mon.Height - bh) * (posY / 1000.0));
                         if (bx < 0) bx = 0; if (by < 0) by = 0;
@@ -1303,8 +1677,54 @@ namespace NetGuard.Watermark
                     rects.Add(new Rectangle(Math.Min(bx, Math.Max(0, bounds.Width - bw)), Math.Min(by, Math.Max(0, bounds.Height - bh)), bw, bh));
                 }
             }
-            catch { rects.Clear(); }
+            catch { rects.Clear(); monitorKeys = null; }
             return rects;
+        }
+
+        private void UpdateBadgeMonitorState(List<MonitorKey> monitorKeys, List<Rectangle> sourceRects)
+        {
+            if (monitorKeys == null || monitorKeys.Count != sourceRects.Count)
+            {
+                _badgeHoverByMonitorKey.Clear();
+                _badgeRectByMonitorKey.Clear();
+                return;
+            }
+            _badgeRectByMonitorKey.Clear();
+            HashSet<MonitorKey> present = new HashSet<MonitorKey>();
+            for (int i = 0; i < monitorKeys.Count; i++)
+            {
+                MonitorKey key = monitorKeys[i];
+                present.Add(key);
+                _badgeRectByMonitorKey[key] = sourceRects[i];
+                if (!_badgeHoverByMonitorKey.ContainsKey(key)) _badgeHoverByMonitorKey[key] = false;
+            }
+            List<MonitorKey> removed = null;
+            foreach (MonitorKey key in _badgeHoverByMonitorKey.Keys)
+            {
+                if (present.Contains(key)) continue;
+                if (removed == null) removed = new List<MonitorKey>();
+                removed.Add(key);
+            }
+            if (removed != null)
+                for (int i = 0; i < removed.Count; i++) _badgeHoverByMonitorKey.Remove(removed[i]);
+        }
+
+        private void SyncBadgeHoverProjection(List<MonitorKey> monitorKeys)
+        {
+            if (monitorKeys == null)
+            {
+                if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != 1)
+                    _badgeHoverHiddenPer = new List<bool>(new bool[] { false });
+                return;
+            }
+            List<bool> projection = new List<bool>(monitorKeys.Count);
+            for (int i = 0; i < monitorKeys.Count; i++)
+            {
+                bool hidden;
+                if (!_badgeHoverByMonitorKey.TryGetValue(monitorKeys[i], out hidden)) hidden = false;
+                projection.Add(hidden);
+            }
+            _badgeHoverHiddenPer = projection;
         }
 
         private static string JsonEsc(string value)
@@ -2331,15 +2751,16 @@ namespace NetGuard.Watermark
                 float totalH = ComputeLineOffsets(wl);
 
                 // ── 右上角标语区域计算 (v2.9) ──
-                // v3.0.8: badge_per_monitor 开启时按 Screen.AllScreens 逐屏各算一份 (每屏位图本地
-                // 坐标 = 屏 Bounds - 虚拟屏原点; 比例换算/钳制改用该屏宽高); 关闭时保持旧版虚拟屏
-                // 单份逻辑。Screen.AllScreens 每次重绘最多调用一次 (约 1 次/秒), 开销可忽略。
+                // v3.0.8: badge_per_monitor 开启时按 canonical MonitorKey 拓扑逐屏各算一份
+                // (每屏位图本地坐标 = 屏 Bounds - 虚拟屏原点; 比例换算/钳制改用该屏宽高);
+                // 关闭时保持旧版虚拟屏单份逻辑。枚举重排只改变输入顺序, 不改变 key/投影顺序。
                 // v3.0.16: move 模式按"每屏独立悬停态"逐屏替换镜像位置 —— 悬停屏换该屏自己的
                 // 1000-posX/1000-posY (margin 分支换该屏对角), 未悬停屏保持源位置; 不再全局替换。
                 // badgeSourceRects 始终存源位置 (hover tick 判定锚), 防止"标语移走后判定锚跟着动"的振荡。
                 string hovAction = EffectiveHoverAction();
                 List<Rectangle> badgeSourceRects = new List<Rectangle>();
                 List<Rectangle> badgeRects = new List<Rectangle>();
+                List<MonitorKey> badgeMonitorKeys = null;
                 if (_badgeEnabled && _badgeText != null && _badgeText.Length > 0)
                 {
                     Font bf = null;
@@ -2349,15 +2770,18 @@ namespace NetGuard.Watermark
                         SizeF ts = g.MeasureString(_badgeText, bf);
                         int bPadX = 16, bPadY = 9;
                         int bw = (int)ts.Width + bPadX * 2 + 6, bh = (int)ts.Height + bPadY * 2;
-                        badgeSourceRects = ComputeBadgeRects(bounds, bw, bh, _badgePosX, _badgePosY);
+                        badgeSourceRects = ComputeBadgeRects(bounds, bw, bh, _badgePosX, _badgePosY, out badgeMonitorKeys);
                         badgeRects = new List<Rectangle>(badgeSourceRects);
+                        UpdateBadgeMonitorState(badgeMonitorKeys, badgeSourceRects);
+                        SyncBadgeHoverProjection(badgeMonitorKeys);
                         if (hovAction == "move" && _badgeHoverHiddenPer != null)
                         {
                             // 镜像公式: 比例定位 0~1000 取 1000-p; margin 分支用哨兵 -2 换到对角 margin
+                            List<MonitorKey> mirroredKeys;
                             List<Rectangle> mirrored = ComputeBadgeRects(bounds, bw, bh,
                                 _badgePosX < 0 ? -2 : 1000 - _badgePosX,
-                                _badgePosY < 0 ? -2 : 1000 - _badgePosY);
-                            // 逐屏替换: 只把悬停屏换成该屏自己的镜像 rect (mirrored 与源按 Screen 顺序同长)
+                                _badgePosY < 0 ? -2 : 1000 - _badgePosY, out mirroredKeys);
+                            // 逐屏替换: 只把悬停屏换成该屏自己的镜像 rect (mirrored 与源按 canonical key 顺序同长)
                             if (mirrored.Count == badgeSourceRects.Count)
                             {
                                 for (int bi = 0; bi < badgeRects.Count; bi++)
@@ -2372,23 +2796,21 @@ namespace NetGuard.Watermark
                     finally { if (bf != null) bf.Dispose(); }
                 }
 
-                // 悬停状态维护: 缓存标语区域供 hover 定时器判定; badge 禁用/文字为空时清空缓存并复位;
-                // per 列表与源 rects 数量不一致 (显示器热插拔/策略变化导致重算) 时同步重建 (默认全 false)。
-                // v3.0.9: 缓存永远存源位置 rects (镜像 rects 只用于本次重绘的绘制+让位)
+                // 悬停状态维护: 缓存源位置供 hover 定时器判定; 每屏字典按 MonitorKey 保留状态,
+                // badge 禁用/文字为空时清空; 单份虚拟屏标语继续使用一个旧版 bool 投影。
                 if (badgeRects.Count == 0)
                 {
                     _badgeRectCache = null;
+                    _badgeMonitorKeyCache = null;
                     _badgeHoverHiddenPer = null;
+                    _badgeHoverByMonitorKey.Clear();
+                    _badgeRectByMonitorKey.Clear();
                 }
                 else
                 {
                     _badgeRectCache = badgeSourceRects;
-                    if (_badgeHoverHiddenPer == null || _badgeHoverHiddenPer.Count != badgeSourceRects.Count)
-                    {
-                        List<bool> per = new List<bool>(badgeSourceRects.Count);
-                        for (int bi = 0; bi < badgeSourceRects.Count; bi++) per.Add(false);
-                        _badgeHoverHiddenPer = per;
-                    }
+                    _badgeMonitorKeyCache = badgeMonitorKeys;
+                    SyncBadgeHoverProjection(_badgeMonitorKeyCache);
                 }
                 // 让位集合: 逐屏组装, 集合内容/顺序与绘制 rects 完全一致 ——
                 //   hide  + 悬停屏 = 不入集合 (水印铺回该角, 其余屏照常让位);
@@ -2626,8 +3048,7 @@ namespace NetGuard.Watermark
               .Append(_badgeHideOnHover).Append(',').Append(_badgePerMonitor).Append(',')
               .Append(_badgeHoverAction).Append(',')
               .Append(_badgeHoverActionSeen);   // v3.0.13: 新旧策略语义切换 (粘性标记翻转) 也触发重绘
-            // v3.0.16: 每屏悬停态列表入签名 (与 _badgeRectCache 同长同序, '1'/'0' 逗号分隔) ——
-            // 任一屏状态翻转 (渲染结果变化) 必改变签名, 签名短路语义与单 bool 时代等价。
+            // v3.0.16: canonical key 顺序的悬停投影入签名; 同一 key 的状态不随枚举重排移动。
             if (_badgeHoverHiddenPer != null)
             {
                 for (int i = 0; i < _badgeHoverHiddenPer.Count; i++)
