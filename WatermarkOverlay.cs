@@ -810,6 +810,127 @@ namespace NetGuard.Watermark
         }
     }
 
+    internal interface IOutlineDrawSink
+    {
+        void TranslateTransform(float x, float y);
+        void DrawPath(Pen pen, GraphicsPath path);
+        void FillPath(Brush brush, GraphicsPath path);
+    }
+
+    internal struct ResolvedOutlineStyle
+    {
+        public readonly bool Enabled;
+        public readonly float Width;
+        public readonly int Alpha;
+        public readonly bool AutomaticTwoTone;
+        public readonly int R;
+        public readonly int G;
+        public readonly int B;
+
+        public ResolvedOutlineStyle(bool enabled, float width, int alpha,
+            bool automaticTwoTone, int r, int g, int b)
+        {
+            Enabled = enabled;
+            Width = width;
+            Alpha = alpha;
+            AutomaticTwoTone = automaticTwoTone;
+            R = r;
+            G = g;
+            B = b;
+        }
+    }
+
+    internal static class WatermarkOutlineSemantics
+    {
+        public static float Width(int configuredWidth, float maxRunSize)
+        {
+            if (configuredWidth > 0) return Math.Min(8, configuredWidth);
+            return Math.Max(1.2f, maxRunSize / 9f);
+        }
+
+        public static int Alpha(int configuredAlpha, int opacity)
+        {
+            if (configuredAlpha > 0) return Math.Min(255, configuredAlpha);
+            return Math.Max(35, opacity * 60 / 100);
+        }
+
+        public static ResolvedOutlineStyle Resolve(WatermarkStyleContext context,
+            float maxRunSize, int opacity, int fillR, int fillG, int fillB)
+        {
+            bool enabled = context != null && context.Outline;
+            int configuredWidth = context == null ? 0 : context.OutlineWidth;
+            int configuredAlpha = context == null ? 0 : context.OutlineAlpha;
+            int r = fillR, g = fillG, b = fillB;
+            bool automaticTwoTone = true;
+            string configuredColor = context == null ? "" : context.OutlineColorRgb;
+            if (!string.IsNullOrEmpty(configuredColor))
+            {
+                string[] channels = configuredColor.Split(',');
+                int cr, cg, cb;
+                if (channels.Length == 3 &&
+                    int.TryParse(channels[0], out cr) && int.TryParse(channels[1], out cg) &&
+                    int.TryParse(channels[2], out cb) &&
+                    cr >= 0 && cr <= 255 && cg >= 0 && cg <= 255 && cb >= 0 && cb <= 255)
+                {
+                    automaticTwoTone = false;
+                    r = cr; g = cg; b = cb;
+                }
+            }
+            return new ResolvedOutlineStyle(enabled, Width(configuredWidth, maxRunSize),
+                Alpha(configuredAlpha, opacity), automaticTwoTone, r, g, b);
+        }
+
+        public static void DrawOutline(IOutlineDrawSink sink, GraphicsPath path,
+            Pen darkPen, Pen lightPen, Pen customPen, ResolvedOutlineStyle style)
+        {
+            if (!style.Enabled) return;
+            if (style.AutomaticTwoTone)
+            {
+                sink.TranslateTransform(1.1f, 1.1f);
+                sink.DrawPath(darkPen, path);
+                sink.TranslateTransform(-2.2f, -2.2f);
+                sink.DrawPath(lightPen, path);
+                sink.TranslateTransform(1.1f, 1.1f);
+            }
+            else
+            {
+                sink.DrawPath(customPen, path);
+            }
+        }
+
+        public static void Draw(IOutlineDrawSink sink, GraphicsPath path, Brush fill,
+            Pen darkPen, Pen lightPen, Pen customPen, ResolvedOutlineStyle style)
+        {
+            DrawOutline(sink, path, darkPen, lightPen, customPen, style);
+            sink.FillPath(fill, path);
+        }
+    }
+
+    internal sealed class GdiOutlineDrawSink : IOutlineDrawSink
+    {
+        private readonly Graphics _graphics;
+
+        public GdiOutlineDrawSink(Graphics graphics)
+        {
+            _graphics = graphics;
+        }
+
+        public void TranslateTransform(float x, float y)
+        {
+            _graphics.TranslateTransform(x, y);
+        }
+
+        public void DrawPath(Pen pen, GraphicsPath path)
+        {
+            _graphics.DrawPath(pen, path);
+        }
+
+        public void FillPath(Brush brush, GraphicsPath path)
+        {
+            _graphics.FillPath(brush, path);
+        }
+    }
+
     internal sealed class PeriodVariant : IDisposable
     {
         public readonly int Bucket;
@@ -4145,6 +4266,7 @@ namespace NetGuard.Watermark
               .Append(_watermarkEnabled).Append('\n')
               .Append(_colorR).Append(',').Append(_colorG).Append(',').Append(_colorB).Append('\n')
               .Append(_spacingX).Append(',').Append(_spacingY).Append(',').Append(_angle).Append(',').Append(_adaptiveColor).Append(',').Append(_wmOutline).Append(',')
+              .Append(_wmOutlineWidth).Append(',').Append(_wmOutlineColorRgb).Append(',').Append(_wmOutlineAlpha).Append(',')
               .Append(_lineSpacing.ToString(CultureInfo.InvariantCulture)).Append('\n')
               .Append(_tileOriginX).Append(',').Append(_tileOriginY).Append(',').Append(_adaptiveStrength).Append('\n')
               .Append(LuminanceBucket()).Append('\n')
@@ -4173,7 +4295,8 @@ namespace NetGuard.Watermark
         {
             return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
                    _colorR + "," + _colorG + "," + _colorB + "|" + _spacingX + "|" + _spacingY + "|" +
-                   _angle + "|" + _adaptiveColor + "|" + _wmOutline + "|" + LuminanceBucket() + "|" +
+                   _angle + "|" + _adaptiveColor + "|" + _wmOutline + "|" +
+                   _wmOutlineWidth + "|" + (_wmOutlineColorRgb ?? "") + "|" + _wmOutlineAlpha + "|" + LuminanceBucket() + "|" +
                    _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength + "|" +
                    _lineSpacing.ToString(CultureInfo.InvariantCulture);
         }
@@ -4261,16 +4384,21 @@ namespace NetGuard.Watermark
         private int OutlineAlpha(WatermarkStyleContext context, int safeOpacity)
         {
             int configured = context == null ? _wmOutlineAlpha : context.OutlineAlpha;
-            if (configured > 0) return Math.Min(255, configured);
             int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
-            return Math.Max(35, safeOpacity2 * 60 / 100);
+            return WatermarkOutlineSemantics.Alpha(configured, safeOpacity2);
         }
 
         private float OutlinePenWidth(WatermarkStyleContext context, WmLine[] wl)
         {
             int configured = context == null ? _wmOutlineWidth : context.OutlineWidth;
-            if (configured > 0) return Math.Min(8, configured);
-            return Math.Max(1.2f, MaxRunSize(wl) / 9f);
+            return WatermarkOutlineSemantics.Width(configured, MaxRunSize(wl));
+        }
+
+        private WatermarkStyleContext LegacyOutlineContext()
+        {
+            return new WatermarkStyleContext(LuminanceBucket(), _bgLuminance,
+                _adaptiveColor, _adaptiveStrength, _wmOutline, _wmOutlineWidth,
+                _wmOutlineColorRgb, _wmOutlineAlpha);
         }
 
         /// <summary>全局墨色 (v3.0.10: 内部即 MixInk(全局品牌色), 现行为不变)。</summary>
@@ -5769,6 +5897,8 @@ namespace NetGuard.Watermark
             public SolidBrush Light = null;               // 描边亮色 (固定, 与旧实现一致)
             public Pen DarkPen = null;
             public Pen LightPen = null;
+            public Pen CustomPen = null;
+            public ResolvedOutlineStyle OutlineStyle;
             public List<WmBorderDraw> BorderDraws = null;   // v3.0.11.1: 表格边框绘制单元 (仅第一组; per-table 粗度/颜色分桶)
             public void Dispose()
             {
@@ -5777,6 +5907,7 @@ namespace NetGuard.Watermark
                 try { if (Light != null) Light.Dispose(); } catch { }
                 try { if (DarkPen != null) DarkPen.Dispose(); } catch { }
                 try { if (LightPen != null) LightPen.Dispose(); } catch { }
+                try { if (CustomPen != null) CustomPen.Dispose(); } catch { }
                 try { if (Gp != null) Gp.Dispose(); } catch { }
                 if (BorderDraws != null)
                 {
@@ -5808,6 +5939,8 @@ namespace NetGuard.Watermark
                                                 int fillAlpha, int outlineAlpha, bool adaptive,
                                                 List<WmBorder> borders, WatermarkStyleContext context)
         {
+            WatermarkStyleContext outlineContext = context ?? LegacyOutlineContext();
+            float maxRunSize = MaxRunSize(wl);
             // 1) 收集去重颜色键 (首次出现顺序)
             List<int> keys = new List<int>();   // 每组 3 项: R,G,B (全局组 -1,-1,-1)
             for (int i = 0; i < wl.Length; i++)
@@ -5827,7 +5960,6 @@ namespace NetGuard.Watermark
                 }
             }
             if (keys.Count == 0) { keys.Add(-1); keys.Add(-1); keys.Add(-1); }   // 无 run: 保底一组
-            float penWidth = OutlinePenWidth(context, wl);   // 自动公式与旧实现一致; 多屏 context 可携带覆盖值
             // 2) 每组: MixInk 墨色 + 画刷/pen + (adaptive) 过滤路径
             List<WmInkGroup> groups = new List<WmInkGroup>();
             for (int k = 0; k + 2 < keys.Count; k += 3)
@@ -5843,10 +5975,17 @@ namespace NetGuard.Watermark
                 else if (context == null) MixInk(kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
                 else MixInk(context, kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
                 grp.Fill = new SolidBrush(Color.FromArgb(fillAlpha, grp.InkR, grp.InkG, grp.InkB));
-                grp.Dark = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20));
-                grp.Light = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255));
-                grp.DarkPen = new Pen(grp.Dark, penWidth);
-                grp.LightPen = new Pen(grp.Light, penWidth);
+                grp.OutlineStyle = WatermarkOutlineSemantics.Resolve(outlineContext, maxRunSize,
+                    fillAlpha, grp.InkR, grp.InkG, grp.InkB);
+                grp.Dark = new SolidBrush(Color.FromArgb(grp.OutlineStyle.Alpha, 8, 12, 20));
+                grp.Light = new SolidBrush(Color.FromArgb(grp.OutlineStyle.Alpha, 250, 252, 255));
+                grp.DarkPen = new Pen(grp.Dark, grp.OutlineStyle.Width);
+                grp.LightPen = new Pen(grp.Light, grp.OutlineStyle.Width);
+                if (!grp.OutlineStyle.AutomaticTwoTone)
+                {
+                    grp.CustomPen = new Pen(Color.FromArgb(grp.OutlineStyle.Alpha,
+                        grp.OutlineStyle.R, grp.OutlineStyle.G, grp.OutlineStyle.B), grp.OutlineStyle.Width);
+                }
                 if (adaptive)
                 {
                     grp.Gp = AppendWmRuns(new GraphicsPath(), g, fonts, wl, kr, kg, kb);
@@ -5941,8 +6080,8 @@ namespace NetGuard.Watermark
 
                 // ── 墨色分组/描边 (v3.0.10: 按 run 颜色键分组, 全局组走 ComputeAdaptiveInk, 彩色 run 走 MixInk) ──
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
-                int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-                float penWidth = Math.Max(1.2f, MaxRunSize(wl) / 9f);   // 按块内最大字号 (不再用全局 _fontSize)
+                int outlineAlpha = OutlineAlpha(null, safeOpacity2);
+                float penWidth = OutlinePenWidth(null, wl);   // 按块内最大字号 (不再用全局 _fontSize)
 
                 // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
                 WmFontCache wmFonts = new WmFontCache(fontFamily);
@@ -6087,6 +6226,7 @@ namespace NetGuard.Watermark
             return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
                 _watermarkEnabled + "|" + _colorR + "," + _colorG + "," + _colorB + "|" +
                 _spacingX + "|" + _spacingY + "|" + _angle + "|" + _adaptiveColor + "|" + _wmOutline + "|" +
+                _wmOutlineWidth + "|" + (_wmOutlineColorRgb ?? "") + "|" + _wmOutlineAlpha + "|" +
                 _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength + "|" +
                 _lineSpacing.ToString(CultureInfo.InvariantCulture);
         }
@@ -6387,7 +6527,8 @@ namespace NetGuard.Watermark
         /// 删除线 → 表格边框 (groups[0].BorderDraws, per-table 粗度/颜色分桶)。
         /// v3.0.17: outline=false 时自适应分支跳过两遍描边 (dark/light DrawPath 及其平移),
         /// 只做单遍 FillPath —— 字又细又实, 消除低透明度下描边 alpha 下限 35 造成的发粗/中空感;
-        /// outline=true 与旧实现逐位一致。非自适应分支 (DrawString) 本无描边, 不受影响。
+        /// outline=true 与旧实现逐位一致。非自适应分支保留 DrawString 填充;
+        /// 自定义颜色使用单遍居中描边, outline=false 保持旧 DrawString 单遍填充不变。
         /// </summary>
         private static void DrawWatermarkStamp(Graphics target, bool adaptive, bool outline, WmLine[] wl, WmFontCache fonts,
                                                List<WmInkGroup> groups, List<WmCellBg> cellBgs)
@@ -6396,6 +6537,7 @@ namespace NetGuard.Watermark
             // 旧标记管线的 run 无背景/删除线 (字段默认关), cellBgs 为 null —— 行为与 v3.0.10 完全一致。
             DrawWmCellBgs(target, groups, cellBgs);
             DrawWmHighlights(target, wl);
+            IOutlineDrawSink outlineSink = new GdiOutlineDrawSink(target);
             if (adaptive)
             {
                 if (groups != null)
@@ -6404,20 +6546,26 @@ namespace NetGuard.Watermark
                     {
                         WmInkGroup grp = groups[gi];
                         if (grp == null || grp.Gp == null) continue;
-                        if (outline)
-                        {
-                            target.TranslateTransform(1.1f, 1.1f);
-                            target.DrawPath(grp.DarkPen, grp.Gp);
-                            target.TranslateTransform(-2.2f, -2.2f);
-                            target.DrawPath(grp.LightPen, grp.Gp);
-                            target.TranslateTransform(1.1f, 1.1f);
-                        }
-                        target.FillPath(grp.Fill, grp.Gp);
+                        WatermarkOutlineSemantics.Draw(outlineSink, grp.Gp, grp.Fill,
+                            grp.DarkPen, grp.LightPen, grp.CustomPen, grp.OutlineStyle);
                     }
                 }
             }
             else
             {
+                // 非自适应保留原 DrawString 填充; 自定义描边居中绘制, 不改变既有填充。
+                if (outline && groups != null)
+                {
+                    for (int gi = 0; gi < groups.Count; gi++)
+                    {
+                        WmInkGroup grp = groups[gi];
+                        if (grp == null || grp.OutlineStyle.AutomaticTwoTone) continue;
+                        if (grp.Gp == null)
+                            grp.Gp = AppendWmRuns(new GraphicsPath(), target, fonts, wl, grp.KeyR, grp.KeyG, grp.KeyB);
+                        WatermarkOutlineSemantics.DrawOutline(outlineSink, grp.Gp,
+                            grp.DarkPen, grp.LightPen, grp.CustomPen, grp.OutlineStyle);
+                    }
+                }
                 for (int li = 0; li < wl.Length; li++)
                 {
                     WmLine l = wl[li];

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
@@ -37,6 +38,12 @@ internal static class WatermarkRenderingTests
         new TestEntry("Bucket_FallbackToTrustedInSameBucketDoesNotChangeFrameSignature", Bucket_FallbackToTrustedInSameBucketDoesNotChangeFrameSignature),
         new TestEntry("Bucket_LastKnownGoodAndPrunePreservePerMonitorState", Bucket_LastKnownGoodAndPrunePreservePerMonitorState),
         new TestEntry("RenderSignatures_PeriodOmitsMonitorIdentityAndFrameOmitsDiagnostics", RenderSignatures_PeriodOmitsMonitorIdentityAndFrameOmitsDiagnostics),
+        new TestEntry("Outline_FalseSuppressesEveryStroke", Outline_FalseSuppressesEveryStroke),
+        new TestEntry("Outline_ZeroWidthAndAlphaUseExactLegacyFormulas", Outline_ZeroWidthAndAlphaUseExactLegacyFormulas),
+        new TestEntry("Outline_EmptyColorWithOverridesKeepsLegacyTwoToneOffsets", Outline_EmptyColorWithOverridesKeepsLegacyTwoToneOffsets),
+        new TestEntry("Outline_CustomColorUsesOneCenteredStrokeThenFill", Outline_CustomColorUsesOneCenteredStrokeThenFill),
+        new TestEntry("Outline_BoundariesAndBucketContextsMatchPeriodAndVector", Outline_BoundariesAndBucketContextsMatchPeriodAndVector),
+        new TestEntry("Outline_LegacySingleMonitorAutomaticPixelsRemainIdentical", Outline_LegacySingleMonitorAutomaticPixelsRemainIdentical),
         new TestEntry("Sample_UniformBlackAndWhiteAreTrustedInActualNonBlock", Sample_UniformBlackAndWhiteAreTrustedInActualNonBlock),
         new TestEntry("Sample_NonBlockBlockNonBlockDuringCaptureIsRejected", Sample_NonBlockBlockNonBlockDuringCaptureIsRejected),
         new TestEntry("Sample_RequestedAuditWithFailedClearIsUntrusted", Sample_RequestedAuditWithFailedClearIsUntrusted),
@@ -319,6 +326,63 @@ internal static class WatermarkRenderingTests
         public FrameSnapshot Frame;
         public int ComposeCount;
         public RenderOperationStats Stats;
+        public RectangleF ContentBox;
+    }
+
+    private sealed class OutlineOperation
+    {
+        public string Kind;
+        public int Argb;
+        public float X;
+        public float Y;
+    }
+
+    private sealed class RecordingOutlineDrawSink : IOutlineDrawSink
+    {
+        private float _x;
+        private float _y;
+        public readonly List<OutlineOperation> Operations = new List<OutlineOperation>();
+
+        public void TranslateTransform(float x, float y)
+        {
+            _x += x;
+            _y += y;
+        }
+
+        public void DrawPath(Pen pen, GraphicsPath path)
+        {
+            Operations.Add(new OutlineOperation { Kind = "stroke", Argb = pen.Color.ToArgb(), X = _x, Y = _y });
+        }
+
+        public void FillPath(Brush brush, GraphicsPath path)
+        {
+            Operations.Add(new OutlineOperation { Kind = "fill", Argb = ((SolidBrush)brush).Color.ToArgb(), X = _x, Y = _y });
+        }
+    }
+
+    private sealed class BitmapOutlineDrawSink : IOutlineDrawSink
+    {
+        private readonly Graphics _graphics;
+
+        public BitmapOutlineDrawSink(Graphics graphics)
+        {
+            _graphics = graphics;
+        }
+
+        public void TranslateTransform(float x, float y)
+        {
+            _graphics.TranslateTransform(x, y);
+        }
+
+        public void DrawPath(Pen pen, GraphicsPath path)
+        {
+            _graphics.DrawPath(pen, path);
+        }
+
+        public void FillPath(Brush brush, GraphicsPath path)
+        {
+            _graphics.FillPath(brush, path);
+        }
     }
 
     private static FrameSnapshot CaptureFrame(Bitmap frame, Rectangle virtualBounds)
@@ -677,6 +741,367 @@ internal static class WatermarkRenderingTests
             return result;
         }
         finally { form.Dispose(); }
+    }
+
+    private static object OutlineCall(string name, object[] arguments)
+    {
+        Type semantics = typeof(WatermarkForm).Assembly.GetType("NetGuard.Watermark.WatermarkOutlineSemantics", false);
+        Assert(semantics != null, "WatermarkOutlineSemantics is not implemented");
+        MethodInfo method = semantics.GetMethod(name, BindingFlags.Public | BindingFlags.Static);
+        Assert(method != null, "WatermarkOutlineSemantics." + name + " is not implemented");
+        try { return method.Invoke(null, arguments); }
+        catch (TargetInvocationException ex) { throw ex.InnerException; }
+    }
+
+    private static object ResolveOutline(bool enabled, int width, string color, int alpha, int bucket)
+    {
+        int luminance = bucket == 0 ? 0 : (bucket == 1 ? 96 : 255);
+        WatermarkStyleContext context = new WatermarkStyleContext(bucket, luminance,
+            true, 80, enabled, width, color, alpha);
+        return OutlineCall("Resolve", new object[] { context, 18f, 22, 120, 130, 145 });
+    }
+
+    private static object OutlineValue(object style, string name)
+    {
+        FieldInfo field = style.GetType().GetField(name, BindingFlags.Public | BindingFlags.Instance);
+        Assert(field != null, "ResolvedOutlineStyle." + name + " is missing");
+        return field.GetValue(style);
+    }
+
+    private static int OutlineInt(object style, string name)
+    {
+        return (int)OutlineValue(style, name);
+    }
+
+    private static void AssertClose(float expected, float actual, string message)
+    {
+        Assert(Math.Abs(expected - actual) < 0.001f,
+            message + " (expected " + expected + ", actual " + actual + ")");
+    }
+
+    private static void DrawResolvedOutline(IOutlineDrawSink sink, GraphicsPath path,
+        Brush fill, Pen dark, Pen light, Pen custom, object style)
+    {
+        OutlineCall("Draw", new object[] { sink, path, fill, dark, light, custom, style });
+    }
+
+    private static GoldenRender RenderSingleOutline(bool adaptive, bool outline,
+        bool forceVector, int width, string color, int alpha)
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1920, 1080));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailPeriods = forceVector;
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, adaptive, outline);
+        try
+        {
+            SetPrivateField(form, "_wmOutlineWidth", width);
+            SetPrivateField(form, "_wmOutlineColorRgb", color);
+            SetPrivateField(form, "_wmOutlineAlpha", alpha);
+            form.RedrawLayeredWatermark();
+            Assert(presenter.LastFrame != null, "single-monitor outline case did not present a frame");
+            GoldenRender rendered = new GoldenRender();
+            rendered.Frame = presenter.LastFrame;
+            rendered.ComposeCount = ComposeCount(form);
+            rendered.Stats = Stats(form);
+            rendered.ContentBox = (RectangleF)GetPrivateField(form, "_stampContentBox");
+            return rendered;
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void AssertMultiOutlineFallbackMatchesVector(int width, string color, int alpha)
+    {
+        MonitorKey failed = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 320, 240));
+        MonitorKey shared = new MonitorKey("DISPLAY2", new Rectangle(320, 0, 320, 240));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(
+            new MonitorKey[] { shared, failed }), 1L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailNextPeriod = true;
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, true);
+        FrameSnapshot actual;
+        try
+        {
+            SetPrivateField(form, "_wmOutlineWidth", width);
+            SetPrivateField(form, "_wmOutlineColorRgb", color);
+            SetPrivateField(form, "_wmOutlineAlpha", alpha);
+            Buckets(form).UpdateTrusted(failed, 0);
+            Buckets(form).UpdateTrusted(shared, 255);
+            form.RedrawLayeredWatermark();
+            actual = presenter.LastFrame;
+            Assert(actual != null && Stats(form).VectorFallbackCount == 1 &&
+                factory.PeriodAllocationFailureCount == 1,
+                "custom outline test did not inject exactly one per-bucket vector fallback");
+        }
+        finally { form.Dispose(); }
+
+        FakeFrameSurfaceFactory vectorFactory = new FakeFrameSurfaceFactory();
+        vectorFactory.FailPeriods = true;
+        FakeLayeredFramePresenter vectorPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm vector = CreateComposeForm(topology, vectorFactory, vectorPresenter, true, true);
+        try
+        {
+            SetPrivateField(vector, "_wmOutlineWidth", width);
+            SetPrivateField(vector, "_wmOutlineColorRgb", color);
+            SetPrivateField(vector, "_wmOutlineAlpha", alpha);
+            Buckets(vector).UpdateTrusted(failed, 0);
+            Buckets(vector).UpdateTrusted(shared, 255);
+            vector.RedrawLayeredWatermark();
+            Assert(vectorPresenter.LastFrame != null, "custom per-bucket vector reference was not presented");
+            AssertBytesEqual(Crop(vectorPresenter.LastFrame, new Rectangle(0, 0, 320, 240)),
+                Crop(actual, new Rectangle(0, 0, 320, 240)),
+                "custom fallback pixels differ from the per-bucket vector reference");
+        }
+        finally { vector.Dispose(); }
+    }
+
+    private static byte[] RenderBadgeOnlyOutline(int width, string color, int alpha)
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 320, 240));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, false, true);
+        try
+        {
+            SetPrivateField(form, "_watermarkEnabled", false);
+            SetPrivateField(form, "_badgeEnabled", true);
+            SetPrivateField(form, "_badgeText", "B");
+            SetPrivateField(form, "_wmOutlineWidth", width);
+            SetPrivateField(form, "_wmOutlineColorRgb", color);
+            SetPrivateField(form, "_wmOutlineAlpha", alpha);
+            form.RedrawLayeredWatermark();
+            Assert(presenter.LastFrame != null, "badge-only outline case did not present");
+            return presenter.LastFrame.Bytes;
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static byte[] RenderLegacyOutlineReference(object style, bool reference)
+    {
+        int alpha = reference ? 255 : OutlineInt(style, "Alpha");
+        float width = reference ? 8f : (float)OutlineValue(style, "Width");
+        using (Bitmap bitmap = new Bitmap(160, 120, PixelFormat.Format32bppArgb))
+        using (Graphics graphics = Graphics.FromImage(bitmap))
+        using (GraphicsPath path = new GraphicsPath())
+        using (FontFamily family = new FontFamily("Microsoft YaHei"))
+        using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, 120, 130, 145)))
+        using (Pen dark = new Pen(Color.FromArgb(alpha, 8, 12, 20), width))
+        using (Pen light = new Pen(Color.FromArgb(alpha, 250, 252, 255), width))
+        using (Pen custom = new Pen(Color.FromArgb(alpha, OutlineInt(style, "R"),
+            OutlineInt(style, "G"), OutlineInt(style, "B")), width))
+        {
+            graphics.SmoothingMode = SmoothingMode.HighQuality;
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            path.AddString("Ag", family, (int)FontStyle.Regular,
+                42f, new PointF(0f, 0f), StringFormat.GenericDefault);
+            graphics.TranslateTransform(28f, 18f);
+            if (reference)
+            {
+                graphics.TranslateTransform(1.1f, 1.1f);
+                graphics.DrawPath(dark, path);
+                graphics.TranslateTransform(-2.2f, -2.2f);
+                graphics.DrawPath(light, path);
+                graphics.TranslateTransform(1.1f, 1.1f);
+                graphics.FillPath(fill, path);
+            }
+            else
+            {
+                DrawResolvedOutline(new BitmapOutlineDrawSink(graphics), path, fill, dark, light, custom, style);
+            }
+            return CaptureFrame(bitmap, new Rectangle(0, 0, bitmap.Width, bitmap.Height)).Bytes;
+        }
+    }
+
+    private static void Outline_FalseSuppressesEveryStroke()
+    {
+        object style = ResolveOutline(false, 8, "1,2,3", 255, 2);
+        Assert(!(bool)OutlineValue(style, "Enabled"), "outline=false did not win over custom values");
+        using (GraphicsPath path = new GraphicsPath())
+        using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, 120, 130, 145)))
+        using (Pen dark = new Pen(Color.FromArgb(255, 8, 12, 20), 8f))
+        using (Pen light = new Pen(Color.FromArgb(255, 250, 252, 255), 8f))
+        using (Pen custom = new Pen(Color.FromArgb(255, 1, 2, 3), 8f))
+        {
+            path.AddRectangle(new RectangleF(0f, 0f, 20f, 20f));
+            RecordingOutlineDrawSink sink = new RecordingOutlineDrawSink();
+            DrawResolvedOutline(sink, path, fill, dark, light, custom, style);
+            Assert(sink.Operations.Count == 1 && sink.Operations[0].Kind == "fill" &&
+                sink.Operations[0].Argb == Color.FromArgb(22, 120, 130, 145).ToArgb(),
+                "outline=false emitted a stroke or replaced the fill color");
+        }
+
+        for (int vector = 0; vector <= 1; vector++)
+        {
+            GoldenRender expected = RenderSingleOutline(true, false, vector == 1, 0, "", 0);
+            GoldenRender actual = RenderSingleOutline(true, false, vector == 1, 8, "1,2,3", 255);
+            AssertBytesEqual(expected.Frame.Bytes, actual.Frame.Bytes,
+                "outline=false custom values changed " + (vector == 1 ? "vector" : "period") + " pixels");
+        }
+        GoldenRender fixedExpected = RenderSingleOutline(false, false, true, 0, "", 0);
+        GoldenRender fixedActual = RenderSingleOutline(false, false, true, 8, "1,2,3", 255);
+        AssertBytesEqual(fixedExpected.Frame.Bytes, fixedActual.Frame.Bytes,
+            "outline=false custom values changed adaptiveColor=false pixels");
+    }
+
+    private static void Outline_ZeroWidthAndAlphaUseExactLegacyFormulas()
+    {
+        AssertClose(1.2f, (float)OutlineCall("Width", new object[] { 0, 9f }), "Width(0,9) broke the legacy lower bound");
+        AssertClose(2.0f, (float)OutlineCall("Width", new object[] { 0, 18f }), "Width(0,18) broke maxRunSize/9");
+        Assert((int)OutlineCall("Alpha", new object[] { 0, 22 }) == 35, "Alpha(0,22) broke the legacy lower bound");
+        Assert((int)OutlineCall("Alpha", new object[] { 0, 255 }) == 153, "Alpha(0,255) broke opacity*60/100");
+    }
+
+    private static void Outline_EmptyColorWithOverridesKeepsLegacyTwoToneOffsets()
+    {
+        object style = ResolveOutline(true, 8, "", 255, 1);
+        Assert((bool)OutlineValue(style, "AutomaticTwoTone"), "empty color did not select automatic two-tone");
+        AssertClose(8f, (float)OutlineValue(style, "Width"), "automatic two-tone ignored width=8");
+        Assert(OutlineInt(style, "Alpha") == 255, "automatic two-tone ignored alpha=255");
+        using (GraphicsPath path = new GraphicsPath())
+        using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, 120, 130, 145)))
+        using (Pen dark = new Pen(Color.FromArgb(255, 8, 12, 20), 8f))
+        using (Pen light = new Pen(Color.FromArgb(255, 250, 252, 255), 8f))
+        using (Pen custom = new Pen(Color.FromArgb(255, 120, 130, 145), 8f))
+        {
+            path.AddRectangle(new RectangleF(0f, 0f, 20f, 20f));
+            RecordingOutlineDrawSink sink = new RecordingOutlineDrawSink();
+            DrawResolvedOutline(sink, path, fill, dark, light, custom, style);
+            Assert(sink.Operations.Count == 3 && sink.Operations[0].Kind == "stroke" &&
+                sink.Operations[1].Kind == "stroke" && sink.Operations[2].Kind == "fill",
+                "automatic two-tone did not emit dark/light strokes then fill");
+            Assert(sink.Operations[0].Argb == Color.FromArgb(255, 8, 12, 20).ToArgb() &&
+                sink.Operations[1].Argb == Color.FromArgb(255, 250, 252, 255).ToArgb(),
+                "automatic two-tone invented a new palette");
+            AssertClose(1.1f, sink.Operations[0].X, "dark stroke X offset changed");
+            AssertClose(1.1f, sink.Operations[0].Y, "dark stroke Y offset changed");
+            AssertClose(-1.1f, sink.Operations[1].X, "light stroke X offset changed");
+            AssertClose(-1.1f, sink.Operations[1].Y, "light stroke Y offset changed");
+            AssertClose(0f, sink.Operations[2].X, "fill X offset changed");
+            AssertClose(0f, sink.Operations[2].Y, "fill Y offset changed");
+        }
+        byte[] expected = RenderLegacyOutlineReference(style, true);
+        byte[] actual = RenderLegacyOutlineReference(style, false);
+        AssertBytesEqual(expected, actual, "automatic two-tone overrides changed legacy-color reference RGBA");
+    }
+
+    private static void Outline_CustomColorUsesOneCenteredStrokeThenFill()
+    {
+        object style = ResolveOutline(true, 8, "1,2,3", 255, 0);
+        Assert(!(bool)OutlineValue(style, "AutomaticTwoTone"), "custom color selected automatic two-tone");
+        Assert(OutlineInt(style, "R") == 1 && OutlineInt(style, "G") == 2 && OutlineInt(style, "B") == 3,
+            "custom RGB was not resolved verbatim");
+        using (GraphicsPath path = new GraphicsPath())
+        using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, 120, 130, 145)))
+        using (Pen dark = new Pen(Color.FromArgb(255, 8, 12, 20), 8f))
+        using (Pen light = new Pen(Color.FromArgb(255, 250, 252, 255), 8f))
+        using (Pen custom = new Pen(Color.FromArgb(255, 1, 2, 3), 8f))
+        {
+            path.AddRectangle(new RectangleF(0f, 0f, 20f, 20f));
+            RecordingOutlineDrawSink sink = new RecordingOutlineDrawSink();
+            DrawResolvedOutline(sink, path, fill, dark, light, custom, style);
+            Assert(sink.Operations.Count == 2 && sink.Operations[0].Kind == "stroke" &&
+                sink.Operations[1].Kind == "fill", "custom outline was not exactly one stroke then fill");
+            Assert(sink.Operations[0].Argb == Color.FromArgb(255, 1, 2, 3).ToArgb(),
+                "custom stroke was not ARGB(255,1,2,3)");
+            Assert(sink.Operations[1].Argb == Color.FromArgb(22, 120, 130, 145).ToArgb(),
+                "custom stroke replaced colorRgb fill");
+            AssertClose(0f, sink.Operations[0].X, "custom stroke was not centered on X");
+            AssertClose(0f, sink.Operations[0].Y, "custom stroke was not centered on Y");
+            AssertClose(0f, sink.Operations[1].X, "custom fill inherited an outline offset");
+            AssertClose(0f, sink.Operations[1].Y, "custom fill inherited an outline offset");
+        }
+        GoldenRender automaticWidth = RenderSingleOutline(true, true, false, 0, "1,2,3", 255);
+        GoldenRender configuredWidth = RenderSingleOutline(true, true, false, 8, "1,2,3", 255);
+        Assert(configuredWidth.ContentBox.Width > automaticWidth.ContentBox.Width &&
+            configuredWidth.ContentBox.Height > automaticWidth.ContentBox.Height,
+            "configured width did not expand the legacy period content box");
+        GoldenRender fixedFill = RenderSingleOutline(false, false, true, 0, "", 0);
+        GoldenRender fixedAutomatic = RenderSingleOutline(false, true, true, 8, "", 255);
+        GoldenRender fixedCustom = RenderSingleOutline(false, true, true, 8, "1,2,3", 255);
+        Assert(Sha256(fixedFill.Frame.Bytes) != Sha256(fixedCustom.Frame.Bytes),
+            "adaptiveColor=false custom outline emitted no stroke pixels");
+        Assert(Sha256(fixedAutomatic.Frame.Bytes) != Sha256(fixedCustom.Frame.Bytes),
+            "adaptiveColor=false custom outline reused automatic two-tone pixels");
+    }
+
+    private static void Outline_BoundariesAndBucketContextsMatchPeriodAndVector()
+    {
+        int[] widths = new int[] { 0, 8 };
+        int[] alphas = new int[] { 0, 255 };
+        for (int wi = 0; wi < widths.Length; wi++)
+        {
+            for (int ai = 0; ai < alphas.Length; ai++)
+            {
+                for (int bucket = 0; bucket <= 2; bucket++)
+                {
+                    object style = ResolveOutline(true, widths[wi], "1,2,3", alphas[ai], bucket);
+                    AssertClose(widths[wi] == 0 ? 2f : 8f, (float)OutlineValue(style, "Width"),
+                        "width boundary failed in bucket " + bucket);
+                    Assert(OutlineInt(style, "Alpha") == (alphas[ai] == 0 ? 35 : 255),
+                        "alpha boundary failed in bucket " + bucket);
+                }
+            }
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            int width = i == 0 ? 0 : 8;
+            int alpha = i == 0 ? 0 : 255;
+            AssertMultiOutlineFallbackMatchesVector(width, "1,2,3", alpha);
+        }
+        AssertBytesEqual(RenderBadgeOnlyOutline(0, "", 0), RenderBadgeOnlyOutline(8, "1,2,3", 255),
+            "custom watermark outline changed badge pixels or colors");
+
+        MonitorKey first = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 320, 240));
+        MonitorKey second = new MonitorKey("DISPLAY2", new Rectangle(320, 0, 320, 240));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { second, first }), 1L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, true);
+        try
+        {
+            SetPrivateField(form, "_wmOutlineWidth", 8);
+            SetPrivateField(form, "_wmOutlineColorRgb", "1,2,3");
+            SetPrivateField(form, "_wmOutlineAlpha", 255);
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            int clears = stats.FrameClearCount;
+            int builds = stats.PeriodBuildCount;
+            int ulw = stats.UlwCallCount;
+            SetPrivateField(form, "_wmOutlineColorRgb", "4,5,6");
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == clears + 1 && stats.PeriodBuildCount == builds + 1 &&
+                stats.UlwCallCount == ulw + 1, "outline style change did not cause exactly one rebuild/presentation");
+            clears = stats.FrameClearCount;
+            builds = stats.PeriodBuildCount;
+            ulw = stats.UlwCallCount;
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == clears && stats.PeriodBuildCount == builds && stats.UlwCallCount == ulw,
+                "unchanged outline style caused a redundant rebuild/presentation");
+            string[] fields = new string[] { "_wmOutlineWidth", "_wmOutlineAlpha" };
+            object[] values = new object[] { 7, 254 };
+            for (int i = 0; i < fields.Length; i++)
+            {
+                SetPrivateField(form, fields[i], values[i]);
+                form.RedrawLayeredWatermark();
+                Assert(stats.FrameClearCount == clears + 1 && stats.PeriodBuildCount == builds + 1 &&
+                    stats.UlwCallCount == ulw + 1, fields[i] + " did not cause exactly one rebuild/presentation");
+                clears = stats.FrameClearCount;
+                builds = stats.PeriodBuildCount;
+                ulw = stats.UlwCallCount;
+            }
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Outline_LegacySingleMonitorAutomaticPixelsRemainIdentical()
+    {
+        GoldenRender rendered = RenderSingleOutline(true, true, false, 0, "", 0);
+        string path = Path.Combine(Path.Combine("tests", "golden"), "single-adaptive-period-outline-auto.rgba.gz");
+        Assert(File.Exists(path), "missing legacy automatic outline golden");
+        AssertBytesEqual(ReadCompressed(path), rendered.Frame.Bytes,
+            "default automatic outline changed legacy single-monitor RGBA");
+        Assert(rendered.ComposeCount == 0, "legacy single-monitor case entered multi-monitor composition");
     }
 
     private static string Hex(byte[] bytes)
