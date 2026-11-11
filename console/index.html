@@ -254,10 +254,20 @@ table.data tr:hover td { background: #f8fbff; }
 .cap-list li:before { content: ""; position: absolute; left: 4px; top: 11px; width: 7px; height: 7px; border-radius: 50%; background: #b9c7d8; }
 .cap-card.selected .cap-list li:before { background: #2456e6; }
 
-/* ── 预览 ── */
+/* ── 双显示器确定性策略预览 ── */
 .preview-box { border: 1px solid #d9e2ec; border-radius: 8px; overflow: hidden; background: #2b2f36; }
-#previewCanvas { display: block; width: 100%; height: 380px; }
-.preview-note { margin-top: 10px; font-size: 12px; color: #9aa9bc; }
+.dual-preview-controls { display: table; width: 100%; border-spacing: 8px 0; margin: 0 0 10px; }
+.dual-preview-control { display: table-cell; width: 33%; padding: 8px 10px; border: 1px solid #d9e2ec; border-radius: 6px; vertical-align: top; }
+.dual-preview-control label { display: block; margin: 0 0 4px; font-size: 12px; color: #607188; }
+.dual-preview-control select, .dual-preview-control input { width: 100%; box-sizing: border-box; margin: 0 0 6px; }
+.dual-monitor-grid { display: table; width: 100%; table-layout: fixed; border-spacing: 8px 0; background: #20242b; }
+.dual-monitor { display: table-cell; width: 50%; padding: 8px; vertical-align: top; line-height: normal; }
+.dual-monitor canvas { display: block; width: 100%; height: auto; border: 1px solid #596474; background: #000; }
+.dual-monitor-device { color: #f3f6fa; font-size: 13px; font-weight: 700; margin-bottom: 3px; }
+.dual-monitor-bounds, .dual-monitor-state { color: #b9c7d8; font-size: 11px; margin: 3px 0 6px; font-family: Consolas, monospace; }
+.dual-monitor-state { margin: 6px 0 0; color: #d9e2ec; }
+.preview-note { margin-top: 10px; font-size: 12px; color: #6c7d91; }
+.preview-deterministic-note { margin-top: 8px; padding: 7px 9px; border-left: 3px solid #2456e6; background: #eef3fb; color: #4d6179; font-size: 12px; }
 
 /* ── 部署页 ── */
 .steps { counter-reset: step; list-style: none; }
@@ -715,10 +725,45 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
 
     <div class="card" id="card-preview">
-      <div class="card-title">效果预览 (所见即所得)</div>
-      <div class="card-desc">模拟终端全屏平铺渲染效果，与客户端 GDI+ 绘制逻辑一致。</div>
-      <div class="preview-box"><div class="preview-stage"><canvas id="previewCanvas" width="1180" height="380"></canvas><div id="previewWatermarkLayer" class="watermark-layer"></div></div></div>
+      <div class="card-title">双显示器策略预览</div>
+      <div class="card-desc">以固定的 DISPLAY1 / DISPLAY2 拓扑展示负原点、每屏亮度桶和同一有效策略的平铺效果；交换枚举顺序验证设备身份与签名保持稳定。</div>
+      <div class="dual-preview-controls">
+        <div class="dual-preview-control">
+          <label>DISPLAY1 固定模拟背景</label>
+          <select id="previewBackground1" onchange="renderPreview()"><option value="black" selected>黑色 (亮度 0)</option><option value="white">白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
+          <input type="number" id="previewCustomLuminance1" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
+          <label>DISPLAY1 样本来源</label>
+          <select id="previewSource1" onchange="renderPreview()"><option value="sample" selected>sample</option><option value="last-known-good">last-known-good</option><option value="fallback">fallback</option></select>
+        </div>
+        <div class="dual-preview-control">
+          <label>DISPLAY2 固定模拟背景</label>
+          <select id="previewBackground2" onchange="renderPreview()"><option value="black">黑色 (亮度 0)</option><option value="white" selected>白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
+          <input type="number" id="previewCustomLuminance2" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
+          <label>DISPLAY2 样本来源</label>
+          <select id="previewSource2" onchange="renderPreview()"><option value="sample">sample</option><option value="last-known-good" selected>last-known-good</option><option value="fallback">fallback</option></select>
+        </div>
+        <div class="dual-preview-control">
+          <label>拓扑枚举</label>
+          <button type="button" class="btn" id="previewReorder" onclick="reorderDualMonitorPreviewControls()">交换枚举顺序</button>
+          <div class="hint" style="margin:8px 0 0;">仅反转模拟输入顺序；设备名、绝对/本地坐标、桶来源和签名不得改变。</div>
+        </div>
+      </div>
+      <div class="preview-box"><div class="dual-monitor-grid">
+        <div class="dual-monitor">
+          <div class="dual-monitor-device" id="previewDeviceLabel1">\\.\DISPLAY1</div>
+          <div class="dual-monitor-bounds" id="previewBoundsLabel1">(-1920,0,1920,1080)</div>
+          <canvas id="previewCanvas1" width="570" height="320"></canvas>
+          <div class="dual-monitor-state"><span id="previewBucketLabel1">bucket 0</span> · <span id="previewSourceLabel1">sample</span></div>
+        </div>
+        <div class="dual-monitor">
+          <div class="dual-monitor-device" id="previewDeviceLabel2">\\.\DISPLAY2</div>
+          <div class="dual-monitor-bounds" id="previewBoundsLabel2">(0,0,1920,1080)</div>
+          <canvas id="previewCanvas2" width="570" height="320"></canvas>
+          <div class="dual-monitor-state"><span id="previewBucketLabel2">bucket 2</span> · <span id="previewSourceLabel2">last-known-good</span></div>
+        </div>
+      </div></div>
       <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
+      <div class="preview-deterministic-note" id="previewDeterministicNote">确定性策略可视化：仅使用固定模拟样本，不读取真实浏览器屏幕像素；不声称与客户端 GDI+ 像素完全一致。</div>
     </div>
 
     <div class="card" id="card-saved">
@@ -2044,10 +2089,10 @@ table.data tr:hover td { background: #f8fbff; }
     out = out.replace(/fff/g, pad3(now.getMilliseconds())).replace(/tt/g, now.getHours() < 12 ? "AM" : "PM");
     return out;
   }
-  function expandTemplate(tpl) {
-    var now = new Date();
-    var timeStr = formatPreviewTime(now, getSelectedTimeFormat());
-    var deptVal = $("f_dept").value || "核心业务研发部";
+  function expandTemplate(tpl, fixedNow, fixedDept, fixedTimeFormat) {
+    var now = fixedNow || new Date();
+    var timeStr = formatPreviewTime(now, fixedTimeFormat || getSelectedTimeFormat());
+    var deptVal = fixedDept !== undefined ? fixedDept : ($("f_dept").value || "核心业务研发部");
     if (String(tpl).indexOf("<") >= 0) deptVal = esc(deptVal);
     var out = tpl;
     var rules = [
@@ -3085,11 +3130,11 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
 
-  function parseLineMarks(line) {
-    var globalSize = parseInt($("f_fontSize").value, 10) || 16;
+  function parseLineMarks(line, fixedFontSize, fixedBold) {
+    var globalSize = fixedFontSize === undefined ? (parseInt($("f_fontSize").value, 10) || 16) : (parseInt(fixedFontSize, 10) || 16);
     if (globalSize < 8) globalSize = 8;
     if (globalSize > 60) globalSize = 60;
-    var globalBold = $("f_isBold").value === "1";
+    var globalBold = fixedBold === undefined ? $("f_isBold").value === "1" : !!fixedBold;
     var text = String(line || "");
     var align = "left";
     // 行首只连续消费对齐标记；[size]/[b]/[color] 及其他标记一律交行内扫描。
@@ -3186,14 +3231,14 @@ table.data tr:hover td { background: #f8fbff; }
   function watermarkRunFont(run, fontFamily) {
     return (run.bold ? "bold " : "") + run.size + 'px "' + fontFamily + '"';
   }
-  function buildWatermarkLayout(ctx, text, fontFamily, lineSpacing) {
+  function buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, fixedFontSize, fixedBold) {
     var lines = text.split("\n");
-    var globalSize = parseInt($("f_fontSize").value, 10) || 16;
+    var globalSize = fixedFontSize === undefined ? (parseInt($("f_fontSize").value, 10) || 16) : (parseInt(fixedFontSize, 10) || 16);
     if (globalSize < 8) globalSize = 8;
     if (globalSize > 60) globalSize = 60;
     var layout = { lines: [], blockW: 0, totalH: 0, fontFamily: fontFamily };
     for (var i = 0; i < lines.length; i++) {
-      var info = parseLineMarks(lines[i]);
+      var info = parseLineMarks(lines[i], fixedFontSize, fixedBold);
       var width = 0, maxSize = globalSize; // Overlay 空行/低字号行均以全局字号保底
       for (var j = 0; j < info.runs.length; j++) {
         var run = info.runs[j];
@@ -3286,72 +3331,360 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
 
-  window.renderPreview = function () {
-    var canvas = $("previewCanvas");
-    if (!canvas || !canvas.getContext) return;
-    var ctx = canvas.getContext("2d");
-    var W = canvas.width, H = canvas.height;
+  /* ── 双显示器确定性预览模型：只消费平铺水印 effective flat，不读取标语策略。 ── */
+  var DUAL_PREVIEW_STYLE_KEYS = ["dept", "template", "timeFormat", "lineSpacing", "opacity", "fontSize",
+    "fontFamily", "isBold", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha", "colorRgb",
+    "angle", "spacingX", "spacingY", "tileOffsetX", "tileOffsetY", "adaptiveStrength", "adaptiveColor", "watermarkEnabled"];
+  var _dualPreviewOrderReversed = false;
 
-    var grad = ctx.createLinearGradient(0, 0, W, H);
-    grad.addColorStop(0, "#f7f9fc");
-    grad.addColorStop(0.5, "#eef2f8");
-    grad.addColorStop(1, "#e6ebf3");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
-
-    ctx.fillStyle = "#ffffff";
-    ctx.strokeStyle = "#c4d0de";
-    roundRect(ctx, 90, 46, W - 180, H - 90, 8);
-    ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#2456e6";
-    roundRect(ctx, 90, 46, W - 180, 34, 8);
-    ctx.fill();
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "13px Microsoft YaHei, SimSun";
-    ctx.fillText("业务系统窗口 (模拟)", 108, 68);
-    ctx.fillStyle = "#c9d4e2";
-    for (var ly = 110; ly < H - 70; ly += 26) {
-      ctx.fillRect(110, ly, W - 220 - ((ly / 26) % 3) * 60, 10);
+  function dualPreviewNumber(value, fallback) {
+    var n = Number(value);
+    return isFinite(n) ? Math.round(n) : fallback;
+  }
+  function dualPreviewBounds(bounds) {
+    bounds = bounds || {};
+    return {
+      x: dualPreviewNumber(bounds.x, 0),
+      y: dualPreviewNumber(bounds.y, 0),
+      width: Math.max(1, dualPreviewNumber(bounds.width, 1920)),
+      height: Math.max(1, dualPreviewNumber(bounds.height, 1080))
+    };
+  }
+  function dualPreviewCanvasId(deviceName) {
+    var match = /(\d+)$/.exec(deviceName);
+    if (match) return "previewCanvas" + match[1];
+    var hash = 0;
+    for (var i = 0; i < deviceName.length; i++) hash = (hash * 31 + deviceName.charCodeAt(i)) & 1073741823;
+    return "previewCanvas" + hash;
+  }
+  function normalizeDualMonitorInput(input, index) {
+    input = input || {};
+    var deviceName = String(input.deviceName || ("\\\\.\\DISPLAY" + (index + 1)));
+    var background = String(input.background || "custom").toLowerCase();
+    if (background !== "black" && background !== "white" && background !== "custom") background = "custom";
+    var source = String(input.source || "sample").toLowerCase();
+    if (source !== "sample" && source !== "last-known-good" && source !== "fallback") source = "sample";
+    var luminance = background === "black" ? 0 : (background === "white" ? 255 :
+      Math.max(0, Math.min(255, dualPreviewNumber(input.luminance, 96))));
+    return {
+      deviceName: deviceName,
+      canvasId: String(input.canvasId || dualPreviewCanvasId(deviceName)),
+      bounds: dualPreviewBounds(input.bounds),
+      background: background,
+      luminance: luminance,
+      source: source
+    };
+  }
+  function compareDualMonitorInputs(a, b) {
+    var ad = a.deviceName.toLowerCase(), bd = b.deviceName.toLowerCase();
+    if (ad < bd) return -1;
+    if (ad > bd) return 1;
+    var fields = ["x", "y", "width", "height"];
+    for (var i = 0; i < fields.length; i++) {
+      if (a.bounds[fields[i]] < b.bounds[fields[i]]) return -1;
+      if (a.bounds[fields[i]] > b.bounds[fields[i]]) return 1;
     }
+    if (a.deviceName < b.deviceName) return -1;
+    if (a.deviceName > b.deviceName) return 1;
+    return 0;
+  }
+  function dualMonitorKey(monitor) {
+    var b = monitor.bounds;
+    return monitor.deviceName.length + ":" + monitor.deviceName + "|" + b.x + "," + b.y + "," + b.width + "," + b.height;
+  }
+  function appendDualPreviewSignature(signature, value) {
+    var text = String(value);
+    return signature + text.length + ":" + text + "|";
+  }
+  function dualPreviewSignature(virtualBounds, monitors, flat) {
+    var signature = "dual-preview-v1|";
+    var vb = virtualBounds;
+    signature = appendDualPreviewSignature(signature, vb.x + "," + vb.y + "," + vb.width + "," + vb.height);
+    for (var i = 0; i < monitors.length; i++) {
+      signature = appendDualPreviewSignature(signature, monitors[i].key);
+      signature = appendDualPreviewSignature(signature, monitors[i].bucket);
+    }
+    for (var j = 0; j < DUAL_PREVIEW_STYLE_KEYS.length; j++) {
+      var key = DUAL_PREVIEW_STYLE_KEYS[j];
+      signature = appendDualPreviewSignature(signature, key + "=" + String(flat[key]));
+    }
+    return signature;
+  }
+  function buildDualMonitorPreviewModel(flat, monitorInputs) {
+    var effectiveFlat = {}, key;
+    flat = flat || {};
+    for (key in flat) if (Object.prototype.hasOwnProperty.call(flat, key)) effectiveFlat[key] = flat[key];
+    var raw = monitorInputs && monitorInputs.length ? monitorInputs : [
+        { deviceName: "\\\\.\\DISPLAY1", bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, background: "black", source: "sample" },
+        { deviceName: "\\\\.\\DISPLAY2", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, background: "white", source: "last-known-good" }
+      ];
+    var normalized = [];
+    var left = null, top = null, right = null, bottom = null;
+    for (var i = 0; i < raw.length; i++) {
+      var input = normalizeDualMonitorInput(raw[i], i);
+      normalized.push(input);
+      var b = input.bounds;
+      if (left === null || b.x < left) left = b.x;
+      if (top === null || b.y < top) top = b.y;
+      if (right === null || b.x + b.width > right) right = b.x + b.width;
+      if (bottom === null || b.y + b.height > bottom) bottom = b.y + b.height;
+    }
+    var virtualBounds = { x: left, y: top, width: right - left, height: bottom - top };
+    var canonicalInputs = normalized.slice(0);
+    canonicalInputs.sort(compareDualMonitorInputs);
+    var monitors = [];
+    for (var j = 0; j < canonicalInputs.length; j++) {
+      var item = canonicalInputs[j], luminance = item.source === "fallback" ? 150 : item.luminance;
+      var bucket = luminance < 64 ? 0 : (luminance < 128 ? 1 : 2);
+      var monitor = {
+        key: "",
+        deviceName: item.deviceName,
+        canvasId: item.canvasId,
+        bounds: dualPreviewBounds(item.bounds),
+        localBounds: {
+          x: item.bounds.x - virtualBounds.x,
+          y: item.bounds.y - virtualBounds.y,
+          width: item.bounds.width,
+          height: item.bounds.height
+        },
+        background: item.background,
+        luminance: luminance,
+        bucket: bucket,
+        source: item.source
+      };
+      monitor.key = dualMonitorKey(monitor);
+      monitors.push(monitor);
+    }
+    return {
+      monitors: monitors,
+      monitorInputs: normalized,
+      virtualBounds: virtualBounds,
+      signature: dualPreviewSignature(virtualBounds, monitors, effectiveFlat),
+      effectiveFlat: effectiveFlat
+    };
+  }
+  function reorderDualMonitorPreview(model) {
+    var reversed = [];
+    for (var i = model.monitorInputs.length - 1; i >= 0; i--) reversed.push(model.monitorInputs[i]);
+    return buildDualMonitorPreviewModel(model.effectiveFlat, reversed);
+  }
 
-    var opacity = parseInt($("f_opacity").value, 10) || 22;
-    var fontSize = parseInt($("f_fontSize").value, 10) || 16;
-    var rgb = parseRgb($("f_colorRgb").value);
-    var spacingX = parseInt($("f_spacingX").value, 10) || 380;
-    var spacingY = parseInt($("f_spacingY").value, 10) || 240;
-    var angle = parseInt($("f_angle").value, 10) || 0;
-    var adaptive = $("f_adaptive").value === "1";
-    var lineSpacing = getLineSpacing();
-    // v2.29.5: 起始位置(小预览按 1/3 缩放体现) + 自适应强度
-    var tileOx = Math.round((parseInt($("f_tileX").value, 10) || 0) / 3);
-    var tileOy = Math.round((parseInt($("f_tileY").value, 10) || 0) / 3);
-    var adaptStrength = parseInt($("f_adaptStrength").value, 10);
-    if (isNaN(adaptStrength)) adaptStrength = 80;
+  function mixPreviewInkChannels(flat, luminance, r, g, b) {
+    r = Math.max(0, Math.min(255, dualPreviewNumber(r, 120)));
+    g = Math.max(0, Math.min(255, dualPreviewNumber(g, 130)));
+    b = Math.max(0, Math.min(255, dualPreviewNumber(b, 145)));
+    if (flat && (flat.adaptiveColor === false || flat.adaptiveColor === "0")) return { r: r, g: g, b: b };
+    var lum = dualPreviewNumber(luminance, 150);
+    if (lum < 0) lum = 150;
+    lum = Math.max(0, Math.min(255, lum));
+    var dark = lum < 128;
+    var inkR = dark ? 240 : 52, inkG = dark ? 246 : 62, inkB = dark ? 255 : 84;
+    var strength = Math.max(0, Math.min(100, dualPreviewNumber(flat && flat.adaptiveStrength, 80)));
+    if (dark && lum < 64) {
+      if (strength < 92) strength = 92;
+      inkR = 248; inkG = 251; inkB = 255;
+    }
+    return {
+      r: Math.floor((inkR * strength + r * (100 - strength)) / 100),
+      g: Math.floor((inkG * strength + g * (100 - strength)) / 100),
+      b: Math.floor((inkB * strength + b * (100 - strength)) / 100)
+    };
+  }
+  function mixPreviewInk(flat, luminance) {
+    flat = flat || {};
+    var rgb = parseRgb(flat.colorRgb || "120,130,145");
+    return mixPreviewInkChannels(flat, luminance, rgb.r, rgb.g, rgb.b);
+  }
 
-    var fontFamily = $("f_fontFamily").value || "Microsoft YaHei";
+  function buildDualPreviewEffectiveFlat() {
+    var vw = buildSmartWatermarkFields();
+    return {
+      dept: $("f_dept").value || "核心业务研发部",
+      template: vw.contentPattern,
+      timeFormat: vw.timeFormat,
+      lineSpacing: vw.lineSpacing,
+      opacity: Math.round(vw.opacity * 255),
+      fontSize: vw.fontSize,
+      fontFamily: vw.fontFamily,
+      isBold: vw.fontWeight === "bold",
+      wmOutline: vw.wmOutline,
+      wmOutlineWidth: vw.wmOutlineWidth,
+      wmOutlineColorRgb: vw.wmOutlineColorRgb,
+      wmOutlineAlpha: vw.wmOutlineAlpha,
+      colorRgb: vw.colorRgb,
+      angle: vw.rotation,
+      spacingX: vw.spacingX,
+      spacingY: vw.spacingY,
+      tileOffsetX: vw.tileOffsetX,
+      tileOffsetY: vw.tileOffsetY,
+      adaptiveStrength: vw.adaptiveStrength,
+      adaptiveColor: $("f_adaptive").value === "1",
+      watermarkEnabled: vw.enabled
+    };
+  }
+  function dualPreviewControlInputs() {
+    var inputs = [];
+    for (var i = 1; i <= 2; i++) {
+      var background = $("previewBackground" + i).value;
+      var luminance = background === "black" ? 0 : (background === "white" ? 255 :
+        Math.max(0, Math.min(255, dualPreviewNumber($("previewCustomLuminance" + i).value, 96))));
+      inputs.push({
+        deviceName: "\\\\.\\DISPLAY" + i,
+        canvasId: "previewCanvas" + i,
+        bounds: { x: i === 1 ? -1920 : 0, y: 0, width: 1920, height: 1080 },
+        background: background,
+        luminance: luminance,
+        source: $("previewSource" + i).value
+      });
+    }
+    if (_dualPreviewOrderReversed) inputs.reverse();
+    return inputs;
+  }
+  window.reorderDualMonitorPreviewControls = function () {
+    _dualPreviewOrderReversed = !_dualPreviewOrderReversed;
+    renderPreview();
+  };
+
+  function formatDualPreviewBounds(bounds) {
+    return "(" + bounds.x + "," + bounds.y + "," + bounds.width + "," + bounds.height + ")";
+  }
+  function updateDualMonitorPreviewLabels(model) {
+    for (var i = 0; i < model.monitors.length; i++) {
+      var monitor = model.monitors[i], suffix = i + 1;
+      $("previewDeviceLabel" + suffix).innerHTML = esc(monitor.deviceName);
+      $("previewBoundsLabel" + suffix).innerHTML = esc(formatDualPreviewBounds(monitor.bounds) + " → local " + formatDualPreviewBounds(monitor.localBounds));
+      $("previewBucketLabel" + suffix).innerHTML = "bucket " + monitor.bucket;
+      $("previewSourceLabel" + suffix).innerHTML = monitor.source;
+    }
+  }
+  function dualPreviewOutlineEnabled(flat) {
+    return flat.wmOutline === true || flat.wmOutline === 1 || flat.wmOutline === "1";
+  }
+  function drawDualPreviewBlock(ctx, layout, x, y, radians, flat, monitor) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(radians);
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    var alpha = opacity / 255;
-    var watermarkOn = $("f_watermark_enabled").value !== "0";
-    if (templateEditorSupported) {
-      renderWatermarkDomLayer($("previewWatermarkLayer"), canvas, W, H, 3);
-    } else {
-      var layer = $("previewWatermarkLayer"); if (layer) layer.style.display = "none";
-      var layout = buildWatermarkLayout(ctx, currentWatermarkText(), fontFamily, lineSpacing);
-      var rad = angle * Math.PI / 180;
-      var col = 0;
-      if (watermarkOn) for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
-        for (var x = ((col % 2) * spacingX / 2) - spacingX + tileOx; x < W + spacingX; x += spacingX) {
-          drawWatermarkBlock(ctx, layout, x, y, rad, alpha, rgb);
-        }
-        col++;
+    var opacity = Math.max(0, Math.min(255, dualPreviewNumber(flat.opacity, 22)));
+    var fillAlpha = opacity / 255;
+    var globalInk = mixPreviewInk(flat, monitor.luminance);
+    var outline = dualPreviewOutlineEnabled(flat);
+    var outlineColor = String(flat.wmOutlineColorRgb || "").replace(/\s/g, "");
+    var automaticOutline = outlineColor === "";
+    var customRgb = automaticOutline ? { r: 0, g: 0, b: 0 } : parseRgb(outlineColor);
+    var configuredWidth = Math.max(0, Math.min(8, dualPreviewNumber(flat.wmOutlineWidth, 0)));
+    var configuredAlpha = Math.max(0, Math.min(255, dualPreviewNumber(flat.wmOutlineAlpha, 0)));
+    var maxRunSize = dualPreviewNumber(flat.fontSize, 16);
+    var i, j;
+    for (i = 0; i < layout.lines.length; i++) {
+      for (j = 0; j < layout.lines[i].runs.length; j++) {
+        if (layout.lines[i].runs[j].size > maxRunSize) maxRunSize = layout.lines[i].runs[j].size;
       }
     }
+    var outlineWidth = configuredWidth > 0 ? configuredWidth : Math.max(1.2, maxRunSize / 9);
+    var outlineAlpha = configuredAlpha > 0 ? configuredAlpha : Math.max(35, Math.floor(opacity * 60 / 100));
+    for (i = 0; i < layout.lines.length; i++) {
+      var line = layout.lines[i];
+      var lineX = -layout.blockW / 2;
+      if (line.align === "center") lineX += (layout.blockW - line.width) / 2;
+      else if (line.align === "right") lineX += layout.blockW - line.width;
+      var runX = lineX;
+      for (j = 0; j < line.runs.length; j++) {
+        var run = line.runs[j];
+        var ink = run.color ? mixPreviewInkChannels(flat, monitor.luminance, run.color[0], run.color[1], run.color[2]) : globalInk;
+        var textY = line.offsetY - layout.totalH / 2 + line.height / 2;
+        ctx.font = watermarkRunFont(run, layout.fontFamily);
+        ctx.fillStyle = "rgb(" + ink.r + "," + ink.g + "," + ink.b + ")";
+        if (outline) {
+          ctx.globalAlpha = outlineAlpha / 255;
+          ctx.lineWidth = outlineWidth;
+          if (automaticOutline) {
+            ctx.save();
+            ctx.translate(1.1, 1.1);
+            ctx.strokeStyle = "rgba(8,12,20,1)";
+            ctx.strokeText(run.text, runX, textY);
+            ctx.translate(-2.2, -2.2);
+            ctx.strokeStyle = "rgba(250,252,255,1)";
+            ctx.strokeText(run.text, runX, textY);
+            ctx.translate(1.1, 1.1);
+            ctx.restore();
+          } else {
+            ctx.strokeStyle = "rgba(" + customRgb.r + "," + customRgb.g + "," + customRgb.b + ",1)";
+            ctx.strokeText(run.text, runX, textY);
+          }
+        }
+        ctx.globalAlpha = fillAlpha;
+        ctx.fillText(run.text, runX, textY);
+        runX += run._width;
+      }
+    }
+    ctx.restore();
+  }
+  function renderDualMonitorPreview(model) {
+    if (!model || !model.monitors || !model.monitors.length) return;
+    var firstCanvas = $(model.monitors[0].canvasId);
+    var scale = firstCanvas && firstCanvas.width ? firstCanvas.width / model.monitors[0].bounds.width : 1;
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    var flat = model.effectiveFlat;
+    for (var i = 0; i < model.monitors.length; i++) {
+      var monitor = model.monitors[i], canvas = $(monitor.canvasId);
+      if (!canvas || !canvas.getContext) continue;
+      var ctx = canvas.getContext("2d"), W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, Math.min(W, monitor.localBounds.width * scale), Math.min(H, monitor.localBounds.height * scale));
+      ctx.clip();
+      var backgroundLum = monitor.background === "black" ? 0 : (monitor.background === "white" ? 255 : monitor.luminance);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "rgb(" + backgroundLum + "," + backgroundLum + "," + backgroundLum + ")";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = backgroundLum < 128 ? "#eef3fb" : "#334155";
+      ctx.font = '12px "Microsoft YaHei"';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(monitor.deviceName + " " + formatDualPreviewBounds(monitor.bounds), 10, 10);
+      ctx.fillText("bucket " + monitor.bucket + " · " + monitor.source + " · luminance " + monitor.luminance, 10, 28);
 
-    $("previewNote").innerHTML = esc("透明度 " + opacity + "/255 (" + (Math.round(alpha * 1000) / 10) +
-      "%) · 平铺水印 " + (watermarkOn ? "开" : "关") + " · 字号 " + fontSize + "px · 行距 " + lineSpacing +
-      " · 间距 " + spacingX + "×" + spacingY + " · 角度 " + angle + "° · 起始 " + tileOx * 3 + "," + tileOy * 3 +
-      " · 自适应变色 " + (adaptive ? "开(强度 " + adaptStrength + ")" : "关"));
+      if (flat.watermarkEnabled !== false && flat.watermarkEnabled !== "0") {
+        var fontFamily = String(flat.fontFamily || "Microsoft YaHei");
+        var lineSpacing = Number(flat.lineSpacing);
+        if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
+        var text = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
+          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT).split("\\n").join("\n");
+        var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
+        var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
+        var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
+        var tileOx = dualPreviewNumber(flat.tileOffsetX, -100), tileOy = dualPreviewNumber(flat.tileOffsetY, 40);
+        var radians = dualPreviewNumber(flat.angle, -22) * Math.PI / 180;
+        var row = 0;
+        for (var virtualY = 20 + tileOy; virtualY < model.virtualBounds.height + spacingY; virtualY += spacingY) {
+          for (var virtualX = (row % 2) * spacingX / 2 - spacingX + tileOx;
+              virtualX < model.virtualBounds.width + spacingX; virtualX += spacingX) {
+            drawDualPreviewBlock(ctx, layout,
+              (virtualX - monitor.localBounds.x) * scale,
+              (virtualY - monitor.localBounds.y) * scale,
+              radians, flat, monitor);
+          }
+          row++;
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  window.renderPreview = function () {
+    var model = buildDualMonitorPreviewModel(buildDualPreviewEffectiveFlat(), dualPreviewControlInputs());
+    updateDualMonitorPreviewLabels(model);
+    renderDualMonitorPreview(model);
+    var flat = model.effectiveFlat;
+    $("previewNote").innerHTML = esc("虚拟屏 " + formatDualPreviewBounds(model.virtualBounds) +
+      " · 透明度 " + flat.opacity + "/255 · 字号 " + flat.fontSize + "px · 行距 " + flat.lineSpacing +
+      " · 间距 " + flat.spacingX + "×" + flat.spacingY + " · 角度 " + flat.angle + "°" +
+      " · 起始 " + flat.tileOffsetX + "," + flat.tileOffsetY + " · 自适应变色 " +
+      (flat.adaptiveColor ? "开(强度 " + flat.adaptiveStrength + ")" : "关(固定填充)") +
+      " · 枚举已" + (_dualPreviewOrderReversed ? "反转" : "恢复"));
   };
 
   /* ── 1280×640 放大预览：同一 run 布局/绘制，另模拟桌面与右上角标语 ── */

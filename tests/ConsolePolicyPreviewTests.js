@@ -21,12 +21,35 @@ function attribute(source, name) {
 
 function canvasContext() {
     var ctx = {
+        operations: [],
         measureText: function (text) { return { width: String(text).length * 8 }; },
         createLinearGradient: function () { return { addColorStop: function () {} }; }
     };
     var methods = ["save", "restore", "translate", "rotate", "beginPath", "moveTo", "lineTo",
-        "quadraticCurveTo", "closePath", "fill", "stroke", "fillRect", "fillText"];
-    for (var i = 0; i < methods.length; i++) ctx[methods[i]] = function () {};
+        "quadraticCurveTo", "closePath", "fill", "stroke", "fillRect", "fillText", "strokeText",
+        "rect", "clip", "clearRect"];
+    for (var i = 0; i < methods.length; i++) {
+        ctx[methods[i]] = (function (name) {
+            return function () {
+                this.operations.push({ op: name, args: Array.prototype.slice.call(arguments) });
+            };
+        })(methods[i]);
+    }
+    var properties = ["fillStyle", "strokeStyle", "font", "globalAlpha", "lineWidth", "textAlign", "textBaseline"];
+    for (var j = 0; j < properties.length; j++) {
+        (function (name) {
+            var value;
+            Object.defineProperty(ctx, name, {
+                configurable: true,
+                enumerable: true,
+                get: function () { return value; },
+                set: function (next) {
+                    value = next;
+                    this.operations.push({ op: "set", property: name, value: next });
+                }
+            });
+        })(properties[j]);
+    }
     return ctx;
 }
 
@@ -231,7 +254,11 @@ function createConsole() {
         "applySmartWatermarkFlat: typeof applySmartWatermarkFlat === 'function' ? applySmartWatermarkFlat : null," +
         "normalizeOutlineColorInput: typeof normalizeOutlineColorInput === 'function' ? normalizeOutlineColorInput : null," +
         "normalizeSmartWatermarkControls: typeof normalizeSmartWatermarkControls === 'function' ? normalizeSmartWatermarkControls : null," +
-        "setOutlineControlsEnabled: typeof setOutlineControlsEnabled === 'function' ? setOutlineControlsEnabled : null" +
+        "setOutlineControlsEnabled: typeof setOutlineControlsEnabled === 'function' ? setOutlineControlsEnabled : null," +
+        "buildDualMonitorPreviewModel: typeof buildDualMonitorPreviewModel === 'function' ? buildDualMonitorPreviewModel : null," +
+        "reorderDualMonitorPreview: typeof reorderDualMonitorPreview === 'function' ? reorderDualMonitorPreview : null," +
+        "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
+        "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
     var end = script.lastIndexOf("})();");
@@ -616,12 +643,350 @@ function Console_BadgePolicyIsByteEquivalentAfterSmartStyleRoundTrip() {
     assertNoForbiddenAliases(loaded);
 }
 
+function requireDualPreviewApi(c) {
+    requireFunction(c.api.buildDualMonitorPreviewModel, "buildDualMonitorPreviewModel");
+    requireFunction(c.api.reorderDualMonitorPreview, "reorderDualMonitorPreview");
+    requireFunction(c.api.mixPreviewInk, "mixPreviewInk");
+    requireFunction(c.api.renderDualMonitorPreview, "renderDualMonitorPreview");
+}
+
+function dualMonitorInputs() {
+    return [
+        {
+            deviceName: "\\\\.\\DISPLAY1",
+            canvasId: "previewCanvas1",
+            bounds: { x: -1920, y: 0, width: 1920, height: 1080 },
+            background: "black",
+            luminance: 0,
+            source: "sample"
+        },
+        {
+            deviceName: "\\\\.\\DISPLAY2",
+            canvasId: "previewCanvas2",
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            background: "white",
+            luminance: 255,
+            source: "last-known-good"
+        }
+    ];
+}
+
+function dualPreviewFlat(overrides) {
+    var base = {
+        template: "DUAL",
+        dept: "QA",
+        opacity: 128,
+        fontSize: 29,
+        fontFamily: "Dual Preview Font",
+        isBold: false,
+        wmOutline: false,
+        wmOutlineWidth: 0,
+        wmOutlineColorRgb: "",
+        wmOutlineAlpha: 0,
+        colorRgb: "10,20,30",
+        angle: 0,
+        spacingX: 380,
+        spacingY: 240,
+        tileOffsetX: -100,
+        tileOffsetY: 40,
+        adaptiveStrength: 37,
+        adaptiveColor: true,
+        watermarkEnabled: true
+    };
+    if (overrides) for (var key in overrides) {
+        if (Object.prototype.hasOwnProperty.call(overrides, key)) base[key] = overrides[key];
+    }
+    return flatFixture(base);
+}
+
+function previewOperations(c, id) {
+    return c.elements[id].getContext("2d").operations;
+}
+
+function snapshotPreviewOperations(c, id) {
+    return clone(previewOperations(c, id));
+}
+
+function resetDualCanvasOperations(c) {
+    previewOperations(c, "previewCanvas1").length = 0;
+    previewOperations(c, "previewCanvas2").length = 0;
+}
+
+function namedOperations(operations, name) {
+    var out = [];
+    for (var i = 0; i < operations.length; i++) if (operations[i].op === name) out.push(operations[i]);
+    return out;
+}
+
+function textOperations(operations, name, text) {
+    var out = [];
+    for (var i = 0; i < operations.length; i++) {
+        if (operations[i].op === name && operations[i].args[0] === text) out.push(operations[i]);
+    }
+    return out;
+}
+
+function hasSetOperation(operations, property, value) {
+    for (var i = 0; i < operations.length; i++) {
+        if (operations[i].op === "set" && operations[i].property === property && operations[i].value === value) return true;
+    }
+    return false;
+}
+
+function assertClose(actual, expected, message) {
+    assert.ok(Math.abs(actual - expected) < 0.000001, (message || "numbers differ") + ": " + actual + " != " + expected);
+}
+
+function ConsoleDualPreview_BlackWhiteCustomAndNegativeOrigin() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    var flat = dualPreviewFlat();
+    var flatBytes = JSON.stringify(flat);
+    var model = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs());
+    assert.strictEqual(JSON.stringify(flat), flatBytes, "model construction mutated effective flat");
+    assert.deepStrictEqual(clone(model.effectiveFlat), flat, "model did not retain the effective flat policy");
+    assert.notStrictEqual(model.effectiveFlat, flat, "effective flat was not isolated from caller mutation");
+    assert.strictEqual(model.monitors.length, 2);
+    assert.deepStrictEqual(clone(model.virtualBounds), { x: -1920, y: 0, width: 3840, height: 1080 });
+    assert.deepStrictEqual(clone(model.monitors[0].localBounds), { x: 0, y: 0, width: 1920, height: 1080 });
+    assert.deepStrictEqual(clone(model.monitors[1].localBounds), { x: 1920, y: 0, width: 1920, height: 1080 });
+    assert.deepStrictEqual(clone(model.monitors[0].bounds), { x: -1920, y: 0, width: 1920, height: 1080 });
+    assert.strictEqual(model.monitors[0].deviceName, "\\\\.\\DISPLAY1");
+    assert.strictEqual(model.monitors[0].key, model.monitors[0].deviceName.length + ":" + model.monitors[0].deviceName + "|-1920,0,1920,1080");
+    assert.strictEqual(model.monitors[0].background, "black");
+    assert.strictEqual(model.monitors[0].luminance, 0);
+    assert.strictEqual(model.monitors[0].bucket, 0);
+    assert.strictEqual(model.monitors[0].source, "sample");
+    assert.strictEqual(model.monitors[1].background, "white");
+    assert.strictEqual(model.monitors[1].luminance, 255);
+    assert.strictEqual(model.monitors[1].bucket, 2);
+    assert.strictEqual(model.monitors[1].source, "last-known-good");
+
+    var customInputs = dualMonitorInputs();
+    customInputs[0].background = "custom";
+    customInputs[0].luminance = 96;
+    var custom = c.api.buildDualMonitorPreviewModel(flat, customInputs);
+    assert.strictEqual(custom.monitors[0].background, "custom");
+    assert.strictEqual(custom.monitors[0].luminance, 96);
+    assert.strictEqual(custom.monitors[0].bucket, 1);
+    assert.strictEqual(custom.monitors[0].source, "sample");
+
+    var fallbackInputs = dualMonitorInputs();
+    fallbackInputs[0].background = "custom";
+    fallbackInputs[0].luminance = 0;
+    fallbackInputs[0].source = "fallback";
+    var fallback = c.api.buildDualMonitorPreviewModel(flat, fallbackInputs);
+    assert.strictEqual(fallback.monitors[0].luminance, 150, "no-history fallback did not use unknown luminance 150");
+    assert.strictEqual(fallback.monitors[0].bucket, 2, "no-history fallback did not use light bucket 2");
+    assert.strictEqual(fallback.monitors[0].source, "fallback");
+}
+
+function ConsoleDualPreview_ReorderKeepsDeviceStateAndSignature() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    var flat = dualPreviewFlat();
+    var inputs = dualMonitorInputs();
+    var model = c.api.buildDualMonitorPreviewModel(flat, inputs);
+    var reordered = c.api.reorderDualMonitorPreview(model);
+    assert.strictEqual(reordered.monitorInputs[0].deviceName, "\\\\.\\DISPLAY2", "reorder did not reverse input enumeration");
+    assert.strictEqual(reordered.monitorInputs[1].deviceName, "\\\\.\\DISPLAY1");
+    assert.strictEqual(model.monitorInputs[0].deviceName, "\\\\.\\DISPLAY1", "reorder mutated the original model");
+    assert.strictEqual(JSON.stringify(reordered.monitors), JSON.stringify(model.monitors), "canonical device state changed after reorder");
+    assert.strictEqual(reordered.signature, model.signature, "render signature changed after reorder");
+    assert.deepStrictEqual(clone(reordered.virtualBounds), clone(model.virtualBounds));
+    assert.strictEqual(reordered.monitors[0].bounds.x, -1920, "negative absolute origin changed after reorder");
+    assert.strictEqual(reordered.monitors[0].localBounds.x, 0);
+    assert.strictEqual(reordered.monitors[1].localBounds.x, 1920);
+    assert.strictEqual(reordered.monitors[0].source, "sample");
+    assert.strictEqual(reordered.monitors[1].source, "last-known-good");
+    assert.strictEqual(reordered.monitors[0].bucket, 0);
+    assert.strictEqual(reordered.monitors[1].bucket, 2);
+
+    var reversedRebuild = c.api.buildDualMonitorPreviewModel(flat, [inputs[1], inputs[0]]);
+    assert.strictEqual(reversedRebuild.signature, model.signature, "reversed raw input changed the signature");
+    assert.strictEqual(JSON.stringify(reversedRebuild.monitors), JSON.stringify(model.monitors));
+
+    var sourceOnly = dualMonitorInputs();
+    sourceOnly[1].source = "sample";
+    sourceOnly[1].luminance = 200;
+    var sampled = c.api.buildDualMonitorPreviewModel(flat, sourceOnly);
+    assert.strictEqual(sampled.monitors[1].bucket, 2);
+    assert.strictEqual(sampled.signature, model.signature, "diagnostic source/luminance changed a same-bucket signature");
+    sourceOnly[1].source = "fallback";
+    sourceOnly[1].luminance = 0;
+    var fallback = c.api.buildDualMonitorPreviewModel(flat, sourceOnly);
+    assert.strictEqual(fallback.monitors[1].bucket, 2);
+    assert.strictEqual(fallback.monitors[1].luminance, 150);
+    assert.strictEqual(fallback.monitors[1].source, "fallback");
+    assert.strictEqual(fallback.signature, model.signature, "fallback-to-trusted bucket 2 changed the signature");
+}
+
+function ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    var automaticFlat = dualPreviewFlat({
+        template: "OUTLINE",
+        wmOutline: true,
+        wmOutlineWidth: 0,
+        wmOutlineColorRgb: "",
+        wmOutlineAlpha: 0
+    });
+    var automatic = c.api.buildDualMonitorPreviewModel(automaticFlat, dualMonitorInputs());
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(automatic);
+    var automatic1 = snapshotPreviewOperations(c, "previewCanvas1");
+    var automatic2 = snapshotPreviewOperations(c, "previewCanvas2");
+    var automaticFills = textOperations(automatic2, "fillText", "OUTLINE");
+    var automaticStrokes = textOperations(automatic2, "strokeText", "OUTLINE");
+    assert.ok(automaticFills.length > 0, "automatic outline rendered no watermark text");
+    assert.strictEqual(automaticStrokes.length, automaticFills.length * 2, "automatic empty color did not draw two strokes");
+    assert.ok(hasSetOperation(automatic2, "font", '29px "Dual Preview Font"'), "effective font family/size was not consumed");
+    assert.ok(hasSetOperation(automatic1, "fillStyle", "rgb(228,232,237)"), "black monitor did not use strength-adjusted effective fill");
+    assert.ok(hasSetOperation(automatic2, "fillStyle", "rgb(25,35,49)"), "white monitor did not use colorRgb/adaptiveStrength from effective flat");
+    assert.ok(hasSetOperation(automatic2, "globalAlpha", 76 / 255), "automatic outline alpha did not use the legacy formula");
+    assert.deepStrictEqual(clone(c.api.mixPreviewInk(automaticFlat, 255)), { r: 25, g: 35, b: 49 });
+    assert.deepStrictEqual(clone(c.api.mixPreviewInk(automaticFlat, 0)), { r: 228, g: 232, b: 237 });
+
+    var customFlat = dualPreviewFlat({
+        template: "OUTLINE",
+        wmOutline: true,
+        wmOutlineWidth: 8,
+        wmOutlineColorRgb: "1,2,3",
+        wmOutlineAlpha: 255
+    });
+    var custom = c.api.buildDualMonitorPreviewModel(customFlat, dualMonitorInputs());
+    assert.strictEqual(custom.effectiveFlat.fontFamily, "Dual Preview Font");
+    assert.strictEqual(custom.effectiveFlat.colorRgb, "10,20,30");
+    assert.strictEqual(custom.effectiveFlat.adaptiveStrength, 37);
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(custom);
+    var customOps = snapshotPreviewOperations(c, "previewCanvas2");
+    var customFills = textOperations(customOps, "fillText", "OUTLINE");
+    var customStrokes = textOperations(customOps, "strokeText", "OUTLINE");
+    assert.strictEqual(customStrokes.length, customFills.length, "custom color did not draw exactly one stroke");
+    assert.ok(customStrokes.length > 0);
+    for (var i = 0; i < customStrokes.length; i++) {
+        assert.deepStrictEqual(customStrokes[i].args, customFills[i].args, "custom stroke was not centered on its fill");
+    }
+    assert.ok(hasSetOperation(customOps, "lineWidth", 8), "custom outline width was ignored");
+    var customStrokeColor = false;
+    var customStrokeAlpha = false;
+    for (var j = 0; j < customOps.length; j++) {
+        if (customOps[j].op === "set" && customOps[j].property === "strokeStyle" &&
+            String(customOps[j].value).indexOf("rgba(1,2,3,") === 0) {
+            customStrokeColor = true;
+            if (j >= 2 && customOps[j - 2].op === "set" && customOps[j - 2].property === "globalAlpha" &&
+                customOps[j - 2].value === 1) customStrokeAlpha = true;
+        }
+    }
+    assert.ok(customStrokeColor, "custom outline RGB was not used");
+    assert.ok(customStrokeAlpha, "custom outline alpha was not applied to the stroke");
+
+    var off = c.api.buildDualMonitorPreviewModel(dualPreviewFlat({ template: "OUTLINE", wmOutline: false }), dualMonitorInputs());
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(off);
+    assert.strictEqual(textOperations(snapshotPreviewOperations(c, "previewCanvas1"), "strokeText", "OUTLINE").length, 0, "outline off drew strokes");
+    assert.strictEqual(textOperations(snapshotPreviewOperations(c, "previewCanvas2"), "strokeText", "OUTLINE").length, 0, "outline off drew strokes");
+}
+
+function ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    var flat = dualPreviewFlat({ template: "FIXED", adaptiveColor: false, adaptiveStrength: 100, colorRgb: "9,20,31" });
+    c.context.updateBadgePreview();
+    var badgeBefore = {
+        policy: JSON.stringify(c.api.buildBadgeFields({})),
+        html: c.elements.badgePreviewBadge.innerHTML,
+        className: c.elements.badgePreviewBadge.className,
+        hint: c.elements.b_bg_color_hint.innerHTML,
+        disabled: c.elements.b_bg_color.disabled
+    };
+    var model = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs());
+    assert.strictEqual(model.monitors[0].bucket, 0, "adaptive=false synthesized a black-monitor bucket change");
+    assert.strictEqual(model.monitors[1].bucket, 2, "adaptive=false synthesized a white-monitor bucket change");
+    assert.deepStrictEqual(clone(c.api.mixPreviewInk(flat, 0)), { r: 9, g: 20, b: 31 });
+    assert.deepStrictEqual(clone(c.api.mixPreviewInk(flat, 255)), { r: 9, g: 20, b: 31 });
+    var customInputs = dualMonitorInputs();
+    customInputs[0].background = "custom";
+    customInputs[0].luminance = 96;
+    var custom = c.api.buildDualMonitorPreviewModel(flat, customInputs);
+    assert.strictEqual(custom.monitors[0].bucket, 1, "adaptive=false forced a different bucket");
+    assert.deepStrictEqual(clone(c.api.mixPreviewInk(flat, 96)), { r: 9, g: 20, b: 31 });
+
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(model);
+    assert.ok(hasSetOperation(snapshotPreviewOperations(c, "previewCanvas1"), "fillStyle", "rgb(9,20,31)"), "black monitor did not retain fixed fill");
+    assert.ok(hasSetOperation(snapshotPreviewOperations(c, "previewCanvas2"), "fillStyle", "rgb(9,20,31)"), "white monitor did not retain fixed fill");
+    c.api.renderDualMonitorPreview(c.api.reorderDualMonitorPreview(model));
+    var badgeAfter = {
+        policy: JSON.stringify(c.api.buildBadgeFields({})),
+        html: c.elements.badgePreviewBadge.innerHTML,
+        className: c.elements.badgePreviewBadge.className,
+        hint: c.elements.b_bg_color_hint.innerHTML,
+        disabled: c.elements.b_bg_color.disabled
+    };
+    assert.deepStrictEqual(badgeAfter, badgeBefore, "dual-preview sampling/rendering touched badge model or controls");
+}
+
+function ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    var required = ["previewCanvas1", "previewCanvas2", "previewBackground1", "previewBackground2",
+        "previewCustomLuminance1", "previewCustomLuminance2", "previewSource1", "previewSource2",
+        "previewDeviceLabel1", "previewDeviceLabel2", "previewBoundsLabel1", "previewBoundsLabel2",
+        "previewBucketLabel1", "previewBucketLabel2", "previewSourceLabel1", "previewSourceLabel2",
+        "previewReorder", "previewDeterministicNote"];
+    for (var i = 0; i < required.length; i++) assert.ok(c.elements[required[i]], "missing dual-preview control #" + required[i]);
+    c.context.renderPreview();
+    assert.strictEqual(c.elements.previewDeviceLabel1.innerHTML, "\\\\.\\DISPLAY1");
+    assert.strictEqual(c.elements.previewDeviceLabel2.innerHTML, "\\\\.\\DISPLAY2");
+    assert.ok(c.elements.previewBoundsLabel1.innerHTML.indexOf("(-1920,0,1920,1080)") >= 0, "negative absolute bounds are not visible");
+    assert.ok(c.elements.previewBoundsLabel1.innerHTML.indexOf("(0,0,1920,1080)") >= 0, "local bounds are not visible");
+    assert.ok(c.elements.previewBoundsLabel2.innerHTML.indexOf("(1920,0,1920,1080)") >= 0, "second local origin is wrong");
+    assert.strictEqual(c.elements.previewBucketLabel1.innerHTML, "bucket 0");
+    assert.strictEqual(c.elements.previewBucketLabel2.innerHTML, "bucket 2");
+    assert.strictEqual(c.elements.previewSourceLabel1.innerHTML, "sample");
+    assert.strictEqual(c.elements.previewSourceLabel2.innerHTML, "last-known-good");
+
+    var flat = dualPreviewFlat({ template: "PHASE", wmOutline: false });
+    var model1 = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs());
+    var model2 = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs());
+    assert.strictEqual(model1.signature, model2.signature);
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(model1);
+    var first1 = snapshotPreviewOperations(c, "previewCanvas1");
+    var first2 = snapshotPreviewOperations(c, "previewCanvas2");
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(model2);
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas1")), JSON.stringify(first1), "DISPLAY1 operation list is nondeterministic");
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas2")), JSON.stringify(first2), "DISPLAY2 operation list is nondeterministic");
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(c.api.reorderDualMonitorPreview(model1));
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas1")), JSON.stringify(first1), "reorder changed DISPLAY1 operations");
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas2")), JSON.stringify(first2), "reorder changed DISPLAY2 operations");
+    assert.ok(namedOperations(first1, "clip").length > 0 && namedOperations(first2, "clip").length > 0, "monitor canvases were not clipped");
+    var translate1 = namedOperations(first1, "translate")[0];
+    var translate2 = namedOperations(first2, "translate")[0];
+    assert.ok(translate1 && translate2, "virtual-grid tile transforms were not recorded");
+    var scale = c.elements.previewCanvas1.width / model1.monitors[0].bounds.width;
+    assertClose(translate2.args[0] - translate1.args[0], -1920 * scale, "virtual-grid phase restarted at the monitor seam");
+    assertClose(translate2.args[1], translate1.args[1], "virtual-grid row phase differs across monitors");
+    assert.ok(HTML.indexOf("确定性策略可视化") >= 0 && HTML.indexOf("GDI+") >= 0 && HTML.indexOf("像素") >= 0,
+        "visible deterministic-policy/GDI+ pixel-equality disclaimer is missing");
+    assert.ok(HTML.indexOf("getImageData") < 0, "preview attempts to read browser pixels");
+}
+
 var TESTS = [
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
     { name: "Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues", run: Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues },
     { name: "Console_ControlsClampConstrainedEditsAndRejectMalformedIndependently", run: Console_ControlsClampConstrainedEditsAndRejectMalformedIndependently },
-    { name: "Console_BadgePolicyIsByteEquivalentAfterSmartStyleRoundTrip", run: Console_BadgePolicyIsByteEquivalentAfterSmartStyleRoundTrip }
+    { name: "Console_BadgePolicyIsByteEquivalentAfterSmartStyleRoundTrip", run: Console_BadgePolicyIsByteEquivalentAfterSmartStyleRoundTrip },
+    { name: "ConsoleDualPreview_BlackWhiteCustomAndNegativeOrigin", run: ConsoleDualPreview_BlackWhiteCustomAndNegativeOrigin },
+    { name: "ConsoleDualPreview_ReorderKeepsDeviceStateAndSignature", run: ConsoleDualPreview_ReorderKeepsDeviceStateAndSignature },
+    { name: "ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat", run: ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat },
+    { name: "ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge", run: ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge },
+    { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality }
 ];
 
 function main(args) {
