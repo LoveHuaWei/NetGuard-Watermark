@@ -6266,7 +6266,7 @@ namespace NetGuard.Watermark
                 .Append(_badgeBgR).Append(',').Append(_badgeBgG).Append(',').Append(_badgeBgB).Append('\n')
                 .Append(_badgeHideOnHover).Append(',').Append(_badgePerMonitor).Append(',')
                 .Append(_badgeHoverAction).Append(',').Append(_badgeHoverActionSeen);
-            if (_badgeEnabled && _badgeBgR < 0) badge.Append(',').Append(_bgLuminance);
+            if (_badgeEnabled && _badgeBgR < 0) badge.Append(',').Append((_bgLuminance < 0 ? 150 : _bgLuminance) < 128);
             if (_badgeHoverHiddenPer != null)
             {
                 for (int i = 0; i < _badgeHoverHiddenPer.Count; i++)

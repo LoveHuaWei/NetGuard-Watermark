@@ -55,6 +55,7 @@ internal static class WatermarkRenderingTests
         new TestEntry("Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge", Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge),
         new TestEntry("Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame", Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame),
         new TestEntry("Compose_SameBucketSourceTransitionDoesNoRedraw", Compose_SameBucketSourceTransitionDoesNoRedraw),
+        new TestEntry("Compose_BadgeLuminanceUsesRenderedContrastThreshold", Compose_BadgeLuminanceUsesRenderedContrastThreshold),
         new TestEntry("Compose_NegativeOriginsKeepVirtualGridPhaseAndClips", Compose_NegativeOriginsKeepVirtualGridPhaseAndClips),
         new TestEntry("Compose_BadgesUseCanonicalTopologyAndHoverOwnership", Compose_BadgesUseCanonicalTopologyAndHoverOwnership),
         new TestEntry("Compose_PeriodFailureUsesPerBucketVectorAndOneFrame", Compose_PeriodFailureUsesPerBucketVectorAndOneFrame),
@@ -332,6 +333,7 @@ internal static class WatermarkRenderingTests
         public readonly List<double> PresentMilliseconds = new List<double>();
         public int PresentCount;
         public int PresentedCount;
+        public int HBitmapCallCount;
         public int LiveHBitmapCount;
         public int MaximumLiveHBitmapCount;
         public int LiveDcCount;
@@ -360,6 +362,7 @@ internal static class WatermarkRenderingTests
                 if (memoryDc == IntPtr.Zero) throw new OutOfMemoryException("CreateCompatibleDC returned NULL");
                 LiveDcCount++;
                 if (LiveDcCount > MaximumLiveDcCount) MaximumLiveDcCount = LiveDcCount;
+                HBitmapCallCount++;
                 hBitmap = frame.GetHbitmap(Color.FromArgb(0));
                 if (hBitmap == IntPtr.Zero) throw new OutOfMemoryException("GetHbitmap returned NULL");
                 LiveHBitmapCount++;
@@ -719,6 +722,55 @@ internal static class WatermarkRenderingTests
                 "fallback-to-trusted transition in one bucket redrew or presented the frame");
         }
         finally { form.Dispose(); }
+    }
+
+    private static void Compose_BadgeLuminanceUsesRenderedContrastThreshold()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 1L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        InstrumentedLayeredFramePresenter presenter = new InstrumentedLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            SetPrivateField(form, "_badgeEnabled", true);
+            SetPrivateField(form, "_badgeText", "B");
+            SetPrivateField(form, "_badgePerMonitor", true);
+            SetPrivateField(form, "_badgeBgR", -1);
+            SetPrivateField(form, "_bgLuminance", 100);
+            // Isolate luminance from the first layout's independent hover-projection initialization.
+            SetPrivateField(form, "_badgeHoverHiddenPer", new List<bool>(new bool[] { false, false }));
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.PeriodBuildCount == 1 &&
+                stats.UlwCallCount == 1 && stats.PresentedSequence == 1 && presenter.HBitmapCallCount == 1,
+                "cold automatic badge frame did not clear/build/GetHbitmap/ULW exactly once");
+            int clears = stats.FrameClearCount;
+            int builds = stats.PeriodBuildCount;
+            int ulw = stats.UlwCallCount;
+            string presentedSignature = PresentedSignature(form);
+
+            SetPrivateField(form, "_bgLuminance", 127);
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == clears && stats.PeriodBuildCount == builds &&
+                stats.UlwCallCount == ulw && stats.PresentedSequence == 1 &&
+                presenter.PresentCount == 1 && presenter.HBitmapCallCount == 1 &&
+                PresentedSignature(form) == presentedSignature,
+                "same-side badge luminance change cleared/built/GetHbitmap/ULW for unchanged pixels");
+
+            SetPrivateField(form, "_bgLuminance", 128);
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == clears + 1 && stats.UlwCallCount == ulw + 1 &&
+                stats.PresentedSequence == 2 && presenter.PresentCount == 2 &&
+                presenter.PresentedCount == 2 && presenter.HBitmapCallCount == 2,
+                "crossing badge luminance threshold 128 did not redraw/GetHbitmap/ULW exactly once");
+            Assert(stats.PeriodBuildCount == builds,
+                "badge-only contrast change rebuilt unchanged watermark periods");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0 && presenter.LiveHBitmapCount == 0 && presenter.LiveDcCount == 0,
+            "badge luminance test retained bitmap/DC/HBITMAP resources");
     }
 
     private static void Compose_NegativeOriginsKeepVirtualGridPhaseAndClips()
