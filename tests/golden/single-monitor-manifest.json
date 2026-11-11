@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "channelOrder": "stored-BitmapData-order",
+  "osVersion": "10.0.26300.9711",
+  "resolvedFontFamily": "Microsoft YaHei",
+  "resolvedFontFile": "C:\\WINDOWS\\Fonts\\msyh.ttc",
+  "resolvedFontSha256": "d79c55e68b1131eea0cc1c47be4f572d964f28c682e143db2ad09c1e4cb07a3f",
+  "fixtures": [
+    {"name": "single-adaptive-period-outline-off.rgba.gz", "width": 1920, "height": 1080, "stride": 7680, "pixelFormat": "Format32bppArgb", "rgbaSha256": "b8467c6278216f111544b423073195935e86ff7699e46646194fb262bad97833"},
+    {"name": "single-adaptive-period-outline-auto.rgba.gz", "width": 1920, "height": 1080, "stride": 7680, "pixelFormat": "Format32bppArgb", "rgbaSha256": "0d3bef628322d756494dcca602393d99d3fb05c3bfd8285b9d3526aea61b0495"},
+    {"name": "single-adaptive-vector-outline-auto.rgba.gz", "width": 1920, "height": 1080, "stride": 7680, "pixelFormat": "Format32bppArgb", "rgbaSha256": "8005863b180569d08119641afc7d9c5336b998a825b6851e1a2e48583cf3dd92"},
+    {"name": "single-fixed-vector-outline-off.rgba.gz", "width": 1920, "height": 1080, "stride": 7680, "pixelFormat": "Format32bppArgb", "rgbaSha256": "80e130cbea8160319894c98bf3f34a338583a38ddeab757861a3bedee4175158"}
+  ]
+}

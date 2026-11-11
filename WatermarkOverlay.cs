@@ -735,6 +735,112 @@ namespace NetGuard.Watermark
         }
     }
 
+    internal sealed class WatermarkStyleContext
+    {
+        public readonly int Bucket;
+        public readonly int Luminance;
+        public readonly bool AdaptiveColor;
+        public readonly int AdaptiveStrength;
+        public readonly bool Outline;
+        public readonly int OutlineWidth;
+        public readonly string OutlineColorRgb;
+        public readonly int OutlineAlpha;
+
+        public WatermarkStyleContext(int bucket, int luminance, bool adaptiveColor,
+            int adaptiveStrength, bool outline, int outlineWidth,
+            string outlineColorRgb, int outlineAlpha)
+        {
+            Bucket = bucket;
+            Luminance = luminance;
+            AdaptiveColor = adaptiveColor;
+            AdaptiveStrength = adaptiveStrength;
+            Outline = outline;
+            OutlineWidth = outlineWidth;
+            OutlineColorRgb = outlineColorRgb;
+            OutlineAlpha = outlineAlpha;
+        }
+    }
+
+    internal sealed class PeriodVariant : IDisposable
+    {
+        public readonly int Bucket;
+        public readonly string Signature;
+        public readonly Bitmap Bitmap;
+        public readonly int Scale;
+        public readonly RectangleF ContentBox;
+
+        public PeriodVariant(int bucket, string signature, Bitmap bitmap,
+            int scale, RectangleF contentBox)
+        {
+            Bucket = bucket;
+            Signature = signature;
+            Bitmap = bitmap;
+            Scale = scale;
+            ContentBox = contentBox;
+        }
+
+        public void Dispose()
+        {
+            if (Bitmap != null) Bitmap.Dispose();
+        }
+    }
+
+    internal sealed class PeriodVariantCache : IDisposable
+    {
+        private readonly Dictionary<int, PeriodVariant> _variants = new Dictionary<int, PeriodVariant>();
+
+        public int Count { get { return _variants.Count; } }
+
+        public PeriodVariant GetOrBuild(int bucket, string signature,
+            Func<PeriodVariant> builder)
+        {
+            if (bucket < 0 || bucket > 2) throw new ArgumentOutOfRangeException("bucket");
+            if (builder == null) throw new ArgumentNullException("builder");
+            PeriodVariant previous;
+            if (_variants.TryGetValue(bucket, out previous) && previous != null &&
+                string.Equals(previous.Signature, signature, StringComparison.Ordinal))
+                return previous;
+
+            PeriodVariant built = builder();
+            if (built == null) return null;
+            if (built.Bucket != bucket || built.Bitmap == null)
+            {
+                try { built.Dispose(); } catch { }
+                throw new InvalidOperationException("Period variant ownership or bucket is invalid.");
+            }
+            _variants[bucket] = built;
+            if (previous != null) { try { previous.Dispose(); } catch { } }
+            return built;
+        }
+
+        public void Dispose()
+        {
+            List<PeriodVariant> owned = new List<PeriodVariant>(_variants.Values);
+            _variants.Clear();
+            for (int i = 0; i < owned.Count; i++)
+                if (owned[i] != null) { try { owned[i].Dispose(); } catch { } }
+        }
+    }
+
+    internal interface IFrameSurfaceFactory
+    {
+        Bitmap Create(int width, int height, PixelFormat format);
+    }
+
+    internal interface ILayeredFramePresenter
+    {
+        bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error);
+    }
+
+    internal sealed class RenderOperationStats
+    {
+        public int FrameClearCount;
+        public int PeriodBuildCount;
+        public int VectorFallbackCount;
+        public int UlwCallCount;
+        public long PresentedSequence;
+    }
+
     public class WatermarkForm : Form
     {
         // Window Extended Styles
@@ -1185,6 +1291,14 @@ namespace NetGuard.Watermark
         private List<WmBorder> _wmBorders = null;   // v3.0.11.1: HTML 表格边框 (含粗度/颜色; 块坐标系, 与 wl 同帧; 旧管线为 null)
         private List<WmCellBg> _wmCellBgs = null;   // v3.0.11.1: HTML 单元格背景矩形 (块坐标系, 与 wl 同帧; 旧管线为 null)
         private const long MaxPeriodPixels = 4000000;    // 周期位图像素上限 (≈16MB), 超出回退矢量绘制
+        private IFrameSurfaceFactory _frameSurfaceFactory = null;
+        private ILayeredFramePresenter _layeredFramePresenter = null;
+        private TopologySnapshot _renderTopologyOverride = null;
+        private bool _renderTopologyOverrideSet = false;
+        private readonly RenderOperationStats _renderOperationStats = new RenderOperationStats();
+        private readonly PeriodVariantCache _periodVariantCache = new PeriodVariantCache();
+        private int _multiMonitorComposeCount = 0;
+        private readonly List<string> _frameDiagnosticLog = new List<string>();
         // FIX-B B-3 (OVL-08): WDA 调用去重 —— 已应用状态 + 失败 30s 退避
         private string _wdaAppliedPolicy = "";           // ""=未知 / "block" / "none"
         private DateTime _wdaRetryAt = DateTime.MinValue;
@@ -1266,6 +1380,25 @@ namespace NetGuard.Watermark
                 return pick;
             }
             catch { return "SimSun"; }
+        }
+
+        private WatermarkForm(TopologySnapshot topology, IFrameSurfaceFactory frameFactory,
+            ILayeredFramePresenter presenter)
+        {
+            _monitorBucketCache = new MonitorBucketCache();
+            _renderTopologyOverride = topology;
+            _renderTopologyOverrideSet = true;
+            _frameSurfaceFactory = frameFactory;
+            _layeredFramePresenter = presenter;
+        }
+
+        internal static WatermarkForm CreateRenderingTestInstance(
+            TopologySnapshot topology, IFrameSurfaceFactory frameFactory,
+            ILayeredFramePresenter presenter)
+        {
+            if (frameFactory == null) throw new ArgumentNullException("frameFactory");
+            if (presenter == null) throw new ArgumentNullException("presenter");
+            return new WatermarkForm(topology, frameFactory, presenter);
         }
 
         public WatermarkForm()
@@ -1737,6 +1870,19 @@ namespace NetGuard.Watermark
             base.OnFormClosed(e);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { if (_periodVariantCache != null) _periodVariantCache.Dispose(); } catch { }
+                try { if (_periodBitmap != null) _periodBitmap.Dispose(); } catch { }
+                _periodBitmap = null;
+                try { if (_frameBitmap != null) _frameBitmap.Dispose(); } catch { }
+                _frameBitmap = null;
+            }
+            base.Dispose(disposing);
+        }
+
         /// <summary>
         /// v2.7 反向看门狗: Guard 进程被终止后 2 秒内静默拉起, 与 Guard 形成
         /// 互为守护闭环; SYSTEM 服务层再守护两者, 普通用户无法从任务管理器
@@ -2120,7 +2266,7 @@ namespace NetGuard.Watermark
                 if (_badgePerMonitor)
                 {
                     monitorKeys = new List<MonitorKey>();
-                    TopologySnapshot topology = _topologyTracker.Current;
+                    TopologySnapshot topology = CurrentRenderingTopology();
                     if (topology != null)
                     {
                         for (int i = 0; i < topology.Monitors.Count; i++) monitorKeys.Add(topology.Monitors[i]);
@@ -3058,11 +3204,35 @@ namespace NetGuard.Watermark
         ///      TextureBrush 轴对齐 1:1 填充整屏 —— 42 块矢量绘制降为 1 次周期渲染 + 1 次填充,
         ///      且不经过旋转重采样, 文字清晰度与旧实现完全一致。
         /// </summary>
+        private TopologySnapshot CurrentRenderingTopology()
+        {
+            return _renderTopologyOverrideSet ? _renderTopologyOverride : _topologyTracker.Current;
+        }
+
         public void RedrawLayeredWatermark()
+        {
+            TopologySnapshot topology = CurrentRenderingTopology();
+            if (topology == null || topology.Monitors.Count == 0) return;
+            if (topology.Monitors.Count == 1) RedrawLegacySingleMonitorWatermark(topology);
+            else RedrawMultiMonitorWatermark(topology);
+        }
+
+        private void RedrawLegacySingleMonitorWatermark(TopologySnapshot topology)
+        {
+            RedrawWatermarkFrame(topology, false);
+        }
+
+        private void RedrawMultiMonitorWatermark(TopologySnapshot topology)
+        {
+            _multiMonitorComposeCount++;
+            RedrawWatermarkFrame(topology, true);
+        }
+
+        private void RedrawWatermarkFrame(TopologySnapshot topology, bool multiMonitor)
         {
             BeatUi("redraw");
             DateTime redrawStarted = DateTime.Now;
-            Rectangle bounds = SystemInformation.VirtualScreen;
+            Rectangle bounds = topology.VirtualBounds;
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
 
             // ── FIX-B B-1: 先算文本与参数, 组成渲染签名; 签名未变化则整帧短路 ──
@@ -3122,7 +3292,9 @@ namespace NetGuard.Watermark
             // v2.17: resolve against installed fonts (XP has no YaHei; falls back to SimHei/SimSun)
             string targetFontFamily = ResolveFontFamily(_fontFamily);
 
-            string renderSig = BuildRenderSignature(displayText, bounds, targetFontFamily);
+            string renderSig = multiMonitor
+                ? BuildMultiMonitorRenderSignature(displayText, targetFontFamily, topology)
+                : BuildRenderSignature(displayText, bounds, targetFontFamily);
             if (renderSig == _lastRenderSig && _frameBitmap != null
                 && _frameBitmap.Width == bounds.Width && _frameBitmap.Height == bounds.Height)
             {
@@ -3140,6 +3312,7 @@ namespace NetGuard.Watermark
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // 消除一切黑边锯齿，丝滑文字抗锯齿！
                 g.Clear(Color.Transparent);   // FIX-B B-1: 复用帧缓冲必须先清空
+                _renderOperationStats.FrameClearCount++;
 
                 // v3.0.11: HTML 布局 (块坐标已含全部定位; 边框/单元格背景矩形存 _wmBorders/_wmCellBgs, 与文字同帧)
                 List<WmBorder> wmBorders = null;
@@ -3244,6 +3417,13 @@ namespace NetGuard.Watermark
                 // ── FIX-B B-1: 周期位图渲染 + TextureBrush 一次平铺 ──
                 if (_watermarkEnabled)
                 {
+                    if (multiMonitor)
+                    {
+                        DrawMultiMonitorWatermark(g, topology, displayText, wl, targetFontFamily,
+                            safeOpacity, totalH, badgeSkipRects);
+                    }
+                    else
+                    {
                     bool periodOk = EnsureWatermarkPeriod(displayText, wl, targetFontFamily, safeOpacity);
                     if (periodOk && _periodBitmap != null)
                     {
@@ -3272,6 +3452,7 @@ namespace NetGuard.Watermark
                     else
                     {
                         DrawWatermarkTilesByVector(g, bounds, badgeSkipRects, wl, targetFontFamily, safeOpacity, totalH);
+                    }
                     }
                 }
 
@@ -3331,56 +3512,15 @@ namespace NetGuard.Watermark
             }
 
             // 调用 Windows 底层 UpdateLayeredWindow API 进行无锯齿硬件合成
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            IntPtr memDc = CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
-            bool ulwOk = false;
-
-            try
-            {
-                hBitmap = bitmap.GetHbitmap(Color.FromArgb(0)); // 纯透明 Alpha 底色
-                if (hBitmap == IntPtr.Zero)
-                {
-                    // FIX OVL-11: 位图分配失败不再静默 —— 限流记录并保持上一帧
-                    LogRedrawFailure("GetHbitmap returned NULL");
-                    _lastRenderSig = "";      // FIX-B B-1: 下个 tick 重试
-                    return;
-                }
-                oldBitmap = SelectObject(memDc, hBitmap);
-
-                SIZE size = new SIZE(bounds.Width, bounds.Height);
-                POINT pointSource = new POINT(0, 0);
-                POINT topPos = new POINT(bounds.X, bounds.Y);
-                BLENDFUNCTION blend = new BLENDFUNCTION();
-                blend.BlendOp = AC_SRC_OVER;
-                blend.BlendFlags = 0;
-                blend.SourceConstantAlpha = 255;
-                blend.AlphaFormat = AC_SRC_ALPHA;
-
-                ulwOk = UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
-                if (!ulwOk)
-                {
-                    // FIX OVL-11: 分层窗口更新失败 (句柄/DC/尺寸异常) 限流记录
-                    int ulwErr = 0;
-                    try { ulwErr = Marshal.GetLastWin32Error(); } catch { }
-                    LogRedrawFailure("UpdateLayeredWindow failed (win32=" + ulwErr + ")");
-                }
-            }
-            catch { }
-            finally
-            {
-                ReleaseDC(IntPtr.Zero, screenDc);
-                if (hBitmap != IntPtr.Zero)
-                {
-                    SelectObject(memDc, oldBitmap);
-                    DeleteObject(hBitmap);
-                }
-                DeleteDC(memDc);
-            }
+            int ulwErr;
+            if (_layeredFramePresenter != null) _renderOperationStats.UlwCallCount++;
+            bool ulwOk = PresentLayeredFrame(bitmap, bounds, out ulwErr);
+            if (!ulwOk && _layeredFramePresenter != null)
+                LogRedrawFailure("UpdateLayeredWindow failed (win32=" + ulwErr + ")");
 
             if (ulwOk)
             {
+                _renderOperationStats.PresentedSequence++;
                 _lastRenderSig = renderSig;   // FIX-B B-1: 只有真正上屏成功才记住签名
                 // v2.25: 重绘刚用完一整张屏幕位图, 若工作集明显偏高就还给系统
                 // FIX-B Lead 集成调整: 帧缓冲常驻后工作集基线抬高 ~8MB(1080p)~33MB(4K);
@@ -3401,6 +3541,59 @@ namespace NetGuard.Watermark
             }
         }
 
+        private bool PresentLayeredFrame(Bitmap bitmap, Rectangle bounds, out int win32Error)
+        {
+            if (_layeredFramePresenter != null)
+                return _layeredFramePresenter.Present(bitmap, bounds, out win32Error);
+
+            win32Error = 0;
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(screenDc);
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldBitmap = IntPtr.Zero;
+            bool ulwOk = false;
+
+            try
+            {
+                hBitmap = bitmap.GetHbitmap(Color.FromArgb(0)); // 纯透明 Alpha 底色
+                if (hBitmap == IntPtr.Zero)
+                {
+                    LogRedrawFailure("GetHbitmap returned NULL");
+                    return false;
+                }
+                oldBitmap = SelectObject(memDc, hBitmap);
+
+                SIZE size = new SIZE(bounds.Width, bounds.Height);
+                POINT pointSource = new POINT(0, 0);
+                POINT topPos = new POINT(bounds.X, bounds.Y);
+                BLENDFUNCTION blend = new BLENDFUNCTION();
+                blend.BlendOp = AC_SRC_OVER;
+                blend.BlendFlags = 0;
+                blend.SourceConstantAlpha = 255;
+                blend.AlphaFormat = AC_SRC_ALPHA;
+
+                _renderOperationStats.UlwCallCount++;
+                ulwOk = UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                if (!ulwOk)
+                {
+                    try { win32Error = Marshal.GetLastWin32Error(); } catch { }
+                    LogRedrawFailure("UpdateLayeredWindow failed (win32=" + win32Error + ")");
+                }
+            }
+            catch { }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screenDc);
+                if (hBitmap != IntPtr.Zero)
+                {
+                    SelectObject(memDc, oldBitmap);
+                    DeleteObject(hBitmap);
+                }
+                DeleteDC(memDc);
+            }
+            return ulwOk;
+        }
+
         /// <summary>FIX-B Lead: 当前帧缓冲占用 MB (未分配返回 0), 用于动态工作集回收阈值。</summary>
         private long CachedFrameMB()
         {
@@ -3412,6 +3605,12 @@ namespace NetGuard.Watermark
             catch { return 0; }
         }
 
+        private Bitmap CreateFrameSurface(int width, int height, PixelFormat format)
+        {
+            if (_frameSurfaceFactory != null) return _frameSurfaceFactory.Create(width, height, format);
+            return new Bitmap(width, height, format);
+        }
+
         /// <summary>FIX-B B-1: 全屏帧缓冲复用 (尺寸变化才重建), 避免每秒 new 8MB 位图。</summary>
         private Bitmap EnsureFrameBitmap(Rectangle bounds)
         {
@@ -3419,15 +3618,20 @@ namespace NetGuard.Watermark
             {
                 if (_frameBitmap == null || _frameBitmap.Width != bounds.Width || _frameBitmap.Height != bounds.Height)
                 {
-                    if (_frameBitmap != null) { try { _frameBitmap.Dispose(); } catch { } _frameBitmap = null; }
-                    _frameBitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+                    // Allocate the replacement first. Allocation failure retains the last OS-presented image.
+                    Bitmap replacement = CreateFrameSurface(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+                    if (replacement == null) throw new OutOfMemoryException("Frame surface factory returned null.");
+                    Bitmap previous = _frameBitmap;
+                    _frameBitmap = replacement;
+                    if (previous != null) { try { previous.Dispose(); } catch { } }
                     _lastRenderSig = "";   // 新缓冲必须完整体重绘
                 }
                 return _frameBitmap;
             }
             catch
             {
-                if (_frameBitmap != null) { try { _frameBitmap.Dispose(); } catch { } _frameBitmap = null; }
+                if (_frameBitmap != null && _frameBitmap.Width == bounds.Width && _frameBitmap.Height == bounds.Height)
+                    return _frameBitmap;
                 return null;
             }
         }
@@ -3524,6 +3728,50 @@ namespace NetGuard.Watermark
             mr = (inkR * s + r * (100 - s)) / 100;
             mg = (inkG * s + g * (100 - s)) / 100;
             mb = (inkB * s + b * (100 - s)) / 100;
+        }
+
+        private void MixInk(WatermarkStyleContext context, int r, int g, int b,
+            out int mr, out int mg, out int mb)
+        {
+            mr = r; mg = g; mb = b;
+            if (context == null || !context.AdaptiveColor) return;
+            int lum = context.Luminance < 0 ? 150 : context.Luminance;
+            bool darkScreen = lum < 128;
+            int inkR = darkScreen ? 240 : 52;
+            int inkG = darkScreen ? 246 : 62;
+            int inkB = darkScreen ? 255 : 84;
+            int s = context.AdaptiveStrength;
+            if (darkScreen && lum < 64)
+            {
+                if (s < 92) s = 92;
+                inkR = 248; inkG = 251; inkB = 255;
+            }
+            if (s < 0) s = 0;
+            if (s > 100) s = 100;
+            mr = (inkR * s + r * (100 - s)) / 100;
+            mg = (inkG * s + g * (100 - s)) / 100;
+            mb = (inkB * s + b * (100 - s)) / 100;
+        }
+
+        private void ComputeAdaptiveInk(WatermarkStyleContext context,
+            out int mainR, out int mainG, out int mainB)
+        {
+            MixInk(context, _colorR, _colorG, _colorB, out mainR, out mainG, out mainB);
+        }
+
+        private int OutlineAlpha(WatermarkStyleContext context, int safeOpacity)
+        {
+            if (context != null && context.OutlineAlpha > 0)
+                return Math.Min(255, context.OutlineAlpha);
+            int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
+            return Math.Max(35, safeOpacity2 * 60 / 100);
+        }
+
+        private float OutlinePenWidth(WatermarkStyleContext context, WmLine[] wl)
+        {
+            if (context != null && context.OutlineWidth > 0)
+                return Math.Min(8, context.OutlineWidth);
+            return Math.Max(1.2f, MaxRunSize(wl) / 9f);
         }
 
         /// <summary>全局墨色 (v3.0.10: 内部即 MixInk(全局品牌色), 现行为不变)。</summary>
@@ -5054,6 +5302,13 @@ namespace NetGuard.Watermark
                                                 int fillAlpha, int outlineAlpha, bool adaptive,
                                                 List<WmBorder> borders)
         {
+            return BuildInkGroups(g, fonts, wl, fillAlpha, outlineAlpha, adaptive, borders, null);
+        }
+
+        private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
+                                                int fillAlpha, int outlineAlpha, bool adaptive,
+                                                List<WmBorder> borders, WatermarkStyleContext context)
+        {
             // 1) 收集去重颜色键 (首次出现顺序)
             List<int> keys = new List<int>();   // 每组 3 项: R,G,B (全局组 -1,-1,-1)
             for (int i = 0; i < wl.Length; i++)
@@ -5073,7 +5328,7 @@ namespace NetGuard.Watermark
                 }
             }
             if (keys.Count == 0) { keys.Add(-1); keys.Add(-1); keys.Add(-1); }   // 无 run: 保底一组
-            float penWidth = Math.Max(1.2f, MaxRunSize(wl) / 9f);   // v3.0.10: 按块内最大字号, 不再用全局 _fontSize
+            float penWidth = OutlinePenWidth(context, wl);   // 自动公式与旧实现一致; 多屏 context 可携带覆盖值
             // 2) 每组: MixInk 墨色 + 画刷/pen + (adaptive) 过滤路径
             List<WmInkGroup> groups = new List<WmInkGroup>();
             for (int k = 0; k + 2 < keys.Count; k += 3)
@@ -5081,8 +5336,13 @@ namespace NetGuard.Watermark
                 int kr = keys[k], kg = keys[k + 1], kb = keys[k + 2];
                 WmInkGroup grp = new WmInkGroup();
                 grp.KeyR = kr; grp.KeyG = kg; grp.KeyB = kb;
-                if (kr < 0) ComputeAdaptiveInk(out grp.InkR, out grp.InkG, out grp.InkB);
-                else MixInk(kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
+                if (kr < 0)
+                {
+                    if (context == null) ComputeAdaptiveInk(out grp.InkR, out grp.InkG, out grp.InkB);
+                    else ComputeAdaptiveInk(context, out grp.InkR, out grp.InkG, out grp.InkB);
+                }
+                else if (context == null) MixInk(kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
+                else MixInk(context, kr, kg, kb, out grp.InkR, out grp.InkG, out grp.InkB);
                 grp.Fill = new SolidBrush(Color.FromArgb(fillAlpha, grp.InkR, grp.InkG, grp.InkB));
                 grp.Dark = new SolidBrush(Color.FromArgb(outlineAlpha, 8, 12, 20));
                 grp.Light = new SolidBrush(Color.FromArgb(outlineAlpha, 250, 252, 255));
@@ -5114,7 +5374,11 @@ namespace NetGuard.Watermark
                         if (hit == null)
                         {
                             int pr, pg2, pb;
-                            if (b.Cr >= 0) MixInk(b.Cr, b.Cg, b.Cb, out pr, out pg2, out pb);
+                            if (b.Cr >= 0)
+                            {
+                                if (context == null) MixInk(b.Cr, b.Cg, b.Cb, out pr, out pg2, out pb);
+                                else MixInk(context, b.Cr, b.Cg, b.Cb, out pr, out pg2, out pb);
+                            }
                             else { pr = grp.InkR; pg2 = grp.InkG; pb = grp.InkB; }
                             hit = new WmBorderDraw();
                             hit.Width = b.Width;
@@ -5188,7 +5452,7 @@ namespace NetGuard.Watermark
                     if (_periodBitmap == null || _periodBitmap.Width != pw * scale || _periodBitmap.Height != ph * scale)
                     {
                         if (_periodBitmap != null) { try { _periodBitmap.Dispose(); } catch { } _periodBitmap = null; }
-                        _periodBitmap = new Bitmap(pw * scale, ph * scale, PixelFormat.Format32bppArgb);
+                        _periodBitmap = CreateFrameSurface(pw * scale, ph * scale, PixelFormat.Format32bppArgb);
                     }
                     _periodScale = scale;
                     using (Graphics pg = Graphics.FromImage(_periodBitmap))
@@ -5317,6 +5581,284 @@ namespace NetGuard.Watermark
                 finally { wmFonts.DisposeAll(); }
             }
             catch { return false; }
+        }
+
+        private string BuildWatermarkContentStyleSignature(string displayText, string fontFamily)
+        {
+            return displayText + "|" + _opacity + "|" + _fontSize + "|" + _isBold + "|" + fontFamily + "|" +
+                _watermarkEnabled + "|" + _colorR + "," + _colorG + "," + _colorB + "|" +
+                _spacingX + "|" + _spacingY + "|" + _angle + "|" + _adaptiveColor + "|" + _wmOutline + "|" +
+                _tileOriginX + "|" + _tileOriginY + "|" + _adaptiveStrength + "|" +
+                _lineSpacing.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string BuildMultiMonitorRenderSignature(string displayText, string fontFamily,
+            TopologySnapshot topology)
+        {
+            StringBuilder badge = new StringBuilder(192);
+            badge.Append(_badgeEnabled).Append(',').Append(_badgeText).Append(',').Append(_badgeFontSize).Append('\n')
+                .Append(_badgeR).Append(',').Append(_badgeG).Append(',').Append(_badgeB).Append('\n')
+                .Append(_badgeMarginRight).Append(',').Append(_badgeMarginTop).Append(',')
+                .Append(_badgePosX).Append(',').Append(_badgePosY).Append('\n')
+                .Append(_badgeBgAlpha).Append(',').Append(_badgeTextAlpha).Append('\n')
+                .Append(_badgeBgR).Append(',').Append(_badgeBgG).Append(',').Append(_badgeBgB).Append('\n')
+                .Append(_badgeHideOnHover).Append(',').Append(_badgePerMonitor).Append(',')
+                .Append(_badgeHoverAction).Append(',').Append(_badgeHoverActionSeen);
+            if (_badgeEnabled && _badgeBgR < 0) badge.Append(',').Append(_bgLuminance);
+            if (_badgeHoverHiddenPer != null)
+            {
+                for (int i = 0; i < _badgeHoverHiddenPer.Count; i++)
+                    badge.Append(',').Append(_badgeHoverHiddenPer[i] ? '1' : '0');
+            }
+            return WatermarkRenderSignatures.Frame(BuildWatermarkContentStyleSignature(displayText, fontFamily),
+                topology, _monitorBucketCache, badge.ToString());
+        }
+
+        private PeriodVariant BuildWatermarkPeriodVariant(string displayText, WmLine[] wl,
+            string fontFamily, int safeOpacity, WatermarkStyleContext context, string signature,
+            int pw, int ph, int scale, out string failureReason)
+        {
+            failureReason = "";
+            Bitmap bitmap = null;
+            bool ownershipTransferred = false;
+            try
+            {
+                bitmap = CreateFrameSurface(pw * scale, ph * scale, PixelFormat.Format32bppArgb);
+                int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
+                int outlineAlpha = OutlineAlpha(context, safeOpacity2);
+                float penWidth = OutlinePenWidth(context, wl);
+                WmFontCache wmFonts = new WmFontCache(fontFamily);
+                try
+                {
+                    using (Graphics pg = Graphics.FromImage(bitmap))
+                    {
+                        pg.SmoothingMode = SmoothingMode.HighQuality;
+                        pg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        pg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        float blockW = ComputeAlignOffsets(pg, wmFonts, wl);
+                        if (scale > 1) pg.ScaleTransform((float)scale, (float)scale);
+
+                        GraphicsPath gp = null;
+                        try
+                        {
+                            RectangleF ink;
+                            if (context.AdaptiveColor)
+                            {
+                                gp = BuildWmPath(pg, wmFonts, wl);
+                                ink = gp.GetBounds();
+                            }
+                            else
+                            {
+                                float blockH = (wl.Length > 0) ? wl[wl.Length - 1].LineOff + wl[wl.Length - 1].LineHeight : 0f;
+                                ink = new RectangleF(0f, 0f, blockW, blockH);
+                            }
+                            if (_wmBorders != null)
+                            {
+                                for (int bi = 0; bi < _wmBorders.Count; bi++)
+                                    ink = RectangleF.Union(ink, _wmBorders[bi].Rect);
+                            }
+                            for (int li = 0; li < wl.Length; li++)
+                            {
+                                WmLine hl = wl[li];
+                                for (int j = 0; j < hl.Runs.Count; j++)
+                                {
+                                    WmRun hr = hl.Runs[j];
+                                    if (hr.BgR < 0 || hr.W <= 0f) continue;
+                                    ink = RectangleF.Union(ink, new RectangleF(hl.X + hr.X, hl.LineOff, hr.W, hl.LineHeight));
+                                }
+                            }
+                            if (ink.Width <= 0f || ink.Height <= 0f)
+                            {
+                                pg.Clear(Color.Transparent);
+                                PeriodVariant empty = new PeriodVariant(context.Bucket, signature, bitmap,
+                                    scale, RectangleF.Empty);
+                                ownershipTransferred = true;
+                                return empty;
+                            }
+                            float pad = (context.AdaptiveColor && context.Outline) ? (float)Math.Ceiling(penWidth + 1.1f + 3f) : 3f;
+                            RectangleF exp = RectangleF.FromLTRB(ink.Left - pad, ink.Top - pad, ink.Right + pad, ink.Bottom + pad);
+                            RectangleF contentBox = RotateBounds(exp, _angle);
+                            if (contentBox.Width > (float)pw * 1.15f || contentBox.Height > (float)_spacingY * 1.15f)
+                            {
+                                failureReason = "period-copy";
+                                return null;
+                            }
+
+                            pg.Clear(Color.Transparent);
+                            List<WmInkGroup> groups = BuildInkGroups(pg, wmFonts, wl, safeOpacity2,
+                                outlineAlpha, true, _wmBorders, context);
+                            try
+                            {
+                                int[] ox = new int[] { 0, pw / 2 };
+                                int[] oy = new int[] { 0, _spacingY };
+                                int copies = 0;
+                                System.Drawing.Drawing2D.Matrix baseXform = pg.Transform;
+                                try
+                                {
+                                    for (int r = 0; r < 2; r++)
+                                    {
+                                        int iLo = (int)Math.Floor((-ox[r] - contentBox.Right) / (double)pw) + 1;
+                                        int iHi = (int)Math.Ceiling((pw - ox[r] - contentBox.Left) / (double)pw) - 1;
+                                        int jLo = (int)Math.Floor((-oy[r] - contentBox.Bottom) / (double)ph) + 1;
+                                        int jHi = (int)Math.Ceiling((ph - oy[r] - contentBox.Top) / (double)ph) - 1;
+                                        if (iLo > iHi || jLo > jHi) continue;
+                                        copies += (iHi - iLo + 1) * (jHi - jLo + 1);
+                                        if (copies > 36)
+                                        {
+                                            failureReason = "period-copy";
+                                            return null;
+                                        }
+                                        for (int i = iLo; i <= iHi; i++)
+                                        {
+                                            for (int j = jLo; j <= jHi; j++)
+                                            {
+                                                float shiftX = ox[r] + i * pw;
+                                                float shiftY = oy[r] + j * ph;
+                                                if (shiftX + contentBox.Right <= 0f) continue;
+                                                if (shiftY + contentBox.Bottom <= 0f) continue;
+                                                if (shiftX + contentBox.Left >= pw) continue;
+                                                if (shiftY + contentBox.Top >= ph) continue;
+                                                pg.Transform = baseXform;
+                                                pg.TranslateTransform(shiftX, shiftY, System.Drawing.Drawing2D.MatrixOrder.Append);
+                                                pg.RotateTransform(_angle);
+                                                DrawWatermarkStamp(pg, context.AdaptiveColor, context.Outline,
+                                                    wl, wmFonts, groups, _wmCellBgs);
+                                            }
+                                        }
+                                    }
+                                }
+                                finally { try { baseXform.Dispose(); } catch { } }
+                            }
+                            finally { DisposeInkGroups(groups); }
+                            PeriodVariant built = new PeriodVariant(context.Bucket, signature, bitmap, scale, contentBox);
+                            ownershipTransferred = true;
+                            return built;
+                        }
+                        finally { if (gp != null) { try { gp.Dispose(); } catch { } } }
+                    }
+                }
+                finally { wmFonts.DisposeAll(); }
+            }
+            catch
+            {
+                failureReason = "period-allocation";
+                return null;
+            }
+            finally
+            {
+                if (!ownershipTransferred && bitmap != null) { try { bitmap.Dispose(); } catch { } }
+            }
+        }
+
+        private void RecordPeriodFallback(MonitorKey key, WatermarkStyleContext context, string reason)
+        {
+            string safeReason = string.IsNullOrEmpty(reason) ? "period-allocation" : reason;
+            string message = "category=frame reason=" + safeReason + " bucket=" + context.Bucket +
+                " key=" + key.CacheKey();
+            if (_frameDiagnosticLog.Count >= 32) _frameDiagnosticLog.RemoveAt(0);
+            _frameDiagnosticLog.Add(message);
+            if (!_renderTopologyOverrideSet)
+            {
+                try { AppendAuditLog("overlay_error.log", message); } catch { }
+            }
+        }
+
+        private void DrawMultiMonitorWatermark(Graphics g, TopologySnapshot topology,
+            string displayText, WmLine[] wl, string fontFamily, int safeOpacity, float totalH,
+            List<Rectangle> badgeSkipRects)
+        {
+            Rectangle bounds = topology.VirtualBounds;
+            string contentStyle = BuildWatermarkContentStyleSignature(displayText, fontFamily);
+            Dictionary<int, string> failedBuckets = new Dictionary<int, string>();
+            int pw = Math.Max(1, _spacingX);
+            int ph = Math.Max(1, _spacingY * 2);
+            for (int mi = 0; mi < topology.Monitors.Count; mi++)
+            {
+                MonitorKey key = topology.Monitors[mi];
+                MonitorBucketState state = _monitorBucketCache.Resolve(key);
+                WatermarkStyleContext context = new WatermarkStyleContext(state.Bucket, state.Luminance,
+                    _adaptiveColor, _adaptiveStrength, _wmOutline, 0, "", 0);
+                Rectangle local = topology.ToFrameLocal(key);
+                Region oldClip = g.Clip;
+                try
+                {
+                    g.SetClip(local, CombineMode.Replace);
+                    if (!context.AdaptiveColor)
+                    {
+                        DrawWatermarkTilesByVector(g, bounds, badgeSkipRects, wl, fontFamily,
+                            safeOpacity, totalH, context);
+                        continue;
+                    }
+
+                    PeriodVariant variant = null;
+                    string failureReason;
+                    if (!failedBuckets.TryGetValue(context.Bucket, out failureReason))
+                    {
+                        failureReason = "";
+                        if ((long)pw * (long)ph > MaxPeriodPixels)
+                        {
+                            failureReason = "period-cap";
+                        }
+                        else
+                        {
+                            int scale = (_fontSize <= 13) ? 3 : 1;
+                            if (scale > 1 && (long)pw * scale * (ph * scale) > MaxPeriodPixels) scale = 1;
+                            string signature = WatermarkRenderSignatures.Period(contentStyle, context.Bucket) + "|x" + scale;
+                            try
+                            {
+                                string buildReason = "";
+                                variant = _periodVariantCache.GetOrBuild(context.Bucket, signature,
+                                    delegate
+                                    {
+                                        PeriodVariant built = BuildWatermarkPeriodVariant(displayText, wl,
+                                            fontFamily, safeOpacity, context, signature, pw, ph, scale, out buildReason);
+                                        if (built != null) _renderOperationStats.PeriodBuildCount++;
+                                        return built;
+                                    });
+                                failureReason = buildReason;
+                            }
+                            catch { failureReason = "period-allocation"; }
+                        }
+                        if (variant == null)
+                        {
+                            if (string.IsNullOrEmpty(failureReason)) failureReason = "period-allocation";
+                            failedBuckets[context.Bucket] = failureReason;
+                        }
+                    }
+
+                    if (variant != null)
+                    {
+                        if (!variant.ContentBox.IsEmpty)
+                        {
+                            using (TextureBrush tb = new TextureBrush(variant.Bitmap, WrapMode.Tile))
+                            {
+                                if (variant.Scale > 1)
+                                    tb.ScaleTransform(1f / variant.Scale, 1f / variant.Scale,
+                                        System.Drawing.Drawing2D.MatrixOrder.Prepend);
+                                tb.TranslateTransform((float)_tileOriginX, (float)_tileOriginY,
+                                    System.Drawing.Drawing2D.MatrixOrder.Append);
+                                g.FillRectangle(tb, 0, 0, bounds.Width, bounds.Height);
+                            }
+                            ClearSkippedWatermarkTiles(g, bounds, badgeSkipRects, totalH, variant.ContentBox);
+                            RepairLeftEdgeTiles(g, bounds, badgeSkipRects, wl, fontFamily, safeOpacity,
+                                totalH, variant.ContentBox, context);
+                        }
+                    }
+                    else
+                    {
+                        _renderOperationStats.VectorFallbackCount++;
+                        RecordPeriodFallback(key, context, failureReason);
+                        DrawWatermarkTilesByVector(g, bounds, badgeSkipRects, wl, fontFamily,
+                            safeOpacity, totalH, context);
+                    }
+                }
+                finally
+                {
+                    try { g.Clip = oldClip; } catch { }
+                    try { oldClip.Dispose(); } catch { }
+                }
+            }
         }
 
         /// <summary>FIX-B B-1: 计算矩形绕原点旋转 angle 度后的包围盒 (角度与 GDI+ 一致: 正=顺时针)。</summary>
@@ -5476,9 +6018,18 @@ namespace NetGuard.Watermark
         private void DrawWatermarkTilesByVector(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, WmLine[] wl,
                                                 string fontFamily, int safeOpacity, float totalH)
         {
+            DrawWatermarkTilesByVector(g, bounds, badgeRects, wl, fontFamily, safeOpacity, totalH, null);
+        }
+
+        private void DrawWatermarkTilesByVector(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, WmLine[] wl,
+                                                string fontFamily, int safeOpacity, float totalH,
+                                                WatermarkStyleContext context)
+        {
+            bool adaptive = context == null ? _adaptiveColor : context.AdaptiveColor;
+            bool outline = context == null ? _wmOutline : context.Outline;
             // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
             int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
-            int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
+            int outlineAlpha = OutlineAlpha(context, safeOpacity2);
 
             // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
             WmFontCache wmFonts = new WmFontCache(fontFamily);
@@ -5486,7 +6037,7 @@ namespace NetGuard.Watermark
             {
                 // v3.0.9: 对齐偏移在未旋转/平移的块坐标系测量 (与绘制时 AddString/DrawString 的 x 一致)
                 ComputeAlignOffsets(g, wmFonts, wl);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor, _wmBorders);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive, _wmBorders, context);
                 try
                 {
                     int rowIdx = 0;
@@ -5510,7 +6061,7 @@ namespace NetGuard.Watermark
                             }
                             g.TranslateTransform(x, y);
                             g.RotateTransform(_angle);
-                            DrawWatermarkStamp(g, _adaptiveColor, _wmOutline, wl, wmFonts, groups, _wmCellBgs);
+                            DrawWatermarkStamp(g, adaptive, outline, wl, wmFonts, groups, _wmCellBgs);
                             g.ResetTransform();
                         }
                         rowIdx++;
@@ -5527,7 +6078,13 @@ namespace NetGuard.Watermark
         /// </summary>
         private void ClearSkippedWatermarkTiles(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, float totalH)
         {
-            if (badgeRects == null || badgeRects.Count == 0 || _stampContentBox.IsEmpty) return;
+            ClearSkippedWatermarkTiles(g, bounds, badgeRects, totalH, _stampContentBox);
+        }
+
+        private void ClearSkippedWatermarkTiles(Graphics g, Rectangle bounds, List<Rectangle> badgeRects,
+                                                float totalH, RectangleF contentBox)
+        {
+            if (badgeRects == null || badgeRects.Count == 0 || contentBox.IsEmpty) return;
             try
             {
                 CompositingMode oldMode = g.CompositingMode;
@@ -5552,8 +6109,8 @@ namespace NetGuard.Watermark
                                     if (tileRect.IntersectsWith(badgeRects[bi])) { badgeHit = true; break; }
                                 }
                                 if (!badgeHit) continue;
-                                RectangleF cb = new RectangleF(x + _stampContentBox.X - 1f, y + _stampContentBox.Y - 1f,
-                                                               _stampContentBox.Width + 2f, _stampContentBox.Height + 2f);
+                                RectangleF cb = new RectangleF(x + contentBox.X - 1f, y + contentBox.Y - 1f,
+                                                               contentBox.Width + 2f, contentBox.Height + 2f);
                                 g.FillRectangle(clearBrush, cb);
                             }
                             rowIdx++;
@@ -5574,7 +6131,16 @@ namespace NetGuard.Watermark
         private void RepairLeftEdgeTiles(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, WmLine[] wl, string fontFamily,
                                          int safeOpacity, float totalH)
         {
-            if (_stampContentBox.IsEmpty) return;
+            RepairLeftEdgeTiles(g, bounds, badgeRects, wl, fontFamily, safeOpacity, totalH, _stampContentBox, null);
+        }
+
+        private void RepairLeftEdgeTiles(Graphics g, Rectangle bounds, List<Rectangle> badgeRects, WmLine[] wl, string fontFamily,
+                                         int safeOpacity, float totalH, RectangleF contentBox,
+                                         WatermarkStyleContext context)
+        {
+            bool adaptive = context == null ? _adaptiveColor : context.AdaptiveColor;
+            bool outline = context == null ? _wmOutline : context.Outline;
+            if (contentBox.IsEmpty) return;
             // v3.0.9: 逐行字号字体按 (size,bold) 去重复用, 全部用完统一释放 (照文件既有 try/finally 惯例)
             WmFontCache wmFonts = new WmFontCache(fontFamily);
             try
@@ -5583,8 +6149,8 @@ namespace NetGuard.Watermark
                 ComputeAlignOffsets(g, wmFonts, wl);
                 // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
-                int outlineAlpha = Math.Max(35, safeOpacity2 * 60 / 100);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, _adaptiveColor, _wmBorders);
+                int outlineAlpha = OutlineAlpha(context, safeOpacity2);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive, _wmBorders, context);
                 try
                 {
                     using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))
@@ -5602,11 +6168,11 @@ namespace NetGuard.Watermark
                                 if (firstOrigin > 0)
                                 {
                                     // 残影右边界 = 上一列块内容右边界 (可能与本行第一列内容重叠)
-                                    float extraEnd = firstOrigin - _spacingX + _stampContentBox.Right;
+                                    float extraEnd = firstOrigin - _spacingX + contentBox.Right;
                                     if (extraEnd > 0f)
                                     {
-                                        RectangleF band = new RectangleF(0f, y + _stampContentBox.Y,
-                                                                         extraEnd, _stampContentBox.Height);
+                                        RectangleF band = new RectangleF(0f, y + contentBox.Y,
+                                                                         extraEnd, contentBox.Height);
                                         // 1) 清掉残影 + 被它污染的合法内容
                                         g.CompositingMode = CompositingMode.SourceCopy;
                                         g.FillRectangle(clearBrush, band);
@@ -5630,10 +6196,10 @@ namespace NetGuard.Watermark
                                             Region oldClip = g.Clip;
                                             try
                                             {
-                                                g.SetClip(band, CombineMode.Replace);
+                                                g.SetClip(band, context == null ? CombineMode.Replace : CombineMode.Intersect);
                                                 g.TranslateTransform(firstOrigin, y);
                                                 g.RotateTransform(_angle);
-                                                DrawWatermarkStamp(g, _adaptiveColor, _wmOutline, wl, wmFonts, groups, _wmCellBgs);
+                                                DrawWatermarkStamp(g, adaptive, outline, wl, wmFonts, groups, _wmCellBgs);
                                                 g.ResetTransform();
                                             }
                                             finally

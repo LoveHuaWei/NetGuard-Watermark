@@ -2,6 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using NetGuard.Watermark;
 
@@ -40,7 +45,14 @@ internal static class WatermarkRenderingTests
         new TestEntry("Sample_BlockEntryRetainsLastKnownGoodAndExitReenablesSampling", Sample_BlockEntryRetainsLastKnownGoodAndExitReenablesSampling),
         new TestEntry("Sample_NonInteractiveAndCaptureFailureAreRejected", Sample_NonInteractiveAndCaptureFailureAreRejected),
         new TestEntry("Sample_UnchangedBucketUpdatesProvenanceWithoutRedraw", Sample_UnchangedBucketUpdatesProvenanceWithoutRedraw),
-        new TestEntry("Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge", Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge)
+        new TestEntry("Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge", Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge),
+        new TestEntry("Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame", Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame),
+        new TestEntry("Compose_SameBucketSourceTransitionDoesNoRedraw", Compose_SameBucketSourceTransitionDoesNoRedraw),
+        new TestEntry("Compose_NegativeOriginsKeepVirtualGridPhaseAndClips", Compose_NegativeOriginsKeepVirtualGridPhaseAndClips),
+        new TestEntry("Compose_BadgesUseCanonicalTopologyAndHoverOwnership", Compose_BadgesUseCanonicalTopologyAndHoverOwnership),
+        new TestEntry("Compose_PeriodFailureUsesPerBucketVectorAndOneFrame", Compose_PeriodFailureUsesPerBucketVectorAndOneFrame),
+        new TestEntry("Compose_SingleMonitorUsesLegacyPathAndMatchesGolden", Compose_SingleMonitorUsesLegacyPathAndMatchesGolden),
+        new TestEntry("Frame_EmptyTopologyDoesNotClearOrPresent", Frame_EmptyTopologyDoesNotClearOrPresent)
     };
 
     private static TopologySnapshot OneMonitorTopology(MonitorKey key)
@@ -141,6 +153,582 @@ internal static class WatermarkRenderingTests
         {
             Disposed = true;
         }
+    }
+
+    private sealed class FakeFrameSurfaceFactory : IFrameSurfaceFactory
+    {
+        private readonly List<Bitmap> _live = new List<Bitmap>();
+        public bool FailPeriods;
+        public bool FailNextPeriod;
+        public int CreateCount;
+        public int PeriodCreateCount;
+        public int PeriodAllocationFailureCount;
+
+        public int LiveFrameCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _live.Count; i++)
+                    if (!IsDisposed(_live[i]) && !IsPeriodRequest(_live[i].Width, _live[i].Height)) count++;
+                return count;
+            }
+        }
+
+        public int LiveBitmapCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _live.Count; i++) if (!IsDisposed(_live[i])) count++;
+                return count;
+            }
+        }
+
+        private static bool IsDisposed(Bitmap bitmap)
+        {
+            try { bitmap.GetPixel(0, 0); return false; }
+            catch (ArgumentException) { return true; }
+        }
+
+        private static bool IsPeriodRequest(int width, int height)
+        {
+            return width == 1140 && height == 1440;
+        }
+
+        public Bitmap Create(int width, int height, PixelFormat format)
+        {
+            CreateCount++;
+            if (IsPeriodRequest(width, height))
+            {
+                PeriodCreateCount++;
+                if (FailPeriods || FailNextPeriod)
+                {
+                    FailNextPeriod = false;
+                    PeriodAllocationFailureCount++;
+                    throw new OutOfMemoryException("injected period allocation failure");
+                }
+            }
+            Bitmap bitmap = new Bitmap(width, height, format);
+            _live.Add(bitmap);
+            return bitmap;
+        }
+    }
+
+    private sealed class FrameSnapshot
+    {
+        public byte[] Bytes;
+        public int Width;
+        public int Height;
+        public int Stride;
+        public PixelFormat Format;
+        public Rectangle VirtualBounds;
+    }
+
+    private sealed class FakeLayeredFramePresenter : ILayeredFramePresenter
+    {
+        public readonly List<FrameSnapshot> Frames = new List<FrameSnapshot>();
+        public int Win32Error = 0;
+        public bool Succeeds = true;
+
+        public FrameSnapshot LastFrame
+        {
+            get { return Frames.Count == 0 ? null : Frames[Frames.Count - 1]; }
+        }
+
+        public bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error)
+        {
+            Frames.Add(CaptureFrame(frame, virtualBounds));
+            win32Error = Win32Error;
+            return Succeeds;
+        }
+    }
+
+    private sealed class GoldenRender
+    {
+        public FrameSnapshot Frame;
+        public int ComposeCount;
+        public RenderOperationStats Stats;
+    }
+
+    private static FrameSnapshot CaptureFrame(Bitmap frame, Rectangle virtualBounds)
+    {
+        Rectangle rect = new Rectangle(0, 0, frame.Width, frame.Height);
+        BitmapData data = frame.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int length = Math.Abs(data.Stride) * frame.Height;
+            byte[] bytes = new byte[length];
+            Marshal.Copy(data.Scan0, bytes, 0, length);
+            FrameSnapshot snapshot = new FrameSnapshot();
+            snapshot.Bytes = bytes;
+            snapshot.Width = frame.Width;
+            snapshot.Height = frame.Height;
+            snapshot.Stride = data.Stride;
+            snapshot.Format = data.PixelFormat;
+            snapshot.VirtualBounds = virtualBounds;
+            return snapshot;
+        }
+        finally { frame.UnlockBits(data); }
+    }
+
+    private static void SetPrivateField(object target, string name, object value)
+    {
+        FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("missing rendering test field " + name);
+        field.SetValue(target, value);
+    }
+
+    private static object GetPrivateField(object target, string name)
+    {
+        FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("missing rendering test field " + name);
+        return field.GetValue(target);
+    }
+
+    private static RenderOperationStats Stats(WatermarkForm form)
+    {
+        return (RenderOperationStats)GetPrivateField(form, "_renderOperationStats");
+    }
+
+    private static MonitorBucketCache Buckets(WatermarkForm form)
+    {
+        return (MonitorBucketCache)GetPrivateField(form, "_monitorBucketCache");
+    }
+
+    private static PeriodVariantCache Periods(WatermarkForm form)
+    {
+        return (PeriodVariantCache)GetPrivateField(form, "_periodVariantCache");
+    }
+
+    private static int ComposeCount(WatermarkForm form)
+    {
+        return (int)GetPrivateField(form, "_multiMonitorComposeCount");
+    }
+
+    private static List<string> FrameLogs(WatermarkForm form)
+    {
+        return (List<string>)GetPrivateField(form, "_frameDiagnosticLog");
+    }
+
+    private static void ConfigureFixedRendering(WatermarkForm form, bool adaptive, bool outline)
+    {
+        SetPrivateField(form, "_watermarkTemplate", "NETGUARD|TEST");
+        SetPrivateField(form, "_fontFamily", "Microsoft YaHei");
+        SetPrivateField(form, "_fontSize", 13);
+        SetPrivateField(form, "_opacity", 22);
+        SetPrivateField(form, "_spacingX", 380);
+        SetPrivateField(form, "_spacingY", 240);
+        SetPrivateField(form, "_angle", -22);
+        SetPrivateField(form, "_tileOriginX", -100);
+        SetPrivateField(form, "_tileOriginY", 40);
+        SetPrivateField(form, "_adaptiveStrength", 80);
+        SetPrivateField(form, "_adaptiveColor", adaptive);
+        SetPrivateField(form, "_wmOutline", outline);
+        SetPrivateField(form, "_bgLuminance", 150);
+        SetPrivateField(form, "_badgeEnabled", false);
+        SetPrivateField(form, "_badgeText", "");
+        SetPrivateField(form, "_watermarkEnabled", true);
+    }
+
+    private static WatermarkForm CreateComposeForm(TopologySnapshot topology,
+        FakeFrameSurfaceFactory factory, FakeLayeredFramePresenter presenter,
+        bool adaptive, bool outline)
+    {
+        WatermarkForm form = WatermarkForm.CreateRenderingTestInstance(topology, factory, presenter);
+        ConfigureFixedRendering(form, adaptive, outline);
+        return form;
+    }
+
+    private static byte[] Crop(FrameSnapshot source, Rectangle crop)
+    {
+        int pixelSize = source.Stride / source.Width;
+        byte[] result = new byte[crop.Width * crop.Height * pixelSize];
+        for (int y = 0; y < crop.Height; y++)
+        {
+            int sourceOffset = (crop.Y + y) * source.Stride + crop.X * pixelSize;
+            Array.Copy(source.Bytes, sourceOffset, result, y * crop.Width * pixelSize,
+                crop.Width * pixelSize);
+        }
+        return result;
+    }
+
+    private static void Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame()
+    {
+        MonitorKey dark = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 1080));
+        MonitorKey light = new MonitorKey("DISPLAY2", new Rectangle(1280, 0, 1280, 1080));
+        MonitorKey medium = new MonitorKey("DISPLAY3", new Rectangle(2560, 0, 1280, 1080));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { medium, light, dark }), 2L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Buckets(form).UpdateTrusted(dark, 0);
+            Buckets(form).UpdateTrusted(light, 255);
+            Buckets(form).UpdateTrusted(medium, 96);
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(Buckets(form).Resolve(dark).Bucket == 0 && Buckets(form).Resolve(medium).Bucket == 1 &&
+                Buckets(form).Resolve(light).Bucket == 2, "trusted luminance did not select buckets 0/1/2");
+            Assert(Periods(form).Count <= 3 && Periods(form).Count == 3, "period variants were not shared by bucket");
+            Assert(stats.PeriodBuildCount == 3, "cold black/white/medium frame did not build exactly three periods");
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "accepted multi-monitor frame did not clear/present exactly once");
+            Assert(ComposeCount(form) == 1 && presenter.Frames.Count == 1 && factory.LiveFrameCount == 1,
+                "composition did not retain exactly one virtual frame and one ULW submission");
+            Assert(presenter.LastFrame.VirtualBounds.Equals(new Rectangle(0, 0, 3840, 1080)),
+                "composed frame does not cover the 3840x1080 virtual union");
+
+            SetPrivateField(form, "_opacity", 23);
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == 2 && stats.UlwCallCount == 2 && stats.PresentedSequence == 2,
+                "clear/ULW counts do not equal the accepted-frame count");
+            Assert(Periods(form).Count == 3 && stats.PeriodBuildCount == 6 && factory.LiveFrameCount == 1,
+                "style replacement grew the period cache or retained a second frame");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "composed frame/period bitmaps leaked after form disposal");
+    }
+
+    private static void Compose_SameBucketSourceTransitionDoesNoRedraw()
+    {
+        MonitorKey first = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey second = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { second, first }), 1L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Assert(Buckets(form).Resolve(first).Source == BucketSource.Fallback &&
+                Buckets(form).Resolve(first).Bucket == 2, "test did not start in fallback bucket 2");
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            int clears = stats.FrameClearCount;
+            int builds = stats.PeriodBuildCount;
+            int ulw = stats.UlwCallCount;
+            long sequence = stats.PresentedSequence;
+            Assert(!Buckets(form).UpdateTrusted(first, 200), "same-bucket trusted update reported a bucket change");
+            Assert(Buckets(form).Resolve(first).Source == BucketSource.Sample &&
+                Buckets(form).Resolve(first).Bucket == 2, "trusted provenance did not replace fallback in bucket 2");
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == clears && stats.PeriodBuildCount == builds &&
+                stats.UlwCallCount == ulw && stats.PresentedSequence == sequence,
+                "fallback-to-trusted transition in one bucket redrew or presented the frame");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Compose_NegativeOriginsKeepVirtualGridPhaseAndClips()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(-1920, 0, 1920, 1080));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(0, 0, 1920, 1080));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 4L);
+        Assert(topology.ToFrameLocal(left).Equals(new Rectangle(0, 0, 1920, 1080)),
+            "left local clip is not (0,0,1920,1080)");
+        Assert(topology.ToFrameLocal(right).Equals(new Rectangle(1920, 0, 1920, 1080)),
+            "right local clip is not (1920,0,1920,1080)");
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        FrameSnapshot actual;
+        try
+        {
+            Buckets(form).UpdateTrusted(left, 150);
+            Buckets(form).UpdateTrusted(right, 150);
+            form.RedrawLayeredWatermark();
+            actual = presenter.LastFrame;
+            Assert(actual != null && actual.VirtualBounds.Equals(new Rectangle(-1920, 0, 3840, 1080)),
+                "negative-origin composition used the wrong virtual bounds");
+        }
+        finally { form.Dispose(); }
+
+        MonitorKey whole = new MonitorKey("DISPLAY1", new Rectangle(-1920, 0, 3840, 1080));
+        FakeFrameSurfaceFactory referenceFactory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter referencePresenter = new FakeLayeredFramePresenter();
+        WatermarkForm reference = CreateComposeForm(OneMonitorTopology(whole), referenceFactory, referencePresenter, true, false);
+        try
+        {
+            reference.RedrawLayeredWatermark();
+            Assert(referencePresenter.LastFrame != null, "legacy virtual-grid reference was not presented");
+            AssertBytesEqual(referencePresenter.LastFrame.Bytes, actual.Bytes,
+                "negative-origin monitor clips changed virtual-grid phase or seam bytes");
+        }
+        finally { reference.Dispose(); }
+    }
+
+    private static void Compose_BadgesUseCanonicalTopologyAndHoverOwnership()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(-640, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(0, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 3L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            SetPrivateField(form, "_badgeEnabled", true);
+            SetPrivateField(form, "_badgeText", "B");
+            SetPrivateField(form, "_badgePerMonitor", true);
+            form.RedrawLayeredWatermark();
+            List<MonitorKey> keys = (List<MonitorKey>)GetPrivateField(form, "_badgeMonitorKeyCache");
+            List<Rectangle> rects = (List<Rectangle>)GetPrivateField(form, "_badgeRectCache");
+            Assert(keys != null && rects != null && keys.Count == 2 && rects.Count == 2,
+                "badge layout did not use the injected two-monitor canonical topology");
+            Assert(keys[0].Equals(left) && keys[1].Equals(right), "badge canonical key ownership is unstable");
+            Assert(rects[0].X >= 0 && rects[0].Right <= 640 && rects[1].X >= 640 && rects[1].Right <= 1280,
+                "badge rectangles were not clipped/translated into their frame-local monitors");
+
+            Dictionary<MonitorKey, bool> hover = (Dictionary<MonitorKey, bool>)GetPrivateField(form, "_badgeHoverByMonitorKey");
+            hover[left] = true;
+            SetPrivateField(form, "_lastRenderSig", "");
+            form.RedrawLayeredWatermark();
+            List<bool> projection = (List<bool>)GetPrivateField(form, "_badgeHoverHiddenPer");
+            Assert(projection != null && projection.Count == 2 && projection[0] && !projection[1],
+                "badge hover state moved to a different canonical monitor");
+            Assert(Stats(form).FrameClearCount == 2 && Stats(form).UlwCallCount == 2 && presenter.Frames.Count == 2,
+                "badge redraw did not retain one clear/ULW per accepted frame");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Compose_PeriodFailureUsesPerBucketVectorAndOneFrame()
+    {
+        MonitorKey failed = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 960, 540));
+        MonitorKey shared = new MonitorKey("DISPLAY2", new Rectangle(960, 0, 960, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { shared, failed }), 1L);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailNextPeriod = true;
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        FrameSnapshot actual;
+        try
+        {
+            Buckets(form).UpdateTrusted(failed, 0);
+            Buckets(form).UpdateTrusted(shared, 255);
+            form.RedrawLayeredWatermark();
+            actual = presenter.LastFrame;
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                ComposeCount(form) == 1 && factory.LiveFrameCount == 1,
+                "period failure created extra frame clears, frames, or ULW calls");
+            Assert(stats.VectorFallbackCount == 1, "period allocation failure did not fall back only for its bucket/monitor");
+            Assert(stats.PeriodBuildCount == 1 && Periods(form).Count == 1,
+                "unaffected monitor did not retain its shared period variant");
+            Assert(factory.PeriodAllocationFailureCount == 1, "test did not inject exactly one period allocation failure");
+            Assert(actual != null, "period allocation failure prevented frame presentation");
+            bool reasonFound = false;
+            for (int i = 0; i < FrameLogs(form).Count; i++)
+            {
+                string log = FrameLogs(form)[i];
+                if (log.IndexOf("category=frame", StringComparison.Ordinal) >= 0 &&
+                    (log.IndexOf("reason=period-allocation", StringComparison.Ordinal) >= 0 ||
+                     log.IndexOf("reason=period-cap", StringComparison.Ordinal) >= 0))
+                {
+                    reasonFound = true;
+                    break;
+                }
+            }
+            Assert(reasonFound, "period fallback did not record category=frame and reason=period-allocation/period-cap");
+        }
+        finally { form.Dispose(); }
+
+        FakeFrameSurfaceFactory vectorFactory = new FakeFrameSurfaceFactory();
+        vectorFactory.FailPeriods = true;
+        FakeLayeredFramePresenter vectorPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm vector = CreateComposeForm(topology, vectorFactory, vectorPresenter, true, false);
+        try
+        {
+            Buckets(vector).UpdateTrusted(failed, 0);
+            Buckets(vector).UpdateTrusted(shared, 255);
+            vector.RedrawLayeredWatermark();
+            Assert(vectorPresenter.LastFrame != null, "per-bucket vector reference was not presented");
+            AssertBytesEqual(Crop(vectorPresenter.LastFrame, new Rectangle(0, 0, 960, 540)),
+                Crop(actual, new Rectangle(0, 0, 960, 540)),
+                "failed bucket pixels differ from the per-bucket vector reference");
+        }
+        finally { vector.Dispose(); }
+    }
+
+    private static GoldenRender RenderSingleGolden(bool adaptive, bool outline, bool forceVector)
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1920, 1080));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailPeriods = forceVector;
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, adaptive, outline);
+        try
+        {
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(presenter.LastFrame != null, "single-monitor legacy path did not present a frame");
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "single-monitor legacy path did not clear/present exactly once");
+            Assert(ComposeCount(form) == 0, "single-monitor entered the multi-monitor composition pass");
+            GoldenRender result = new GoldenRender();
+            result.Frame = presenter.LastFrame;
+            result.ComposeCount = ComposeCount(form);
+            result.Stats = stats;
+            return result;
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static string Hex(byte[] bytes)
+    {
+        StringBuilder text = new StringBuilder(bytes.Length * 2);
+        for (int i = 0; i < bytes.Length; i++) text.Append(bytes[i].ToString("x2"));
+        return text.ToString();
+    }
+
+    private static string Sha256(byte[] bytes)
+    {
+        using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes));
+    }
+
+    private static string Sha256File(string path)
+    {
+        using (FileStream stream = File.OpenRead(path))
+        using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(stream));
+    }
+
+    private static byte[] ReadCompressed(string path)
+    {
+        using (FileStream input = File.OpenRead(path))
+        using (GZipStream gzip = new GZipStream(input, CompressionMode.Decompress))
+        using (MemoryStream output = new MemoryStream())
+        {
+            byte[] buffer = new byte[65536];
+            while (true)
+            {
+                int read = gzip.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                output.Write(buffer, 0, read);
+            }
+            return output.ToArray();
+        }
+    }
+
+    private static void WriteCompressed(string path, byte[] bytes)
+    {
+        using (FileStream output = File.Create(path))
+        using (GZipStream gzip = new GZipStream(output, CompressionMode.Compress))
+            gzip.Write(bytes, 0, bytes.Length);
+    }
+
+    private static string JsonEscape(string value)
+    {
+        if (value == null) return "";
+        return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
+    private static void Compose_SingleMonitorUsesLegacyPathAndMatchesGolden()
+    {
+        string[] names = new string[]
+        {
+            "single-adaptive-period-outline-off",
+            "single-adaptive-period-outline-auto",
+            "single-adaptive-vector-outline-auto",
+            "single-fixed-vector-outline-off"
+        };
+        bool[] adaptive = new bool[] { true, true, true, false };
+        bool[] outline = new bool[] { false, true, true, false };
+        bool[] vector = new bool[] { false, false, true, true };
+        for (int i = 0; i < names.Length; i++)
+        {
+            GoldenRender rendered = RenderSingleGolden(adaptive[i], outline[i], vector[i]);
+            string path = Path.Combine(Path.Combine("tests", "golden"), names[i] + ".rgba.gz");
+            Assert(File.Exists(path), "missing required golden fixture " + path);
+            byte[] expected = ReadCompressed(path);
+            AssertBytesEqual(expected, rendered.Frame.Bytes, names[i] + " legacy RGBA bytes differ");
+            Assert(rendered.Frame.Width == 1920 && rendered.Frame.Height == 1080 &&
+                rendered.Frame.Stride == 1920 * 4 && rendered.Frame.Format == PixelFormat.Format32bppArgb,
+                names[i] + " golden metadata changed");
+        }
+    }
+
+    private static void Frame_EmptyTopologyDoesNotClearOrPresent()
+    {
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(null, factory, presenter, true, false);
+        try
+        {
+            RenderOperationStats stats = Stats(form);
+            stats.PresentedSequence = 9L;
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == 0 && stats.PeriodBuildCount == 0 && stats.UlwCallCount == 0,
+                "empty topology cleared, built periods, or called ULW");
+            Assert(stats.PresentedSequence == 9L && presenter.Frames.Count == 0 && factory.CreateCount == 0 &&
+                ComposeCount(form) == 0, "empty topology changed the presented sequence or allocated a frame");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static string ActualOsVersion()
+    {
+        try
+        {
+            using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"))
+            {
+                if (key != null)
+                {
+                    object major = key.GetValue("CurrentMajorVersionNumber");
+                    object minor = key.GetValue("CurrentMinorVersionNumber");
+                    object build = key.GetValue("CurrentBuildNumber");
+                    object revision = key.GetValue("UBR");
+                    if (major != null && minor != null && build != null && revision != null)
+                        return major.ToString() + "." + minor.ToString() + "." + build.ToString() + "." + revision.ToString();
+                }
+            }
+        }
+        catch { }
+        return Environment.OSVersion.VersionString;
+    }
+
+    private static int CaptureLegacyGoldens(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string[] names = new string[]
+        {
+            "single-adaptive-period-outline-off",
+            "single-adaptive-period-outline-auto",
+            "single-adaptive-vector-outline-auto",
+            "single-fixed-vector-outline-off"
+        };
+        bool[] adaptive = new bool[] { true, true, true, false };
+        bool[] outline = new bool[] { false, true, true, false };
+        bool[] vector = new bool[] { false, false, true, true };
+        StringBuilder manifest = new StringBuilder();
+        manifest.Append("{\n  \"schema\": 1,\n  \"channelOrder\": \"stored-BitmapData-order\",\n");
+        manifest.Append("  \"osVersion\": \"").Append(JsonEscape(ActualOsVersion())).Append("\",\n");
+        string fontPath = Path.Combine(Path.Combine(Environment.GetEnvironmentVariable("windir"), "Fonts"), "msyh.ttc");
+        Assert(File.Exists(fontPath), "Microsoft YaHei font file is unavailable at " + fontPath);
+        manifest.Append("  \"resolvedFontFamily\": \"Microsoft YaHei\",\n  \"resolvedFontFile\": \"")
+            .Append(JsonEscape(fontPath)).Append("\",\n  \"resolvedFontSha256\": \"")
+            .Append(Sha256File(fontPath)).Append("\",\n  \"fixtures\": [\n");
+        for (int i = 0; i < names.Length; i++)
+        {
+            GoldenRender rendered = RenderSingleGolden(adaptive[i], outline[i], vector[i]);
+            Assert(rendered.ComposeCount == 0, "capture used multi-monitor composition for " + names[i]);
+            string file = names[i] + ".rgba.gz";
+            WriteCompressed(Path.Combine(directory, file), rendered.Frame.Bytes);
+            string hash = Sha256(rendered.Frame.Bytes);
+            manifest.Append("    {\"name\": \"").Append(file).Append("\", \"width\": ")
+                .Append(rendered.Frame.Width).Append(", \"height\": ").Append(rendered.Frame.Height)
+                .Append(", \"stride\": ").Append(rendered.Frame.Stride)
+                .Append(", \"pixelFormat\": \"Format32bppArgb\", \"rgbaSha256\": \"")
+                .Append(hash).Append("\"}");
+            if (i + 1 < names.Length) manifest.Append(',');
+            manifest.Append('\n');
+            Console.WriteLine("CAPTURE " + file + " bytes=" + rendered.Frame.Bytes.Length + " sha256=" + hash);
+        }
+        manifest.Append("  ]\n}\n");
+        File.WriteAllText(Path.Combine(directory, "single-monitor-manifest.json"), manifest.ToString(), new UTF8Encoding(false));
+        Console.WriteLine("CAPTURE manifest=" + Path.Combine(directory, "single-monitor-manifest.json"));
+        return 0;
     }
 
     private static SamplingSnapshot CurrentSampling(TopologySnapshot topology,
@@ -656,7 +1244,8 @@ internal static class WatermarkRenderingTests
         if (expected.Length != actual.Length) throw new Exception(message + " (length " + expected.Length + " != " + actual.Length + ")");
         for (int i = 0; i < expected.Length; i++)
         {
-            if (expected[i] != actual[i]) throw new Exception(message + " (first difference at byte " + i + ")");
+            if (expected[i] != actual[i]) throw new Exception(message + " (first difference at byte " + i +
+                ": expected " + expected[i] + ", actual " + actual[i] + ")");
         }
     }
 
@@ -679,6 +1268,16 @@ internal static class WatermarkRenderingTests
 
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--capture-legacy")
+        {
+            try { return CaptureLegacyGoldens(args[1]); }
+            catch (Exception ex)
+            {
+                Console.WriteLine("CAPTURE FAILED: " + ex);
+                return 1;
+            }
+        }
+
         string filter = null;
         if (args.Length == 2 && args[0] == "--filter")
         {
@@ -686,7 +1285,7 @@ internal static class WatermarkRenderingTests
         }
         else if (args.Length != 0)
         {
-            Console.WriteLine("Usage: WatermarkRenderingTests.exe [--filter <substring>]");
+            Console.WriteLine("Usage: WatermarkRenderingTests.exe [--filter <substring> | --capture-legacy <directory>]");
             return 2;
         }
 
