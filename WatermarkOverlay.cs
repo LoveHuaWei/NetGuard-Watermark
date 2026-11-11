@@ -1002,6 +1002,29 @@ namespace NetGuard.Watermark
         bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error);
     }
 
+    internal sealed class RenderBufferBudget
+    {
+        public readonly long FrameBytes;
+        public readonly long MaximumPeriodBytes;
+        public readonly long TransientUlwBytes;
+
+        public RenderBufferBudget(long frameBytes, long maximumPeriodBytes,
+            long transientUlwBytes)
+        {
+            FrameBytes = frameBytes;
+            MaximumPeriodBytes = maximumPeriodBytes;
+            TransientUlwBytes = transientUlwBytes;
+        }
+
+        public static RenderBufferBudget ForTopology(TopologySnapshot topology)
+        {
+            if (topology == null) throw new ArgumentNullException("topology");
+            long frameBytes = checked((long)topology.VirtualBounds.Width *
+                (long)topology.VirtualBounds.Height * 4L);
+            return new RenderBufferBudget(frameBytes, 3L * 4000000L * 4L, frameBytes);
+        }
+    }
+
     internal sealed class RenderOperationStats
     {
         public int FrameClearCount;

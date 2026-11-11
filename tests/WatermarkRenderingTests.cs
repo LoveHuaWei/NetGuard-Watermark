@@ -68,7 +68,10 @@ internal static class WatermarkRenderingTests
         new TestEntry("Client_JsonAndKvApplySameSmartPolicy", Client_JsonAndKvApplySameSmartPolicy),
         new TestEntry("Client_EmptyOutlineColorResetsAutomaticMode", Client_EmptyOutlineColorResetsAutomaticMode),
         new TestEntry("Client_MalformedFieldsRetainOnlyTheirPreviousValues", Client_MalformedFieldsRetainOnlyTheirPreviousValues),
-        new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState)
+        new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState),
+        new TestEntry("Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw", Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw),
+        new TestEntry("Budget_OneHundredTopologyContentCyclesHaveNoRetainedGrowth", Budget_OneHundredTopologyContentCyclesHaveNoRetainedGrowth),
+        new TestEntry("Regression_AllCorrectedAcceptanceCasesRemainGreen", Regression_AllCorrectedAcceptanceCasesRemainGreen)
     };
 
     private static TopologySnapshot OneMonitorTopology(MonitorKey key)
@@ -174,6 +177,7 @@ internal static class WatermarkRenderingTests
     private sealed class FakeFrameSurfaceFactory : IFrameSurfaceFactory
     {
         private readonly List<Bitmap> _live = new List<Bitmap>();
+        private readonly HashSet<string> _periodDimensions = new HashSet<string>(StringComparer.Ordinal);
         public bool FailPeriods;
         public bool FailNextPeriod;
         public bool FailNextFrame;
@@ -181,6 +185,16 @@ internal static class WatermarkRenderingTests
         public int PeriodCreateCount;
         public int PeriodAllocationFailureCount;
         public int FrameAllocationFailureCount;
+
+        public FakeFrameSurfaceFactory()
+        {
+            _periodDimensions.Add("1140x1440");
+        }
+
+        public void TrackPeriodDimensions(int width, int height)
+        {
+            _periodDimensions.Add(width.ToString() + "x" + height.ToString());
+        }
 
         public int LiveFrameCount
         {
@@ -190,6 +204,29 @@ internal static class WatermarkRenderingTests
                 for (int i = 0; i < _live.Count; i++)
                     if (!IsDisposed(_live[i]) && !IsPeriodRequest(_live[i].Width, _live[i].Height)) count++;
                 return count;
+            }
+        }
+
+        public int LivePeriodCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _live.Count; i++)
+                    if (!IsDisposed(_live[i]) && IsPeriodRequest(_live[i].Width, _live[i].Height)) count++;
+                return count;
+            }
+        }
+
+        public long LivePeriodBytes
+        {
+            get
+            {
+                long bytes = 0;
+                for (int i = 0; i < _live.Count; i++)
+                    if (!IsDisposed(_live[i]) && IsPeriodRequest(_live[i].Width, _live[i].Height))
+                        bytes += (long)_live[i].Width * (long)_live[i].Height * 4L;
+                return bytes;
             }
         }
 
@@ -209,9 +246,9 @@ internal static class WatermarkRenderingTests
             catch (ArgumentException) { return true; }
         }
 
-        private static bool IsPeriodRequest(int width, int height)
+        private bool IsPeriodRequest(int width, int height)
         {
-            return width == 1140 && height == 1440;
+            return _periodDimensions.Contains(width.ToString() + "x" + height.ToString());
         }
 
         public Bitmap Create(int width, int height, PixelFormat format)
@@ -273,6 +310,81 @@ internal static class WatermarkRenderingTests
             if (Succeeds) PresentedFrames.Add(snapshot);
             win32Error = Win32Error;
             return Succeeds;
+        }
+    }
+
+    // Exercises the real GDI allocation/cleanup boundary without submitting a visible native ULW.
+    private sealed class InstrumentedLayeredFramePresenter : ILayeredFramePresenter
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        public readonly List<double> PresentMilliseconds = new List<double>();
+        public int PresentCount;
+        public int PresentedCount;
+        public int LiveHBitmapCount;
+        public int MaximumLiveHBitmapCount;
+        public int LiveDcCount;
+        public int MaximumLiveDcCount;
+        public int Win32Error = 0;
+        public bool Succeeds = true;
+        public Rectangle LastFrameBounds = Rectangle.Empty;
+        public Rectangle LastPresentedBounds = Rectangle.Empty;
+
+        public bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error)
+        {
+            PresentCount++;
+            win32Error = Win32Error;
+            System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
+            IntPtr screenDc = IntPtr.Zero;
+            IntPtr memoryDc = IntPtr.Zero;
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldBitmap = IntPtr.Zero;
+            try
+            {
+                screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) throw new OutOfMemoryException("GetDC returned NULL");
+                LiveDcCount++;
+                if (LiveDcCount > MaximumLiveDcCount) MaximumLiveDcCount = LiveDcCount;
+                memoryDc = CreateCompatibleDC(screenDc);
+                if (memoryDc == IntPtr.Zero) throw new OutOfMemoryException("CreateCompatibleDC returned NULL");
+                LiveDcCount++;
+                if (LiveDcCount > MaximumLiveDcCount) MaximumLiveDcCount = LiveDcCount;
+                hBitmap = frame.GetHbitmap(Color.FromArgb(0));
+                if (hBitmap == IntPtr.Zero) throw new OutOfMemoryException("GetHbitmap returned NULL");
+                LiveHBitmapCount++;
+                if (LiveHBitmapCount > MaximumLiveHBitmapCount) MaximumLiveHBitmapCount = LiveHBitmapCount;
+                oldBitmap = SelectObject(memoryDc, hBitmap);
+                LastFrameBounds = virtualBounds;
+                if (Succeeds)
+                {
+                    PresentedCount++;
+                    LastPresentedBounds = virtualBounds;
+                }
+                return Succeeds;
+            }
+            finally
+            {
+                if (hBitmap != IntPtr.Zero)
+                {
+                    if (memoryDc != IntPtr.Zero && oldBitmap != IntPtr.Zero) SelectObject(memoryDc, oldBitmap);
+                    if (DeleteObject(hBitmap)) LiveHBitmapCount--;
+                }
+                if (memoryDc != IntPtr.Zero && DeleteDC(memoryDc)) LiveDcCount--;
+                if (screenDc != IntPtr.Zero && ReleaseDC(IntPtr.Zero, screenDc) != 0) LiveDcCount--;
+                elapsed.Stop();
+                PresentMilliseconds.Add(elapsed.Elapsed.TotalMilliseconds);
+            }
         }
     }
 
@@ -406,6 +518,27 @@ internal static class WatermarkRenderingTests
         finally { frame.UnlockBits(data); }
     }
 
+    private static void AssertBitmapByteLength(Bitmap bitmap, long expectedBytes, string message)
+    {
+        BitmapData data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            long actualBytes = (long)Math.Abs(data.Stride) * (long)bitmap.Height;
+            Assert(data.Stride == bitmap.Width * 4 && actualBytes == expectedBytes,
+                message + " (expected " + expectedBytes + ", actual " + actualBytes + ")");
+        }
+        finally { bitmap.UnlockBits(data); }
+    }
+
+    private static bool ContainsMonitor(TopologySnapshot topology, MonitorKey key)
+    {
+        if (topology == null) return false;
+        for (int i = 0; i < topology.Monitors.Count; i++)
+            if (topology.Monitors[i].Equals(key)) return true;
+        return false;
+    }
+
     private static void SetPrivateField(object target, string name, object value)
     {
         FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
@@ -500,7 +633,7 @@ internal static class WatermarkRenderingTests
     }
 
     private static WatermarkForm CreateComposeForm(TopologySnapshot topology,
-        FakeFrameSurfaceFactory factory, FakeLayeredFramePresenter presenter,
+        FakeFrameSurfaceFactory factory, ILayeredFramePresenter presenter,
         bool adaptive, bool outline)
     {
         WatermarkForm form = WatermarkForm.CreateRenderingTestInstance(topology, factory, presenter);
@@ -2162,6 +2295,400 @@ internal static class WatermarkRenderingTests
         Assert(kv.FontFamily == "Unknown Not Installed Font", "KV rejected an unknown nonempty font family");
     }
 
+    private static void Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw()
+    {
+        MonitorKey dark = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 3840, 2160));
+        MonitorKey light = new MonitorKey("DISPLAY2", new Rectangle(3840, 0, 3840, 2160));
+        TopologySnapshot topology = TopologySnapshot.Create(
+            new List<MonitorKey>(new MonitorKey[] { light, dark }), 1L);
+        Assert(topology.VirtualBounds.Equals(new Rectangle(0, 0, 7680, 2160)),
+            "dual-4K topology did not produce a 7680x2160 virtual union");
+        RenderBufferBudget budget = RenderBufferBudget.ForTopology(topology);
+        Assert(budget.FrameBytes == 66355200L && budget.TransientUlwBytes == 66355200L,
+            "dual-4K frame/transient ULW budget is not 66355200 bytes");
+        Assert(budget.MaximumPeriodBytes == 48000000L,
+            "three-period maximum budget is not 48000000 bytes");
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        InstrumentedLayeredFramePresenter presenter = new InstrumentedLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        Bitmap previousFrame = null;
+        string previousSignature = null;
+        long previousSequence = 0L;
+        int previousUlwCalls = 0;
+        int previousPresentations = 0;
+        try
+        {
+            Buckets(form).UpdateTrusted(dark, 0);
+            Buckets(form).UpdateTrusted(light, 255);
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            int coldBuilds = stats.PeriodBuildCount;
+            Assert(coldBuilds == 2 && coldBuilds <= 3 && Periods(form).Count == 2,
+                "cold dual-4K black/white frame did not build exactly its two bucket periods");
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "cold dual-4K frame did not clear/present exactly once");
+            Assert(factory.LiveFrameCount == 1 && factory.LivePeriodCount == 2 &&
+                factory.LivePeriodBytes <= budget.MaximumPeriodBytes,
+                "cold dual-4K frame exceeded one frame or the three-period budget");
+            previousFrame = (Bitmap)GetPrivateField(form, "_frameBitmap");
+            AssertBitmapByteLength(previousFrame, 66355200L,
+                "real 7680x2160 Format32bppArgb frame has the wrong byte length");
+
+            Assert(Buckets(form).UpdateTrusted(dark, 96), "bucket-0 to bucket-1 change was not observed");
+            form.RedrawLayeredWatermark();
+            Assert(stats.PeriodBuildCount - coldBuilds == 1 && stats.PeriodBuildCount == 3 &&
+                Periods(form).Count == 3 && factory.LivePeriodCount == 3,
+                "adding medium content did not share exactly three period variants");
+            Assert(factory.LiveFrameCount == 1 && stats.FrameClearCount == 2 &&
+                stats.UlwCallCount == 2 && stats.PresentedSequence == 2,
+                "three-bucket dual-4K render retained another frame or skipped one ULW");
+
+            int warmClears = stats.FrameClearCount;
+            int warmBuilds = stats.PeriodBuildCount;
+            int warmUlw = stats.UlwCallCount;
+            long warmSequence = stats.PresentedSequence;
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == warmClears && stats.PeriodBuildCount == warmBuilds &&
+                stats.UlwCallCount == warmUlw && stats.PresentedSequence == warmSequence,
+                "warm dual-4K render rebuilt, cleared, or presented unchanged content");
+            Assert(stats.UlwCallCount == stats.PresentedSequence &&
+                presenter.PresentCount == stats.UlwCallCount &&
+                presenter.PresentedCount == stats.PresentedSequence,
+                "ULW calls do not equal the accepted/presented sequence");
+            Assert(presenter.MaximumLiveHBitmapCount == 1 && presenter.LiveHBitmapCount == 0 &&
+                presenter.LiveDcCount == 0,
+                "dual-4K presentation leaked DC/HBITMAP resources or retained multiple HBITMAPs");
+
+            previousSignature = PresentedSignature(form);
+            previousSequence = stats.PresentedSequence;
+            previousUlwCalls = stats.UlwCallCount;
+            previousPresentations = presenter.PresentedCount;
+            TopologySnapshot next = OneMonitorTopology(
+                new MonitorKey("DISPLAY1", new Rectangle(0, 0, 3840, 2160)));
+            SetPrivateField(form, "_renderTopologyOverride", next);
+            factory.FailNextFrame = true;
+            form.SafeRedrawLayeredWatermark();
+            Assert(factory.FrameAllocationFailureCount == 1,
+                "next-frame allocation failure was not injected");
+            Assert(Stats(form).PresentedSequence == previousSequence &&
+                Stats(form).UlwCallCount == previousUlwCalls &&
+                presenter.PresentedCount == previousPresentations &&
+                PresentedSignature(form) == previousSignature &&
+                presenter.LastPresentedBounds.Equals(topology.VirtualBounds),
+                "next-frame allocation failure replaced the previous presentation");
+            Assert(Object.ReferenceEquals(previousFrame, GetPrivateField(form, "_frameBitmap")),
+                "next-frame allocation failure disposed or replaced the previous managed frame");
+            AssertBitmapByteLength(previousFrame, 66355200L,
+                "previous dual-4K frame did not survive next-frame allocation failure");
+            Assert(factory.LiveFrameCount == 1 && presenter.LiveHBitmapCount == 0 &&
+                presenter.LiveDcCount == 0, "allocation failure retained another frame or native resource");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0 && presenter.LiveHBitmapCount == 0 &&
+            presenter.LiveDcCount == 0, "dual-4K cleanup retained bitmap/DC/HBITMAP resources");
+    }
+
+    private static void Budget_OneHundredTopologyContentCyclesHaveNoRetainedGrowth()
+    {
+        MonitorKey leftA = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 320, 240));
+        MonitorKey middleA = new MonitorKey("DISPLAY2", new Rectangle(320, 0, 320, 240));
+        MonitorKey removed = new MonitorKey("DISPLAY3", new Rectangle(640, 0, 320, 240));
+        MonitorKey leftB = new MonitorKey("DISPLAY1", new Rectangle(-320, 0, 320, 240));
+        MonitorKey middleB = new MonitorKey("DISPLAY2", new Rectangle(0, 0, 320, 240));
+        TopologyTracker tracker = new TopologyTracker();
+        TopologySnapshot initial = tracker.Publish(new List<MonitorKey>(
+            new MonitorKey[] { removed, middleA, leftA }));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.TrackPeriodDimensions(360, 540);
+        InstrumentedLayeredFramePresenter presenter = new InstrumentedLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(initial, factory, presenter, true, false);
+        SetPrivateField(form, "_spacingX", 120);
+        SetPrivateField(form, "_spacingY", 90);
+        SetPrivateField(form, "_badgeEnabled", true);
+        SetPrivateField(form, "_badgeText", "B");
+        SetPrivateField(form, "_badgePerMonitor", true);
+        SetPrivateField(form, "_badgeHoverAction", "none");
+        SetPrivateField(form, "_badgeHoverActionSeen", true);
+        AffinitySessionTracker affinity = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        TopologySnapshot samplingTopology = initial;
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(samplingTopology, affinity, "audit"); });
+        Dictionary<MonitorKey, bool> hover =
+            (Dictionary<MonitorKey, bool>)GetPrivateField(form, "_badgeHoverByMonitorKey");
+        long previousGeneration = initial.Generation;
+        int maximumRetainedBitmaps = 0;
+        try
+        {
+            for (int cycle = 0; cycle < 100; cycle++)
+            {
+                List<MonitorKey> monitors = new List<MonitorKey>();
+                if ((cycle & 1) == 0)
+                {
+                    if ((cycle % 3) == 0) monitors.Add(removed);
+                    monitors.Add(leftA);
+                    monitors.Add(middleA);
+                    if (!monitors.Contains(removed)) monitors.Add(removed);
+                }
+                else
+                {
+                    monitors.Add(middleB);
+                    monitors.Add(leftB);
+                }
+                TopologySnapshot current = tracker.Publish(monitors);
+                if (cycle > 0)
+                {
+                    Assert(current.Generation == previousGeneration + 1,
+                        "topology/content cycle did not advance exactly one generation at " + cycle);
+                }
+                previousGeneration = current.Generation;
+                samplingTopology = current;
+                SetPrivateField(form, "_renderTopologyOverride", current);
+                Buckets(form).Prune(current);
+                worker.Cache.Prune(current);
+                hover[removed] = true;
+                for (int mi = 0; mi < current.Monitors.Count; mi++)
+                {
+                    int selector = (cycle + mi) % 3;
+                    int luminance = selector == 0 ? 0 : (selector == 1 ? 96 : 255);
+                    MonitorKey key = current.Monitors[mi];
+                    Buckets(form).UpdateTrusted(key, luminance);
+                    sampler.Respond(key, luminance);
+                }
+                worker.RunOnce();
+                worker.Cache.Prune(current);
+                SetPrivateField(form, "_watermarkTemplate", "NETGUARD|TEST|" + cycle.ToString());
+                form.RedrawLayeredWatermark();
+                if (cycle == 50)
+                {
+                    RenderOperationStats beforeFailure = Stats(form);
+                    string stablePresented = PresentedSignature(form);
+                    long stableSequence = beforeFailure.PresentedSequence;
+                    int stablePresentations = presenter.PresentedCount;
+                    SetPrivateField(form, "_opacity", 23);
+                    presenter.Succeeds = false;
+                    form.RedrawLayeredWatermark();
+                    string rejectedCandidate = (string)GetPrivateField(form, "_candidateRenderSig");
+                    HashSet<string> failedSignatureSlots = new HashSet<string>(StringComparer.Ordinal);
+                    failedSignatureSlots.Add(rejectedCandidate);
+                    failedSignatureSlots.Add(PresentedSignature(form));
+                    Assert(rejectedCandidate != stablePresented && failedSignatureSlots.Count == 2 &&
+                        PresentedSignature(form) == stablePresented &&
+                        Stats(form).PresentedSequence == stableSequence &&
+                        presenter.PresentedCount == stablePresentations,
+                        "failed candidate did not occupy the separate candidate/presented slots");
+                    presenter.Succeeds = true;
+                    form.RedrawLayeredWatermark();
+                    Assert(PresentedSignature(form) == rejectedCandidate &&
+                        Stats(form).PresentedSequence == stableSequence + 1,
+                        "candidate recovery did not commit exactly one accepted frame");
+                }
+
+                RenderOperationStats stats = Stats(form);
+                Assert(!form.IsDisposed && factory.LiveFrameCount == 1,
+                    "cycle " + cycle + " did not retain exactly one form frame");
+                Assert(Periods(form).Count <= 3 && factory.LivePeriodCount <= 3 &&
+                    factory.LivePeriodBytes <= 48000000L,
+                    "cycle " + cycle + " exceeded three shared period variants/bytes");
+                Assert(factory.LiveBitmapCount <= 4,
+                    "cycle " + cycle + " retained more than one frame plus three periods");
+                if (factory.LiveBitmapCount > maximumRetainedBitmaps)
+                    maximumRetainedBitmaps = factory.LiveBitmapCount;
+                Assert(Buckets(form).Count <= current.Monitors.Count &&
+                    worker.Cache.Count <= current.Monitors.Count &&
+                    hover.Count <= current.Monitors.Count,
+                    "cycle " + cycle + " retained removed cache/hover keys");
+                if ((cycle & 1) != 0)
+                {
+                    Assert(!Buckets(form).Contains(removed) && !worker.Cache.Contains(removed) &&
+                        !hover.ContainsKey(removed) && !ContainsMonitor(current, removed),
+                        "removed monitor survived generation pruning at cycle " + cycle);
+                }
+                List<MonitorKey> hoverKeys = new List<MonitorKey>(hover.Keys);
+                for (int hi = 0; hi < hoverKeys.Count; hi++)
+                    Assert(ContainsMonitor(current, hoverKeys[hi]),
+                        "hover ownership migrated outside the current topology at cycle " + cycle);
+                string candidate = (string)GetPrivateField(form, "_candidateRenderSig");
+                string presentedSignature = PresentedSignature(form);
+                HashSet<string> signatureSlots = new HashSet<string>(StringComparer.Ordinal);
+                if (!string.IsNullOrEmpty(candidate)) signatureSlots.Add(candidate);
+                if (!string.IsNullOrEmpty(presentedSignature)) signatureSlots.Add(presentedSignature);
+                Assert(signatureSlots.Count <= 2 && candidate == presentedSignature,
+                    "cycle " + cycle + " retained unexpected candidate/presented signature state");
+                int expectedUlwFailures = cycle >= 50 ? 1 : 0;
+                Assert(stats.UlwCallCount - stats.PresentedSequence == expectedUlwFailures &&
+                    presenter.PresentCount == stats.UlwCallCount &&
+                    presenter.PresentedCount == stats.PresentedSequence,
+                    "cycle " + cycle + " diverged ULW calls from accepted frames");
+                Assert(presenter.MaximumLiveHBitmapCount <= 1 &&
+                    presenter.LiveHBitmapCount == 0 && presenter.LiveDcCount == 0,
+                    "cycle " + cycle + " leaked DC/HBITMAP resources");
+            }
+            Assert(sampler.Bitmaps.Count > 0, "cycle test never allocated its sampler bitmap");
+            for (int i = 1; i < sampler.Bitmaps.Count; i++)
+                Assert(Object.ReferenceEquals(sampler.Bitmaps[0], sampler.Bitmaps[i]),
+                    "sampling retained more than one 128x72 bitmap");
+            Assert(maximumRetainedBitmaps <= 4 && Stats(form).PresentedSequence == 101 &&
+                presenter.PresentedCount == 101,
+                "100 cycles plus one candidate recovery did not preserve bounded retained storage");
+        }
+        finally
+        {
+            worker.Dispose();
+            form.Dispose();
+        }
+        Assert(sampler.Disposed && sampler.Bitmaps.Count > 0, "sampler was not disposed after 100 cycles");
+        AssertBitmapDisposed(sampler.Bitmaps[0], "sampler bitmap survived worker cleanup");
+        Assert(factory.LiveBitmapCount == 0 && presenter.LiveHBitmapCount == 0 &&
+            presenter.LiveDcCount == 0, "100-cycle cleanup retained bitmap/DC/HBITMAP resources");
+    }
+
+    private static void Regression_AllCorrectedAcceptanceCasesRemainGreen()
+    {
+        Compose_SameBucketSourceTransitionDoesNoRedraw();
+        Sample_NonBlockBlockNonBlockDuringCaptureIsRejected();
+        Sample_StaleGenerationAndRemovedKeyAreDiscardedAndPruned();
+        Sample_OneMonitorFailureDoesNotPoisonAnother();
+        Outline_EmptyColorWithOverridesKeepsLegacyTwoToneOffsets();
+        Client_MalformedFieldsRetainOnlyTheirPreviousValues();
+        Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge();
+        Compose_SingleMonitorUsesLegacyPathAndMatchesGolden();
+        Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw();
+    }
+
+    private static double Percentile(List<double> values, double percentile)
+    {
+        if (values.Count == 0) return 0.0;
+        double[] sorted = values.ToArray();
+        Array.Sort(sorted);
+        int rank = (int)Math.Ceiling(percentile * sorted.Length);
+        if (rank < 1) rank = 1;
+        if (rank > sorted.Length) rank = sorted.Length;
+        return sorted[rank - 1];
+    }
+
+    private static string Metric(double value)
+    {
+        return value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static double BuildPeriodForFieldTrace(WatermarkForm form, int bucket, int sample)
+    {
+        MethodInfo parse = typeof(WatermarkForm).GetMethod("ParseWmLines",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        MethodInfo build = typeof(WatermarkForm).GetMethod("BuildWatermarkPeriodVariant",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(parse != null && build != null, "fixed-image period trace cannot find production methods");
+        string content = "NETGUARD|TRACE|" + sample.ToString();
+        Array lines = (Array)parse.Invoke(form, new object[] { new string[] { content } });
+        int luminance = bucket == 0 ? 0 : (bucket == 1 ? 96 : 255);
+        WatermarkStyleContext context = new WatermarkStyleContext(bucket, luminance,
+            true, 80, false, 0, "", 0);
+        object[] arguments = new object[] {
+            content, lines, "Microsoft YaHei", 22, context,
+            "field-trace|" + sample.ToString() + "|" + bucket.ToString(),
+            380, 480, 3, ""
+        };
+        System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
+        PeriodVariant variant = (PeriodVariant)build.Invoke(form, arguments);
+        elapsed.Stop();
+        try
+        {
+            Assert(variant != null && variant.Bitmap != null,
+                "fixed-image period build failed: " + (string)arguments[9]);
+            Assert(variant.Bitmap.Width == 1140 && variant.Bitmap.Height == 1440,
+                "fixed-image period trace used unexpected dimensions");
+        }
+        finally { if (variant != null) variant.Dispose(); }
+        return elapsed.Elapsed.TotalMilliseconds;
+    }
+
+    private static int RunDual4KFieldTrace(int sampleCount)
+    {
+        if (sampleCount < 5 || sampleCount > 100)
+            throw new ArgumentException("field trace sample count must be 5..100", "sampleCount");
+        MonitorKey first = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 3840, 2160));
+        MonitorKey second = new MonitorKey("DISPLAY2", new Rectangle(3840, 0, 3840, 2160));
+        TopologySnapshot topology = TopologySnapshot.Create(
+            new List<MonitorKey>(new MonitorKey[] { second, first }), 1L);
+        RenderBufferBudget budget = RenderBufferBudget.ForTopology(topology);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        InstrumentedLayeredFramePresenter presenter = new InstrumentedLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        List<double> coldRedraw = new List<double>();
+        List<double> warmRedraw = new List<double>();
+        List<double> periodBuild = new List<double>();
+        int maximumColdPeriodBuilds = 0;
+        long workingSetBytes = 0;
+        try
+        {
+            RenderOperationStats stats = Stats(form);
+            for (int sample = 0; sample < sampleCount; sample++)
+            {
+                SetPrivateField(form, "_watermarkTemplate", "NETGUARD|FIELD|" + sample.ToString());
+                Buckets(form).UpdateTrusted(first, sample % 3 == 0 ? 0 : (sample % 3 == 1 ? 96 : 255));
+                Buckets(form).UpdateTrusted(second, (sample + 1) % 3 == 0 ? 0 : ((sample + 1) % 3 == 1 ? 96 : 255));
+                int clearsBefore = stats.FrameClearCount;
+                int buildsBefore = stats.PeriodBuildCount;
+                int ulwBefore = stats.UlwCallCount;
+                long presentedBefore = stats.PresentedSequence;
+                System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
+                form.RedrawLayeredWatermark();
+                elapsed.Stop();
+                coldRedraw.Add(elapsed.Elapsed.TotalMilliseconds);
+                int builds = stats.PeriodBuildCount - buildsBefore;
+                if (builds > maximumColdPeriodBuilds) maximumColdPeriodBuilds = builds;
+                Assert(builds > 0 && builds <= 3 && stats.FrameClearCount - clearsBefore == 1 &&
+                    stats.UlwCallCount - ulwBefore == 1 && stats.PresentedSequence - presentedBefore == 1,
+                    "cold field-trace frame did not build <=3 periods and present exactly once");
+                Assert(presenter.LiveHBitmapCount == 0 && presenter.LiveDcCount == 0,
+                    "cold field-trace presentation leaked native resources");
+
+                clearsBefore = stats.FrameClearCount;
+                buildsBefore = stats.PeriodBuildCount;
+                ulwBefore = stats.UlwCallCount;
+                presentedBefore = stats.PresentedSequence;
+                elapsed = System.Diagnostics.Stopwatch.StartNew();
+                form.RedrawLayeredWatermark();
+                elapsed.Stop();
+                warmRedraw.Add(elapsed.Elapsed.TotalMilliseconds);
+                Assert(stats.FrameClearCount == clearsBefore && stats.PeriodBuildCount == buildsBefore &&
+                    stats.UlwCallCount == ulwBefore && stats.PresentedSequence == presentedBefore,
+                    "warm field-trace frame performed redraw/period/ULW work");
+            }
+            for (int sample = 0; sample < sampleCount; sample++)
+                periodBuild.Add(BuildPeriodForFieldTrace(form, sample % 3, sample));
+            using (System.Diagnostics.Process process = System.Diagnostics.Process.GetCurrentProcess())
+                workingSetBytes = process.WorkingSet64;
+            Assert(factory.LiveFrameCount == 1 && factory.LivePeriodCount <= 3 &&
+                presenter.MaximumLiveHBitmapCount == 1 && stats.UlwCallCount == sampleCount &&
+                stats.PresentedSequence == sampleCount && presenter.PresentedCount == sampleCount,
+                "field-trace final resource/count budget failed");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0 && presenter.LiveHBitmapCount == 0 &&
+            presenter.LiveDcCount == 0, "field-trace cleanup retained resources");
+        Console.WriteLine("FIELD_DUAL4K topology=7680x2160 frameBytes=" + budget.FrameBytes +
+            " maximumPeriodBytes=" + budget.MaximumPeriodBytes +
+            " transientUlwBytes=" + budget.TransientUlwBytes + " samples=" + sampleCount);
+        Console.WriteLine("FIELD_DUAL4K coldRedrawMs_p50=" + Metric(Percentile(coldRedraw, 0.50)) +
+            " coldRedrawMs_p95=" + Metric(Percentile(coldRedraw, 0.95)) +
+            " warmRedrawMs_p50=" + Metric(Percentile(warmRedraw, 0.50)) +
+            " warmRedrawMs_p95=" + Metric(Percentile(warmRedraw, 0.95)) +
+            " periodBuildMs_p50=" + Metric(Percentile(periodBuild, 0.50)) +
+            " periodBuildMs_p95=" + Metric(Percentile(periodBuild, 0.95)) +
+            " presenterBoundaryMs_p50=" + Metric(Percentile(presenter.PresentMilliseconds, 0.50)) +
+            " presenterBoundaryMs_p95=" + Metric(Percentile(presenter.PresentMilliseconds, 0.95)));
+        Console.WriteLine("FIELD_DUAL4K coldPeriodBuildsPerFrameMax=" + maximumColdPeriodBuilds +
+            " warmPeriodBuilds=0 acceptedFrames=" + sampleCount + " ulwBoundaryCalls=" + presenter.PresentCount +
+            " maxLiveHBitmap=" + presenter.MaximumLiveHBitmapCount + " liveHBitmapAfterCleanup=0" +
+            " liveDcAfterCleanup=0 retainedBitmapsAfterCleanup=" + factory.LiveBitmapCount);
+        Console.WriteLine("FIELD_DUAL4K workingSetBytes=" + workingSetBytes +
+            " workingSetInformationalOnly=true nativeUlwCalled=false pixelDataLogged=false");
+        return 0;
+    }
+
     private static void Assert(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
@@ -2206,6 +2733,15 @@ internal static class WatermarkRenderingTests
                 return 1;
             }
         }
+        if (args.Length == 2 && args[0] == "--field-dual4k-trace")
+        {
+            try { return RunDual4KFieldTrace(int.Parse(args[1])); }
+            catch (Exception ex)
+            {
+                Console.WriteLine("FIELD_DUAL4K FAILED: " + ex);
+                return 1;
+            }
+        }
 
         string filter = null;
         if (args.Length == 2 && args[0] == "--filter")
@@ -2214,7 +2750,7 @@ internal static class WatermarkRenderingTests
         }
         else if (args.Length != 0)
         {
-            Console.WriteLine("Usage: WatermarkRenderingTests.exe [--filter <substring> | --capture-legacy <directory>]");
+            Console.WriteLine("Usage: WatermarkRenderingTests.exe [--filter <substring> | --capture-legacy <directory> | --field-dual4k-trace <5..100>]");
             return 2;
         }
 
