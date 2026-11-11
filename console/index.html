@@ -109,6 +109,11 @@ a { color: #2456e6; text-decoration: none; }
 .form-item { display: inline-block; *display: inline; zoom: 1; vertical-align: top; padding: 0 10px; margin-bottom: 16px; width: 33%; min-width: 250px; }
 .form-item.wide { width: 66%; }
 .form-item label { display: block; font-size: 13px; font-weight: 700; color: #51637a; margin-bottom: 6px; }
+.outline-dependents { transition: opacity .15s; }
+.outline-dependents.outline-disabled { opacity: .5; }
+.outline-dependents .outline-control { display: inline-block; *display: inline; zoom: 1; vertical-align: top; width: 30%; min-width: 150px; padding-right: 8px; box-sizing: border-box; }
+.outline-dependents .outline-color-input { width: 112px; display: inline-block; vertical-align: middle; }
+.outline-dependents .outline-color-picker { width: 42px; height: 34px; padding: 2px; vertical-align: middle; }
 .hint { font-size: 12px; color: #9aa9bc; font-weight: 400; margin-left: 6px; }
 input[type="text"], input[type="number"], select, textarea {
   width: 100%; height: 40px; padding: 7px 12px; font-size: 14px; font-family: inherit;
@@ -531,15 +536,16 @@ table.data tr:hover td { background: #f8fbff; }
           <input type="number" id="f_fontSize" min="8" max="60" value="16" oninput="onStyleChange()">
         </div>
         <div class="form-item">
-          <label>默认字体 <span class="hint">未单独设置字体的文字使用此字体；行内字体请在编辑器工具栏设置</span></label>
-          <select id="f_fontFamily" onchange="onStyleChange()">
+          <label>默认字体 <span class="hint">可输入任意字体偏好；客户端缺少该字体时使用现有回退链</span></label>
+          <input type="text" id="f_fontFamily" list="fontFamilySuggestions" value="Microsoft YaHei" autocomplete="off" oninput="onStyleChange()">
+          <datalist id="fontFamilySuggestions">
             <option value="Microsoft YaHei">微软雅黑</option>
             <option value="SimSun">宋体 SimSun</option>
             <option value="SimHei">黑体 SimHei</option>
             <option value="KaiTi">楷体 KaiTi</option>
             <option value="Segoe UI">Segoe UI</option>
             <option value="Consolas">Consolas</option>
-          </select>
+          </datalist>
         </div>
         <div class="form-item">
           <label>加粗</label>
@@ -555,6 +561,27 @@ table.data tr:hover td { background: #f8fbff; }
             <option value="1">开启</option>
           </select>
           <div class="hint" style="margin:4px 0 0;">关闭=细字干净（推荐）；开启=反差描边，复杂背景更清晰但笔画显粗</div>
+        </div>
+        <div class="form-item">
+          <label>内容刷新间隔 (1000~60000 ms)</label>
+          <input type="number" id="f_watermarkRefreshMs" min="1000" max="60000" step="1000" value="1000" oninput="onStyleChange()" onchange="normalizeSmartWatermarkControls()">
+          <div class="hint" style="margin:4px 0 0;">仅控制内容刷新，置顶与防截图保护节奏不变</div>
+        </div>
+        <div class="form-item wide outline-dependents outline-disabled" id="f_outlineDependents" aria-disabled="true">
+          <label>描边精细设置 <span class="hint">关闭描边时保留下列值；0=自动，空颜色=自动双色</span></label>
+          <div class="outline-control">
+            <label>宽度 (0~8)</label>
+            <input type="number" id="f_wmOutlineWidth" min="0" max="8" step="1" value="0" aria-disabled="true" disabled oninput="onStyleChange()" onchange="normalizeSmartWatermarkControls()">
+          </div>
+          <div class="outline-control">
+            <label>颜色 RGB</label>
+            <input type="text" id="f_wmOutlineColorRgb" class="outline-color-input" value="" placeholder="自动双色" aria-disabled="true" disabled oninput="onStyleChange()" onblur="normalizeOutlineColorControl()">
+            <input type="color" id="f_wmOutlineColorPicker" class="outline-color-picker" value="#000000" title="选择自定义描边颜色" aria-disabled="true" disabled oninput="onOutlineColorPicked()">
+          </div>
+          <div class="outline-control">
+            <label>透明度 (0~255)</label>
+            <input type="number" id="f_wmOutlineAlpha" min="0" max="255" step="1" value="0" aria-disabled="true" disabled oninput="onStyleChange()" onchange="normalizeSmartWatermarkControls()">
+          </div>
         </div>
         <div class="form-item">
           <label>颜色</label>
@@ -1661,6 +1688,168 @@ table.data tr:hover td { background: #f8fbff; }
     return p.badgeHideOnHover === false ? "none" : "hide";
   }
 
+  var SMART_DEFAULT_FONT = "Microsoft YaHei";
+  var _lastValidOutlineColorRgb = "";
+  function smartFlatHas(flat, key) {
+    return !!flat && Object.prototype.hasOwnProperty.call(flat, key);
+  }
+  function normalizeSmartInteger(value, fallback, min, max) {
+    var n;
+    if (typeof value === "number") {
+      if (!isFinite(value) || Math.floor(value) !== value) return fallback;
+      n = value;
+    } else {
+      var text = String(value === undefined || value === null ? "" : value).replace(/^\s+|\s+$/g, "");
+      if (!/^[+-]?\d+$/.test(text)) return fallback;
+      n = Number(text);
+      if (!isFinite(n)) return fallback;
+    }
+    if (n < min) n = min;
+    if (n > max) n = max;
+    return n;
+  }
+  function smartIntegerPrevious(el, defaultValue, min, max) {
+    var previous = parseInt(el.getAttribute("data-last-valid"), 10);
+    if (isNaN(previous)) previous = normalizeSmartInteger(el.value, defaultValue, min, max);
+    return previous;
+  }
+  function setSmartIntegerControl(id, value, present, defaultValue, min, max) {
+    var el = $(id);
+    if (!el) return defaultValue;
+    var previous = smartIntegerPrevious(el, defaultValue, min, max);
+    var next = present ? normalizeSmartInteger(value, previous, min, max) : defaultValue;
+    el.value = String(next);
+    el.setAttribute("data-last-valid", String(next));
+    return next;
+  }
+  function readSmartIntegerControl(id, defaultValue, min, max) {
+    var el = $(id);
+    if (!el) return defaultValue;
+    var next = normalizeSmartInteger(el.value, smartIntegerPrevious(el, defaultValue, min, max), min, max);
+    el.value = String(next);
+    el.setAttribute("data-last-valid", String(next));
+    return next;
+  }
+  function normalizeOutlineColorInput(value) {
+    if (value === undefined || value === null) throw new Error("RGB color must be a text value");
+    var text = String(value).replace(/\s/g, "");
+    if (!text) return "";
+    var parts = text.split(",");
+    if (parts.length !== 3) throw new Error("RGB color must contain exactly three integer channels");
+    var channels = [];
+    for (var i = 0; i < 3; i++) {
+      if (!/^[+-]?\d+$/.test(parts[i])) throw new Error("RGB color channels must be integers");
+      var channel = Number(parts[i]);
+      if (!isFinite(channel)) throw new Error("RGB color channels must be finite");
+      channels.push(Math.max(0, Math.min(255, channel)));
+    }
+    return channels.join(",");
+  }
+  function setOutlineColorValue(color) {
+    _lastValidOutlineColorRgb = color;
+    var text = $("f_wmOutlineColorRgb");
+    if (text) text.value = color;
+    var picker = $("f_wmOutlineColorPicker");
+    if (picker && color) picker.value = rgbToHex(color);
+  }
+  function setOutlineControlsEnabled(enabled) {
+    var ids = ["f_wmOutlineWidth", "f_wmOutlineColorRgb", "f_wmOutlineColorPicker", "f_wmOutlineAlpha"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = $(ids[i]);
+      if (!el) continue;
+      el.disabled = !enabled;
+      el.setAttribute("aria-disabled", enabled ? "false" : "true");
+    }
+    var box = $("f_outlineDependents");
+    if (!box) return;
+    var parts = String(box.className || "").split(/\s+/), classes = [];
+    for (var j = 0; j < parts.length; j++) {
+      if (parts[j] && parts[j] !== "outline-disabled") classes.push(parts[j]);
+    }
+    if (!enabled) classes.push("outline-disabled");
+    box.className = classes.join(" ");
+    box.setAttribute("aria-disabled", enabled ? "false" : "true");
+  }
+  function applySmartWatermarkFlat(flat) {
+    var font = $("f_fontFamily");
+    if (font) {
+      var previousFont = font.value || SMART_DEFAULT_FONT;
+      var nextFont = smartFlatHas(flat, "fontFamily") ?
+        (typeof flat.fontFamily === "string" && flat.fontFamily ? flat.fontFamily : previousFont) : SMART_DEFAULT_FONT;
+      font.value = nextFont;
+    }
+    setSmartIntegerControl("f_watermarkRefreshMs", flat && flat.watermarkRefreshMs,
+      smartFlatHas(flat, "watermarkRefreshMs"), 1000, 1000, 60000);
+    setSmartIntegerControl("f_wmOutlineWidth", flat && flat.wmOutlineWidth,
+      smartFlatHas(flat, "wmOutlineWidth"), 0, 0, 8);
+    setSmartIntegerControl("f_wmOutlineAlpha", flat && flat.wmOutlineAlpha,
+      smartFlatHas(flat, "wmOutlineAlpha"), 0, 0, 255);
+    var outline = $("f_outline");
+    if (outline) {
+      var outlineValue = outline.value === "1";
+      if (!smartFlatHas(flat, "wmOutline")) outlineValue = false;
+      else if (flat.wmOutline === true) outlineValue = true;
+      else if (flat.wmOutline === false) outlineValue = false;
+      outline.value = outlineValue ? "1" : "0";
+    }
+    var color = "";
+    if (smartFlatHas(flat, "wmOutlineColorRgb")) {
+      try { color = normalizeOutlineColorInput(flat.wmOutlineColorRgb); }
+      catch (e) { color = _lastValidOutlineColorRgb; }
+    }
+    setOutlineColorValue(color);
+    setOutlineControlsEnabled(!!outline && outline.value === "1");
+  }
+  function buildSmartWatermarkFields() {
+    var opacity255 = parseInt($("f_opacity").value, 10) || 22;
+    var colorRgb = String($("f_colorRgb").value || "120,130,145").replace(/\s/g, "");
+    var outline = $("f_outline").value === "1";
+    var outlineColor;
+    try { outlineColor = normalizeOutlineColorInput($("f_wmOutlineColorRgb").value); }
+    catch (e) { outlineColor = _lastValidOutlineColorRgb; }
+    setOutlineColorValue(outlineColor);
+    setOutlineControlsEnabled(outline);
+    return {
+      enabled: $("f_watermark_enabled").value !== "0",
+      wmOutline: outline,
+      watermarkRefreshMs: readSmartIntegerControl("f_watermarkRefreshMs", 1000, 1000, 60000),
+      wmOutlineWidth: readSmartIntegerControl("f_wmOutlineWidth", 0, 0, 8),
+      wmOutlineColorRgb: outlineColor,
+      wmOutlineAlpha: readSmartIntegerControl("f_wmOutlineAlpha", 0, 0, 255),
+      contentPattern: serializeTemplateEditor(),
+      timeFormat: getSelectedTimeFormat(),
+      lineSpacing: parseFloat($("f_lineSpacing").value) || 1.45,
+      opacity: Math.round(opacity255 / 255 * 1000) / 1000,
+      fontSize: parseInt($("f_fontSize").value, 10) || 16,
+      rotation: parseInt($("f_angle").value, 10) || 0,
+      colorRgb: colorRgb,
+      fontFamily: $("f_fontFamily").value || SMART_DEFAULT_FONT,
+      fontWeight: $("f_isBold").value === "1" ? "bold" : "normal",
+      spacingX: parseInt($("f_spacingX").value, 10) || 380,
+      spacingY: parseInt($("f_spacingY").value, 10) || 240,
+      tileOffsetX: parseInt($("f_tileX").value, 10),
+      tileOffsetY: parseInt($("f_tileY").value, 10),
+      adaptiveStrength: parseInt($("f_adaptStrength").value, 10)
+    };
+  }
+  function normalizeSmartWatermarkControls() {
+    readSmartIntegerControl("f_watermarkRefreshMs", 1000, 1000, 60000);
+    readSmartIntegerControl("f_wmOutlineWidth", 0, 0, 8);
+    readSmartIntegerControl("f_wmOutlineAlpha", 0, 0, 255);
+    var color;
+    try { color = normalizeOutlineColorInput($("f_wmOutlineColorRgb").value); }
+    catch (e) { color = _lastValidOutlineColorRgb; }
+    setOutlineColorValue(color);
+    setOutlineControlsEnabled($("f_outline").value === "1");
+    onStyleChange();
+  }
+  window.normalizeSmartWatermarkControls = normalizeSmartWatermarkControls;
+  window.normalizeOutlineColorControl = normalizeSmartWatermarkControls;
+  window.onOutlineColorPicked = function () {
+    $("f_wmOutlineColorRgb").value = hexToRgb($("f_wmOutlineColorPicker").value);
+    normalizeSmartWatermarkControls();
+  };
+
   function fillFormFromFlat(flat) {
     $("f_name").value = "当前生效策略";
     $("f_dept").value = flat.dept || "";
@@ -1669,13 +1858,8 @@ table.data tr:hover td { background: #f8fbff; }
     setLineSpacingControl(flat.lineSpacing || DEFAULT_LINE_SPACING);
     $("f_opacity").value = flat.opacity || 22;
     $("f_fontSize").value = flat.fontSize || 16;
-    var ff = flat.fontFamily || "Microsoft YaHei";
-    var sel = $("f_fontFamily");
-    var found = false;
-    for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === ff) { found = true; break; } }
-    sel.value = found ? ff : "Microsoft YaHei";
+    applySmartWatermarkFlat(flat);
     $("f_isBold").value = flat.isBold ? "1" : "0";
-    $("f_outline").value = flat.wmOutline === true ? "1" : "0";
     $("f_colorRgb").value = flat.colorRgb || "120,130,145";
     $("f_angle").value = (flat.angle === 0 || flat.angle) ? flat.angle : -22;
     $("f_spacingX").value = flat.spacingX || 380;
@@ -1837,6 +2021,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   window.onStyleChange = function () {
     syncPickerFromText();
+    setOutlineControlsEnabled($("f_outline").value === "1");
     var op = parseInt($("f_opacity").value, 10) || 0;
     $("f_opacityPct").innerHTML = "≈" + (Math.round(op / 255 * 1000) / 10) + "% 不透明";
     renderPreview();
@@ -3330,32 +3515,12 @@ table.data tr:hover td { background: #f8fbff; }
     return obj;
   }
   function buildPolicyObject() {
-    var opacity255 = parseInt($("f_opacity").value, 10) || 22;
-    var colorRgb = String($("f_colorRgb").value || "120,130,145").replace(/\s/g, "");
     var obj = {
       id: "pol-console-current",
       name: $("f_name").value || "控制台策略",
       dept: $("f_dept").value,
       enabled: true,
-      visibleWatermark: {
-        enabled: $("f_watermark_enabled").value !== "0",
-        wmOutline: $("f_outline").value === "1",
-        contentPattern: serializeTemplateEditor(),
-        timeFormat: getSelectedTimeFormat(),
-        lineSpacing: parseFloat($("f_lineSpacing").value) || 1.45,
-        opacity: Math.round(opacity255 / 255 * 1000) / 1000,
-        fontSize: parseInt($("f_fontSize").value, 10) || 16,
-        rotation: parseInt($("f_angle").value, 10) || 0,
-        colorRgb: colorRgb,
-        fontFamily: $("f_fontFamily").value,
-        fontWeight: $("f_isBold").value === "1" ? "bold" : "normal",
-        spacingX: parseInt($("f_spacingX").value, 10) || 380,
-        spacingY: parseInt($("f_spacingY").value, 10) || 240,
-        // v2.29.5: 平铺起始位置与自适应强度
-        tileOffsetX: parseInt($("f_tileX").value, 10),
-        tileOffsetY: parseInt($("f_tileY").value, 10),
-        adaptiveStrength: parseInt($("f_adaptStrength").value, 10)
-      },
+      visibleWatermark: buildSmartWatermarkFields(),
       watermarkEnabled: $("f_watermark_enabled").value !== "0",
       screenshotPolicy: state.screenshotPolicy || "watermark",
       // v2.26: 背景自适应开关此前没进 POST, 是死开关; 这里补上
@@ -3494,6 +3659,10 @@ table.data tr:hover td { background: #f8fbff; }
         if (vw.fontWeight !== undefined) flat.isBold = vw.fontWeight === "bold";
         else if (vw.isBold !== undefined) flat.isBold = vw.isBold;
         if (vw.wmOutline !== undefined) flat.wmOutline = vw.wmOutline;
+        if (vw.watermarkRefreshMs !== undefined) flat.watermarkRefreshMs = vw.watermarkRefreshMs;
+        if (vw.wmOutlineWidth !== undefined) flat.wmOutlineWidth = vw.wmOutlineWidth;
+        if (vw.wmOutlineColorRgb !== undefined) flat.wmOutlineColorRgb = vw.wmOutlineColorRgb;
+        if (vw.wmOutlineAlpha !== undefined) flat.wmOutlineAlpha = vw.wmOutlineAlpha;
         if (vw.colorRgb !== undefined) flat.colorRgb = vw.colorRgb;
         if (vw.rotation !== undefined) flat.angle = vw.rotation;
         if (vw.spacingX !== undefined) flat.spacingX = vw.spacingX;
@@ -4040,14 +4209,17 @@ table.data tr:hover td { background: #f8fbff; }
         ["版本 / 指纹", "v" + (data.rev || 0) + " / " + (data.hash || "-")],
         ["水印模板", f.template],
         ["透明度 / 字号", (f.opacity || "-") + " / " + (f.fontSize || "-")],
-        ["字体 / 加粗", (f.fontFamily || "-") + " / " + (f.isBold ? "是" : "否")],
+        ["字体 / 加粗", (f.fontFamily === undefined ? "Microsoft YaHei" : f.fontFamily) + " / " + (f.isBold ? "是" : "否")],
         ["颜色 / 角度", (f.colorRgb || "-") + " / " + (f.angle || 0) + "°"],
         ["间距 X×Y", (f.spacingX || "-") + " × " + (f.spacingY || "-")],
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
+        ["内容刷新间隔", (f.watermarkRefreshMs === undefined ? 1000 : f.watermarkRefreshMs) + " ms"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
         ["悬停行为", effectiveHoverAction === "move" ? "移到对角" : (effectiveHoverAction === "none" ? "不响应" : "隐藏")],
         ["文字描边", f.wmOutline === true ? "开 (反差描边)" : "关 (细字)"],
+        ["描边宽度 / 透明度", (f.wmOutlineWidth === undefined ? 0 : f.wmOutlineWidth) + " / " + (f.wmOutlineAlpha === undefined ? 0 : f.wmOutlineAlpha)],
+        ["描边颜色", f.wmOutlineColorRgb ? f.wmOutlineColorRgb : "自动双色 (空值)"],
         ["每个显示器标语", f.badgePerMonitor === false ? "关 (单份)" : "开 (每屏一份)"],
         ["时间格式", f.timeFormat || DEFAULT_TIME_FORMAT],
         ["行距", f.lineSpacing || DEFAULT_LINE_SPACING],
