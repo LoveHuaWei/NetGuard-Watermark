@@ -2099,11 +2099,12 @@ table.data tr:hover td { background: #f8fbff; }
     out = out.replace(/fff/g, pad3(now.getMilliseconds())).replace(/tt/g, now.getHours() < 12 ? "AM" : "PM");
     return out;
   }
-  function expandTemplate(tpl, fixedNow, fixedDept, fixedTimeFormat) {
+  function expandTemplate(tpl, fixedNow, fixedDept, fixedTimeFormat, fixedHtmlMode) {
     var now = fixedNow || new Date();
     var timeStr = formatPreviewTime(now, fixedTimeFormat || getSelectedTimeFormat());
     var deptVal = fixedDept !== undefined ? fixedDept : ($("f_dept").value || "核心业务研发部");
-    if (String(tpl).indexOf("<") >= 0) deptVal = esc(deptVal);
+    var htmlMode = fixedHtmlMode === undefined ? String(tpl).indexOf("<") >= 0 : fixedHtmlMode === true;
+    if (htmlMode) deptVal = esc(deptVal);
     var out = tpl;
     var rules = [
       ["username", "zhangsan"], ["user", "zhangsan"],
@@ -3748,7 +3749,7 @@ table.data tr:hover td { background: #f8fbff; }
         var lineSpacing = Number(flat.lineSpacing);
         if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
         var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
-          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT);
+          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT, flat.templateIsHtml === true);
         // 只有现代编辑器产出的 sanitized HTML 可进入转换器；legacy 原文（含 <b>/实体）保持字面值。
         var text = (flat.templateIsHtml === true ? dualPreviewRichHtmlToLegacy(expanded) : expanded).split("\\n").join("\n");
         var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);

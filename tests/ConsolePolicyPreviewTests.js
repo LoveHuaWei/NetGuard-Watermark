@@ -1148,6 +1148,38 @@ function ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral() {
     assert.strictEqual(textOperations(operations, "fillText", "R&D").length, 0, "legacy entity was decoded");
 }
 
+function ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment() {
+    var c = createConsole();
+    c.elements.f_template.value = "<b>text</b> {dept}";
+    c.elements.f_dept.value = "R&D";
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    var operations = snapshotPreviewOperations(c, "previewCanvas1");
+    assert.ok(textOperations(operations, "fillText", "<b>text</b> R&D").length > 0,
+        "legacy placeholder department was HTML-escaped before raw rendering");
+    assert.strictEqual(textOperations(operations, "fillText", "<b>text</b> R&amp;D").length, 0,
+        "legacy raw department gained an entity");
+}
+
+function ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode() {
+    function renderDepartment(department) {
+        var c = createConsole({ modernEditor: true });
+        appendRichText(c.context.document, c.elements.templateEditor, "{dept}");
+        c.elements.f_dept.value = department;
+        resetDualCanvasOperations(c);
+        c.context.renderPreview();
+        return snapshotPreviewOperations(c, "previewCanvas1");
+    }
+    var literalEntity = renderDepartment("R&amp;D");
+    assert.ok(textOperations(literalEntity, "fillText", "R&amp;D").length > 0,
+        "modern literal department entity was decoded instead of preserved");
+    assert.strictEqual(textOperations(literalEntity, "fillText", "R&D").length, 0,
+        "modern literal department was decoded more than its serialized form allows");
+    var ordinary = renderDepartment("R&D");
+    assert.ok(textOperations(ordinary, "fillText", "R&D").length > 0,
+        "ordinary modern department was not rendered");
+}
+
 var TESTS = [
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
@@ -1163,7 +1195,9 @@ var TESTS = [
     { name: "ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing", run: ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing },
     { name: "ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns", run: ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns },
     { name: "ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce", run: ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce },
-    { name: "ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral", run: ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral }
+    { name: "ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral", run: ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral },
+    { name: "ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment", run: ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment },
+    { name: "ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode", run: ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode }
 ];
 
 function main(args) {
