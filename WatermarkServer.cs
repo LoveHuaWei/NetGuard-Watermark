@@ -1578,41 +1578,72 @@ namespace NetGuard.Server
             catch { return ""; }
         }
 
-        // FIX C7: evidence 目录配额（默认 2GB），超限按写入时间删最旧
+        private const int EvidenceRetentionDays = 90;
+        private static readonly long EvidenceMaxBytes = 2L * 1024 * 1024 * 1024;
+
         private static void TrimEvidenceDir(long maxBytes)
         {
-            try
+            try { TrimEvidenceDir(EvidencePath(), maxBytes, EvidenceRetentionDays); }
+            catch { }
+        }
+
+        private static readonly object _evidenceCleanupLock = new object();
+
+        private static void TrimEvidenceDir(string dir, long maxBytes, int keepDays)
+        {
+            lock (_evidenceCleanupLock) { TrimEvidenceDirLocked(dir, maxBytes, keepDays); }
+        }
+
+        private static void TrimEvidenceDirLocked(string dir, long maxBytes, int keepDays)
+        {
+            if (!Directory.Exists(dir)) return;
+            string[] files = Directory.GetFiles(dir, "*.png", SearchOption.TopDirectoryOnly);
+            if (files.Length == 0) return;
+
+            List<string> alive = new List<string>(files.Length);
+            DateTime cutoff = DateTime.UtcNow.AddDays(-keepDays);
+            long total = 0;
+            for (int i = 0; i < files.Length; i++)
             {
-                string dir = EvidencePath();
-                if (!Directory.Exists(dir)) return;
-                string[] files = Directory.GetFiles(dir, "*.png");
-                if (files.Length == 0) return;
-                long total = 0;
-                for (int i = 0; i < files.Length; i++)
-                {
-                    try { total += new FileInfo(files[i]).Length; } catch { }
-                }
-                if (total <= maxBytes) return;
-                Array.Sort(files, delegate(string a, string b)
-                {
-                    long ta = 0, tb = 0;
-                    try { ta = File.GetLastWriteTimeUtc(a).Ticks; } catch { }
-                    try { tb = File.GetLastWriteTimeUtc(b).Ticks; } catch { }
-                    return ta.CompareTo(tb);
-                });
-                for (int i = 0; i < files.Length && total > maxBytes; i++)
+                long len = 0;
+                try { len = new FileInfo(files[i]).Length; } catch { }
+                if (keepDays > 0)
                 {
                     try
                     {
-                        long len = new FileInfo(files[i]).Length;
-                        File.Delete(files[i]);
-                        try { string sidecar = files[i] + ".meta.json"; if (File.Exists(sidecar)) File.Delete(sidecar); } catch { }
-                        total -= len;
+                        if (File.GetLastWriteTimeUtc(files[i]) < cutoff)
+                        {
+                            File.Delete(files[i]);
+                            try { string sidecar = files[i] + ".meta.json"; if (File.Exists(sidecar)) File.Delete(sidecar); } catch { }
+                            continue;
+                        }
                     }
                     catch { }
                 }
+                alive.Add(files[i]);
+                total += len;
             }
-            catch { }
+            if (total <= maxBytes) return;
+
+            string[] ordered = alive.ToArray();
+            Array.Sort(ordered, delegate(string a, string b)
+            {
+                long ta = 0, tb = 0;
+                try { ta = File.GetLastWriteTimeUtc(a).Ticks; } catch { }
+                try { tb = File.GetLastWriteTimeUtc(b).Ticks; } catch { }
+                return ta.CompareTo(tb);
+            });
+            for (int i = 0; i < ordered.Length && total > maxBytes; i++)
+            {
+                try
+                {
+                    long len = new FileInfo(ordered[i]).Length;
+                    File.Delete(ordered[i]);
+                    try { string sidecar = ordered[i] + ".meta.json"; if (File.Exists(sidecar)) File.Delete(sidecar); } catch { }
+                    total -= len;
+                }
+                catch { }
+            }
         }
 
         // ── FIX C14: 登录失败按源 IP 限速（5 次/5 分钟 → 429，内存字典定时清理）──
@@ -1933,7 +1964,7 @@ namespace NetGuard.Server
             catch { tp.KvBytes = new byte[0]; }
         }
 
-        // ── B-7: 审计/错误文件保留期清理（30 天 + 2GB/1GB；启动 + 每 6 小时，不在请求线程）──
+        // ── B-7: 审计/错误/证据保留清理（启动 + 每 6 小时，不在请求线程做全盘扫描）──
         private static DateTime _lastRetentionUtc = DateTime.MinValue;
         private static void RetentionTick(bool force)
         {
@@ -1943,7 +1974,8 @@ namespace NetGuard.Server
                 _lastRetentionUtc = DateTime.UtcNow;
                 CleanupFileFamily("watermark_audit_", 30, 2L * 1024 * 1024 * 1024, true);
                 CleanupFileFamily("watermark_client_errors_", 30, 1L * 1024 * 1024 * 1024, false);
-                NgDebug("MAINT", "保留期清理完成", new string[] { "audit=30d/2GB", "clientErrors=30d/1GB" });
+                TrimEvidenceDir(EvidenceMaxBytes);
+                NgDebug("MAINT", "保留期清理完成", new string[] { "audit=30d/2GB", "clientErrors=30d/1GB", "evidence=90d/2GB" });
             }
             catch { }
         }
@@ -3270,7 +3302,9 @@ namespace NetGuard.Server
                                                 string saveError;
                                                 if (WriteEvidencePngAtomically(dest, png, out saveError))
                                                 {
-                                                    TrimEvidenceDir(2L * 1024 * 1024 * 1024); // evidence quota 2GB
+                                                    TrimEvidenceDir(EvidenceMaxBytes);
+                                                    AppendEvidenceUploadMetadata(EvidencePath(), Path.GetFileName(dest),
+                                                        uDev, shotId, clientIp, png.Length, blob);
                                                     uOk = true;
                                                     string reqBy = uploadTask != null && !string.IsNullOrEmpty(uploadTask.RequestedBy)
                                                         ? uploadTask.RequestedBy : "admin";
@@ -3327,7 +3361,6 @@ namespace NetGuard.Server
                         string syncPath = request.QueryString["path"] ?? "";
                         string syncSha = request.QueryString["sha256"] ?? "";
                         bool registered = false;
-                        string syncIp = clientIp;
                         _registryLock.EnterReadLock();
                         try
                         {
@@ -3338,9 +3371,6 @@ namespace NetGuard.Server
                                     if (registeredClient != null && string.Equals(registeredClient.DeviceId, syncDev, StringComparison.OrdinalIgnoreCase))
                                     {
                                         registered = true;
-                                        // Prefer the endpoint IP reported in its heartbeat so metadata
-                                        // remains useful when the upload traverses a proxy or NAT.
-                                        if (!string.IsNullOrEmpty(registeredClient.Ip)) syncIp = registeredClient.Ip;
                                         break;
                                     }
                                 }
@@ -3361,13 +3391,13 @@ namespace NetGuard.Server
                         string evidenceSaveError;
                         if (!WriteEvidencePngAtomically(target, png, out evidenceSaveError))
                         { ReplyError(context, 409, evidenceSaveError); return; }
-                        TrimEvidenceDir(2L * 1024 * 1024 * 1024);
-                        AppendEvidenceIndex(fileName, syncDev, syncIp, FindEvidenceCategory(syncDev, shotId), png.Length, syncSha);
+                        TrimEvidenceDir(EvidenceMaxBytes);
+                        AppendEvidenceUploadMetadata(EvidencePath(), fileName, syncDev, shotId, clientIp, png.Length, encrypted);
                         byte[] syncReply = Encoding.UTF8.GetBytes("{\"success\":true,\"id\":\"" + JsonEscape(fileName) + "\"}");
                         response.ContentType = "application/json; charset=utf-8";
                         response.ContentLength64 = syncReply.Length;
                         response.OutputStream.Write(syncReply, 0, syncReply.Length);
-                        NgInfo("EVIDENCE", "自动截图同步完成", new string[] { "device=" + syncDev, "ip=" + syncIp, "shotId=" + shotId, "bytes=" + png.Length });
+                        NgInfo("EVIDENCE", "自动截图同步完成", new string[] { "device=" + syncDev, "ip=" + clientIp, "shotId=" + shotId, "bytes=" + png.Length });
                     }
                     catch (Exception ex) { ReplyError(context, 400, "sync failed: " + ex.Message); }
                     finally { _forensicUploadGate.Release(); }
@@ -6417,7 +6447,8 @@ namespace NetGuard.Server
 
         /// <summary>
         /// Commit a decrypted PNG atomically. A retry is idempotent only when the complete
-        /// existing file matches; a truncated or conflicting file must never be indexed.
+        /// existing file matches; a retry refreshes its retention timestamp. A truncated or
+        /// conflicting file must never be indexed.
         /// </summary>
         private static bool WriteEvidencePngAtomically(string target, byte[] png, out string error)
         {
@@ -6427,7 +6458,7 @@ namespace NetGuard.Server
             {
                 if (File.Exists(target))
                 {
-                    if (EvidenceFileMatches(target, png)) return true;
+                    if (EvidenceFileMatches(target, png)) { File.SetLastWriteTimeUtc(target, DateTime.UtcNow); return true; }
                     error = "evidence id already exists with different or incomplete content";
                     return false;
                 }
@@ -6442,7 +6473,7 @@ namespace NetGuard.Server
                 {
                     if (File.Exists(target))
                     {
-                        if (EvidenceFileMatches(target, png)) return true;
+                        if (EvidenceFileMatches(target, png)) { File.SetLastWriteTimeUtc(target, DateTime.UtcNow); return true; }
                         error = "evidence id already exists with different or incomplete content";
                         return false;
                     }
@@ -6487,18 +6518,39 @@ namespace NetGuard.Server
             catch { return false; }
         }
 
-        private static void AppendEvidenceIndex(string fileName, string device, string ip, string category, int bytes, string sha)
+        private static void AppendEvidenceUploadMetadata(string dir, string fileName, string device, string shotId,
+            string connectionIp, int pngBytes, byte[] encrypted)
         {
             try
             {
-                string metadataPath = Path.Combine(EvidencePath(), fileName + ".meta.json");
-                string json = "{\"id\":\"" + JsonEscape(fileName) + "\",\"device\":\"" + JsonEscape(device) +
-                    "\",\"ip\":\"" + JsonEscape(ip) + "\",\"category\":\"" + JsonEscape(category) +
-                    "\",\"bytes\":" + bytes + ",\"sha256\":\"" + JsonEscape(sha) +
-                    "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}";
-                File.WriteAllText(metadataPath, json, Encoding.UTF8);
+                string ip = connectionIp;
+                _registryLock.EnterReadLock();
+                try
+                {
+                    foreach (ClientInfo registeredClient in _clientRegistry.Values)
+                    {
+                        if (registeredClient != null && string.Equals(registeredClient.DeviceId, device, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrEmpty(registeredClient.Ip)) ip = registeredClient.Ip;
+                            break;
+                        }
+                    }
+                }
+                finally { _registryLock.ExitReadLock(); }
+                AppendEvidenceIndexAtPath(dir, fileName, device, ip,
+                    FindEvidenceCategory(device, shotId), pngBytes, Sha256HexBytes(encrypted));
             }
             catch { }
+        }
+
+        private static void AppendEvidenceIndexAtPath(string dir, string fileName, string device, string ip, string category, int bytes, string sha)
+        {
+            string metadataPath = Path.Combine(dir, fileName + ".meta.json");
+            string json = "{\"id\":\"" + JsonEscape(fileName) + "\",\"device\":\"" + JsonEscape(device) +
+                "\",\"ip\":\"" + JsonEscape(ip) + "\",\"category\":\"" + JsonEscape(category) +
+                "\",\"bytes\":" + bytes + ",\"sha256\":\"" + JsonEscape(sha) +
+                "\",\"time\":\"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\"}";
+            File.WriteAllText(metadataPath, json, Encoding.UTF8);
         }
 
         private static string FindEvidenceCategory(string device, string shotId)
