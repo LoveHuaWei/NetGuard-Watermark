@@ -2782,7 +2782,7 @@ namespace NetGuard.Server
                             // 2. 投影为终端扁平配置, upsert 到定向策略库 (rev 全局单调自增)
                             string flat = BuildFlatConfigFromPolicy(body, _currentConfigJson);
                             if (string.IsNullOrEmpty(polId)) polId = "pol-targeted-" + DateTime.Now.Ticks;
-                            UpsertTargetedPolicy(polId, polName, scope, flat);
+                            UpsertTargetedPolicyFromPolicy(polId, polName, scope, body);
                             AppendPolicyHistory("targeted", polId, polName, scope, _policyRev, ComputePolicyHash(flat), flat, polAdmin);
                             NgInfo("POLICY", "定向策略已保存（按心跳下发）", new string[] { "id=" + polId, "scope=" + scope, "rev=" + _policyRev, "operator=" + polAdmin });
                         }
@@ -4866,6 +4866,29 @@ namespace NetGuard.Server
         // 控制台定向下发入口: upsert 一条定向策略 (按 id 幂等)
         private static void UpsertTargetedPolicy(string id, string name, string scope, string flatJson)
         {
+            UpsertTargetedPolicyCore(id, name, scope, flatJson, null, "{}");
+        }
+
+        private static void UpsertTargetedPolicyFromPolicy(string id, string name,
+            string scope, string policyJson)
+        {
+            string previousOverride = "{}";
+            lock (_targetedLock)
+            {
+                for (int i = 0; i < _targetedPolicies.Count; i++)
+                {
+                    if (!string.Equals(_targetedPolicies[i].Id, id, StringComparison.OrdinalIgnoreCase)) continue;
+                    previousOverride = string.IsNullOrEmpty(_targetedPolicies[i].FlatJson) ? "{}" : _targetedPolicies[i].FlatJson;
+                    break;
+                }
+            }
+            UpsertTargetedPolicyCore(id, name, scope, null,
+                string.IsNullOrEmpty(policyJson) ? "{}" : policyJson, previousOverride);
+        }
+
+        private static void UpsertTargetedPolicyCore(string id, string name, string scope,
+            string flatJson, string policyJson, string previousOverride)
+        {
             int rev;
             string hash;
             string overrideJson;
@@ -4875,9 +4898,11 @@ namespace NetGuard.Server
                 string current = _currentConfigJson;
                 _policyRev++;
                 rev = _policyRev;
-                // v2.26: 只把与当前全局不同的字段落库; 相同字段继承全局,
-                //        全局以后改透明度/字号时部门策略会自动跟着变。
-                overrideJson = BuildOverrideFlat(flatJson, current);
+                // 历史 full-flat 调用保留差异投影；控制台原件走稀疏三态投影，
+                // 缺键继承、 malformed 字段只保留自己的上一有效覆盖值。
+                overrideJson = policyJson == null
+                    ? BuildOverrideFlat(flatJson, current)
+                    : BuildTargetedOverrideFromPolicy(policyJson, current, previousOverride);
                 effective = BuildEffectiveFlat(overrideJson, current);
                 hash = ComputePolicyHash(effective);
                 // 全网默认缓存的 hash 必须仍是当前默认配置的 hash,
@@ -5104,22 +5129,76 @@ namespace NetGuard.Server
             return (int)Math.Round(value);
         }
 
-        private static string CanonicalOutlineColor(string source)
+        private static bool TryCanonicalOutlineColor(string source, out string normalized)
         {
+            normalized = "";
+            int start = FindJsonValueStart(source, "wmOutlineColorRgb");
+            if (start < 0 || start >= source.Length || source[start] != '"') return false;
             string raw = ExtractJsonString(source, "wmOutlineColorRgb").Trim();
-            if (raw.Length == 0) return "";
+            if (raw.Length == 0) return true;
             string[] channels = raw.Split(',');
-            if (channels.Length != 3) return "";
+            if (channels.Length != 3) return false;
             int[] values = new int[3];
             for (int i = 0; i < channels.Length; i++)
             {
                 if (!int.TryParse(channels[i].Trim(), System.Globalization.NumberStyles.Integer,
                     System.Globalization.CultureInfo.InvariantCulture, out values[i]) || values[i] < 0 || values[i] > 255)
-                    return "";
+                    return false;
             }
-            return values[0].ToString(System.Globalization.CultureInfo.InvariantCulture) + "," +
+            normalized = values[0].ToString(System.Globalization.CultureInfo.InvariantCulture) + "," +
                 values[1].ToString(System.Globalization.CultureInfo.InvariantCulture) + "," +
                 values[2].ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        private static string CanonicalOutlineColor(string source)
+        {
+            string normalized;
+            return TryCanonicalOutlineColor(source, out normalized) ? normalized : "";
+        }
+
+        private static bool TryCanonicalTargetedInt(string source, string key,
+            int minimum, int maximum, out int value)
+        {
+            value = 0;
+            if (!HasJsonField(source, key)) return false;
+            double raw = ExtractJsonNumber(source, key);
+            if (double.IsNaN(raw) || double.IsInfinity(raw)) return false;
+            if (raw < minimum) raw = minimum;
+            if (raw > maximum) raw = maximum;
+            value = (int)Math.Round(raw);
+            return true;
+        }
+
+        private static bool TryValidStoredPolicyInt(string source, string key,
+            int minimum, int maximum, out int value)
+        {
+            value = 0;
+            if (!HasJsonField(source, key)) return false;
+            double raw = ExtractJsonNumber(source, key);
+            if (double.IsNaN(raw) || double.IsInfinity(raw) || raw < minimum || raw > maximum ||
+                raw != Math.Floor(raw)) return false;
+            value = (int)raw;
+            return true;
+        }
+
+        private static bool TryCanonicalTargetedBool(string source, string key, out bool value)
+        {
+            value = false;
+            if (!HasJsonField(source, key)) return false;
+            string raw = ExtractJsonVal(source, key).Trim().ToLowerInvariant();
+            if (raw == "true" || raw == "1" || raw == "on") { value = true; return true; }
+            if (raw == "false" || raw == "0" || raw == "off") { value = false; return true; }
+            return false;
+        }
+
+        private static bool TryCanonicalFontFamily(string source, out string fontFamily)
+        {
+            fontFamily = "";
+            int start = FindJsonValueStart(source, "fontFamily");
+            if (start < 0 || start >= source.Length || source[start] != '"') return false;
+            fontFamily = ExtractJsonString(source, "fontFamily");
+            return fontFamily.Length > 0;
         }
 
         // 从控制台提交的策略 JSON 中提取终端需要的扁平水印配置 (心跳响应使用)
@@ -5530,22 +5609,52 @@ namespace NetGuard.Server
                 string key = FlatStringFields[i];
                 if (key == "badgeHoverAction" && !HasJsonField(overrideJson, key) && !HasJsonField(baseFlat, key))
                     continue; // 旧 flat 没有 action 就保持缺键，KV 不注入新行为
-                string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                string value;
+                if (key == "wmOutlineColorRgb")
+                {
+                    if (!TryCanonicalOutlineColor(overrideJson, out value) &&
+                        !TryCanonicalOutlineColor(baseFlat, out value)) value = "";
+                }
+                else if (key == "fontFamily")
+                {
+                    if (!TryCanonicalFontFamily(overrideJson, out value) &&
+                        !TryCanonicalFontFamily(baseFlat, out value)) value = "Microsoft YaHei";
+                }
+                else
+                {
+                    string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                    value = ExtractJsonString(src, key);
+                }
                 if (!first) sb.Append(",");
-                sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(src, key)));
+                sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(value));
                 first = false;
             }
             for (int i = 0; i < FlatNumberFields.Length; i++)
             {
                 string key = FlatNumberFields[i];
-                string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
-                double d = ExtractJsonNumber(src, key);
-                if (double.IsNaN(d)) d = ExtractJsonNumber(baseFlat, key);
-                if (double.IsNaN(d))
+                double d;
+                if (IsSmartWatermarkField(key))
                 {
-                    string def = DefaultFlatValue(key);
-                    if (!double.TryParse(def, System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out d)) d = 0;
+                    int minimum = key == "watermarkRefreshMs" ? 1000 : 0;
+                    int maximum = key == "watermarkRefreshMs" ? 60000 : (key == "wmOutlineWidth" ? 8 : 255);
+                    int smartValue;
+                    if (!TryValidStoredPolicyInt(overrideJson, key, minimum, maximum, out smartValue) &&
+                        !TryValidStoredPolicyInt(baseFlat, key, minimum, maximum, out smartValue) &&
+                        !int.TryParse(DefaultFlatValue(key), System.Globalization.NumberStyles.Integer,
+                            System.Globalization.CultureInfo.InvariantCulture, out smartValue)) smartValue = 0;
+                    d = smartValue;
+                }
+                else
+                {
+                    string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
+                    d = ExtractJsonNumber(src, key);
+                    if (double.IsNaN(d)) d = ExtractJsonNumber(baseFlat, key);
+                    if (double.IsNaN(d))
+                    {
+                        string def = DefaultFlatValue(key);
+                        if (!double.TryParse(def, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out d)) d = 0;
+                    }
                 }
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":");
@@ -5569,7 +5678,12 @@ namespace NetGuard.Server
                 string key = FlatBoolFields[i];
                 string src = HasJsonField(overrideJson, key) ? overrideJson : baseFlat;
                 bool b;
-                if (key == "badgeHideOnHover")
+                if (key == "wmOutline")
+                {
+                    if (!TryCanonicalTargetedBool(overrideJson, key, out b) &&
+                        !TryCanonicalTargetedBool(baseFlat, key, out b)) b = false;
+                }
+                else if (key == "badgeHideOnHover")
                 {
                     string actionSrc = HasJsonField(overrideJson, "badgeHoverAction") ? overrideJson : baseFlat;
                     if (HasJsonField(actionSrc, "badgeHoverAction"))
@@ -5587,17 +5701,34 @@ namespace NetGuard.Server
             return sb.ToString();
         }
 
+        private static bool IsSmartWatermarkField(string key)
+        {
+            return key == "watermarkRefreshMs" || key == "wmOutline" ||
+                key == "wmOutlineWidth" || key == "wmOutlineColorRgb" ||
+                key == "wmOutlineAlpha" || key == "fontFamily";
+        }
+
         /// <summary>计算 fullFlat 相对 baseFlat 的差异字段; 相同字段不落库, 让它继承全局。</summary>
         private static string BuildOverrideFlat(string fullFlat, string baseFlat)
         {
+            return BuildOverrideFlatCore(fullFlat, baseFlat, true);
+        }
+
+        private static string BuildOverrideFlatCore(string fullFlat, string baseFlat, bool includeSmartFields)
+        {
             if (string.IsNullOrEmpty(fullFlat)) return "{}";
-            if (string.IsNullOrEmpty(baseFlat)) return fullFlat;
+            if (string.IsNullOrEmpty(baseFlat))
+            {
+                if (includeSmartFields) return fullFlat;
+                baseFlat = "{}";
+            }
             StringBuilder sb = new StringBuilder();
             sb.Append("{");
             bool first = true;
             for (int i = 0; i < FlatStringFields.Length; i++)
             {
                 string key = FlatStringFields[i];
+                if (!includeSmartFields && IsSmartWatermarkField(key)) continue;
                 if (ExtractJsonVal(fullFlat, key) == ExtractJsonVal(baseFlat, key)) continue;
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(fullFlat, key)));
@@ -5606,6 +5737,7 @@ namespace NetGuard.Server
             for (int i = 0; i < FlatNumberFields.Length; i++)
             {
                 string key = FlatNumberFields[i];
+                if (!includeSmartFields && IsSmartWatermarkField(key)) continue;
                 if (ExtractJsonVal(fullFlat, key) == ExtractJsonVal(baseFlat, key)) continue;
                 string raw = ExtractJsonVal(fullFlat, key);
                 if (raw.Length == 0) raw = "0";
@@ -5616,6 +5748,7 @@ namespace NetGuard.Server
             for (int i = 0; i < FlatBoolFields.Length; i++)
             {
                 string key = FlatBoolFields[i];
+                if (!includeSmartFields && IsSmartWatermarkField(key)) continue;
                 bool bf = FlatBoolValue(fullFlat, key);
                 bool bb = FlatBoolValue(baseFlat, key);
                 if (bf == bb) continue;
@@ -5623,6 +5756,92 @@ namespace NetGuard.Server
                 sb.Append("\"").Append(key).Append("\":").Append(bf ? "true" : "false");
                 first = false;
             }
+            sb.Append("}");
+            return sb.ToString();
+        }
+
+        private static string TargetedPolicyFieldSource(string policyJson, string visibleWatermark, string key)
+        {
+            if (HasJsonField(visibleWatermark, key)) return visibleWatermark;
+            if (HasJsonField(policyJson, key)) return policyJson;
+            return null;
+        }
+
+        private static void AppendTargetedFieldName(StringBuilder sb, ref bool first, string key)
+        {
+            if (!first) sb.Append(",");
+            sb.Append("\"").Append(key).Append("\":");
+            first = false;
+        }
+
+        private static void AppendTargetedInt(StringBuilder sb, ref bool first, string key,
+            string source, string previousOverride, int minimum, int maximum)
+        {
+            if (source == null) return; // absent means inherit, not a remembered override
+            int value;
+            if (!TryCanonicalTargetedInt(source, key, minimum, maximum, out value) &&
+                !TryValidStoredPolicyInt(previousOverride, key, minimum, maximum, out value)) return;
+            AppendTargetedFieldName(sb, ref first, key);
+            sb.Append(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        private static void AppendTargetedBool(StringBuilder sb, ref bool first, string key,
+            string source, string previousOverride)
+        {
+            if (source == null) return;
+            bool value;
+            if (!TryCanonicalTargetedBool(source, key, out value) &&
+                !TryCanonicalTargetedBool(previousOverride, key, out value)) return;
+            AppendTargetedFieldName(sb, ref first, key);
+            sb.Append(value ? "true" : "false");
+        }
+
+        private static void AppendTargetedColor(StringBuilder sb, ref bool first,
+            string source, string previousOverride)
+        {
+            if (source == null) return;
+            string value;
+            if (!TryCanonicalOutlineColor(source, out value) &&
+                !TryCanonicalOutlineColor(previousOverride, out value)) return;
+            AppendTargetedFieldName(sb, ref first, "wmOutlineColorRgb");
+            sb.Append(JsonQuote(value)); // present-empty is the explicit automatic-color reset
+        }
+
+        private static void AppendTargetedFont(StringBuilder sb, ref bool first,
+            string source, string previousOverride)
+        {
+            if (source == null) return;
+            string value;
+            if (!TryCanonicalFontFamily(source, out value) &&
+                !TryCanonicalFontFamily(previousOverride, out value)) return;
+            AppendTargetedFieldName(sb, ref first, "fontFamily");
+            sb.Append(JsonQuote(value));
+        }
+
+        private static string BuildTargetedOverrideFromPolicy(string policyJson,
+            string currentFlat, string previousOverride)
+        {
+            if (string.IsNullOrEmpty(policyJson)) policyJson = "{}";
+            if (string.IsNullOrEmpty(currentFlat)) currentFlat = "{}";
+            if (string.IsNullOrEmpty(previousOverride)) previousOverride = "{}";
+            string visibleWatermark = ExtractRawJsonObject(policyJson, "visibleWatermark");
+            string fullFlat = BuildFlatConfigFromPolicy(policyJson, currentFlat);
+            string legacyOverride = BuildOverrideFlatCore(fullFlat, currentFlat, false);
+            StringBuilder sb = new StringBuilder(legacyOverride);
+            if (sb.Length > 0 && sb[sb.Length - 1] == '}') sb.Length--;
+            bool first = legacyOverride == "{}";
+            AppendTargetedInt(sb, ref first, "watermarkRefreshMs",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "watermarkRefreshMs"), previousOverride, 1000, 60000);
+            AppendTargetedBool(sb, ref first, "wmOutline",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "wmOutline"), previousOverride);
+            AppendTargetedInt(sb, ref first, "wmOutlineWidth",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "wmOutlineWidth"), previousOverride, 0, 8);
+            AppendTargetedColor(sb, ref first,
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "wmOutlineColorRgb"), previousOverride);
+            AppendTargetedInt(sb, ref first, "wmOutlineAlpha",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "wmOutlineAlpha"), previousOverride, 0, 255);
+            AppendTargetedFont(sb, ref first,
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "fontFamily"), previousOverride);
             sb.Append("}");
             return sb.ToString();
         }

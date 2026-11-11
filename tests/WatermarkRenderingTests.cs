@@ -57,7 +57,11 @@ internal static class WatermarkRenderingTests
         new TestEntry("Schedule_DirtyEventsAreImmediateAndCoalesced", Schedule_DirtyEventsAreImmediateAndCoalesced),
         new TestEntry("Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff", Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff),
         new TestEntry("Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate", Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate),
-        new TestEntry("Diagnostics_SampleFrameUlwWatchdogAreDistinct", Diagnostics_SampleFrameUlwWatchdogAreDistinct)
+        new TestEntry("Diagnostics_SampleFrameUlwWatchdogAreDistinct", Diagnostics_SampleFrameUlwWatchdogAreDistinct),
+        new TestEntry("Client_JsonAndKvApplySameSmartPolicy", Client_JsonAndKvApplySameSmartPolicy),
+        new TestEntry("Client_EmptyOutlineColorResetsAutomaticMode", Client_EmptyOutlineColorResetsAutomaticMode),
+        new TestEntry("Client_MalformedFieldsRetainOnlyTheirPreviousValues", Client_MalformedFieldsRetainOnlyTheirPreviousValues),
+        new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState)
     };
 
     private static TopologySnapshot OneMonitorTopology(MonitorKey key)
@@ -1615,6 +1619,122 @@ internal static class WatermarkRenderingTests
         Assert(perMonitor.AffinityClearCount == 0 && badge.AffinityClearCount == 0, "badge sampling cleared affinity");
         Assert(perMonitor.Disposed && badge.Disposed, "sampling coordinator did not dispose all sampler fakes");
         AssertBitmapDisposed(badge.Bitmaps[0], "badge bitmap was not disposed");
+    }
+
+    private static SmartWatermarkClientPolicy ValidClientPolicy()
+    {
+        SmartWatermarkClientPolicy state = new SmartWatermarkClientPolicy();
+        state.WatermarkRefreshMs = 5000;
+        state.WmOutline = true;
+        state.WmOutlineWidth = 8;
+        state.WmOutlineColorRgb = "1,2,3";
+        state.WmOutlineAlpha = 255;
+        state.FontFamily = "Previous Custom Font";
+        return state;
+    }
+
+    private static void AssertClientPolicy(SmartWatermarkClientPolicy state,
+        int refresh, bool outline, int width, string color, int alpha, string font, string context)
+    {
+        Assert(state.WatermarkRefreshMs == refresh, context + ": refresh expected " + refresh + " but was " + state.WatermarkRefreshMs);
+        Assert(state.WmOutline == outline, context + ": outline expected " + outline + " but was " + state.WmOutline);
+        Assert(state.WmOutlineWidth == width, context + ": width expected " + width + " but was " + state.WmOutlineWidth);
+        Assert(state.WmOutlineColorRgb == color, context + ": color expected " + color + " but was " + state.WmOutlineColorRgb);
+        Assert(state.WmOutlineAlpha == alpha, context + ": alpha expected " + alpha + " but was " + state.WmOutlineAlpha);
+        Assert(state.FontFamily == font, context + ": font expected " + font + " but was " + state.FontFamily);
+    }
+
+    private static void Client_JsonAndKvApplySameSmartPolicy()
+    {
+        SmartWatermarkClientPolicy json = new SmartWatermarkClientPolicy();
+        AssertClientPolicy(json, 1000, false, 0, "", 0, "Microsoft YaHei", "JSON defaults");
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"watermarkRefreshMs\":60000,\"wmOutline\":true,\"wmOutlineWidth\":8," +
+            "\"wmOutlineColorRgb\":\" 1, 2 , 3 \",\"wmOutlineAlpha\":255," +
+            "\"fontFamily\":\"自定义 Contoso Font\"}", json);
+
+        SmartWatermarkClientPolicy kv = new SmartWatermarkClientPolicy();
+        WatermarkForm.ApplySmartWatermarkKvField("watermark_refresh_ms", "60000", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline", "1", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_width", "8", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_color_rgb", " 1, 2 , 3 ", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_alpha", "255", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("font_family", "自定义 Contoso Font", kv);
+        AssertClientPolicy(json, 60000, true, 8, "1,2,3", 255, "自定义 Contoso Font", "JSON parity");
+        AssertClientPolicy(kv, 60000, true, 8, "1,2,3", 255, "自定义 Contoso Font", "KV parity");
+    }
+
+    private static void Client_EmptyOutlineColorResetsAutomaticMode()
+    {
+        SmartWatermarkClientPolicy json = ValidClientPolicy();
+        WatermarkForm.ApplySmartWatermarkJsonFields("{\"wmOutlineColorRgb\":\"\"}", json);
+        Assert(json.WmOutlineColorRgb == "", "JSON empty outline color did not reset automatic mode");
+        AssertClientPolicy(json, 5000, true, 8, "", 255, "Previous Custom Font", "JSON empty reset");
+
+        SmartWatermarkClientPolicy kv = ValidClientPolicy();
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_color_rgb", "", kv);
+        AssertClientPolicy(kv, 5000, true, 8, "", 255, "Previous Custom Font", "KV empty reset");
+    }
+
+    private static void Client_MalformedFieldsRetainOnlyTheirPreviousValues()
+    {
+        string[] malformedJson = new string[] {
+            "\"watermarkRefreshMs\":\"bad\"",
+            "\"wmOutline\":\"bad\"",
+            "\"wmOutlineWidth\":\"bad\"",
+            "\"wmOutlineColorRgb\":\"1.5,2,3\"",
+            "\"wmOutlineAlpha\":\"bad\"",
+            "\"fontFamily\":\"\""
+        };
+        string[] keys = new string[] {
+            "watermark_refresh_ms", "wm_outline", "wm_outline_width",
+            "wm_outline_color_rgb", "wm_outline_alpha", "font_family"
+        };
+        string[] malformedKv = new string[] { "bad", "bad", "bad", "1.5,2,3", "bad", "" };
+        for (int i = 0; i < keys.Length; i++)
+        {
+            SmartWatermarkClientPolicy json = ValidClientPolicy();
+            string companion = i == 2 ? "\"wmOutlineAlpha\":42" : "\"wmOutlineWidth\":7";
+            WatermarkForm.ApplySmartWatermarkJsonFields("{" + malformedJson[i] + "," + companion + "}", json);
+            AssertClientPolicy(json, 5000, true, i == 2 ? 8 : 7, "1,2,3", i == 2 ? 42 : 255,
+                "Previous Custom Font", "JSON malformed " + keys[i]);
+
+            SmartWatermarkClientPolicy kv = ValidClientPolicy();
+            WatermarkForm.ApplySmartWatermarkKvField(keys[i], malformedKv[i], kv);
+            if (i == 2) WatermarkForm.ApplySmartWatermarkKvField("wm_outline_alpha", "42", kv);
+            else WatermarkForm.ApplySmartWatermarkKvField("wm_outline_width", "7", kv);
+            AssertClientPolicy(kv, 5000, true, i == 2 ? 8 : 7, "1,2,3", i == 2 ? 42 : 255,
+                "Previous Custom Font", "KV malformed " + keys[i]);
+        }
+    }
+
+    private static void Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState()
+    {
+        SmartWatermarkClientPolicy json = ValidClientPolicy();
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"watermarkRefreshMs\":999,\"wmOutlineWidth\":-1,\"wmOutlineAlpha\":-1," +
+            "\"wmOutlineColorRgb\":\"-1,2,3\",\"adaptivePerMonitor\":false,\"fontColor\":\"9,8,7\"}", json);
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"watermarkRefreshMs\":60001,\"wmOutlineWidth\":9,\"wmOutlineAlpha\":256," +
+            "\"wmOutlineColorRgb\":\"256,2,3\",\"adaptivePerMonitor\":true,\"fontColor\":\"4,5,6\"}", json);
+        AssertClientPolicy(json, 5000, true, 8, "1,2,3", 255, "Previous Custom Font", "JSON ranges/aliases");
+        WatermarkForm.ApplySmartWatermarkJsonFields("{\"fontFamily\":\"Unknown Not Installed Font\"}", json);
+        Assert(json.FontFamily == "Unknown Not Installed Font", "JSON rejected an unknown nonempty font family");
+
+        SmartWatermarkClientPolicy kv = ValidClientPolicy();
+        WatermarkForm.ApplySmartWatermarkKvField("watermark_refresh_ms", "999", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("watermark_refresh_ms", "60001", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_width", "-1", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_width", "9", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_alpha", "-1", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_alpha", "256", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_color_rgb", "-1,2,3", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("wm_outline_color_rgb", "256,2,3", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("adaptivePerMonitor", "false", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("fontColor", "9,8,7", kv);
+        AssertClientPolicy(kv, 5000, true, 8, "1,2,3", 255, "Previous Custom Font", "KV ranges/aliases");
+        WatermarkForm.ApplySmartWatermarkKvField("font_family", "Unknown Not Installed Font", kv);
+        Assert(kv.FontFamily == "Unknown Not Installed Font", "KV rejected an unknown nonempty font family");
     }
 
     private static void Assert(bool condition, string message)

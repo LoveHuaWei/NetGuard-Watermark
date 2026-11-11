@@ -764,6 +764,26 @@ namespace NetGuard.Watermark
         }
     }
 
+    internal sealed class SmartWatermarkClientPolicy
+    {
+        public int WatermarkRefreshMs;
+        public bool WmOutline;
+        public int WmOutlineWidth;
+        public string WmOutlineColorRgb;
+        public int WmOutlineAlpha;
+        public string FontFamily;
+
+        public SmartWatermarkClientPolicy()
+        {
+            WatermarkRefreshMs = 1000;
+            WmOutline = false;
+            WmOutlineWidth = 0;
+            WmOutlineColorRgb = "";
+            WmOutlineAlpha = 0;
+            FontFamily = "Microsoft YaHei";
+        }
+    }
+
     internal sealed class WatermarkStyleContext
     {
         public readonly int Bucket;
@@ -1453,6 +1473,9 @@ namespace NetGuard.Watermark
         // "字体发粗/中空"观感; 关闭后自适应绘制只保留单遍填充, 内容盒 pad 同步收窄。
         // 仅影响平铺水印, 右上角标语的反差描边是独立模块不受此开关影响。
         private bool _wmOutline = false;
+        private int _wmOutlineWidth = 0;
+        private string _wmOutlineColorRgb = "";
+        private int _wmOutlineAlpha = 0;
         private bool _watermarkEnabled = true;
         // v2.26: 由后台线程每 3 秒采样; 只读缓存, 绝不在 UI 线程做 420 次 GetPixel。
         private volatile int _bgLuminance = -1; // 最近一次采样的屏幕背景中位亮度 (0~255), -1 表示未采样
@@ -2342,6 +2365,112 @@ namespace NetGuard.Watermark
             catch { }
         }
 
+        private static string SmartJsonValue(string json, string key)
+        {
+            int start = MiniJson.FindJsonValueStart(json, key);
+            if (start < 0) return null;
+            if (json[start] == '"') return MiniJson.ExtractJsonString(json, key);
+            int end = start;
+            while (end < json.Length && json[end] != ',' && json[end] != '}' &&
+                json[end] != '\r' && json[end] != '\n' && json[end] != ' ' && json[end] != '\t') end++;
+            return json.Substring(start, end - start);
+        }
+
+        private static bool TrySmartPolicyInt(string raw, int minimum, int maximum, out int value)
+        {
+            return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) &&
+                value >= minimum && value <= maximum;
+        }
+
+        private static bool TrySmartPolicyBool(string raw, out bool value)
+        {
+            value = false;
+            string normalized = (raw ?? "").Trim().ToLowerInvariant();
+            if (normalized == "true" || normalized == "1" || normalized == "on") { value = true; return true; }
+            if (normalized == "false" || normalized == "0" || normalized == "off") return true;
+            return false;
+        }
+
+        private static bool TrySmartOutlineColor(string raw, out string normalized)
+        {
+            normalized = "";
+            if (raw == null) return false;
+            string value = raw.Trim();
+            if (value.Length == 0) return true;
+            string[] channels = value.Split(',');
+            if (channels.Length != 3) return false;
+            int[] rgb = new int[3];
+            for (int i = 0; i < channels.Length; i++)
+                if (!TrySmartPolicyInt(channels[i].Trim(), 0, 255, out rgb[i])) return false;
+            normalized = rgb[0].ToString(CultureInfo.InvariantCulture) + "," +
+                rgb[1].ToString(CultureInfo.InvariantCulture) + "," + rgb[2].ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        private static void ApplySmartPolicyField(string key, string raw, SmartWatermarkClientPolicy state)
+        {
+            int number;
+            bool boolean;
+            string text;
+            if (key == "watermarkRefreshMs")
+            {
+                if (TrySmartPolicyInt(raw, 1000, 60000, out number)) state.WatermarkRefreshMs = number;
+            }
+            else if (key == "wmOutline")
+            {
+                if (TrySmartPolicyBool(raw, out boolean)) state.WmOutline = boolean;
+            }
+            else if (key == "wmOutlineWidth")
+            {
+                if (TrySmartPolicyInt(raw, 0, 8, out number)) state.WmOutlineWidth = number;
+            }
+            else if (key == "wmOutlineColorRgb")
+            {
+                if (TrySmartOutlineColor(raw, out text)) state.WmOutlineColorRgb = text;
+            }
+            else if (key == "wmOutlineAlpha")
+            {
+                if (TrySmartPolicyInt(raw, 0, 255, out number)) state.WmOutlineAlpha = number;
+            }
+            else if (key == "fontFamily")
+            {
+                text = (raw ?? "").Trim();
+                if (text.Length > 0) state.FontFamily = text;
+            }
+        }
+
+        internal static void ApplySmartWatermarkJsonFields(string json,
+            SmartWatermarkClientPolicy state)
+        {
+            if (state == null || string.IsNullOrEmpty(json)) return;
+            string[] keys = new string[] {
+                "watermarkRefreshMs", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha"
+            };
+            for (int i = 0; i < keys.Length; i++)
+                if (MiniJson.HasJsonField(json, keys[i])) ApplySmartPolicyField(keys[i], SmartJsonValue(json, keys[i]), state);
+            int fontStart = MiniJson.FindJsonValueStart(json, "fontFamily");
+            if (fontStart >= 0 && fontStart < json.Length && json[fontStart] == '"')
+                ApplySmartPolicyField("fontFamily", MiniJson.ExtractJsonString(json, "fontFamily"), state);
+        }
+
+        internal static void ApplySmartWatermarkKvField(string key, string value,
+            SmartWatermarkClientPolicy state)
+        {
+            if (state == null || key == null) return;
+            string canonical = null;
+            switch (key.Trim().ToLowerInvariant())
+            {
+                case "watermark_refresh_ms": canonical = "watermarkRefreshMs"; break;
+                case "wm_outline": canonical = "wmOutline"; break;
+                case "wm_outline_width": canonical = "wmOutlineWidth"; break;
+                case "wm_outline_color_rgb": canonical = "wmOutlineColorRgb"; break;
+                case "wm_outline_alpha": canonical = "wmOutlineAlpha"; break;
+                case "font_family": canonical = "fontFamily"; break;
+                default: return; // aliases and unknown keys never mutate approved state
+            }
+            ApplySmartPolicyField(canonical, value, state);
+        }
+
         /// <summary>
         /// v2.16b 直接应用策略行数组 (HKLM 注册表副本 / 运行期轮询共用解析核心)。
         /// </summary>
@@ -2350,6 +2479,13 @@ namespace NetGuard.Watermark
             if (lines == null) return;
             try
             {
+                SmartWatermarkClientPolicy smart = new SmartWatermarkClientPolicy();
+                smart.WatermarkRefreshMs = _watermarkRefreshMs;
+                smart.WmOutline = _wmOutline;
+                smart.WmOutlineWidth = _wmOutlineWidth;
+                smart.WmOutlineColorRgb = _wmOutlineColorRgb;
+                smart.WmOutlineAlpha = _wmOutlineAlpha;
+                smart.FontFamily = _fontFamily;
                 bool explicitShot = false;
                 foreach (string line in lines)
                 {
@@ -2359,9 +2495,9 @@ namespace NetGuard.Watermark
                     if (eq <= 0) continue;
                     string key = trimmed.Substring(0, eq).Trim().ToLower();
                     string val = trimmed.Substring(eq + 1).Trim();
+                    ApplySmartWatermarkKvField(key, val, smart);
                     if (key == "opacity") { int v; if (int.TryParse(val, out v) && v >= 1 && v <= 255) _opacity = v; }
                     else if (key == "font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _fontSize = v; }
-                    else if (key == "font_family") { if (val.Length > 0) _fontFamily = val; }
                     else if (key == "is_bold") _isBold = (val == "1" || val.ToLower() == "true");
                     else if (key == "template") { if (val.Length > 0) _watermarkTemplate = val; }
                     // v3.0.8: 时间格式 (剥换行双保险, 过滤花括号防 {time} 二次展开)
@@ -2427,16 +2563,6 @@ namespace NetGuard.Watermark
                         else if (val.Length == 0) { _badgeBgR = -1; _badgeBgG = -1; _badgeBgB = -1; }
                     }
                     else if (key == "adaptive_color") _adaptiveColor = (val == "1" || val.ToLower() == "true");
-                    else if (key == "watermark_refresh_ms")
-                    {
-                        int v;
-                        if (int.TryParse(val, out v) && v >= 1000 && v <= 60000)
-                        {
-                            _watermarkRefreshMs = v;
-                            _renderDutyScheduler.SetContentInterval(v);
-                        }
-                    }
-                    else if (key == "wm_outline") _wmOutline = (val == "1" || val.ToLower() == "true");
                     else if (key == "watermark_enabled") _watermarkEnabled = (val == "1" || val.ToLower() == "true");
                     else if (key == "policy_rev") { int v; if (int.TryParse(val, out v) && v >= 0) _appliedRev = v; }
                     else if (key == "policy_hash") _appliedHash = val;
@@ -2454,6 +2580,16 @@ namespace NetGuard.Watermark
                         if (!explicitShot) _screenshotPolicy = (val == "1" || val.ToLower() == "true") ? "block" : "watermark";
                     }
                 }
+                if (smart.WatermarkRefreshMs != _watermarkRefreshMs)
+                {
+                    _watermarkRefreshMs = smart.WatermarkRefreshMs;
+                    if (_renderDutyScheduler != null) _renderDutyScheduler.SetContentInterval(smart.WatermarkRefreshMs);
+                }
+                _wmOutline = smart.WmOutline;
+                _wmOutlineWidth = smart.WmOutlineWidth;
+                _wmOutlineColorRgb = smart.WmOutlineColorRgb;
+                _wmOutlineAlpha = smart.WmOutlineAlpha;
+                _fontFamily = smart.FontFamily;
                 RequestImmediateRedraw(RenderDirtyReason.Policy);
             }
             catch { }
@@ -2697,6 +2833,29 @@ namespace NetGuard.Watermark
             try
             {
                 bool changed = false;
+                SmartWatermarkClientPolicy smart = new SmartWatermarkClientPolicy();
+                smart.WatermarkRefreshMs = _watermarkRefreshMs;
+                smart.WmOutline = _wmOutline;
+                smart.WmOutlineWidth = _wmOutlineWidth;
+                smart.WmOutlineColorRgb = _wmOutlineColorRgb;
+                smart.WmOutlineAlpha = _wmOutlineAlpha;
+                smart.FontFamily = _fontFamily;
+                ApplySmartWatermarkJsonFields(json, smart);
+                if (smart.WatermarkRefreshMs != _watermarkRefreshMs)
+                {
+                    _watermarkRefreshMs = smart.WatermarkRefreshMs;
+                    if (_renderDutyScheduler != null) _renderDutyScheduler.SetContentInterval(smart.WatermarkRefreshMs);
+                }
+                if (smart.WmOutline != _wmOutline || smart.WmOutlineWidth != _wmOutlineWidth ||
+                    smart.WmOutlineColorRgb != _wmOutlineColorRgb || smart.WmOutlineAlpha != _wmOutlineAlpha)
+                {
+                    _wmOutline = smart.WmOutline;
+                    _wmOutlineWidth = smart.WmOutlineWidth;
+                    _wmOutlineColorRgb = smart.WmOutlineColorRgb;
+                    _wmOutlineAlpha = smart.WmOutlineAlpha;
+                    changed = true;
+                }
+                if (smart.FontFamily != _fontFamily) { _fontFamily = smart.FontFamily; changed = true; }
 
                 // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后落盘并回报 ──
                 double revNum = MiniJson.ExtractJsonNumber(json, "policyRev");
@@ -2731,9 +2890,6 @@ namespace NetGuard.Watermark
                     int fs = (int)Math.Round(fsNum);
                     if (fs >= 8 && fs <= 60 && fs != _fontSize) { _fontSize = fs; changed = true; }
                 }
-
-                string ff = MiniJson.ExtractJsonString(json, "fontFamily");
-                if (ff.Length > 0 && ff != _fontFamily) { _fontFamily = ff; changed = true; }
 
                 if (MiniJson.HasJsonField(json, "fontWeight"))
                 {
@@ -2803,18 +2959,6 @@ namespace NetGuard.Watermark
                 string dept = MiniJson.ExtractJsonString(json, "dept");
                 if (dept.Length > 0 && dept != _dept) { _dept = dept; changed = true; }
 
-                double refreshNum = MiniJson.ExtractJsonNumber(json, "watermarkRefreshMs");
-                if (!double.IsNaN(refreshNum))
-                {
-                    int refresh = (int)Math.Round(refreshNum);
-                    if (refresh >= 1000 && refresh <= 60000 && refresh != _watermarkRefreshMs)
-                    {
-                        _watermarkRefreshMs = refresh;
-                        _renderDutyScheduler.SetContentInterval(refresh);
-                        changed = true;
-                    }
-                }
-
                 if (MiniJson.HasJsonField(json, "adaptiveColor"))
                 {
                     bool ad = MiniJson.ExtractJsonBool(json, "adaptiveColor");
@@ -2825,13 +2969,6 @@ namespace NetGuard.Watermark
                     bool wm = MiniJson.ExtractJsonBool(json, "watermarkEnabled");
                     if (wm != _watermarkEnabled) { _watermarkEnabled = wm; changed = true; }
                 }
-                // v3.0.17: 平铺水印描边开关 (JSON wmOutline, 默认关; 关闭=自适应只填不描)
-                if (MiniJson.HasJsonField(json, "wmOutline"))
-                {
-                    bool wo = MiniJson.ExtractJsonBool(json, "wmOutline");
-                    if (wo != _wmOutline) { _wmOutline = wo; changed = true; }
-                }
-
                 // ── 右上角标语模块 (v2.9): 独立 JSON 字段, 不影响平铺水印任何参数 ──
                 if (MiniJson.HasJsonField(json, "badgeEnabled"))
                 {
@@ -4123,16 +4260,16 @@ namespace NetGuard.Watermark
 
         private int OutlineAlpha(WatermarkStyleContext context, int safeOpacity)
         {
-            if (context != null && context.OutlineAlpha > 0)
-                return Math.Min(255, context.OutlineAlpha);
+            int configured = context == null ? _wmOutlineAlpha : context.OutlineAlpha;
+            if (configured > 0) return Math.Min(255, configured);
             int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
             return Math.Max(35, safeOpacity2 * 60 / 100);
         }
 
         private float OutlinePenWidth(WatermarkStyleContext context, WmLine[] wl)
         {
-            if (context != null && context.OutlineWidth > 0)
-                return Math.Min(8, context.OutlineWidth);
+            int configured = context == null ? _wmOutlineWidth : context.OutlineWidth;
+            if (configured > 0) return Math.Min(8, configured);
             return Math.Max(1.2f, MaxRunSize(wl) / 9f);
         }
 
@@ -6137,7 +6274,7 @@ namespace NetGuard.Watermark
                 MonitorKey key = topology.Monitors[mi];
                 MonitorBucketState state = _monitorBucketCache.Resolve(key);
                 WatermarkStyleContext context = new WatermarkStyleContext(state.Bucket, state.Luminance,
-                    _adaptiveColor, _adaptiveStrength, _wmOutline, 0, "", 0);
+                    _adaptiveColor, _adaptiveStrength, _wmOutline, _wmOutlineWidth, _wmOutlineColorRgb, _wmOutlineAlpha);
                 Rectangle local = topology.ToFrameLocal(key);
                 Region oldClip = g.Clip;
                 try

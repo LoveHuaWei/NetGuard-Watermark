@@ -435,10 +435,323 @@ internal static class EvidenceServerTests
         }
     }
 
+    private static string Task6TargetedOverride(string policyJson, string currentFlat, string previousOverride)
+    {
+        return (string)RequiredMethod("BuildTargetedOverrideFromPolicy", new Type[] {
+            typeof(string), typeof(string), typeof(string)
+        }).Invoke(null, new object[] { policyJson, currentFlat, previousOverride });
+    }
+
+    private static string Task6Effective(string overrideJson, string currentFlat)
+    {
+        return (string)RequiredMethod("BuildEffectiveFlat", new Type[] { typeof(string), typeof(string) })
+            .Invoke(null, new object[] { overrideJson, currentFlat });
+    }
+
+    private static bool Task6HasField(string json, string key)
+    {
+        return (bool)RequiredMethod("HasJsonField", new Type[] { typeof(string), typeof(string) })
+            .Invoke(null, new object[] { json, key });
+    }
+
+    private static string Task6Policy(string refresh, string outline, string width,
+        string color, string alpha, string font)
+    {
+        return "{\"visibleWatermark\":{\"watermarkRefreshMs\":" + refresh +
+            ",\"wmOutline\":" + outline + ",\"wmOutlineWidth\":" + width +
+            ",\"wmOutlineColorRgb\":\"" + color + "\",\"wmOutlineAlpha\":" + alpha +
+            ",\"fontFamily\":\"" + font + "\"}}";
+    }
+
+    private static void Task6AssertSmart(string flat, string[] expected, string context)
+    {
+        string[] keys = new string[] {
+            "watermarkRefreshMs", "wmOutline", "wmOutlineWidth",
+            "wmOutlineColorRgb", "wmOutlineAlpha", "fontFamily"
+        };
+        for (int i = 0; i < keys.Length; i++)
+            AssertPolicyValue(flat, keys[i], expected[i]);
+        Assert(Occurrences(flat, "adaptivePerMonitor") == 0 && Occurrences(flat, "fontColor") == 0,
+            context + ": forbidden alias reached flat output");
+    }
+
+    private static void Task6AssertSmartKv(string kv, string[] expected, string context)
+    {
+        string[] lines = new string[] {
+            "watermark_refresh_ms=" + expected[0],
+            "wm_outline=" + (expected[1] == "true" ? "1" : "0"),
+            "wm_outline_width=" + expected[2],
+            "wm_outline_color_rgb=" + expected[3],
+            "wm_outline_alpha=" + expected[4],
+            "font_family=" + expected[5]
+        };
+        for (int i = 0; i < lines.Length; i++)
+            Assert(HasKvLine(kv, lines[i]), context + ": missing KV line " + lines[i]);
+        Assert(Occurrences(kv, "adaptivePerMonitor") == 0 && Occurrences(kv, "fontColor") == 0,
+            context + ": forbidden alias reached KV output");
+    }
+
+    private static Type Task6TargetedType()
+    {
+        Type type = ServerType.GetNestedType("TargetedPolicy", BindingFlags.NonPublic);
+        if (type == null) throw new MissingMemberException(ServerType.FullName, "TargetedPolicy");
+        return type;
+    }
+
+    private static System.Collections.IList Task6NewTargetedList()
+    {
+        Type listType = typeof(System.Collections.Generic.List<>).MakeGenericType(Task6TargetedType());
+        return (System.Collections.IList)Activator.CreateInstance(listType);
+    }
+
+    private static object Task6OnlyTargetedPolicy()
+    {
+        System.Collections.IList policies = (System.Collections.IList)SchemaReadStaticField("_targetedPolicies");
+        Assert(policies.Count == 1, "expected exactly one targeted policy but found " + policies.Count);
+        return policies[0];
+    }
+
+    private static object Task6TargetedMember(object policy, string name)
+    {
+        FieldInfo field = Task6TargetedType().GetField(name, BindingFlags.Instance | BindingFlags.Public);
+        if (field == null) throw new MissingFieldException(Task6TargetedType().FullName, name);
+        return field.GetValue(policy);
+    }
+
+    private static string Task6TargetedText(object policy, string name)
+    {
+        object value = Task6TargetedMember(policy, name);
+        if (value is byte[]) return Encoding.UTF8.GetString((byte[])value);
+        return (string)value;
+    }
+
+    private static void Task6Upsert(string id, string policyJson)
+    {
+        RequiredMethod("UpsertTargetedPolicyFromPolicy", new Type[] {
+            typeof(string), typeof(string), typeof(string), typeof(string)
+        }).Invoke(null, new object[] { id, "Task 6", "device-task6", policyJson });
+    }
+
+    private sealed class Task6ServerState
+    {
+        public object Current;
+        public object CachedJson;
+        public object CachedKv;
+        public object Policies;
+        public object PolicyHash;
+        public object PolicyUpdatedAt;
+        public object UiPolicies;
+        public int Rev;
+        public int PolicyDataVersion;
+        public int RegistryDataVersion;
+        public bool RegistryDirty;
+
+        public static Task6ServerState Capture()
+        {
+            Task6ServerState state = new Task6ServerState();
+            state.Current = SchemaReadStaticField("_currentConfigJson");
+            state.CachedJson = SchemaReadStaticField("_cachedConfigBytes");
+            state.CachedKv = SchemaReadStaticField("_globalKvBytes");
+            state.Policies = SchemaReadStaticField("_targetedPolicies");
+            state.PolicyHash = SchemaReadStaticField("_policyHash");
+            state.PolicyUpdatedAt = SchemaReadStaticField("_policyUpdatedAt");
+            state.UiPolicies = SchemaReadStaticField("_uiPoliciesJson");
+            state.Rev = (int)SchemaReadStaticField("_policyRev");
+            state.PolicyDataVersion = (int)SchemaReadStaticField("_policyDataVersion");
+            state.RegistryDataVersion = (int)SchemaReadStaticField("_registryDataVersion");
+            state.RegistryDirty = (bool)SchemaReadStaticField("_registryDirty");
+            return state;
+        }
+
+        public void Begin(string currentFlat)
+        {
+            WriteStaticField("_currentConfigJson", currentFlat);
+            WriteStaticField("_cachedConfigBytes", new byte[0]);
+            WriteStaticField("_globalKvBytes", null);
+            WriteStaticField("_targetedPolicies", Task6NewTargetedList());
+            WriteStaticField("_policyRev", 0);
+            WriteStaticField("_policyHash", "");
+            WriteStaticField("_policyUpdatedAt", "");
+            RequiredMethod("RebuildResponseCache", Type.EmptyTypes).Invoke(null, null);
+        }
+
+        public void Restore()
+        {
+            WriteStaticField("_currentConfigJson", Current);
+            WriteStaticField("_cachedConfigBytes", CachedJson);
+            WriteStaticField("_globalKvBytes", CachedKv);
+            WriteStaticField("_targetedPolicies", Policies);
+            WriteStaticField("_policyHash", PolicyHash);
+            WriteStaticField("_policyUpdatedAt", PolicyUpdatedAt);
+            WriteStaticField("_uiPoliciesJson", UiPolicies);
+            WriteStaticField("_policyRev", Rev);
+            WriteStaticField("_policyDataVersion", PolicyDataVersion);
+            WriteStaticField("_registryDataVersion", RegistryDataVersion);
+            WriteStaticField("_registryDirty", RegistryDirty);
+        }
+    }
+
+    private static void Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent()
+    {
+        string global = FlatPolicy(Task6Policy("5000", "false", "2", "1,2,3", "40", "Global Font"), "{}");
+        string widthOnly = Task6TargetedOverride("{\"visibleWatermark\":{\"wmOutlineWidth\":8}}", global, "{}");
+        Assert(Task6HasField(widthOnly, "wmOutlineWidth"), "width-only override lost its present field");
+        string[] inherited = new string[] {
+            "watermarkRefreshMs", "wmOutline", "wmOutlineColorRgb", "wmOutlineAlpha", "fontFamily"
+        };
+        for (int i = 0; i < inherited.Length; i++)
+            Assert(!Task6HasField(widthOnly, inherited[i]), "absent field became an override: " + inherited[i]);
+        Task6AssertSmart(Task6Effective(widthOnly, global), new string[] {
+            "5000", "false", "8", "1,2,3", "40", "Global Font"
+        }, "width-only effective");
+
+        string laterAbsence = Task6TargetedOverride("{\"visibleWatermark\":{\"wmOutlineAlpha\":255}}", global, widthOnly);
+        Assert(!Task6HasField(laterAbsence, "wmOutlineWidth"), "later absence retained stale width override");
+        Task6AssertSmart(Task6Effective(laterAbsence, global), new string[] {
+            "5000", "false", "2", "1,2,3", "255", "Global Font"
+        }, "later-absence effective");
+
+        string malformed = Task6TargetedOverride(
+            "{\"visibleWatermark\":{\"wmOutlineWidth\":\"bad\",\"wmOutlineAlpha\":255," +
+            "\"watermarkRefreshMs\":7000,\"wmOutline\":true,\"wmOutlineColorRgb\":\"4,5,6\"," +
+            "\"fontFamily\":\"Valid Custom Font\"}}", global, widthOnly);
+        AssertPolicyValue(malformed, "wmOutlineWidth", "8");
+        Task6AssertSmart(Task6Effective(malformed, global), new string[] {
+            "7000", "true", "8", "4,5,6", "255", "Valid Custom Font"
+        }, "malformed-independent effective");
+        string malformedWithoutPrevious = Task6TargetedOverride("{\"wmOutlineWidth\":\"bad\"}", global, "{}");
+        Assert(!Task6HasField(malformedWithoutPrevious, "wmOutlineWidth"),
+            "malformed width without a previous value became a default override");
+        AssertPolicyValue(Task6Effective(malformedWithoutPrevious, global), "wmOutlineWidth", "2");
+        string invalidPrevious = Task6TargetedOverride("{\"wmOutlineWidth\":\"bad\"}", global, "{\"wmOutlineWidth\":99}");
+        Assert(!Task6HasField(invalidPrevious, "wmOutlineWidth"),
+            "out-of-range previous width was clamped instead of rejected as invalid");
+        AssertPolicyValue(Task6Effective(invalidPrevious, global), "wmOutlineWidth", "2");
+
+        string emptyCurrent = Task6TargetedOverride("{\"visibleWatermark\":{\"wmOutlineWidth\":8}}", "", "{}");
+        Assert(Occurrences(emptyCurrent, "\"wmOutlineWidth\"") == 1,
+            "empty current flat duplicated the targeted width");
+        for (int i = 0; i < inherited.Length; i++)
+            Assert(!Task6HasField(emptyCurrent, inherited[i]),
+                "empty current flat defeated sparse inheritance for " + inherited[i]);
+
+        string invalidStored = "{\"watermarkRefreshMs\":999,\"wmOutline\":\"bad\",\"wmOutlineWidth\":99," +
+            "\"wmOutlineColorRgb\":\"256,2,3\",\"wmOutlineAlpha\":999,\"fontFamily\":123}";
+        Task6AssertSmart(Task6Effective(invalidStored, global), new string[] {
+            "5000", "false", "2", "1,2,3", "40", "Global Font"
+        }, "invalid stored effective fallback");
+        Pass("Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent");
+    }
+
+    private static void Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField()
+    {
+        Task6ServerState state = Task6ServerState.Capture();
+        try
+        {
+            string current = FlatPolicy(Task6Policy("5000", "false", "2", "9,8,7", "40", "Global Font"), "{}");
+            state.Begin(current);
+            string initial = Task6Policy("60000", "true", "8", "1,2,3", "255", "自定义 Contoso Font");
+            string[] initialValues = new string[] { "60000", "true", "8", "1,2,3", "255", "自定义 Contoso Font" };
+            Task6Upsert("pol-task6-cache", initial);
+            object policy = Task6OnlyTargetedPolicy();
+            Task6AssertSmart(Task6TargetedText(policy, "FlatJson"), initialValues, "initial override");
+            Task6AssertSmart(Task6TargetedText(policy, "FlatBytes"), initialValues, "initial heartbeat cache");
+            Task6AssertSmartKv(Task6TargetedText(policy, "KvBytes"), initialValues, "initial KV cache");
+
+            string[] mutations = new string[] {
+                Task6Policy("7000", "true", "8", "1,2,3", "255", "自定义 Contoso Font"),
+                Task6Policy("60000", "false", "8", "1,2,3", "255", "自定义 Contoso Font"),
+                Task6Policy("60000", "true", "7", "1,2,3", "255", "自定义 Contoso Font"),
+                Task6Policy("60000", "true", "8", "", "255", "自定义 Contoso Font"),
+                Task6Policy("60000", "true", "8", "1,2,3", "254", "自定义 Contoso Font"),
+                Task6Policy("60000", "true", "8", "1,2,3", "255", "Another Unknown Font")
+            };
+            string[][] expected = new string[][] {
+                new string[] { "7000", "true", "8", "1,2,3", "255", "自定义 Contoso Font" },
+                new string[] { "60000", "false", "8", "1,2,3", "255", "自定义 Contoso Font" },
+                new string[] { "60000", "true", "7", "1,2,3", "255", "自定义 Contoso Font" },
+                new string[] { "60000", "true", "8", "", "255", "自定义 Contoso Font" },
+                new string[] { "60000", "true", "8", "1,2,3", "254", "自定义 Contoso Font" },
+                new string[] { "60000", "true", "8", "1,2,3", "255", "Another Unknown Font" }
+            };
+            for (int i = 0; i < mutations.Length; i++)
+            {
+                Task6Upsert("pol-task6-cache", initial);
+                object before = Task6OnlyTargetedPolicy();
+                string oldHash = Task6TargetedText(before, "Hash");
+                int oldRev = (int)Task6TargetedMember(before, "Rev");
+                Task6Upsert("pol-task6-cache", mutations[i]);
+                object changed = Task6OnlyTargetedPolicy();
+                string newHash = Task6TargetedText(changed, "Hash");
+                Assert(newHash != oldHash, "effective hash did not change for mutation " + i);
+                Assert((int)Task6TargetedMember(changed, "Rev") > oldRev, "revision did not advance for mutation " + i);
+                string heartbeat = Task6TargetedText(changed, "FlatBytes");
+                Assert(PolicyValue(heartbeat, "policyHash") == newHash, "heartbeat hash cache is stale for mutation " + i);
+                Task6AssertSmart(Task6TargetedText(changed, "FlatJson"), expected[i], "override mutation " + i);
+                Task6AssertSmart(heartbeat, expected[i], "heartbeat mutation " + i);
+                Task6AssertSmartKv(Task6TargetedText(changed, "KvBytes"), expected[i], "KV mutation " + i);
+            }
+            Pass("Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField");
+        }
+        finally { state.Restore(); }
+    }
+
+    private static void Schema_EndToEndFlatTargetedHeartbeatKvRestart()
+    {
+        Task6ServerState state = Task6ServerState.Capture();
+        try
+        {
+            string current = FlatPolicy("{}", "{}");
+            state.Begin(current);
+            SchemaUiPoliciesJson = "[]";
+            const string raw = "{\"id\":\"pol-task6-e2e\",\"name\":\"Task 6 E2E\",\"adaptivePerMonitor\":false," +
+                "\"fontColor\":\"9,9,9\",\"visibleWatermark\":{\"watermarkRefreshMs\":60000,\"wmOutline\":true," +
+                "\"wmOutlineWidth\":8,\"wmOutlineColorRgb\":\"\",\"wmOutlineAlpha\":255," +
+                "\"fontFamily\":\"自定义 Contoso Font\",\"adaptivePerMonitor\":false,\"fontColor\":\"8,8,8\"}}";
+            string[] expected = new string[] { "60000", "true", "8", "", "255", "自定义 Contoso Font" };
+            SchemaSaveUiPolicy(raw);
+            string flat = FlatPolicy(raw, current);
+            Task6AssertSmart(flat, expected, "end-to-end canonical flat");
+            Task6Upsert("pol-task6-e2e", raw);
+            object policy = Task6OnlyTargetedPolicy();
+            string overrideJson = Task6TargetedText(policy, "FlatJson");
+            string effective = Task6Effective(overrideJson, current);
+            string heartbeat = Task6TargetedText(policy, "FlatBytes");
+            string kv = Task6TargetedText(policy, "KvBytes");
+            Task6AssertSmart(overrideJson, expected, "end-to-end override");
+            Task6AssertSmart(effective, expected, "end-to-end effective");
+            Task6AssertSmart(heartbeat, expected, "end-to-end heartbeat");
+            Task6AssertSmartKv(kv, expected, "end-to-end KV/HKLM text");
+            AssertSingleCanonicalFields(heartbeat, kv);
+            Assert(kv == PolicyKv(heartbeat), "cached KV differs from heartbeat-derived HKLM text");
+
+            SchemaUiPoliciesJson = "[]";
+            RequiredMethod("LoadUiPolicies", Type.EmptyTypes).Invoke(null, null);
+            System.Collections.IList rawLoaded = SchemaUiPolicyObjects(SchemaUiPoliciesJson);
+            Assert(rawLoaded.Count == 1, "raw end-to-end policy did not survive reload");
+            Assert(((string)rawLoaded[0]).Contains("自定义 Contoso Font") &&
+                ((string)rawLoaded[0]).Contains("\"wmOutlineColorRgb\":\"\""),
+                "raw custom font or empty outline color was lost during reload");
+
+            WriteStaticField("_targetedPolicies", Task6NewTargetedList());
+            RequiredMethod("LoadTargetedPolicies", Type.EmptyTypes).Invoke(null, null);
+            object reloaded = Task6OnlyTargetedPolicy();
+            string reloadedHeartbeat = Task6TargetedText(reloaded, "FlatBytes");
+            string reloadedKv = Task6TargetedText(reloaded, "KvBytes");
+            Task6AssertSmart(Task6TargetedText(reloaded, "FlatJson"), expected, "restart override");
+            Task6AssertSmart(reloadedHeartbeat, expected, "restart heartbeat");
+            Task6AssertSmartKv(reloadedKv, expected, "restart KV/HKLM text");
+            AssertSingleCanonicalFields(reloadedHeartbeat, reloadedKv);
+            Pass("Schema_EndToEndFlatTargetedHeartbeatKvRestart");
+        }
+        finally { state.Restore(); }
+    }
+
     public static void Main(string[] args)
     {
         string root = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "netguard-evidence-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        Environment.SetEnvironmentVariable("NG_DATA_ROOT", root);
         Run(delegate { Schema_LegacyPolicyReceivesOnlyApprovedDefaults(); });
         Run(delegate { Schema_GlobalRangesAndWhitespaceAreCanonical(); });
         Run(delegate { Schema_MalformedGlobalNewFieldsDefaultIndependently(); });
@@ -446,6 +759,9 @@ internal static class EvidenceServerTests
         Run(delegate { Schema_CustomUnicodeFontRoundTripsVerbatim(); });
         Run(delegate { Schema_ForbiddenAliasesAreIgnored(); });
         Run(delegate { Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset(); });
+        Run(delegate { Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent(); });
+        Run(delegate { Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField(); });
+        Run(delegate { Schema_EndToEndFlatTargetedHeartbeatKvRestart(); });
         Run(delegate { MetadataWriterProducesCompleteSidecar(root); });
         Run(delegate { UploadMetadataUsesHeartbeatAndCiphertext(root); });
         Run(delegate { RetentionDeletesOnlyExpiredEvidence(root); });
