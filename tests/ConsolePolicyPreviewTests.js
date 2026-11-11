@@ -56,6 +56,7 @@ function canvasContext() {
 function element(tagName, source) {
     var el = {
         tagName: String(tagName || "div").toUpperCase(),
+        nodeType: 1,
         id: attribute(source || "", "id"),
         value: attribute(source || "", "value"),
         className: attribute(source || "", "class"),
@@ -83,6 +84,10 @@ function element(tagName, source) {
     el.setAttribute = function (name, value) { this.attributes[name] = String(value); };
     el.removeAttribute = function (name) { delete this.attributes[name]; };
     el.appendChild = function (child) {
+        var previous = this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null;
+        if (previous) previous.nextSibling = child;
+        child.previousSibling = previous;
+        child.nextSibling = null;
         this.children.push(child);
         this.childNodes.push(child);
         child.parentNode = this;
@@ -188,16 +193,20 @@ function fakeServer() {
     };
 }
 
-function createConsole() {
+function createConsole(options) {
+    options = options || {};
     var elements = parseElements();
     var server = fakeServer();
     var document = {
         hidden: false,
-        documentElement: {},
+        documentElement: options.modernEditor ? { contentEditable: "" } : {},
         body: element("body", ""),
         getElementById: function (id) { return elements[id] || null; },
         getElementsByTagName: function () { return []; },
         createElement: function (tag) { return element(tag, ""); },
+        createTextNode: function (text) {
+            return { nodeType: 3, nodeValue: String(text), parentNode: null, previousSibling: null, nextSibling: null };
+        },
         addEventListener: function () {},
         removeEventListener: function () {},
         attachEvent: function () {},
@@ -733,6 +742,26 @@ function hasSetOperation(operations, property, value) {
     return false;
 }
 
+function styleBeforeOperation(operations, index, property) {
+    for (var i = index - 1; i >= 0; i--) {
+        if (operations[i].op === "set" && operations[i].property === property) return operations[i].value;
+        if (operations[i].op === "restore") break;
+    }
+    return undefined;
+}
+
+function appendRichText(document, parent, text) {
+    parent.appendChild(document.createTextNode(text));
+}
+
+function appendRichElement(document, parent, tagName, text, cssText) {
+    var el = document.createElement(tagName);
+    if (cssText) el.style.cssText = cssText;
+    if (text !== undefined && text !== null) appendRichText(document, el, text);
+    parent.appendChild(el);
+    return el;
+}
+
 function assertClose(actual, expected, message) {
     assert.ok(Math.abs(actual - expected) < 0.000001, (message || "numbers differ") + ": " + actual + " != " + expected);
 }
@@ -976,6 +1005,114 @@ function ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality() {
     assert.ok(HTML.indexOf("getImageData") < 0, "preview attempts to read browser pixels");
 }
 
+function ConsoleDualPreview_PreviewKeepsPartialRgbEditing() {
+    var c = createConsole();
+    c.api.applySmartWatermarkFlat(flatFixture({
+        wmOutline: true,
+        watermarkRefreshMs: 5000,
+        wmOutlineWidth: 4,
+        wmOutlineColorRgb: "9,8,7",
+        wmOutlineAlpha: 100
+    }));
+    var pickerBefore = c.elements.f_wmOutlineColorPicker.value;
+    assert.strictEqual(pickerBefore, "#090807");
+    assert.ok(c.elements.f_wmOutlineColorRgb.getAttribute("oninput").indexOf("onStyleChange") >= 0);
+    var entered = ["1", "1,", "1,2", "1,2,", "1,2,3"];
+    for (var i = 0; i < entered.length; i++) {
+        c.elements.f_wmOutlineColorRgb.value = entered[i];
+        c.context.onStyleChange();
+        assert.strictEqual(c.elements.f_wmOutlineColorRgb.value, entered[i], "preview normalized RGB while typing " + entered[i]);
+        assert.strictEqual(c.elements.f_wmOutlineColorPicker.value, pickerBefore, "preview changed the RGB picker during partial input");
+    }
+    var saved = c.api.buildSmartWatermarkFields();
+    assert.strictEqual(saved.wmOutlineColorRgb, "1,2,3", "explicit save did not retain completed RGB");
+    assert.strictEqual(saved.wmOutlineWidth, 4);
+    assert.strictEqual(saved.wmOutlineAlpha, 100);
+    c.elements.f_wmOutlineColorRgb.value = "7";
+    c.context.normalizeSmartWatermarkControls();
+    assert.strictEqual(c.elements.f_wmOutlineColorRgb.value, "1,2,3", "explicit normalization did not restore the last valid RGB");
+}
+
+function ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing() {
+    var c = createConsole();
+    c.api.applySmartWatermarkFlat(flatFixture({
+        wmOutline: true,
+        watermarkRefreshMs: 5000,
+        wmOutlineWidth: 4,
+        wmOutlineColorRgb: "9,8,7",
+        wmOutlineAlpha: 100
+    }));
+    var refreshEntered = ["6", "60", "600", "6000", "60000"];
+    for (var i = 0; i < refreshEntered.length; i++) {
+        c.elements.f_watermarkRefreshMs.value = refreshEntered[i];
+        c.context.onStyleChange();
+        assert.strictEqual(c.elements.f_watermarkRefreshMs.value, refreshEntered[i], "preview clamped refresh interval while typing");
+        assert.strictEqual(c.elements.f_watermarkRefreshMs.getAttribute("data-last-valid"), "5000", "preview changed refresh last-valid state");
+    }
+    var alphaEntered = ["2", "25", "255"];
+    for (var j = 0; j < alphaEntered.length; j++) {
+        c.elements.f_wmOutlineAlpha.value = alphaEntered[j];
+        c.context.onStyleChange();
+        assert.strictEqual(c.elements.f_wmOutlineAlpha.value, alphaEntered[j], "preview clamped outline alpha while typing");
+        assert.strictEqual(c.elements.f_wmOutlineAlpha.getAttribute("data-last-valid"), "100", "preview changed alpha last-valid state");
+    }
+    c.elements.f_wmOutlineWidth.value = "8";
+    c.context.onStyleChange();
+    assert.strictEqual(c.elements.f_wmOutlineWidth.value, "8");
+    assert.strictEqual(c.elements.f_wmOutlineWidth.getAttribute("data-last-valid"), "4", "preview changed width last-valid state");
+    var saved = c.api.buildSmartWatermarkFields();
+    assert.strictEqual(saved.watermarkRefreshMs, 60000);
+    assert.strictEqual(saved.wmOutlineWidth, 8);
+    assert.strictEqual(saved.wmOutlineAlpha, 255);
+    c.elements.f_watermarkRefreshMs.value = "999";
+    c.elements.f_wmOutlineAlpha.value = "999";
+    c.context.normalizeSmartWatermarkControls();
+    assert.strictEqual(c.elements.f_watermarkRefreshMs.value, "1000", "explicit normalization stopped clamping refresh");
+    assert.strictEqual(c.elements.f_wmOutlineAlpha.value, "255", "explicit normalization stopped clamping alpha");
+}
+
+function ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns() {
+    var c = createConsole({ modernEditor: true });
+    var document = c.context.document;
+    var editor = c.elements.templateEditor;
+    c.elements.f_fontFamily.value = "Rich Font";
+    c.elements.f_fontSize.value = "23";
+    c.elements.f_colorRgb.value = "9,20,31";
+    c.elements.f_adaptive.value = "0";
+    var first = appendRichElement(document, editor, "div", null, "text-align:center");
+    appendRichText(document, first, "Plain ");
+    appendRichElement(document, first, "b", "Bold");
+    appendRichElement(document, first, "span", "Color", "font-size:31px;color:#010203");
+    appendRichElement(document, first, "br");
+    appendRichText(document, first, "Second");
+    appendRichElement(document, editor, "div", "Third");
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    var serialized = c.api.buildSmartWatermarkFields().contentPattern;
+    assert.ok(serialized.indexOf("<div") >= 0 && serialized.indexOf("<b>Bold</b>") >= 0 && serialized.indexOf("<span") >= 0,
+        "modern editor fixture did not serialize rich HTML");
+    var operations = snapshotPreviewOperations(c, "previewCanvas1");
+    var expected = ["Plain ", "Bold", "Color", "Second", "Third"];
+    for (var i = 0; i < expected.length; i++) {
+        assert.ok(textOperations(operations, "fillText", expected[i]).length > 0, "rich text run was not drawn: " + expected[i]);
+    }
+    var fills = namedOperations(operations, "fillText");
+    for (var j = 0; j < fills.length; j++) {
+        assert.ok(!/<\/?(?:div|span|b|br)\b/i.test(String(fills[j].args[0])), "literal rich HTML tag was drawn: " + fills[j].args[0]);
+    }
+    var boldIndex = -1, colorIndex = -1;
+    for (var k = 0; k < operations.length; k++) {
+        if (operations[k].op === "fillText" && operations[k].args[0] === "Bold" && boldIndex < 0) boldIndex = k;
+        if (operations[k].op === "fillText" && operations[k].args[0] === "Color" && colorIndex < 0) colorIndex = k;
+    }
+    assert.strictEqual(styleBeforeOperation(operations, boldIndex, "font"), 'bold 23px "Rich Font"', "bold run style was lost");
+    assert.strictEqual(styleBeforeOperation(operations, colorIndex, "font"), '31px "Rich Font"', "span font size was lost");
+    assert.strictEqual(styleBeforeOperation(operations, colorIndex, "fillStyle"), "rgb(1,2,3)", "span color was lost");
+    var second = textOperations(operations, "fillText", "Second")[0];
+    var third = textOperations(operations, "fillText", "Third")[0];
+    assert.ok(second.args[2] < third.args[2], "modern block/BR content did not produce separate canvas lines");
+}
+
 var TESTS = [
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
@@ -986,7 +1123,10 @@ var TESTS = [
     { name: "ConsoleDualPreview_ReorderKeepsDeviceStateAndSignature", run: ConsoleDualPreview_ReorderKeepsDeviceStateAndSignature },
     { name: "ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat", run: ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat },
     { name: "ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge", run: ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge },
-    { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality }
+    { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality },
+    { name: "ConsoleDualPreview_PreviewKeepsPartialRgbEditing", run: ConsoleDualPreview_PreviewKeepsPartialRgbEditing },
+    { name: "ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing", run: ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing },
+    { name: "ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns", run: ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns }
 ];
 
 function main(args) {

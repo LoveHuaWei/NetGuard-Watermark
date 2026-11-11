@@ -1775,6 +1775,12 @@ table.data tr:hover td { background: #f8fbff; }
     el.setAttribute("data-last-valid", String(next));
     return next;
   }
+  function readSmartIntegerForPreview(id, defaultValue, min, max) {
+    var el = $(id);
+    if (!el) return defaultValue;
+    // 预览只读取候选值；输入中的部分数字不得被钳写或更新 last-valid。
+    return normalizeSmartInteger(el.value, smartIntegerPrevious(el, defaultValue, min, max), min, max);
+  }
   function normalizeOutlineColorInput(value) {
     if (value === undefined || value === null) throw new Error("RGB color must be a text value");
     var text = String(value).replace(/\s/g, "");
@@ -1845,22 +1851,26 @@ table.data tr:hover td { background: #f8fbff; }
     setOutlineColorValue(color);
     setOutlineControlsEnabled(!!outline && outline.value === "1");
   }
-  function buildSmartWatermarkFields() {
+  function buildSmartWatermarkFields(previewReadOnly) {
+    var readOnly = previewReadOnly === true;
+    var readInteger = readOnly ? readSmartIntegerForPreview : readSmartIntegerControl;
     var opacity255 = parseInt($("f_opacity").value, 10) || 22;
     var colorRgb = String($("f_colorRgb").value || "120,130,145").replace(/\s/g, "");
     var outline = $("f_outline").value === "1";
     var outlineColor;
     try { outlineColor = normalizeOutlineColorInput($("f_wmOutlineColorRgb").value); }
     catch (e) { outlineColor = _lastValidOutlineColorRgb; }
-    setOutlineColorValue(outlineColor);
-    setOutlineControlsEnabled(outline);
+    if (!readOnly) {
+      setOutlineColorValue(outlineColor);
+      setOutlineControlsEnabled(outline);
+    }
     return {
       enabled: $("f_watermark_enabled").value !== "0",
       wmOutline: outline,
-      watermarkRefreshMs: readSmartIntegerControl("f_watermarkRefreshMs", 1000, 1000, 60000),
-      wmOutlineWidth: readSmartIntegerControl("f_wmOutlineWidth", 0, 0, 8),
+      watermarkRefreshMs: readInteger("f_watermarkRefreshMs", 1000, 1000, 60000),
+      wmOutlineWidth: readInteger("f_wmOutlineWidth", 0, 0, 8),
       wmOutlineColorRgb: outlineColor,
-      wmOutlineAlpha: readSmartIntegerControl("f_wmOutlineAlpha", 0, 0, 255),
+      wmOutlineAlpha: readInteger("f_wmOutlineAlpha", 0, 0, 255),
       contentPattern: serializeTemplateEditor(),
       timeFormat: getSelectedTimeFormat(),
       lineSpacing: parseFloat($("f_lineSpacing").value) || 1.45,
@@ -3497,7 +3507,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   function buildDualPreviewEffectiveFlat() {
-    var vw = buildSmartWatermarkFields();
+    var vw = buildSmartWatermarkFields(true);
     return {
       dept: $("f_dept").value || "核心业务研发部",
       template: vw.contentPattern,
@@ -3556,6 +3566,90 @@ table.data tr:hover td { background: #f8fbff; }
       $("previewBucketLabel" + suffix).innerHTML = "bucket " + monitor.bucket;
       $("previewSourceLabel" + suffix).innerHTML = monitor.source;
     }
+  }
+  function dualPreviewDecodeEntities(text) {
+    return String(text || "")
+      .replace(/&#(\d+);/g, function (all, code) { return String.fromCharCode(parseInt(code, 10)); })
+      .replace(/&#x([0-9a-f]+);/gi, function (all, code) { return String.fromCharCode(parseInt(code, 16)); })
+      .split("&lt;").join("<").split("&gt;").join(">").split("&quot;").join('"')
+      .split("&#39;").join("'").split("&nbsp;").join(" ").split("&amp;").join("&");
+  }
+  function dualPreviewHtmlStyle(tagSource) {
+    var match = /\bstyle\s*=\s*"([^"]*)"/i.exec(tagSource), raw = match ? match[1] : "";
+    var map = {}, parts = raw.split(";");
+    for (var i = 0; i < parts.length; i++) {
+      var pos = parts[i].indexOf(":");
+      if (pos <= 0) continue;
+      var key = trimMark(parts[i].substring(0, pos)).toLowerCase();
+      var value = trimMark(parts[i].substring(pos + 1));
+      if (key) map[key] = value;
+    }
+    return map;
+  }
+  function dualPreviewSpanMarks(style) {
+    var open = "", close = "";
+    var size = templateFontSizeValue(style["font-size"] || "");
+    if (size) { open += "[size=" + parseInt(size, 10) + "]"; close = "[/size]" + close; }
+    var color = normalizeTemplateColor(style.color || "");
+    if (color) { open += "[color=" + hexToRgb(color) + "]"; close = "[/color]" + close; }
+    var weight = String(style["font-weight"] || "").toLowerCase();
+    if (weight === "bold" || /^[6-9]00$/.test(weight)) { open += "[b]"; close = "[/b]" + close; }
+    return { open: open, close: close };
+  }
+  function dualPreviewRichHtmlToLegacy(html) {
+    var source = String(html || "");
+    if (!/<[A-Za-z]/.test(source)) return source;
+    // 输入已经过 serializeTemplateEditor/sanitizeTemplateHtml；这里仅把白名单 HTML
+    // 转成现有 canvas run 语法，标签本身绝不作为文字绘制。
+    var tokens = source.split(/(<[^>]+>)/), output = "", inlineStack = [];
+    function blockBreak() {
+      if (output && output.charAt(output.length - 1) !== "\n") output += "\n";
+    }
+    for (var i = 0; i < tokens.length; i++) {
+      var token = tokens[i];
+      if (!token) continue;
+      if (token.charAt(0) !== "<" || token.charAt(token.length - 1) !== ">") {
+        output += dualPreviewDecodeEntities(token);
+        continue;
+      }
+      var match = /^<\s*(\/)?\s*([A-Za-z][A-Za-z0-9]*)[^>]*>$/.exec(token);
+      if (!match) continue;
+      var closing = !!match[1], tag = match[2].toLowerCase();
+      if (tag === "br") { if (!closing) output += "\n"; continue; }
+      if (tag === "b" || tag === "strong") {
+        if (!closing) { output += "[b]"; inlineStack.push({ tag: tag, close: "[/b]" }); }
+        else if (inlineStack.length) { output += inlineStack[inlineStack.length - 1].close; inlineStack.pop(); }
+        continue;
+      }
+      if (tag === "span") {
+        if (!closing) {
+          var marks = dualPreviewSpanMarks(dualPreviewHtmlStyle(token));
+          output += marks.open;
+          inlineStack.push({ tag: tag, close: marks.close });
+        } else {
+          for (var s = inlineStack.length - 1; s >= 0; s--) {
+            if (inlineStack[s].tag !== "span") continue;
+            output += inlineStack[s].close;
+            inlineStack.splice(s, 1);
+            break;
+          }
+        }
+        continue;
+      }
+      if (tag === "div" || tag === "p" || tag === "tr" || tag === "li") {
+        blockBreak();
+        if (!closing && (tag === "div" || tag === "p")) {
+          var style = dualPreviewHtmlStyle(token), align = String(style["text-align"] || "").toLowerCase();
+          if (align === "left" || align === "center" || align === "right") output += "[" + align + "]";
+        }
+        continue;
+      }
+      if (tag === "td" || tag === "th") {
+        if (!closing && output && output.charAt(output.length - 1) !== "\n") output += " ";
+      }
+      // table/ul/ol 及白名单中的其他壳标签只保留其文本和显式换行。
+    }
+    return output.replace(/\n$/, "");
   }
   function dualPreviewOutlineEnabled(flat) {
     return flat.wmOutline === true || flat.wmOutline === 1 || flat.wmOutline === "1";
@@ -3651,8 +3745,9 @@ table.data tr:hover td { background: #f8fbff; }
         var fontFamily = String(flat.fontFamily || "Microsoft YaHei");
         var lineSpacing = Number(flat.lineSpacing);
         if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
-        var text = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
-          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT).split("\\n").join("\n");
+        var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
+          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT);
+        var text = dualPreviewRichHtmlToLegacy(expanded).split("\\n").join("\n");
         var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
         var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
         var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
