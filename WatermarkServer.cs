@@ -3901,8 +3901,13 @@ namespace NetGuard.Server
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
                 string wm = ExtractJsonVal(json, "watermarkEnabled");
                 if (wm.Length > 0) sb.AppendLine("watermark_enabled=" + ((wm == "1" || wm.ToLower() == "true") ? "1" : "0"));
+                n = ParseIntRange(ExtractJsonVal(json, "watermarkRefreshMs"), 1000, 60000, -1); if (n >= 0) sb.AppendLine("watermark_refresh_ms=" + n);
                 string wmOutline = ExtractJsonVal(json, "wmOutline");
                 if (wmOutline.Length > 0) sb.AppendLine("wm_outline=" + ((wmOutline == "1" || wmOutline.ToLower() == "true") ? "1" : "0"));
+                n = ParseIntRange(ExtractJsonVal(json, "wmOutlineWidth"), 0, 8, -1); if (n >= 0) sb.AppendLine("wm_outline_width=" + n);
+                n = ParseIntRange(ExtractJsonVal(json, "wmOutlineAlpha"), 0, 255, -1); if (n >= 0) sb.AppendLine("wm_outline_alpha=" + n);
+                // 空描边颜色必须下行，明确恢复客户端自动双色描边。
+                sb.AppendLine("wm_outline_color_rgb=" + ExtractJsonVal(json, "wmOutlineColorRgb").Replace("\r", "").Replace("\n", ""));
                 KvPut(sb, "screenshot_policy", ExtractJsonVal(json, "screenshotPolicy"));
                 string anti = ExtractJsonVal(json, "antiCapture");
                 if (anti.Length > 0) sb.AppendLine("anti_capture=" + ((anti == "1" || anti.ToLower() == "true") ? "1" : "0"));
@@ -5080,6 +5085,43 @@ namespace NetGuard.Server
             catch { return false; }
         }
 
+        private static string PolicyFieldSource(string policyJson,
+            string visibleWatermark, string currentFlat, string key)
+        {
+            if (HasJsonField(visibleWatermark, key)) return visibleWatermark;
+            if (HasJsonField(policyJson, key)) return policyJson;
+            if (HasJsonField(currentFlat, key)) return currentFlat;
+            return "{}";
+        }
+
+        private static int CanonicalPolicyInt(string source, string key,
+            int defaultValue, int minimum, int maximum)
+        {
+            double value = ExtractJsonNumber(source, key);
+            if (double.IsNaN(value) || double.IsInfinity(value)) return defaultValue;
+            if (value < minimum) return minimum;
+            if (value > maximum) return maximum;
+            return (int)Math.Round(value);
+        }
+
+        private static string CanonicalOutlineColor(string source)
+        {
+            string raw = ExtractJsonString(source, "wmOutlineColorRgb").Trim();
+            if (raw.Length == 0) return "";
+            string[] channels = raw.Split(',');
+            if (channels.Length != 3) return "";
+            int[] values = new int[3];
+            for (int i = 0; i < channels.Length; i++)
+            {
+                if (!int.TryParse(channels[i].Trim(), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out values[i]) || values[i] < 0 || values[i] > 255)
+                    return "";
+            }
+            return values[0].ToString(System.Globalization.CultureInfo.InvariantCulture) + "," +
+                values[1].ToString(System.Globalization.CultureInfo.InvariantCulture) + "," +
+                values[2].ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         // 从控制台提交的策略 JSON 中提取终端需要的扁平水印配置 (心跳响应使用)
         private static string PolicyVal(string policyJson, string currentFlat, string key, string fallback)
         {
@@ -5101,6 +5143,19 @@ namespace NetGuard.Server
         {
             if (string.IsNullOrEmpty(policyJson)) policyJson = "{}";
             if (currentFlat == null) currentFlat = "{}";
+
+            string visibleWatermark = ExtractRawJsonObject(policyJson, "visibleWatermark");
+            int watermarkRefreshMs = CanonicalPolicyInt(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "watermarkRefreshMs"),
+                "watermarkRefreshMs", 1000, 1000, 60000);
+            int wmOutlineWidth = CanonicalPolicyInt(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "wmOutlineWidth"),
+                "wmOutlineWidth", 0, 0, 8);
+            int wmOutlineAlpha = CanonicalPolicyInt(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "wmOutlineAlpha"),
+                "wmOutlineAlpha", 0, 0, 255);
+            string wmOutlineColorRgb = CanonicalOutlineColor(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "wmOutlineColorRgb"));
 
             // 1) 文本模板与部门 (字符串 —— 旧逻辑本就支持)
             // 控制台原件使用 visibleWatermark.contentPattern; flat/API 调用使用 template。
@@ -5147,7 +5202,9 @@ namespace NetGuard.Server
             if (fontSize < 8) fontSize = 8;
             if (fontSize > 60) fontSize = 60;
 
-            string fontFamily = PolicyVal(policyJson, currentFlat, "fontFamily", "Microsoft YaHei");
+            string fontSource = PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "fontFamily");
+            string fontFamily = ExtractJsonString(fontSource, "fontFamily");
+            if (fontFamily.Length == 0) fontFamily = "Microsoft YaHei";
 
             // 3) 加粗: 新字段 fontWeight ("bold"/"normal"), 兼容旧 isBold 布尔
             bool isBold = false;
@@ -5232,7 +5289,6 @@ namespace NetGuard.Server
             else if (HasJsonField(currentFlat, "adaptiveColor")) adaptive = ExtractJsonBool(currentFlat, "adaptiveColor");
             else adaptive = true;
 
-            string visibleWatermark = ExtractRawJsonObject(policyJson, "visibleWatermark");
             bool watermarkEnabled;
             if (HasJsonField(policyJson, "watermarkEnabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermarkEnabled");
             else if (HasJsonField(policyJson, "watermark_enabled")) watermarkEnabled = ExtractJsonBool(policyJson, "watermark_enabled");
@@ -5242,10 +5298,8 @@ namespace NetGuard.Server
             else watermarkEnabled = true;
 
             // 平铺文字描边默认关闭: 旧策略缺键时保持细字单遍填充。
-            bool wmOutline;
-            if (HasJsonField(policyJson, "wmOutline")) wmOutline = ExtractJsonBool(policyJson, "wmOutline");
-            else if (HasJsonField(currentFlat, "wmOutline")) wmOutline = ExtractJsonBool(currentFlat, "wmOutline");
-            else wmOutline = false;
+            string wmOutlineSource = PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "wmOutline");
+            bool wmOutline = HasJsonField(wmOutlineSource, "wmOutline") && ExtractJsonBool(wmOutlineSource, "wmOutline");
 
             // 7) 右上角标语模块 (v2.9): 与平铺水印相互独立的第二个模块, 字段缺失时回退旧值/默认
             bool badgeEnabled;
@@ -5365,7 +5419,11 @@ namespace NetGuard.Server
             sbFlat.Append("  \"screenshotPolicy\": ").Append(JsonQuote(screenshotPolicy)).Append(",\n");
             sbFlat.Append("  \"adaptiveColor\": ").Append(adaptive ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"watermarkEnabled\": ").Append(watermarkEnabled ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"watermarkRefreshMs\": ").Append(watermarkRefreshMs).Append(",\n");
             sbFlat.Append("  \"wmOutline\": ").Append(wmOutline ? "true" : "false").Append(",\n");
+            sbFlat.Append("  \"wmOutlineWidth\": ").Append(wmOutlineWidth).Append(",\n");
+            sbFlat.Append("  \"wmOutlineColorRgb\": ").Append(JsonQuote(wmOutlineColorRgb)).Append(",\n");
+            sbFlat.Append("  \"wmOutlineAlpha\": ").Append(wmOutlineAlpha).Append(",\n");
             sbFlat.Append("  \"badgeEnabled\": ").Append(badgeEnabled ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHideOnHover\": ").Append(badgeHideOnHover ? "true" : "false").Append(",\n");
             sbFlat.Append("  \"badgeHoverAction\": ").Append(JsonQuote(badgeHoverAction)).Append(",\n");
@@ -5399,11 +5457,12 @@ namespace NetGuard.Server
         // ══════════════════════════════════════════════════════════════
         private static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "timeFormat", "fontFamily", "colorRgb", "screenshotPolicy",
-            "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
+            "wmOutlineColorRgb", "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
         private static readonly string[] FlatNumberFields = new string[] {
             "opacity", "fontSize", "lineSpacing", "spacingX", "spacingY", "angle",
+            "watermarkRefreshMs", "wmOutlineWidth", "wmOutlineAlpha",
             "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
             "badgeBgAlpha", "badgeTextAlpha",
             "tileOffsetX", "tileOffsetY", "adaptiveStrength",   // v3.0.2: 补齐——否则定向策略丢失三键
@@ -5417,6 +5476,7 @@ namespace NetGuard.Server
         {
             switch (key)
             {
+                case "wmOutlineColorRgb": return "";
                 case "opacity": return "31";                 // 0.12 * 255，同 BuildFlatConfigFromPolicy
                 case "fontSize": return "16";
                 case "lineSpacing": return "1.45";
@@ -5426,6 +5486,9 @@ namespace NetGuard.Server
                 case "tileOffsetX": return "-100";
                 case "tileOffsetY": return "40";
                 case "adaptiveStrength": return "80";
+                case "watermarkRefreshMs": return "1000";
+                case "wmOutlineWidth": return "0";
+                case "wmOutlineAlpha": return "0";
                 case "badgeFontSize": return "17";
                 case "badgeMarginRight": return "40";
                 case "badgeMarginTop": return "14";
