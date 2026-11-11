@@ -1113,6 +1113,41 @@ function ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns() {
     assert.ok(second.args[2] < third.args[2], "modern block/BR content did not produce separate canvas lines");
 }
 
+function ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce() {
+    function renderModernText(text) {
+        var c = createConsole({ modernEditor: true });
+        appendRichText(c.context.document, c.elements.templateEditor, text);
+        resetDualCanvasOperations(c);
+        c.context.renderPreview();
+        return {
+            serialized: c.api.buildSmartWatermarkFields().contentPattern,
+            operations: snapshotPreviewOperations(c, "previewCanvas1")
+        };
+    }
+    var ordinary = renderModernText("R&D");
+    assert.strictEqual(ordinary.serialized, "R&amp;D");
+    assert.ok(textOperations(ordinary.operations, "fillText", "R&D").length > 0, "entity-only modern text was not decoded");
+    assert.strictEqual(textOperations(ordinary.operations, "fillText", "R&amp;D").length, 0, "serialized entity was drawn literally");
+    var literalEntity = renderModernText("R&amp;D");
+    assert.strictEqual(literalEntity.serialized, "R&amp;amp;D");
+    assert.ok(textOperations(literalEntity.operations, "fillText", "R&amp;D").length > 0, "double-escaped modern text was not decoded exactly once");
+    assert.strictEqual(textOperations(literalEntity.operations, "fillText", "R&amp;amp;D").length, 0, "serialized double escape was drawn literally");
+    assert.strictEqual(textOperations(literalEntity.operations, "fillText", "R&D").length, 0, "modern text was decoded more than once");
+}
+
+function ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral() {
+    var c = createConsole();
+    var raw = "<b>text</b> & R&amp;D";
+    c.elements.f_template.value = raw;
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    assert.strictEqual(c.api.buildSmartWatermarkFields().contentPattern, raw, "legacy serializer changed raw text");
+    var operations = snapshotPreviewOperations(c, "previewCanvas1");
+    assert.ok(textOperations(operations, "fillText", raw).length > 0, "legacy raw tags/entities were not drawn literally");
+    assert.strictEqual(textOperations(operations, "fillText", "text").length, 0, "legacy literal <b> was consumed as formatting");
+    assert.strictEqual(textOperations(operations, "fillText", "R&D").length, 0, "legacy entity was decoded");
+}
+
 var TESTS = [
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
@@ -1126,7 +1161,9 @@ var TESTS = [
     { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality },
     { name: "ConsoleDualPreview_PreviewKeepsPartialRgbEditing", run: ConsoleDualPreview_PreviewKeepsPartialRgbEditing },
     { name: "ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing", run: ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing },
-    { name: "ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns", run: ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns }
+    { name: "ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns", run: ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns },
+    { name: "ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce", run: ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce },
+    { name: "ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral", run: ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral }
 ];
 
 function main(args) {

@@ -3344,7 +3344,7 @@ table.data tr:hover td { background: #f8fbff; }
   /* ── 双显示器确定性预览模型：只消费平铺水印 effective flat，不读取标语策略。 ── */
   var DUAL_PREVIEW_STYLE_KEYS = ["dept", "template", "timeFormat", "lineSpacing", "opacity", "fontSize",
     "fontFamily", "isBold", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha", "colorRgb",
-    "angle", "spacingX", "spacingY", "tileOffsetX", "tileOffsetY", "adaptiveStrength", "adaptiveColor", "watermarkEnabled"];
+    "angle", "spacingX", "spacingY", "tileOffsetX", "tileOffsetY", "adaptiveStrength", "adaptiveColor", "watermarkEnabled", "templateIsHtml"];
   var _dualPreviewOrderReversed = false;
 
   function dualPreviewNumber(value, fallback) {
@@ -3529,7 +3529,8 @@ table.data tr:hover td { background: #f8fbff; }
       tileOffsetY: vw.tileOffsetY,
       adaptiveStrength: vw.adaptiveStrength,
       adaptiveColor: $("f_adaptive").value === "1",
-      watermarkEnabled: vw.enabled
+      watermarkEnabled: vw.enabled,
+      templateIsHtml: templateEditorSupported
     };
   }
   function dualPreviewControlInputs() {
@@ -3598,7 +3599,8 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function dualPreviewRichHtmlToLegacy(html) {
     var source = String(html || "");
-    if (!/<[A-Za-z]/.test(source)) return source;
+    // 现代纯文本没有标签，但也已经过一次 HTML 实体转义；仅解码一次且不再解析解码结果。
+    if (!/<[A-Za-z]/.test(source)) return dualPreviewDecodeEntities(source);
     // 输入已经过 serializeTemplateEditor/sanitizeTemplateHtml；这里仅把白名单 HTML
     // 转成现有 canvas run 语法，标签本身绝不作为文字绘制。
     var tokens = source.split(/(<[^>]+>)/), output = "", inlineStack = [];
@@ -3747,7 +3749,8 @@ table.data tr:hover td { background: #f8fbff; }
         if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
         var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
           flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT);
-        var text = dualPreviewRichHtmlToLegacy(expanded).split("\\n").join("\n");
+        // 只有现代编辑器产出的 sanitized HTML 可进入转换器；legacy 原文（含 <b>/实体）保持字面值。
+        var text = (flat.templateIsHtml === true ? dualPreviewRichHtmlToLegacy(expanded) : expanded).split("\\n").join("\n");
         var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
         var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
         var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
