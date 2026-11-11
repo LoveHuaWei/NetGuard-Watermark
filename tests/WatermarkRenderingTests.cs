@@ -52,7 +52,12 @@ internal static class WatermarkRenderingTests
         new TestEntry("Compose_BadgesUseCanonicalTopologyAndHoverOwnership", Compose_BadgesUseCanonicalTopologyAndHoverOwnership),
         new TestEntry("Compose_PeriodFailureUsesPerBucketVectorAndOneFrame", Compose_PeriodFailureUsesPerBucketVectorAndOneFrame),
         new TestEntry("Compose_SingleMonitorUsesLegacyPathAndMatchesGolden", Compose_SingleMonitorUsesLegacyPathAndMatchesGolden),
-        new TestEntry("Frame_EmptyTopologyDoesNotClearOrPresent", Frame_EmptyTopologyDoesNotClearOrPresent)
+        new TestEntry("Frame_EmptyTopologyDoesNotClearOrPresent", Frame_EmptyTopologyDoesNotClearOrPresent),
+        new TestEntry("Schedule_60000MsOtherDutiesCauseNoContentRedraw", Schedule_60000MsOtherDutiesCauseNoContentRedraw),
+        new TestEntry("Schedule_DirtyEventsAreImmediateAndCoalesced", Schedule_DirtyEventsAreImmediateAndCoalesced),
+        new TestEntry("Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff", Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff),
+        new TestEntry("Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate", Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate),
+        new TestEntry("Diagnostics_SampleFrameUlwWatchdogAreDistinct", Diagnostics_SampleFrameUlwWatchdogAreDistinct)
     };
 
     private static TopologySnapshot OneMonitorTopology(MonitorKey key)
@@ -160,9 +165,11 @@ internal static class WatermarkRenderingTests
         private readonly List<Bitmap> _live = new List<Bitmap>();
         public bool FailPeriods;
         public bool FailNextPeriod;
+        public bool FailNextFrame;
         public int CreateCount;
         public int PeriodCreateCount;
         public int PeriodAllocationFailureCount;
+        public int FrameAllocationFailureCount;
 
         public int LiveFrameCount
         {
@@ -209,6 +216,12 @@ internal static class WatermarkRenderingTests
                     throw new OutOfMemoryException("injected period allocation failure");
                 }
             }
+            else if (FailNextFrame)
+            {
+                FailNextFrame = false;
+                FrameAllocationFailureCount++;
+                throw new OutOfMemoryException("injected frame allocation failure");
+            }
             Bitmap bitmap = new Bitmap(width, height, format);
             _live.Add(bitmap);
             return bitmap;
@@ -228,6 +241,7 @@ internal static class WatermarkRenderingTests
     private sealed class FakeLayeredFramePresenter : ILayeredFramePresenter
     {
         public readonly List<FrameSnapshot> Frames = new List<FrameSnapshot>();
+        public readonly List<FrameSnapshot> PresentedFrames = new List<FrameSnapshot>();
         public int Win32Error = 0;
         public bool Succeeds = true;
 
@@ -236,11 +250,63 @@ internal static class WatermarkRenderingTests
             get { return Frames.Count == 0 ? null : Frames[Frames.Count - 1]; }
         }
 
+        public FrameSnapshot LastPresentedFrame
+        {
+            get { return PresentedFrames.Count == 0 ? null : PresentedFrames[PresentedFrames.Count - 1]; }
+        }
+
         public bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error)
         {
-            Frames.Add(CaptureFrame(frame, virtualBounds));
+            FrameSnapshot snapshot = CaptureFrame(frame, virtualBounds);
+            Frames.Add(snapshot);
+            if (Succeeds) PresentedFrames.Add(snapshot);
             win32Error = Win32Error;
             return Succeeds;
+        }
+    }
+
+    private sealed class FakeRenderClock : IRenderClock
+    {
+        public FakeRenderClock()
+        {
+            UtcNow = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        }
+
+        public DateTime UtcNow { get; set; }
+
+        public void AdvanceMs(int milliseconds)
+        {
+            UtcNow = UtcNow.AddMilliseconds(milliseconds);
+        }
+    }
+
+    private sealed class DiagnosticEntry
+    {
+        public string Category;
+        public string TransitionName;
+        public string Fields;
+    }
+
+    private sealed class CollectingRenderDiagnostics : IRenderDiagnostics
+    {
+        public readonly List<DiagnosticEntry> Entries = new List<DiagnosticEntry>();
+        public readonly List<string> Messages = new List<string>();
+
+        public void Transition(string category, string transitionName, string structuredFields)
+        {
+            Entries.Add(new DiagnosticEntry { Category = category, TransitionName = transitionName, Fields = structuredFields });
+        }
+
+        public void Write(string message)
+        {
+            Messages.Add(message);
+        }
+
+        public int Count(string category)
+        {
+            int count = 0;
+            for (int i = 0; i < Entries.Count; i++) if (Entries[i].Category == category) count++;
+            return count;
         }
     }
 
@@ -284,6 +350,40 @@ internal static class WatermarkRenderingTests
         FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
         if (field == null) throw new Exception("missing rendering test field " + name);
         return field.GetValue(target);
+    }
+
+    private static void SetPrivateStaticField(Type target, string name, object value)
+    {
+        FieldInfo field = target.GetField(name, BindingFlags.Static | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("missing rendering test static field " + name);
+        field.SetValue(null, value);
+    }
+
+    private static object GetPrivateStaticField(Type target, string name)
+    {
+        FieldInfo field = target.GetField(name, BindingFlags.Static | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("missing rendering test static field " + name);
+        return field.GetValue(null);
+    }
+
+    private static RenderDutyScheduler Scheduler(WatermarkForm form)
+    {
+        return (RenderDutyScheduler)GetPrivateField(form, "_renderDutyScheduler");
+    }
+
+    private static RenderDiagnosticSnapshot DiagnosticSnapshot(WatermarkForm form)
+    {
+        return (RenderDiagnosticSnapshot)GetPrivateField(form, "_renderDiagnosticSnapshot");
+    }
+
+    private static string PresentedSignature(WatermarkForm form)
+    {
+        return (string)GetPrivateField(form, "_presentedRenderSig");
+    }
+
+    private static Rectangle PresentedBounds(WatermarkForm form)
+    {
+        return (Rectangle)GetPrivateField(form, "_presentedRenderBounds");
     }
 
     private static RenderOperationStats Stats(WatermarkForm form)
@@ -482,7 +582,7 @@ internal static class WatermarkRenderingTests
 
             Dictionary<MonitorKey, bool> hover = (Dictionary<MonitorKey, bool>)GetPrivateField(form, "_badgeHoverByMonitorKey");
             hover[left] = true;
-            SetPrivateField(form, "_lastRenderSig", "");
+            SetPrivateField(form, "_presentedRenderSig", "");
             form.RedrawLayeredWatermark();
             List<bool> projection = (List<bool>)GetPrivateField(form, "_badgeHoverHiddenPer");
             Assert(projection != null && projection.Count == 2 && projection[0] && !projection[1],
@@ -664,6 +764,290 @@ internal static class WatermarkRenderingTests
                 ComposeCount(form) == 0, "empty topology changed the presented sequence or allocated a frame");
         }
         finally { form.Dispose(); }
+    }
+
+    private static void Schedule_60000MsOtherDutiesCauseNoContentRedraw()
+    {
+        FakeRenderClock clock = new FakeRenderClock();
+        RenderDutyScheduler scheduler = new RenderDutyScheduler(clock);
+        scheduler.SetContentInterval(60000);
+        scheduler.SetContentInterval(0);
+        scheduler.SetContentInterval(60001);
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 64, 64));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, false, false);
+        int redraws = 0;
+        try
+        {
+            for (int elapsed = 100; elapsed < 60000; elapsed += 100)
+            {
+                clock.AdvanceMs(100);
+                bool otherDuty = elapsed % 300 == 0 || elapsed % 200 == 0 ||
+                    elapsed % 1000 == 0 || elapsed % 500 == 0;
+                if (!otherDuty) continue;
+                Assert(!scheduler.ConsumeImmediateRedraw(), "TopMost/hover/WDA/UI duty marked an immediate redraw at " + elapsed + " ms");
+                Assert(!scheduler.ConsumeContentTick(), "TopMost/hover/WDA/UI duty caused content redraw at " + elapsed + " ms");
+            }
+            clock.AdvanceMs(99);
+            Assert(!scheduler.ConsumeContentTick(), "content tick was due at 59999 ms");
+            clock.AdvanceMs(1);
+            if (scheduler.ConsumeContentTick())
+            {
+                redraws++;
+                form.SafeRedrawLayeredWatermark();
+            }
+            Assert(redraws == 1 && Stats(form).FrameClearCount == 1 && presenter.Frames.Count == 1,
+                "60000 ms content duty did not produce exactly one real redraw");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Schedule_DirtyEventsAreImmediateAndCoalesced()
+    {
+        FakeRenderClock clock = new FakeRenderClock();
+        RenderDutyScheduler scheduler = new RenderDutyScheduler(clock);
+        RenderDirtyReason[] reasons = new RenderDirtyReason[]
+        {
+            RenderDirtyReason.Startup, RenderDirtyReason.Policy, RenderDirtyReason.Topology,
+            RenderDirtyReason.Hover, RenderDirtyReason.BucketChanged
+        };
+        for (int i = 0; i < reasons.Length; i++)
+        {
+            scheduler.MarkDirty(reasons[i]);
+            Assert(scheduler.ConsumeImmediateRedraw(), reasons[i] + " did not request immediate redraw");
+            Assert(!scheduler.ConsumeImmediateRedraw(), reasons[i] + " was consumed more than once");
+        }
+
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 64, 64));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, false, false);
+        try
+        {
+            for (int repeat = 0; repeat < 2; repeat++)
+                for (int i = 0; i < reasons.Length; i++) scheduler.MarkDirty(reasons[i]);
+            int redraws = 0;
+            if (scheduler.ConsumeImmediateRedraw())
+            {
+                redraws++;
+                form.SafeRedrawLayeredWatermark();
+            }
+            Assert(!scheduler.ConsumeImmediateRedraw(), "coalesced events produced a second immediate token");
+            Assert(redraws == 1 && Stats(form).FrameClearCount == 1 && presenter.Frames.Count == 1,
+                "events repeated before BeginInvoke did not coalesce into one real redraw");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void ExpectRetry(RenderDutyScheduler scheduler, FakeRenderClock clock, int delayMs)
+    {
+        clock.AdvanceMs(delayMs - 1);
+        Assert(!scheduler.ConsumeUlwRetry(), "ULW retry fired before " + delayMs + " ms");
+        clock.AdvanceMs(1);
+        Assert(scheduler.ConsumeUlwRetry(), "ULW retry did not fire at " + delayMs + " ms");
+    }
+
+    private static void Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 320, 240));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, false, false);
+        FakeRenderClock clock = new FakeRenderClock();
+        SetPrivateField(form, "_renderDutyScheduler", new RenderDutyScheduler(clock));
+        RenderDutyScheduler scheduler = Scheduler(form);
+        scheduler.SetContentInterval(60000);
+        try
+        {
+            form.SafeRedrawLayeredWatermark();
+            string presented = PresentedSignature(form);
+            Rectangle presentedBounds = PresentedBounds(form);
+            Assert(Stats(form).PresentedSequence == 1 && presenter.PresentedFrames.Count == 1,
+                "test fixture did not commit its initial presentation");
+
+            SetPrivateField(form, "_opacity", 23);
+            presenter.Succeeds = false;
+            presenter.Win32Error = 5;
+            form.SafeRedrawLayeredWatermark();
+            Assert(Stats(form).PresentedSequence == 1 && PresentedSignature(form) == presented &&
+                PresentedBounds(form).Equals(presentedBounds) && presenter.PresentedFrames.Count == 1,
+                "Win32 5 changed the presented signature, bounds, or sequence");
+
+            int[] delays = new int[] { 1000, 2000, 4000, 5000, 5000 };
+            for (int i = 0; i < delays.Length; i++)
+            {
+                ExpectRetry(scheduler, clock, delays[i]);
+                form.SafeRedrawLayeredWatermark();
+                Assert(Stats(form).PresentedSequence == 1 && PresentedSignature(form) == presented &&
+                    presenter.PresentedFrames.Count == 1, "failed retry committed a presentation at index " + i);
+            }
+
+            clock.AdvanceMs(60000);
+            int attempts = presenter.Frames.Count;
+            Assert(!scheduler.ConsumeContentTick(), "content tick bypassed the pending ULW backoff");
+            Assert(presenter.Frames.Count == attempts, "content tick caused a redraw during ULW backoff");
+
+            scheduler.MarkDirty(RenderDirtyReason.Policy);
+            Assert(scheduler.ConsumeImmediateRedraw(), "policy dirty did not bypass ULW retry immediately");
+            presenter.Succeeds = true;
+            form.SafeRedrawLayeredWatermark();
+            Assert(Stats(form).PresentedSequence == 2 && presenter.PresentedFrames.Count == 2 &&
+                PresentedSignature(form) != presented, "successful recovery did not commit exactly one candidate");
+
+            SetPrivateField(form, "_opacity", 24);
+            presenter.Succeeds = false;
+            form.SafeRedrawLayeredWatermark();
+            Bitmap previousManagedFrame = (Bitmap)GetPrivateField(form, "_frameBitmap");
+            previousManagedFrame.Dispose();
+            SetPrivateField(form, "_frameBitmap", null);
+            factory.FailNextFrame = true;
+            scheduler.MarkDirty(RenderDirtyReason.Policy);
+            Assert(scheduler.ConsumeImmediateRedraw(), "policy dirty did not bypass the reset 1000 ms retry");
+            form.SafeRedrawLayeredWatermark();
+            Assert(Stats(form).PresentedSequence == 2 && factory.FrameAllocationFailureCount == 1,
+                "test fixture did not inject a frame failure during immediate retry");
+            ExpectRetry(scheduler, clock, 1000);
+            presenter.Succeeds = true;
+            form.SafeRedrawLayeredWatermark();
+            Assert(Stats(form).PresentedSequence == 3 && presenter.PresentedFrames.Count == 3,
+                "successful ULW did not reset retry backoff to 1000 ms");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate()
+    {
+        MonitorKey original = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1920, 1080));
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(original), factory, presenter, false, false);
+        FakeRenderClock clock = new FakeRenderClock();
+        SetPrivateField(form, "_renderDutyScheduler", new RenderDutyScheduler(clock));
+        try
+        {
+            form.SafeRedrawLayeredWatermark();
+            string presented = PresentedSignature(form);
+            TopologySnapshot resized = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[]
+            {
+                original, new MonitorKey("DISPLAY2", new Rectangle(1920, 0, 1920, 1080))
+            }), 2L);
+            SetPrivateField(form, "_renderTopologyOverride", resized);
+            presenter.Succeeds = false;
+            presenter.Win32Error = 5;
+            form.SafeRedrawLayeredWatermark();
+
+            Assert(PresentedSignature(form) == presented &&
+                PresentedBounds(form).Equals(new Rectangle(0, 0, 1920, 1080)) &&
+                Stats(form).PresentedSequence == 1 && presenter.PresentedFrames.Count == 1,
+                "failed 3840x1080 candidate replaced the 1920x1080 presentation");
+            Assert(presenter.LastPresentedFrame.VirtualBounds.Equals(new Rectangle(0, 0, 1920, 1080)),
+                "last successfully presented OS frame was not preserved");
+            Assert(Object.ReferenceEquals(GetPrivateField(form, "_candidateTopology"), resized) &&
+                ((Rectangle)GetPrivateField(form, "_candidateRenderBounds")).Equals(new Rectangle(0, 0, 3840, 1080)),
+                "failed resize did not retain the candidate topology/dimensions");
+
+            Scheduler(form).MarkDirty(RenderDirtyReason.Topology);
+            Assert(Scheduler(form).ConsumeImmediateRedraw(), "topology dirty did not bypass resize retry delay");
+            presenter.Succeeds = true;
+            form.SafeRedrawLayeredWatermark();
+            Assert(Stats(form).PresentedSequence == 2 && presenter.PresentedFrames.Count == 2 &&
+                PresentedBounds(form).Equals(new Rectangle(0, 0, 3840, 1080)) &&
+                presenter.LastPresentedFrame.VirtualBounds.Equals(new Rectangle(0, 0, 3840, 1080)),
+                "topology dirty did not retry and commit the retained 3840x1080 candidate");
+        }
+        finally { form.Dispose(); }
+    }
+
+    private static void Diagnostics_SampleFrameUlwWatchdogAreDistinct()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        CollectingRenderDiagnostics diagnostics = new CollectingRenderDiagnostics();
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, false, false);
+        SetPrivateField(form, "_renderDiagnostics", diagnostics);
+        RenderDiagnosticSnapshot snapshot = DiagnosticSnapshot(form);
+        string previousUiOperation = (string)GetPrivateStaticField(typeof(WatermarkForm), "_uiLastOperation");
+        AffinitySessionTracker tracker = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        sampler.Fail(key, "GDI capture failed");
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); }, diagnostics, snapshot);
+        try
+        {
+            worker.RunOnce();
+            Assert(diagnostics.Count("sample") == 1 && diagnostics.Count("ulw") == 0,
+                "sample failure was missing or misattributed to ULW");
+
+            factory.FailNextFrame = true;
+            form.SafeRedrawLayeredWatermark();
+            Assert(diagnostics.Count("frame") == 1 && diagnostics.Count("ulw") == 0,
+                "frame failure was missing or misattributed to ULW");
+
+            presenter.Succeeds = false;
+            presenter.Win32Error = 5;
+            form.SafeRedrawLayeredWatermark();
+            SetPrivateStaticField(typeof(WatermarkForm), "_uiLastOperation", "frame-build");
+            form.ReportUiWatchdogStall(3.5);
+        }
+        finally
+        {
+            SetPrivateStaticField(typeof(WatermarkForm), "_uiLastOperation", previousUiOperation);
+            worker.Dispose();
+            form.Dispose();
+        }
+
+        Assert(diagnostics.Entries.Count == 4 && diagnostics.Count("sample") == 1 &&
+            diagnostics.Count("frame") == 1 && diagnostics.Count("ulw") == 1 && diagnostics.Count("watchdog") == 1,
+            "injected failures did not emit exactly one sample/frame/ULW/watchdog transition");
+        DiagnosticEntry sample = diagnostics.Entries[0];
+        DiagnosticEntry frame = diagnostics.Entries[1];
+        DiagnosticEntry ulw = diagnostics.Entries[2];
+        DiagnosticEntry watchdog = diagnostics.Entries[3];
+        Assert(sample.Category == "sample" && sample.Fields.IndexOf("key=", StringComparison.Ordinal) >= 0 &&
+            sample.Fields.IndexOf("generation=1", StringComparison.Ordinal) >= 0 &&
+            sample.Fields.IndexOf("wda=NonBlock", StringComparison.Ordinal) >= 0 &&
+            sample.Fields.IndexOf("trust=CaptureFailed", StringComparison.Ordinal) >= 0 &&
+            sample.Fields.IndexOf("bucketSource=Fallback", StringComparison.Ordinal) >= 0 &&
+            sample.Fields.IndexOf("error=", StringComparison.Ordinal) >= 0, "sample diagnostics omitted required attribution fields");
+        Assert(frame.Fields.IndexOf("topology=", StringComparison.Ordinal) >= 0 &&
+            frame.Fields.IndexOf("dimensions=640x540", StringComparison.Ordinal) >= 0 &&
+            frame.Fields.IndexOf("bytes=1382400", StringComparison.Ordinal) >= 0 &&
+            frame.Fields.IndexOf("error=OutOfMemoryException", StringComparison.Ordinal) >= 0,
+            "frame diagnostics omitted topology/dimensions/bytes/error: " + frame.Fields);
+        Assert(ulw.Fields.IndexOf("win32=5", StringComparison.Ordinal) >= 0 &&
+            ulw.Fields.IndexOf("retry=1000", StringComparison.Ordinal) >= 0 &&
+            ulw.Fields.IndexOf("presented=0", StringComparison.Ordinal) >= 0 &&
+            ulw.Fields.IndexOf("dimensions=640x540", StringComparison.Ordinal) >= 0,
+            "ULW diagnostics omitted Win32/retry/presented/dimensions: " + ulw.Fields);
+        Assert(watchdog.Fields.IndexOf("lastOp=frame-build", StringComparison.Ordinal) >= 0 &&
+            watchdog.Fields.IndexOf("sampleSeq=1", StringComparison.Ordinal) >= 0 &&
+            watchdog.Fields.IndexOf("frameSeq=2", StringComparison.Ordinal) >= 0 &&
+            watchdog.Fields.IndexOf("ulwSeq=1", StringComparison.Ordinal) >= 0 &&
+            watchdog.Fields.IndexOf("presentedSeq=0", StringComparison.Ordinal) >= 0,
+            "watchdog diagnostics omitted lastOp or phase sequences: " + watchdog.Fields);
+        for (int i = 0; i < diagnostics.Entries.Count; i++)
+        {
+            string fields = diagnostics.Entries[i].Fields;
+            Assert(fields.IndexOf("pixels=", StringComparison.OrdinalIgnoreCase) < 0 &&
+                fields.IndexOf("rgba=", StringComparison.OrdinalIgnoreCase) < 0 &&
+                fields.IndexOf("DEADBEEF", StringComparison.OrdinalIgnoreCase) < 0,
+                "diagnostic event contained captured pixel data");
+        }
+
+        FakeRenderClock rateClock = new FakeRenderClock();
+        CollectingRenderDiagnostics rateLog = new CollectingRenderDiagnostics();
+        RateLimitedRenderDiagnostics rateLimited = new RateLimitedRenderDiagnostics(rateClock, rateLog.Write);
+        rateLimited.Transition("frame", "build-failed", "topology=7 dimensions=640x540 bytes=1382400 error=first");
+        rateLimited.Transition("frame", "build-failed", "topology=7 dimensions=640x540 bytes=1382400 error=first");
+        rateClock.AdvanceMs(299000);
+        rateLimited.Transition("frame", "build-failed", "topology=7 dimensions=640x540 bytes=1382400 error=first");
+        Assert(rateLog.Messages.Count == 1, "identical category/transition/key failures were not rate-limited for 300 seconds");
+        rateClock.AdvanceMs(1000);
+        rateLimited.Transition("frame", "build-failed", "topology=7 dimensions=640x540 bytes=1382400 error=first");
+        Assert(rateLog.Messages.Count == 2, "identical failure did not become eligible after 300 seconds");
     }
 
     private static string ActualOsVersion()

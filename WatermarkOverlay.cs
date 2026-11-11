@@ -462,6 +462,8 @@ namespace NetGuard.Watermark
         private readonly object _runSync = new object();
         private readonly IMonitorPixelSampler _sampler;
         private readonly Func<SamplingSnapshot> _currentSnapshot;
+        private readonly IRenderDiagnostics _diagnostics;
+        private readonly RenderDiagnosticSnapshot _diagnosticSnapshot;
         private readonly MonitorBucketCache _cache = new MonitorBucketCache();
         private readonly Bitmap _bitmap = new Bitmap(128, 72, PixelFormat.Format24bppRgb);
         private bool _disposed;
@@ -471,11 +473,19 @@ namespace NetGuard.Watermark
         internal MonitorBucketCache Cache { get { return _cache; } }
 
         public MonitorSamplingWorker(IMonitorPixelSampler sampler, Func<SamplingSnapshot> currentSnapshot)
+            : this(sampler, currentSnapshot, null, null)
+        {
+        }
+
+        internal MonitorSamplingWorker(IMonitorPixelSampler sampler, Func<SamplingSnapshot> currentSnapshot,
+            IRenderDiagnostics diagnostics, RenderDiagnosticSnapshot diagnosticSnapshot)
         {
             if (sampler == null) throw new ArgumentNullException("sampler");
             if (currentSnapshot == null) throw new ArgumentNullException("currentSnapshot");
             _sampler = sampler;
             _currentSnapshot = currentSnapshot;
+            _diagnostics = diagnostics;
+            _diagnosticSnapshot = diagnosticSnapshot;
         }
 
         public void RunOnce()
@@ -525,6 +535,8 @@ namespace NetGuard.Watermark
                     result.EndEpoch = current.Affinity.Epoch;
                     result.EndAffinity = current.Affinity.ActualAffinity;
                     result.Interactive = result.Interactive && current.Affinity.Interactive;
+                    if (_diagnosticSnapshot != null)
+                        Interlocked.Increment(ref _diagnosticSnapshot.LatestSampleSequence);
                     SampleRejection rejection = SampleTrust.Validate(result, current);
                     if (rejection == SampleRejection.None)
                     {
@@ -539,9 +551,26 @@ namespace NetGuard.Watermark
                     {
                         _cache.Prune(current.Topology);
                         if (SampleTrust.ContainsKey(current.Topology, key)) _cache.MarkSampleFailed(key);
+                        EmitSampleFailure(key, result, current, rejection);
                     }
                 }
             }
+        }
+
+        private void EmitSampleFailure(MonitorKey key, MonitorSampleResult result,
+            SamplingSnapshot current, SampleRejection rejection)
+        {
+            if (_diagnostics == null) return;
+            string error = result.Error == null ? "" : result.Error.Replace("\r", " ").Replace("\n", " ");
+            MonitorBucketState state = _cache.Resolve(key);
+            long generation = current == null || current.Topology == null ? 0L : current.Topology.Generation;
+            string fields = "key=" + key.CacheKey() +
+                " generation=" + generation.ToString(CultureInfo.InvariantCulture) +
+                " wda=" + result.EndAffinity +
+                " trust=" + rejection +
+                " bucketSource=" + state.Source +
+                " error=" + error;
+            try { _diagnostics.Transition("sample", "rejected", fields); } catch { }
         }
 
         public void Dispose()
@@ -841,6 +870,182 @@ namespace NetGuard.Watermark
         public long PresentedSequence;
     }
 
+    internal enum RenderDirtyReason
+    {
+        Startup, Policy, Topology, Hover, BucketChanged, ContentTick, UlwRetry
+    }
+
+    internal interface IRenderClock { DateTime UtcNow { get; } }
+
+    internal sealed class SystemRenderClock : IRenderClock
+    {
+        public DateTime UtcNow { get { return DateTime.UtcNow; } }
+    }
+
+    internal sealed class RenderDutyScheduler
+    {
+        private readonly object _sync = new object();
+        private readonly IRenderClock _clock;
+        private int _contentIntervalMs = 1000;
+        private DateTime _nextContentAt;
+        private bool _immediateDirty;
+        private bool _retryScheduled;
+        private DateTime _retryAt;
+        private int _nextRetryDelayMs = 1000;
+        private int _lastRetryDelayMs;
+
+        public RenderDutyScheduler(IRenderClock clock)
+        {
+            if (clock == null) throw new ArgumentNullException("clock");
+            _clock = clock;
+            _nextContentAt = clock.UtcNow.AddMilliseconds(_contentIntervalMs);
+        }
+
+        public void SetContentInterval(int watermarkRefreshMs)
+        {
+            if (watermarkRefreshMs < 1000 || watermarkRefreshMs > 60000) return;
+            lock (_sync)
+            {
+                if (_contentIntervalMs == watermarkRefreshMs) return;
+                _contentIntervalMs = watermarkRefreshMs;
+                _nextContentAt = _clock.UtcNow.AddMilliseconds(_contentIntervalMs);
+            }
+        }
+
+        public bool ConsumeContentTick()
+        {
+            lock (_sync)
+            {
+                DateTime now = _clock.UtcNow;
+                if (now < _nextContentAt) return false;
+                _nextContentAt = now.AddMilliseconds(_contentIntervalMs);
+                return !_immediateDirty && !_retryScheduled;
+            }
+        }
+
+        public void MarkDirty(RenderDirtyReason reason)
+        {
+            lock (_sync) { _immediateDirty = true; }
+        }
+
+        public bool ConsumeImmediateRedraw()
+        {
+            lock (_sync)
+            {
+                if (!_immediateDirty) return false;
+                _immediateDirty = false;
+                return true;
+            }
+        }
+
+        public void OnUlwFailed()
+        {
+            lock (_sync)
+            {
+                _lastRetryDelayMs = _nextRetryDelayMs;
+                _retryAt = _clock.UtcNow.AddMilliseconds(_lastRetryDelayMs);
+                _retryScheduled = true;
+                _nextRetryDelayMs = Math.Min(5000, _nextRetryDelayMs * 2);
+            }
+        }
+
+        public void OnUlwSucceeded()
+        {
+            lock (_sync)
+            {
+                _retryScheduled = false;
+                _nextRetryDelayMs = 1000;
+                _lastRetryDelayMs = 0;
+            }
+        }
+
+        public bool ConsumeUlwRetry()
+        {
+            lock (_sync)
+            {
+                if (!_retryScheduled) return false;
+                DateTime now = _clock.UtcNow;
+                if (now < _retryAt) return false;
+                _retryAt = now.AddMilliseconds(_lastRetryDelayMs);
+                return true;
+            }
+        }
+
+        internal int LastUlwRetryDelayMs
+        {
+            get { lock (_sync) { return _lastRetryDelayMs; } }
+        }
+    }
+
+    internal interface IRenderDiagnostics
+    {
+        void Transition(string category, string transitionName, string structuredFields);
+    }
+
+    internal sealed class RateLimitedRenderDiagnostics : IRenderDiagnostics
+    {
+        private readonly object _sync = new object();
+        private readonly IRenderClock _clock;
+        private readonly Action<string> _write;
+        private readonly Dictionary<string, DateTime> _lastWritten = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+
+        public RateLimitedRenderDiagnostics(IRenderClock clock, Action<string> write)
+        {
+            if (clock == null) throw new ArgumentNullException("clock");
+            if (write == null) throw new ArgumentNullException("write");
+            _clock = clock;
+            _write = write;
+        }
+
+        public void Transition(string category, string transitionName, string structuredFields)
+        {
+            string fields = structuredFields == null ? "" : structuredFields;
+            string key = category + "|" + transitionName + "|" + RateLimitKey(fields);
+            DateTime now = _clock.UtcNow;
+            lock (_sync)
+            {
+                DateTime previous;
+                if (_lastWritten.TryGetValue(key, out previous) && now >= previous &&
+                    (now - previous).TotalSeconds < 300) return;
+                _lastWritten[key] = now;
+            }
+            _write("category=" + category + " transition=" + transitionName + " " + fields);
+        }
+
+        private static string RateLimitKey(string fields)
+        {
+            string[] names = new string[] { "key=", "topology=", "dimensions=" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                int start = fields.IndexOf(names[i], StringComparison.Ordinal);
+                if (start < 0) continue;
+                start += names[i].Length;
+                int end = fields.IndexOf(' ', start);
+                return end < 0 ? fields.Substring(start) : fields.Substring(start, end - start);
+            }
+            return "";
+        }
+    }
+
+    internal sealed class RenderDiagnosticSnapshot
+    {
+        public long LatestSampleSequence;
+        public long LatestFrameSequence;
+        public long LatestUlwSequence;
+        public long PresentedSequence;
+        public string LastUiOperation = "startup";
+
+        public string WatchdogMessage(double stallSeconds)
+        {
+            return "uiStall=" + stallSeconds.ToString("F1", CultureInfo.InvariantCulture) + "s" +
+                " lastOp=" + (LastUiOperation == null ? "" : LastUiOperation) +
+                " sampleSeq=" + Interlocked.Read(ref LatestSampleSequence).ToString(CultureInfo.InvariantCulture) +
+                " frameSeq=" + Interlocked.Read(ref LatestFrameSequence).ToString(CultureInfo.InvariantCulture) +
+                " ulwSeq=" + Interlocked.Read(ref LatestUlwSequence).ToString(CultureInfo.InvariantCulture) +
+                " presentedSeq=" + Interlocked.Read(ref PresentedSequence).ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
     public class WatermarkForm : Form
     {
         // Window Extended Styles
@@ -1068,19 +1273,12 @@ namespace NetGuard.Watermark
                             // 宁可让 Guard/Service 快速重启，也不留下一个卡死的透明窗口。
                             if (stall >= HangLogSeconds && Interlocked.Exchange(ref _uiHangLogged, 1) == 0)
                             {
-                                string op;
-                                lock (_uiWatchLock) { op = _uiLastOperation; }
-                                string detail;
-                                try
-                                {
-                                    detail = "[Hang] uiStall=" + stall.ToString("F1") + "s lastOp=" + op +
-                                        " policy=" + (_screenshotPolicy == null ? "?" : _screenshotPolicy) +
-                                        " screen=" + SystemInformation.VirtualScreen.Width + "x" + SystemInformation.VirtualScreen.Height +
-                                        " ws=" + CurrentWorkingSetMB() + "MB";
-                                }
-                                catch { detail = "[Hang] uiStall=" + stall.ToString("F1") + "s lastOp=" + op; }
+                                string fields = BuildWatchdogFields(stall);
                                 // 写日志放线程池: 若 UI 卡在磁盘 I/O, 看门狗不能被同一磁盘再卡住
-                                ThreadPool.QueueUserWorkItem(delegate { AppendAuditLog("overlay_error.log", detail); });
+                                ThreadPool.QueueUserWorkItem(delegate
+                                {
+                                    EmitRenderDiagnostic("watchdog", "stall", fields);
+                                });
                             }
                             if (stall >= HangExitSeconds)
                             {
@@ -1170,7 +1368,9 @@ namespace NetGuard.Watermark
         [DllImport("gdi32.dll", ExactSpelling = true)]
         private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
 
-        private System.Windows.Forms.Timer _refreshTimer;
+        private System.Windows.Forms.Timer _contentRefreshTimer;
+        private System.Windows.Forms.Timer _wdaEnforcementTimer;
+        private System.Windows.Forms.Timer _ulwRetryTimer;
         private System.Windows.Forms.Timer _heartbeatTimer;
         private System.Windows.Forms.Timer _topmostGuardTimer;
         private System.Windows.Forms.Timer _badgeHoverTimer;
@@ -1279,14 +1479,17 @@ namespace NetGuard.Watermark
         private DateTime _hbNextTry = DateTime.MinValue;
         private int _auditBackoffSec = 0;   // 0=当前 5s, 失败翻倍到 300s
         private DateTime _auditNextTry = DateTime.MinValue;
-        // FIX OVL-11: 重绘异常兜底日志限流 (1 次/5 分钟)
-        private static DateTime _lastRedrawErrorLog = DateTime.MinValue;
         // FIX-B B-1: 全屏帧缓冲复用 + 周期位图(tile)缓存 + 渲染签名短路
         private Bitmap _frameBitmap = null;              // 全屏 ARGB 帧缓冲, 尺寸变化才重建
         private Bitmap _periodBitmap = null;             // 一个周期的平铺位图 (spacingX × 2*spacingY, 可能含超采样)
         private string _periodSig = "";                  // 周期位图渲染签名
         private int _periodScale = 1;                    // v3.0: 周期位图超采样倍数 (≤13px 字体取 3)
-        private string _lastRenderSig = "";              // 整帧渲染签名 (未变化则整帧短路)
+        private string _candidateRenderSig = "";
+        private Rectangle _candidateRenderBounds = Rectangle.Empty;
+        private TopologySnapshot _candidateTopology = null;
+        private string _presentedRenderSig = "";
+        private Rectangle _presentedRenderBounds = Rectangle.Empty;
+        private TopologySnapshot _presentedTopology = null;
         private RectangleF _stampContentBox = RectangleF.Empty; // 单块文字内容(含描边/旋转)包围盒
         private List<WmBorder> _wmBorders = null;   // v3.0.11.1: HTML 表格边框 (含粗度/颜色; 块坐标系, 与 wl 同帧; 旧管线为 null)
         private List<WmCellBg> _wmCellBgs = null;   // v3.0.11.1: HTML 单元格背景矩形 (块坐标系, 与 wl 同帧; 旧管线为 null)
@@ -1299,6 +1502,14 @@ namespace NetGuard.Watermark
         private readonly PeriodVariantCache _periodVariantCache = new PeriodVariantCache();
         private int _multiMonitorComposeCount = 0;
         private readonly List<string> _frameDiagnosticLog = new List<string>();
+        private int _watermarkRefreshMs = 1000;
+        private IRenderClock _renderClock;
+        private RenderDutyScheduler _renderDutyScheduler;
+        private RenderDiagnosticSnapshot _renderDiagnosticSnapshot;
+        private IRenderDiagnostics _renderDiagnostics;
+        private readonly object _renderDirtySync = new object();
+        private bool _redrawInvokePending;
+        private bool _topologyUpdatePending;
         // FIX-B B-3 (OVL-08): WDA 调用去重 —— 已应用状态 + 失败 30s 退避
         private string _wdaAppliedPolicy = "";           // ""=未知 / "block" / "none"
         private DateTime _wdaRetryAt = DateTime.MinValue;
@@ -1382,9 +1593,22 @@ namespace NetGuard.Watermark
             catch { return "SimSun"; }
         }
 
+        private void InitializeRenderScheduling(bool writeAuditLogs)
+        {
+            _renderClock = new SystemRenderClock();
+            _renderDutyScheduler = new RenderDutyScheduler(_renderClock);
+            _renderDiagnosticSnapshot = new RenderDiagnosticSnapshot();
+            if (writeAuditLogs)
+            {
+                _renderDiagnostics = new RateLimitedRenderDiagnostics(_renderClock,
+                    delegate(string message) { AppendAuditLog("overlay_error.log", message); });
+            }
+        }
+
         private WatermarkForm(TopologySnapshot topology, IFrameSurfaceFactory frameFactory,
             ILayeredFramePresenter presenter)
         {
+            InitializeRenderScheduling(false);
             _monitorBucketCache = new MonitorBucketCache();
             _renderTopologyOverride = topology;
             _renderTopologyOverrideSet = true;
@@ -1401,9 +1625,53 @@ namespace NetGuard.Watermark
             return new WatermarkForm(topology, frameFactory, presenter);
         }
 
+        private void RequestImmediateRedraw(RenderDirtyReason reason)
+        {
+            _renderDutyScheduler.MarkDirty(reason);
+            lock (_renderDirtySync)
+            {
+                if (reason == RenderDirtyReason.Topology) _topologyUpdatePending = true;
+                if (_redrawInvokePending || !this.IsHandleCreated) return;
+                _redrawInvokePending = true;
+            }
+            try
+            {
+                if (this.InvokeRequired) this.BeginInvoke((MethodInvoker)DrainImmediateRedraw);
+                else DrainImmediateRedraw();
+            }
+            catch
+            {
+                lock (_renderDirtySync) { _redrawInvokePending = false; }
+            }
+        }
+
+        private void DrainImmediateRedraw()
+        {
+            bool updateTopology;
+            lock (_renderDirtySync)
+            {
+                _redrawInvokePending = false;
+                updateTopology = _topologyUpdatePending;
+                _topologyUpdatePending = false;
+            }
+            TopologySnapshot previousTopology = null;
+            if (updateTopology)
+            {
+                previousTopology = _topologyTracker.Current;
+                UpdateVirtualScreenBounds();
+            }
+            if (_contentRefreshTimer != null && _contentRefreshTimer.Interval != _watermarkRefreshMs)
+                _contentRefreshTimer.Interval = _watermarkRefreshMs;
+            bool redraw = _renderDutyScheduler.ConsumeImmediateRedraw();
+            if (updateTopology && !Object.ReferenceEquals(previousTopology, _topologyTracker.Current)) redraw = true;
+            if (redraw) SafeRedrawLayeredWatermark();
+        }
+
         public WatermarkForm()
         {
-            _monitorSamplingWorker = new MonitorSamplingWorker(new GdiMonitorPixelSampler(), CurrentSamplingSnapshot);
+            InitializeRenderScheduling(true);
+            _monitorSamplingWorker = new MonitorSamplingWorker(new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
+                _renderDiagnostics, _renderDiagnosticSnapshot);
             _monitorBucketCache = _monitorSamplingWorker.Cache;
             _samplingCoordinator = new BackgroundSamplingCoordinator(_monitorSamplingWorker,
                 new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
@@ -1419,16 +1687,7 @@ namespace NetGuard.Watermark
             };
             _monitorSamplingWorker.BucketChanged += delegate(MonitorKey key)
             {
-                try
-                {
-                    if (!this.IsHandleCreated) return;
-                    this.BeginInvoke((MethodInvoker)delegate
-                    {
-                        _lastRenderSig = "";
-                        SafeRedrawLayeredWatermark();
-                    });
-                }
-                catch { }
+                RequestImmediateRedraw(RenderDirtyReason.BucketChanged);
             };
 
             // 0. 开启高 DPI 感知 (Windows 7/8/10/11 通用，防止 125%/150% 缩放导致虚拟全屏像素错位)
@@ -1534,23 +1793,32 @@ namespace NetGuard.Watermark
             }
             catch { }
 
-            // 5. 定时 1 秒刷新置顶层级与时钟跳动 (硬件级重绘 ARGB 丝滑抗锯齿图层)
-            _refreshTimer = new System.Windows.Forms.Timer();
-            _refreshTimer.Interval = 1000;
-            _refreshTimer.Tick += delegate(object s, EventArgs e)
+            // 5. 内容刷新、截图保护与 ULW 重试使用彼此独立的定时职责。
+            _contentRefreshTimer = new System.Windows.Forms.Timer();
+            _contentRefreshTimer.Interval = _watermarkRefreshMs;
+            _contentRefreshTimer.Tick += delegate(object s, EventArgs e)
             {
-                BeatUi("refresh");
-                EnforceTopMost();
-                // v2.26: 每秒兜底校准一次截图保护状态。
-                // 首次策略到达可能早于窗体句柄创建, BeginInvoke 失败后旧代码不会再次调用,
-                // 表现就是"切到 audit 仍然黑屏/不能截图"; 这里是幂等的。
+                BeatUi("content-refresh");
+                if (_renderDutyScheduler.ConsumeContentTick()) SafeRedrawLayeredWatermark();
+            };
+            _contentRefreshTimer.Start();
+
+            _wdaEnforcementTimer = new System.Windows.Forms.Timer();
+            _wdaEnforcementTimer.Interval = 1000;
+            _wdaEnforcementTimer.Tick += delegate(object s, EventArgs e)
+            {
                 BeatUi("screenshot");
                 EnforceScreenshotPolicy();
-                // FIX OVL-11: 走异常兜底封装, 失败限流写 overlay_error.log, 不让异常静默杀掉重绘
-                BeatUi("redraw");
-                SafeRedrawLayeredWatermark();
             };
-            _refreshTimer.Start();
+            _wdaEnforcementTimer.Start();
+
+            _ulwRetryTimer = new System.Windows.Forms.Timer();
+            _ulwRetryTimer.Interval = 1000;
+            _ulwRetryTimer.Tick += delegate(object s, EventArgs e)
+            {
+                BeatUi("ulw-retry");
+                if (_renderDutyScheduler.ConsumeUlwRetry()) SafeRedrawLayeredWatermark();
+            };
 
             // 6. 极速置顶守护定时器 (300ms 快速巡检，对抗任务管理器、CAD、全屏播放器置顶抢占)
             _topmostGuardTimer = new System.Windows.Forms.Timer();
@@ -1620,8 +1888,7 @@ namespace NetGuard.Watermark
                         for (int ki = 0; ki < keys.Count; ki++) _badgeHoverByMonitorKey[keys[ki]] = false;
                         if (_badgeHoverHiddenPer != null)
                             for (int bi = 0; bi < _badgeHoverHiddenPer.Count; bi++) _badgeHoverHiddenPer[bi] = false;
-                        _lastRenderSig = "";
-                        SafeRedrawLayeredWatermark();
+                        RequestImmediateRedraw(RenderDirtyReason.Hover);
                     }
                     return;
                 }
@@ -1672,8 +1939,7 @@ namespace NetGuard.Watermark
                 if (changed)
                 {
                     SyncBadgeHoverProjection(_badgeMonitorKeyCache);
-                    _lastRenderSig = "";
-                    SafeRedrawLayeredWatermark();
+                    RequestImmediateRedraw(RenderDirtyReason.Hover);
                 }
             };
             _badgeHoverTimer.Start();
@@ -1713,22 +1979,7 @@ namespace NetGuard.Watermark
         /// <summary>v2.26: 显示器/会话变化统一回 UI 线程处理, 避免跨线程 SetBounds/UpdateLayeredWindow。</summary>
         private void OnDisplaySettingsChanged()
         {
-            try
-            {
-                if (!this.IsHandleCreated) return;
-                BeatUi("displaychange");
-                this.BeginInvoke((MethodInvoker)delegate
-                {
-                    try
-                    {
-                        BeatUi("displaychange-ui");
-                        UpdateVirtualScreenBounds();
-                        SafeRedrawLayeredWatermark();   // FIX OVL-11: 异常兜底
-                    }
-                    catch { }
-                });
-            }
-            catch { }
+            RequestImmediateRedraw(RenderDirtyReason.Topology);
         }
 
         private TopologySnapshot PublishTopology()
@@ -1736,10 +1987,8 @@ namespace NetGuard.Watermark
             List<MonitorKey> monitors = new List<MonitorKey>();
             Screen[] screens = Screen.AllScreens;
             for (int i = 0; i < screens.Length; i++) monitors.Add(new MonitorKey(screens[i].DeviceName, screens[i].Bounds));
-            TopologySnapshot previous = _topologyTracker.Current;
             TopologySnapshot topology = _topologyTracker.Publish(monitors);
             if (topology == null) return null;
-            if (!Object.ReferenceEquals(previous, topology)) _lastRenderSig = "";
 
             _monitorBucketCache.Prune(topology);
             HashSet<MonitorKey> present = new HashSet<MonitorKey>();
@@ -1789,6 +2038,7 @@ namespace NetGuard.Watermark
                 {
                     this.WindowState = FormWindowState.Normal;
                     UpdateVirtualScreenBounds();
+                    RequestImmediateRedraw(RenderDirtyReason.Topology);
                 }
                 SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
@@ -1853,7 +2103,7 @@ namespace NetGuard.Watermark
             EnforceScreenshotPolicy();
 
             EnforceTopMost();
-            SafeRedrawLayeredWatermark();   // FIX OVL-11: 异常兜底
+            RequestImmediateRedraw(RenderDirtyReason.Startup);
             StartGuardWatchdog();
         }
 
@@ -1862,7 +2112,9 @@ namespace NetGuard.Watermark
             // FIX-C: 退出前停掉所有定时器/看门狗, 避免进程退出阶段误判
             _uiWatchdogStop = true;
             try { if (_uiBeatTimer != null) _uiBeatTimer.Stop(); } catch { }
-            try { if (_refreshTimer != null) _refreshTimer.Stop(); } catch { }
+            try { if (_contentRefreshTimer != null) _contentRefreshTimer.Stop(); } catch { }
+            try { if (_wdaEnforcementTimer != null) _wdaEnforcementTimer.Stop(); } catch { }
+            try { if (_ulwRetryTimer != null) _ulwRetryTimer.Stop(); } catch { }
             try { if (_topmostGuardTimer != null) _topmostGuardTimer.Stop(); } catch { }
             try { if (_heartbeatTimer != null) _heartbeatTimer.Stop(); } catch { }
             try { if (_badgeHoverTimer != null) _badgeHoverTimer.Stop(); } catch { }
@@ -2175,6 +2427,15 @@ namespace NetGuard.Watermark
                         else if (val.Length == 0) { _badgeBgR = -1; _badgeBgG = -1; _badgeBgB = -1; }
                     }
                     else if (key == "adaptive_color") _adaptiveColor = (val == "1" || val.ToLower() == "true");
+                    else if (key == "watermark_refresh_ms")
+                    {
+                        int v;
+                        if (int.TryParse(val, out v) && v >= 1000 && v <= 60000)
+                        {
+                            _watermarkRefreshMs = v;
+                            _renderDutyScheduler.SetContentInterval(v);
+                        }
+                    }
                     else if (key == "wm_outline") _wmOutline = (val == "1" || val.ToLower() == "true");
                     else if (key == "watermark_enabled") _watermarkEnabled = (val == "1" || val.ToLower() == "true");
                     else if (key == "policy_rev") { int v; if (int.TryParse(val, out v) && v >= 0) _appliedRev = v; }
@@ -2193,6 +2454,7 @@ namespace NetGuard.Watermark
                         if (!explicitShot) _screenshotPolicy = (val == "1" || val.ToLower() == "true") ? "block" : "watermark";
                     }
                 }
+                RequestImmediateRedraw(RenderDirtyReason.Policy);
             }
             catch { }
         }
@@ -2541,6 +2803,18 @@ namespace NetGuard.Watermark
                 string dept = MiniJson.ExtractJsonString(json, "dept");
                 if (dept.Length > 0 && dept != _dept) { _dept = dept; changed = true; }
 
+                double refreshNum = MiniJson.ExtractJsonNumber(json, "watermarkRefreshMs");
+                if (!double.IsNaN(refreshNum))
+                {
+                    int refresh = (int)Math.Round(refreshNum);
+                    if (refresh >= 1000 && refresh <= 60000 && refresh != _watermarkRefreshMs)
+                    {
+                        _watermarkRefreshMs = refresh;
+                        _renderDutyScheduler.SetContentInterval(refresh);
+                        changed = true;
+                    }
+                }
+
                 if (MiniJson.HasJsonField(json, "adaptiveColor"))
                 {
                     bool ad = MiniJson.ExtractJsonBool(json, "adaptiveColor");
@@ -2630,6 +2904,7 @@ namespace NetGuard.Watermark
                 if (changed)
                 {
                     CheckHklmPolicyUpdate(); // v2.16: 持久化转 HKLM, 注册表有更新则即时应用
+                    RequestImmediateRedraw(RenderDirtyReason.Policy);
                 }
             }
             catch { }
@@ -2649,16 +2924,54 @@ namespace NetGuard.Watermark
             catch { }
         }
 
-        /// <summary>FIX OVL-11: 重绘失败日志, 限流 1 次/5 分钟, 避免异常循环写爆磁盘。</summary>
-        private static void LogRedrawFailure(string message)
+        private void EmitRenderDiagnostic(string category, string transitionName, string structuredFields)
         {
+            if (_renderDiagnostics == null) return;
+            try { _renderDiagnostics.Transition(category, transitionName, structuredFields); } catch { }
+        }
+
+        private string BuildWatchdogFields(double stallSeconds)
+        {
+            string operation;
+            lock (_uiWatchLock) { operation = _uiLastOperation; }
+            _renderDiagnosticSnapshot.LastUiOperation = operation;
+            string fields = _renderDiagnosticSnapshot.WatchdogMessage(stallSeconds);
             try
             {
-                if ((DateTime.Now - _lastRedrawErrorLog).TotalSeconds < 300) return;
-                _lastRedrawErrorLog = DateTime.Now;
-                AppendAuditLog("overlay_error.log", "redraw failed: " + message);
+                fields += " policy=" + (_screenshotPolicy == null ? "?" : _screenshotPolicy) +
+                    " screen=" + SystemInformation.VirtualScreen.Width + "x" + SystemInformation.VirtualScreen.Height +
+                    " ws=" + CurrentWorkingSetMB() + "MB";
             }
             catch { }
+            return fields;
+        }
+
+        internal void ReportUiWatchdogStall(double stallSeconds)
+        {
+            EmitRenderDiagnostic("watchdog", "stall", BuildWatchdogFields(stallSeconds));
+        }
+
+        private static string DiagnosticError(Exception ex)
+        {
+            if (ex == null) return "";
+            return (ex.GetType().Name + ": " + ex.Message).Replace("\r", " ").Replace("\n", " ");
+        }
+
+        private static long FrameBytes(Rectangle bounds)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0) return 0L;
+            return (long)bounds.Width * (long)bounds.Height * 4L;
+        }
+
+        private string FrameDiagnosticFields(string error)
+        {
+            TopologySnapshot topology = _candidateTopology;
+            Rectangle bounds = _candidateRenderBounds;
+            return "topology=" + (topology == null ? "none" : topology.Generation.ToString(CultureInfo.InvariantCulture) + ":" + topology.Signature) +
+                " dimensions=" + bounds.Width.ToString(CultureInfo.InvariantCulture) + "x" + bounds.Height.ToString(CultureInfo.InvariantCulture) +
+                " bytes=" + FrameBytes(bounds).ToString(CultureInfo.InvariantCulture) +
+                " frameSeq=" + Interlocked.Read(ref _renderDiagnosticSnapshot.LatestFrameSequence).ToString(CultureInfo.InvariantCulture) +
+                " error=" + (error == null ? "" : error.Replace("\r", " ").Replace("\n", " "));
         }
 
         /// <summary>FIX OVL-02: block→audit 清 WDA 失败时的重启闸门文件 (10 分钟最多重启一次)。</summary>
@@ -3178,7 +3491,7 @@ namespace NetGuard.Watermark
         /// FIX OVL-11: 重绘异常兜底 —— 单帧失败 (内存不足/显卡驱动异常/虚拟屏异常大) 只记限流
         /// 日志并保持上一帧, 绝不让异常静默把水印打挂; 日志 1 次/5 分钟, 避免写爆磁盘。
         /// </summary>
-        private void SafeRedrawLayeredWatermark()
+        internal void SafeRedrawLayeredWatermark()
         {
             try
             {
@@ -3186,7 +3499,8 @@ namespace NetGuard.Watermark
             }
             catch (Exception ex)
             {
-                LogRedrawFailure(ex.GetType().Name + ": " + ex.Message);
+                _renderDiagnosticSnapshot.LastUiOperation = "frame-build";
+                EmitRenderDiagnostic("frame", "build-failed", FrameDiagnosticFields(DiagnosticError(ex)));
             }
         }
 
@@ -3230,10 +3544,14 @@ namespace NetGuard.Watermark
 
         private void RedrawWatermarkFrame(TopologySnapshot topology, bool multiMonitor)
         {
-            BeatUi("redraw");
+            BeatUi("frame-build");
+            _renderDiagnosticSnapshot.LastUiOperation = "frame-build";
             DateTime redrawStarted = DateTime.Now;
             Rectangle bounds = topology.VirtualBounds;
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            _candidateTopology = topology;
+            _candidateRenderBounds = bounds;
+            _candidateRenderSig = "";
 
             // ── FIX-B B-1: 先算文本与参数, 组成渲染签名; 签名未变化则整帧短路 ──
             string curUser = Environment.UserName;
@@ -3295,13 +3613,15 @@ namespace NetGuard.Watermark
             string renderSig = multiMonitor
                 ? BuildMultiMonitorRenderSignature(displayText, targetFontFamily, topology)
                 : BuildRenderSignature(displayText, bounds, targetFontFamily);
-            if (renderSig == _lastRenderSig && _frameBitmap != null
+            _candidateRenderSig = renderSig;
+            if (renderSig == _presentedRenderSig && _frameBitmap != null
                 && _frameBitmap.Width == bounds.Width && _frameBitmap.Height == bounds.Height)
             {
                 // 画面内容与上一帧完全一致 (无时间模板/同一秒内重复调用): 不重绘、不 ULW
                 return;
             }
 
+            Interlocked.Increment(ref _renderDiagnosticSnapshot.LatestFrameSequence);
             Bitmap bitmap = EnsureFrameBitmap(bounds);
             if (bitmap == null) return;
 
@@ -3512,16 +3832,32 @@ namespace NetGuard.Watermark
             }
 
             // 调用 Windows 底层 UpdateLayeredWindow API 进行无锯齿硬件合成
-            int ulwErr;
-            if (_layeredFramePresenter != null) _renderOperationStats.UlwCallCount++;
-            bool ulwOk = PresentLayeredFrame(bitmap, bounds, out ulwErr);
-            if (!ulwOk && _layeredFramePresenter != null)
-                LogRedrawFailure("UpdateLayeredWindow failed (win32=" + ulwErr + ")");
+            int ulwErr = 0;
+            string presentationError = "";
+            bool ulwOk = false;
+            BeatUi("ulw-present");
+            _renderDiagnosticSnapshot.LastUiOperation = "ulw-present";
+            Interlocked.Increment(ref _renderDiagnosticSnapshot.LatestUlwSequence);
+            try
+            {
+                if (_layeredFramePresenter != null) _renderOperationStats.UlwCallCount++;
+                ulwOk = PresentLayeredFrame(bitmap, bounds, out ulwErr);
+            }
+            catch (Exception ex)
+            {
+                presentationError = DiagnosticError(ex);
+                try { if (ulwErr == 0) ulwErr = Marshal.GetLastWin32Error(); } catch { }
+            }
 
             if (ulwOk)
             {
                 _renderOperationStats.PresentedSequence++;
-                _lastRenderSig = renderSig;   // FIX-B B-1: 只有真正上屏成功才记住签名
+                Interlocked.Increment(ref _renderDiagnosticSnapshot.PresentedSequence);
+                _presentedRenderSig = renderSig;
+                _presentedRenderBounds = bounds;
+                _presentedTopology = topology;
+                _renderDutyScheduler.OnUlwSucceeded();
+                StopUlwRetryTimer();
                 // v2.25: 重绘刚用完一整张屏幕位图, 若工作集明显偏高就还给系统
                 // FIX-B Lead 集成调整: 帧缓冲常驻后工作集基线抬高 ~8MB(1080p)~33MB(4K);
                 // 固定阈值会导致每 60 秒把帧缓冲换出、下一帧再换入(老机械盘一次明显 I/O)。
@@ -3537,8 +3873,33 @@ namespace NetGuard.Watermark
             }
             else
             {
-                _lastRenderSig = "";          // 失败则下个 tick 重试
+                _renderDutyScheduler.OnUlwFailed();
+                RestartUlwRetryTimer();
+                string fields = "win32=" + ulwErr.ToString(CultureInfo.InvariantCulture) +
+                    " retry=" + _renderDutyScheduler.LastUlwRetryDelayMs.ToString(CultureInfo.InvariantCulture) +
+                    " presented=" + Interlocked.Read(ref _renderDiagnosticSnapshot.PresentedSequence).ToString(CultureInfo.InvariantCulture) +
+                    " dimensions=" + bounds.Width.ToString(CultureInfo.InvariantCulture) + "x" + bounds.Height.ToString(CultureInfo.InvariantCulture) +
+                    " ulwSeq=" + Interlocked.Read(ref _renderDiagnosticSnapshot.LatestUlwSequence).ToString(CultureInfo.InvariantCulture);
+                if (presentationError.Length > 0) fields += " error=" + presentationError;
+                EmitRenderDiagnostic("ulw", "present-failed", fields);
             }
+        }
+
+        private void RestartUlwRetryTimer()
+        {
+            if (_ulwRetryTimer == null) return;
+            try
+            {
+                _ulwRetryTimer.Stop();
+                _ulwRetryTimer.Interval = 1000;
+                _ulwRetryTimer.Start();
+            }
+            catch { }
+        }
+
+        private void StopUlwRetryTimer()
+        {
+            try { if (_ulwRetryTimer != null) _ulwRetryTimer.Stop(); } catch { }
         }
 
         private bool PresentLayeredFrame(Bitmap bitmap, Rectangle bounds, out int win32Error)
@@ -3547,18 +3908,28 @@ namespace NetGuard.Watermark
                 return _layeredFramePresenter.Present(bitmap, bounds, out win32Error);
 
             win32Error = 0;
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            IntPtr memDc = CreateCompatibleDC(screenDc);
+            IntPtr screenDc = IntPtr.Zero;
+            IntPtr memDc = IntPtr.Zero;
             IntPtr hBitmap = IntPtr.Zero;
             IntPtr oldBitmap = IntPtr.Zero;
-            bool ulwOk = false;
-
             try
             {
+                screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+                memDc = CreateCompatibleDC(screenDc);
+                if (memDc == IntPtr.Zero)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
                 hBitmap = bitmap.GetHbitmap(Color.FromArgb(0)); // 纯透明 Alpha 底色
                 if (hBitmap == IntPtr.Zero)
                 {
-                    LogRedrawFailure("GetHbitmap returned NULL");
+                    win32Error = Marshal.GetLastWin32Error();
                     return false;
                 }
                 oldBitmap = SelectObject(memDc, hBitmap);
@@ -3573,25 +3944,26 @@ namespace NetGuard.Watermark
                 blend.AlphaFormat = AC_SRC_ALPHA;
 
                 _renderOperationStats.UlwCallCount++;
-                ulwOk = UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
-                if (!ulwOk)
-                {
-                    try { win32Error = Marshal.GetLastWin32Error(); } catch { }
-                    LogRedrawFailure("UpdateLayeredWindow failed (win32=" + win32Error + ")");
-                }
+                bool ulwOk = UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size,
+                    memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                if (!ulwOk) win32Error = Marshal.GetLastWin32Error();
+                return ulwOk;
             }
-            catch { }
+            catch
+            {
+                try { if (win32Error == 0) win32Error = Marshal.GetLastWin32Error(); } catch { }
+                return false;
+            }
             finally
             {
-                ReleaseDC(IntPtr.Zero, screenDc);
                 if (hBitmap != IntPtr.Zero)
                 {
-                    SelectObject(memDc, oldBitmap);
+                    if (memDc != IntPtr.Zero && oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
                     DeleteObject(hBitmap);
                 }
-                DeleteDC(memDc);
+                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
             }
-            return ulwOk;
         }
 
         /// <summary>FIX-B Lead: 当前帧缓冲占用 MB (未分配返回 0), 用于动态工作集回收阈值。</summary>
@@ -3614,26 +3986,16 @@ namespace NetGuard.Watermark
         /// <summary>FIX-B B-1: 全屏帧缓冲复用 (尺寸变化才重建), 避免每秒 new 8MB 位图。</summary>
         private Bitmap EnsureFrameBitmap(Rectangle bounds)
         {
-            try
+            if (_frameBitmap == null || _frameBitmap.Width != bounds.Width || _frameBitmap.Height != bounds.Height)
             {
-                if (_frameBitmap == null || _frameBitmap.Width != bounds.Width || _frameBitmap.Height != bounds.Height)
-                {
-                    // Allocate the replacement first. Allocation failure retains the last OS-presented image.
-                    Bitmap replacement = CreateFrameSurface(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-                    if (replacement == null) throw new OutOfMemoryException("Frame surface factory returned null.");
-                    Bitmap previous = _frameBitmap;
-                    _frameBitmap = replacement;
-                    if (previous != null) { try { previous.Dispose(); } catch { } }
-                    _lastRenderSig = "";   // 新缓冲必须完整体重绘
-                }
-                return _frameBitmap;
+                // Allocate the replacement first. Allocation failure retains the last OS-presented image.
+                Bitmap replacement = CreateFrameSurface(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+                if (replacement == null) throw new OutOfMemoryException("Frame surface factory returned null.");
+                Bitmap previous = _frameBitmap;
+                _frameBitmap = replacement;
+                if (previous != null) { try { previous.Dispose(); } catch { } }
             }
-            catch
-            {
-                if (_frameBitmap != null && _frameBitmap.Width == bounds.Width && _frameBitmap.Height == bounds.Height)
-                    return _frameBitmap;
-                return null;
-            }
+            return _frameBitmap;
         }
 
         /// <summary>FIX-B B-1: 整帧渲染签名 (文本/参数/虚拟屏/亮度分桶/徽标), 未变化则跳过重绘。</summary>
@@ -5754,14 +6116,11 @@ namespace NetGuard.Watermark
         private void RecordPeriodFallback(MonitorKey key, WatermarkStyleContext context, string reason)
         {
             string safeReason = string.IsNullOrEmpty(reason) ? "period-allocation" : reason;
-            string message = "category=frame reason=" + safeReason + " bucket=" + context.Bucket +
-                " key=" + key.CacheKey();
+            string fields = "reason=" + safeReason + " bucket=" + context.Bucket + " key=" + key.CacheKey();
+            string message = "category=frame transition=period-fallback " + fields;
             if (_frameDiagnosticLog.Count >= 32) _frameDiagnosticLog.RemoveAt(0);
             _frameDiagnosticLog.Add(message);
-            if (!_renderTopologyOverrideSet)
-            {
-                try { AppendAuditLog("overlay_error.log", message); } catch { }
-            }
+            EmitRenderDiagnostic("frame", "period-fallback", fields);
         }
 
         private void DrawMultiMonitorWatermark(Graphics g, TopologySnapshot topology,
