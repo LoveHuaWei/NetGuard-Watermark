@@ -306,7 +306,7 @@ Expected: 新端点 404 或 pending 被现有统一 Close 提前截断。
 
 - [ ] **Step 4: 运行 GREEN 与 legacy smoke**
 
-Run: `SERVER_TEST WatchV1Http` 与 `SERVER_TEST All`。随后执行 `"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" build server-dotnet/NetGuardServer.csproj -c Release`，以新建空目录设置 `NG_DATA_ROOT`，用 `"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" server-dotnet/bin/Release/net8.0/NetGuardServer.dll` 启动并记录该测试进程 PID；等待 `/api/version` 可用后，确认该 PID 仍在运行且由该 PID 拥有 8888 监听端口，再运行 `bash tests/server_smoke.sh http://127.0.0.1:8888`；若端口被其他进程占用或 PID 退出则立即判定本次 smoke 无效，结束时只停止该 PID。
+Run: `SERVER_TEST WatchV1Http` 与 `SERVER_TEST All`。随后执行 `"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" build server-dotnet/NetGuardServer.csproj -c Release`，以新建空目录设置 `NG_DATA_ROOT`，用 `"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" server-dotnet/bin/Release/net8.0/NetGuardServer.dll` 启动并记录该测试进程 PID。启动前确认 8888/8889 均无 LISTENING；等待 `/api/version` 可用后，确认该 PID 仍在运行且拥有 TCP 8889 监听，再运行 `bash tests/server_smoke.sh http://127.0.0.1:8888`。Windows 的 HTTP.sys 可能将 8888 显示为系统 PID 4，不得要求 netstat 将 8888 直接归属 dotnet；以启动前无监听、HTTP 响应和 TCP 8889 归属共同确认测试实例。端口被其他进程占用、PID 退出或 TCP 8889 归属不符即判定本次 smoke 无效，结束时只停止该 PID。
 Expected: 200/204/错误签名和 cancel/shutdown 全部通过，旧 smoke 四项不回归。
 
 - [ ] **Step 5: 提交**
