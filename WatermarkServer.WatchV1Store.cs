@@ -1010,47 +1010,57 @@ public sealed class WatchV1CredentialStore
         byte[] blob = JoinRecordBytes(batch, validLength == 0);
         long newValidLength = validLength + blob.Length;
         IWatchV1DurableFile file = null;
-        bool failed = false;
+        bool flushed = false;
         try
         {
             file = _durability.OpenAppend(shard.Path);
             file.Append(blob, 0, blob.Length);
             file.FlushToDisk();
+            flushed = true;
         }
         catch (Exception)
         {
-            failed = true;
+            if (file != null)
+            {
+                try { file.Truncate(validLength); }
+                catch (Exception) { }
+                try { file.FlushToDisk(); }
+                catch (Exception) { }
+                try { file.Dispose(); }
+                catch (Exception) { }
+            }
         }
-        finally
+        if (!flushed)
         {
-            if (failed)
+            lock (shard.Sync)
             {
-                if (file != null)
-                {
-                    try { file.Truncate(validLength); }
-                    catch (Exception) { }
-                    try { file.FlushToDisk(); }
-                    catch (Exception) { }
-                    try { file.Dispose(); }
-                    catch (Exception) { }
-                }
-                lock (shard.Sync)
-                {
-                    shard.Poisoned = true;
-                    FailBatch(shard, batch);
-                }
+                shard.Poisoned = true;
+                FailBatch(shard, batch);
             }
-            else
+            return;
+        }
+        // FlushToDisk returned: the batch is durable. This is the commit point;
+        // commit in memory before closing the handle so that no later failure
+        // (including a close failure) can leave a durable record uncommitted or
+        // retroactively drop it from the in-memory replay index.
+        lock (shard.Sync)
+        {
+            for (int i = 0; i < batch.Length; i++) CommitRecord(batch[i]);
+            shard.ValidLength = newValidLength;
+        }
+        try
+        {
+            if (file != null) file.Dispose();
+        }
+        catch (Exception)
+        {
+            // The batch stays committed; only later flushes fail closed.
+            lock (shard.Sync)
             {
-                if (file != null) file.Dispose();
-                lock (shard.Sync)
-                {
-                    for (int i = 0; i < batch.Length; i++) CommitRecord(batch[i]);
-                    shard.ValidLength = newValidLength;
-                }
+                shard.Poisoned = true;
             }
         }
-        if (!failed && newValidLength > CompactThresholdBytes)
+        if (!shard.Poisoned && newValidLength > CompactThresholdBytes)
         {
             try
             {
@@ -1117,6 +1127,10 @@ public sealed class WatchV1CredentialStore
         for (int i = device.Entries.Count - 1; i >= 0; i--)
         {
             ReplayEntry entry = device.Entries[i];
+            // Never purge an in-flight admission batch entry: its batch has not
+            // resolved yet, so dropping it here would let the same nonce be
+            // admitted again while (or after) its own flush commits.
+            if (entry.Pending != null) continue;
             if (entry.AuthTimeUnixMs >= cutoff) continue;
             RemoveIfSame(shard.Nonces, NonceKey(entry.DeviceId, entry.Nonce), entry);
             RemoveIfSame(shard.RequestIds, NonceKey(entry.DeviceId, entry.RequestId), entry);

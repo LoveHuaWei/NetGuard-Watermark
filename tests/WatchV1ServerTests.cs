@@ -22,6 +22,8 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Replay_CloneTimestampDoesNotLowerHighWater", "WatchV1Store", Replay_CloneTimestampDoesNotLowerHighWater));
         tests.Add(new EvidenceServerTests.TestEntry("Credential_RotationOverlapAndRevokedTombstone", "WatchV1Store", Credential_RotationOverlapAndRevokedTombstone));
         tests.Add(new EvidenceServerTests.TestEntry("Replay_ConcurrentDevicesAdmitEachNonceOnce", "WatchV1Store", Replay_ConcurrentDevicesAdmitEachNonceOnce));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_InFlightNonceSurvivesBlockedFlushRetention", "WatchV1Store", Replay_InFlightNonceSurvivesBlockedFlushRetention));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_DisposeFailureKeepsDurableCommitBoundary", "WatchV1Store", Replay_DisposeFailureKeepsDurableCommitBoundary));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -177,6 +179,10 @@ internal static class WatchV1ServerTests
         private readonly IWatchV1Durability _inner = new WatchV1FileDurability();
         public bool FailAppend;
         public bool FailFlush;
+        public bool FailDispose;
+        public bool BlockAppend;
+        public readonly ManualResetEvent AppendEntered = new ManualResetEvent(false);
+        public readonly ManualResetEvent AllowAppend = new ManualResetEvent(false);
 
         public void EnsureDirectory(string path) { _inner.EnsureDirectory(path); }
         public void DeleteFile(string path) { _inner.DeleteFile(path); }
@@ -198,6 +204,11 @@ internal static class WatchV1ServerTests
             public void Append(byte[] buffer, int offset, int count)
             {
                 if (_owner.FailAppend) throw new IOException("injected append failure");
+                if (_owner.BlockAppend)
+                {
+                    _owner.AppendEntered.Set();
+                    _owner.AllowAppend.WaitOne();
+                }
                 _file.Append(buffer, offset, count);
             }
 
@@ -209,7 +220,14 @@ internal static class WatchV1ServerTests
 
             public long Length { get { return _file.Length; } }
             public void Truncate(long length) { _file.Truncate(length); }
-            public void Dispose() { _file.Dispose(); }
+
+            public void Dispose()
+            {
+                // Release the real handle first so the injected close failure cannot leak a
+                // lock into later restart/compaction assertions inside the same process.
+                _file.Dispose();
+                if (_owner.FailDispose) throw new IOException("injected dispose failure");
+            }
         }
     }
 
@@ -701,6 +719,103 @@ internal static class WatchV1ServerTests
             }
         }
         EvidenceServerTests.Pass("Replay_ConcurrentDevicesAdmitEachNonceOnce");
+    }
+
+    private static void Replay_InFlightNonceSurvivesBlockedFlushRetention()
+    {
+        string root = StoreRoot("watch-store-inflight-retention");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+        FaultWatchDurability durability = new FaultWatchDurability();
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, durability, seed);
+        durability.BlockAppend = true;
+
+        WatchV1Request first = StoreRequest("PC-001", "key-001", Hex32(0x170), Hex32(0x270), t0);
+        WatchV1Admission[] firstResult = new WatchV1Admission[1];
+        Exception[] firstError = new Exception[1];
+        Thread firstThread = new Thread(delegate()
+        {
+            try { firstResult[0] = store.TryAdmit(first, "10.66.0.1", EmptyWatchBody); }
+            catch (Exception ex) { firstError[0] = ex; }
+        });
+        firstThread.Start();
+        Expect(durability.AppendEntered.WaitOne(10000), "the first admission flush never reached append");
+
+        clock.Ms = t0 + 400000;
+        WatchV1Request sameNonce = StoreRequest("PC-001", "key-001", Hex32(0x170), Hex32(0x271), t0 + 400000);
+        WatchV1Admission[] sameResult = new WatchV1Admission[1];
+        Exception[] sameError = new Exception[1];
+        Thread sameThread = new Thread(delegate()
+        {
+            try { sameResult[0] = store.TryAdmit(sameNonce, "10.66.0.1", EmptyWatchBody); }
+            catch (Exception ex) { sameError[0] = ex; }
+        });
+        sameThread.Start();
+        sameThread.Join(10000);
+        durability.AllowAppend.Set();
+        firstThread.Join(10000);
+        sameThread.Join(10000);
+
+        Expect(firstError[0] == null, "the first admission crashed: " + (firstError[0] == null ? "" : firstError[0].Message));
+        Expect(sameError[0] == null, "the in-flight nonce probe crashed: " + (sameError[0] == null ? "" : sameError[0].Message));
+        Expect(firstResult[0] != null && firstResult[0].Accepted, "the first admission was not accepted");
+        Expect(sameResult[0] != null && !sameResult[0].Accepted && sameResult[0].ErrorCode == "nonce_replay",
+            "the in-flight nonce was admitted a second time while its flush was still blocked");
+
+        clock.Ms = t0 + 1000;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        Expect(store.IsUsable, "restart after the blocked flush is unusable");
+        WatchV1Admission replay = store.TryAdmit(first, "10.66.0.1", EmptyWatchBody);
+        Expect(!replay.Accepted && replay.ErrorCode == "nonce_replay",
+            "the restart resurrected the durable in-flight nonce (code " + replay.ErrorCode + ")");
+        EvidenceServerTests.Pass("Replay_InFlightNonceSurvivesBlockedFlushRetention");
+    }
+
+    private static void Replay_DisposeFailureKeepsDurableCommitBoundary()
+    {
+        string root = StoreRoot("watch-store-dispose-commit");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+        FaultWatchDurability durability = new FaultWatchDurability();
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, durability, seed);
+        Expect(store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x180), Hex32(0x280), t0), "10.66.0.1", EmptyWatchBody).Accepted,
+            "the plain admission before the dispose fault failed");
+
+        durability.FailDispose = true;
+        WatchV1Admission disposed = null;
+        Exception disposeCrash = null;
+        try
+        {
+            disposed = store.TryAdmit(
+                StoreRequest("PC-001", "key-001", Hex32(0x181), Hex32(0x281), t0 + 120000), "10.66.0.1", EmptyWatchBody);
+        }
+        catch (Exception ex) { disposeCrash = ex; }
+        Expect(disposeCrash == null, "TryAdmit crashed instead of reporting the durable commit");
+        Expect(disposed != null && disposed.Accepted, "the flushed batch was not committed when close failed");
+        Expect(disposed.AuthHighWaterUnixMs == t0 + 120000, "the durable batch did not advance the high water");
+
+        WatchV1Admission closed = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x182), Hex32(0x282), t0 + 125000), "10.66.0.1", EmptyWatchBody);
+        Expect(!closed.Accepted && closed.ErrorCode == "unavailable",
+            "the shard did not fail closed after the close failure (code " + closed.ErrorCode + ")");
+        AssertSignedError(closed, secret, 503, "unavailable");
+
+        durability.FailDispose = false;
+        clock.Ms = t0 + 410000;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        Expect(store.IsUsable, "restart after the close failure is unusable");
+        WatchV1Admission replay = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x181), Hex32(0x283), t0 + 410000), "10.66.0.1", EmptyWatchBody);
+        Expect(!replay.Accepted && replay.ErrorCode == "nonce_replay",
+            "the durable nonce committed through the failing close was lost by compaction/restart (code " + replay.ErrorCode + ")");
+        EvidenceServerTests.Pass("Replay_DisposeFailureKeepsDurableCommitBoundary");
     }
 
     private static WatchV1Request WatchDefault()
