@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 internal static class WatchV1ServerTests
 {
@@ -14,6 +16,12 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_Utf8LengthNfcAndInteger64AreExact", "WatchV1Protocol", Protocol_Utf8LengthNfcAndInteger64AreExact));
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_DuplicateUnknownAndInvalidUtf8AreRejected", "WatchV1Protocol", Protocol_DuplicateUnknownAndInvalidUtf8AreRejected));
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_NullAllowedFieldsCannotDisableStrictSchema", "WatchV1Protocol", Protocol_NullAllowedFieldsCannotDisableStrictSchema));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_RestartRejectsNonceAndRequestId", "WatchV1Store", Replay_RestartRejectsNonceAndRequestId));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_AdmissionWaitsForBatchFlush", "WatchV1Store", Replay_AdmissionWaitsForBatchFlush));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_CorruptLogFailsClosed", "WatchV1Store", Replay_CorruptLogFailsClosed));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_CloneTimestampDoesNotLowerHighWater", "WatchV1Store", Replay_CloneTimestampDoesNotLowerHighWater));
+        tests.Add(new EvidenceServerTests.TestEntry("Credential_RotationOverlapAndRevokedTombstone", "WatchV1Store", Credential_RotationOverlapAndRevokedTombstone));
+        tests.Add(new EvidenceServerTests.TestEntry("Replay_ConcurrentDevicesAdmitEachNonceOnce", "WatchV1Store", Replay_ConcurrentDevicesAdmitEachNonceOnce));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -154,6 +162,545 @@ internal static class WatchV1ServerTests
             WatchV1StrictJson.ParseQuery("unexpected=1", (string[])null);
         }, "null query allowlist disabled strict schema");
         EvidenceServerTests.Pass("Protocol_NullAllowedFieldsCannotDisableStrictSchema");
+    }
+
+    // --- Task 2: durable device credentials, replay admission, and revocation ---
+
+    private sealed class FakeWatchClock : IWatchV1Clock
+    {
+        public long Ms;
+        public long UtcNowUnixMs { get { return Ms; } }
+    }
+
+    private sealed class FaultWatchDurability : IWatchV1Durability
+    {
+        private readonly IWatchV1Durability _inner = new WatchV1FileDurability();
+        public bool FailAppend;
+        public bool FailFlush;
+
+        public void EnsureDirectory(string path) { _inner.EnsureDirectory(path); }
+        public void DeleteFile(string path) { _inner.DeleteFile(path); }
+        public IWatchV1DurableFile OpenAppend(string path) { return new FaultWatchFile(_inner.OpenAppend(path), this); }
+        public void AtomicReplace(string sourcePath, string destinationPath) { _inner.AtomicReplace(sourcePath, destinationPath); }
+        public void SyncDirectory(string path) { _inner.SyncDirectory(path); }
+
+        private sealed class FaultWatchFile : IWatchV1DurableFile
+        {
+            private readonly IWatchV1DurableFile _file;
+            private readonly FaultWatchDurability _owner;
+
+            internal FaultWatchFile(IWatchV1DurableFile file, FaultWatchDurability owner)
+            {
+                _file = file;
+                _owner = owner;
+            }
+
+            public void Append(byte[] buffer, int offset, int count)
+            {
+                if (_owner.FailAppend) throw new IOException("injected append failure");
+                _file.Append(buffer, offset, count);
+            }
+
+            public void FlushToDisk()
+            {
+                if (_owner.FailFlush) throw new IOException("injected flush failure");
+                _file.FlushToDisk();
+            }
+
+            public long Length { get { return _file.Length; } }
+            public void Truncate(long length) { _file.Truncate(length); }
+            public void Dispose() { _file.Dispose(); }
+        }
+    }
+
+    private static readonly byte[] EmptyWatchBody = new byte[0];
+
+    private static string StoreRoot(string name)
+    {
+        string root = Environment.GetEnvironmentVariable("NG_DATA_ROOT");
+        if (root == null || root.Length == 0) root = Path.GetTempPath();
+        return Path.Combine(root, name);
+    }
+
+    private static long BaseWatchTime()
+    {
+        return WatchV1Time.ParseTimestampUnixMs("2026-11-12T00:00:00.000Z");
+    }
+
+    private static byte[] WatchSecret()
+    {
+        return ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    }
+
+    private static byte[] DeviceSecretOf(int index)
+    {
+        string hex = index.ToString("x8");
+        StringBuilder text = new StringBuilder(64);
+        for (int i = 0; i < 8; i++) text.Append(hex);
+        return ParseHex(text.ToString());
+    }
+
+    private static string Hex32(int value)
+    {
+        string hex = value.ToString("x8");
+        return hex + hex + hex + hex;
+    }
+
+    private static WatchV1CredentialSeed SeedOf(string deviceId, string keyId, byte[] secret)
+    {
+        WatchV1CredentialSeed seed = new WatchV1CredentialSeed();
+        seed.DeviceId = deviceId;
+        seed.KeyId = keyId;
+        seed.Secret = secret;
+        return seed;
+    }
+
+    private static WatchV1Request StoreRequest(string deviceId, string keyId, string nonce, string requestId, long timestampMs)
+    {
+        WatchV1Request request = new WatchV1Request();
+        request.Method = "GET";
+        request.Path = "/api/policy/watch";
+        request.WatchVersion = 1;
+        request.DeviceId = deviceId;
+        request.Hostname = "pc-001";
+        request.Username = "";
+        request.SessionId = 0L;
+        request.LogonId = 0L;
+        request.IdentityGeneration = 7L;
+        request.Tuple = CommonTuple();
+        request.TimeoutMs = 28000;
+        request.ClientWatchId = "000102030405060708090a0b0c0d0e0f";
+        request.RequestId = requestId;
+        request.RequestSeq = 9L;
+        request.KeyId = keyId;
+        request.Timestamp = WatchV1Time.FormatTimestampUnixMs(timestampMs);
+        request.Nonce = nonce;
+        request.Body = EmptyWatchBody;
+        return request;
+    }
+
+    private static void AssertSignedError(WatchV1Admission admission, byte[] secret, int status, string errorCode)
+    {
+        Expect(admission.SignedError != null, errorCode + " rejection is unsigned");
+        WatchV1Response response = admission.SignedError.Response;
+        Expect(response.Status == status, errorCode + " rejection status is " + response.Status + " instead of " + status);
+        Expect(response.ErrorCode == errorCode, "rejection error code is " + response.ErrorCode + " instead of " + errorCode);
+        Expect(response.RequestId.Length > 0 && response.ServerTimeUtc.Length > 0, "rejection response is missing echo fields");
+        string expected = WatchV1Crypto.HmacBase64(secret, WatchV1Canonical.ResponseBytes(response));
+        Expect(admission.SignedError.SignatureBase64 == expected, errorCode + " signature does not verify with the device secret");
+    }
+
+    private static void Replay_RestartRejectsNonceAndRequestId()
+    {
+        string root = StoreRoot("watch-store-replay-restart");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+        WatchV1Request request = StoreRequest("PC-001", "key-001", Hex32(0x101), Hex32(0x201), t0);
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission first = store.TryAdmit(request, "10.66.0.1", EmptyWatchBody);
+        Expect(first.Accepted, "first admission was not accepted");
+        Expect(first.ErrorCode == "", "accepted admission carries error code " + first.ErrorCode);
+        Expect(first.DeviceId == "PC-001" && first.KeyId == "key-001", "admission identity fields are wrong");
+        Expect(first.CredentialGeneration == 1, "initial credential generation is not 1");
+        Expect(first.AuthTimeUnixMs == t0, "admission auth time is wrong");
+        Expect(first.AuthHighWaterUnixMs == t0, "admission auth high water is wrong");
+        Expect(first.SignedError == null, "accepted admission carries a signed error");
+
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission replay = store.TryAdmit(request, "10.66.0.1", EmptyWatchBody);
+        Expect(!replay.Accepted, "restart accepted a replayed nonce");
+        Expect(replay.ErrorCode == "nonce_replay", "replayed nonce error code is " + replay.ErrorCode);
+        AssertSignedError(replay, secret, 401, "nonce_replay");
+
+        WatchV1Admission duplicateRequestId = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x102), Hex32(0x201), t0 + 1000), "10.66.0.1", EmptyWatchBody);
+        Expect(!duplicateRequestId.Accepted, "restart accepted a duplicated requestId");
+        Expect(duplicateRequestId.ErrorCode == "nonce_replay", "duplicated requestId error code is " + duplicateRequestId.ErrorCode);
+
+        WatchV1Admission fresh = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x103), Hex32(0x202), t0 + 2000), "10.66.0.1", EmptyWatchBody);
+        Expect(fresh.Accepted, "fresh nonce and requestId were rejected after restart");
+        Expect(fresh.AuthHighWaterUnixMs == t0 + 2000, "auth high water did not advance for the fresh admission");
+        EvidenceServerTests.Pass("Replay_RestartRejectsNonceAndRequestId");
+    }
+
+    private static void Replay_AdmissionWaitsForBatchFlush()
+    {
+        string root = StoreRoot("watch-store-replay-flush");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+
+        FaultWatchDurability durability = new FaultWatchDurability();
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, durability, seed);
+        WatchV1Admission good = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x110), Hex32(0x210), t0), "10.66.0.1", EmptyWatchBody);
+        Expect(good.Accepted, "admission before fault injection failed");
+        Expect(good.AuthHighWaterUnixMs == t0, "auth high water after the first admission is wrong");
+
+        durability.FailAppend = true;
+        WatchV1Admission appendFailed = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x111), Hex32(0x211), t0 + 1000), "10.66.0.1", EmptyWatchBody);
+        Expect(!appendFailed.Accepted, "admission was accepted although the batch append failed");
+        Expect(appendFailed.ErrorCode == "unavailable", "append failure error code is " + appendFailed.ErrorCode);
+        AssertSignedError(appendFailed, secret, 503, "unavailable");
+
+        durability.FailAppend = false;
+        WatchV1Admission stillPoisoned = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x111), Hex32(0x211), t0 + 1500), "10.66.0.1", EmptyWatchBody);
+        Expect(!stillPoisoned.Accepted, "shard silently recovered after a failed flush without a restart");
+        Expect(stillPoisoned.ErrorCode == "unavailable", "poisoned shard error code is " + stillPoisoned.ErrorCode);
+
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission freshAfterRestart = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x112), Hex32(0x212), t0 + 2000), "10.66.0.1", EmptyWatchBody);
+        Expect(freshAfterRestart.Accepted, "restart after the append failure did not recover");
+        WatchV1Admission failedNonceReused = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x111), Hex32(0x213), t0 + 2500), "10.66.0.1", EmptyWatchBody);
+        Expect(failedNonceReused.Accepted, "a failed append still occupied the nonce");
+        Expect(failedNonceReused.AuthHighWaterUnixMs == t0 + 2500, "auth high water after the reused nonce is wrong");
+
+        durability = new FaultWatchDurability();
+        store = new WatchV1CredentialStore(root, clock, durability, seed);
+        Expect(store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x114), Hex32(0x214), t0 + 3000), "10.66.0.1", EmptyWatchBody).Accepted,
+            "admission before the flush fault failed");
+        durability.FailFlush = true;
+        WatchV1Admission flushFailed = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x115), Hex32(0x215), t0 + 4000), "10.66.0.1", EmptyWatchBody);
+        Expect(!flushFailed.Accepted, "admission was accepted although the batch flush failed");
+        Expect(flushFailed.ErrorCode == "unavailable", "flush failure error code is " + flushFailed.ErrorCode);
+        AssertSignedError(flushFailed, secret, 503, "unavailable");
+
+        clock.Ms = t0 + 3800;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission rollback = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x115), Hex32(0x216), t0 + 3800), "10.66.0.1", EmptyWatchBody);
+        Expect(rollback.Accepted, "a failed flush still occupied the nonce after restart");
+        Expect(rollback.AuthHighWaterUnixMs == t0 + 3800,
+            "a failed request advanced the auth high water (expected " + (t0 + 3800) + " but got " + rollback.AuthHighWaterUnixMs + ")");
+        clock.Ms = t0 + 4600;
+        WatchV1Admission next = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x116), Hex32(0x217), t0 + 4600), "10.66.0.1", EmptyWatchBody);
+        Expect(next.Accepted, "admission after the rollback failed");
+        Expect(next.AuthHighWaterUnixMs == t0 + 4600, "auth high water regressed after the rollback");
+        EvidenceServerTests.Pass("Replay_AdmissionWaitsForBatchFlush");
+    }
+
+    private static void Replay_CorruptLogFailsClosed()
+    {
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+
+        string root = StoreRoot("watch-store-replay-corrupt");
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, null, seed);
+        Expect(store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x120), Hex32(0x220), t0), "10.66.0.1", EmptyWatchBody).Accepted,
+            "first admission before corruption failed");
+        Expect(store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x121), Hex32(0x221), t0 + 1000), "10.66.0.1", EmptyWatchBody).Accepted,
+            "second admission before corruption failed");
+        string log = FindShardLog(root);
+        Expect(log != null, "shard log file was not found");
+        byte[] bytes = File.ReadAllBytes(log);
+        Expect(bytes.Length > 9 + 8 + 8, "shard log is too small to corrupt");
+        bytes[9 + 4 + 2] ^= 0x01;
+        File.WriteAllBytes(log, bytes);
+
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        Expect(!store.IsUsable, "a corrupted shard log did not fail closed at recovery");
+        WatchV1Admission rejected = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x122), Hex32(0x222), t0 + 2000), "10.66.0.1", EmptyWatchBody);
+        Expect(!rejected.Accepted, "a corrupted store admitted a request");
+        Expect(rejected.ErrorCode == "unavailable", "corrupted store error code is " + rejected.ErrorCode);
+        Expect(rejected.SignedError == null, "a corrupted store signed an error response");
+
+        string tornRoot = StoreRoot("watch-store-replay-torn");
+        store = new WatchV1CredentialStore(tornRoot, clock, null, seed);
+        Expect(store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x130), Hex32(0x230), t0), "10.66.0.1", EmptyWatchBody).Accepted,
+            "admission before the torn write failed");
+        string tornLog = FindShardLog(tornRoot);
+        Expect(tornLog != null, "torn shard log file was not found");
+        using (FileStream tail = new FileStream(tornLog, FileMode.Append, FileAccess.Write))
+        {
+            byte[] torn = new byte[] { 0xC8, 0x00, 0x00, 0x00, 0x41, 0x0A, 0x50 };
+            tail.Write(torn, 0, torn.Length);
+        }
+        store = new WatchV1CredentialStore(tornRoot, clock, null, seed);
+        Expect(store.IsUsable, "a torn shard tail did not recover");
+        WatchV1Admission oldNonce = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x130), Hex32(0x231), t0 + 1000), "10.66.0.1", EmptyWatchBody);
+        Expect(!oldNonce.Accepted, "torn tail recovery resurrected an already admitted nonce");
+        Expect(oldNonce.ErrorCode == "nonce_replay", "resurrected nonce error code is " + oldNonce.ErrorCode);
+        WatchV1Admission fresh = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x131), Hex32(0x232), t0 + 2000), "10.66.0.1", EmptyWatchBody);
+        Expect(fresh.Accepted, "torn tail recovery did not admit a fresh request");
+        EvidenceServerTests.Pass("Replay_CorruptLogFailsClosed");
+    }
+
+    private static string FindShardLog(string root)
+    {
+        string[] logs = Directory.GetFiles(root, "watch-shard-*.log");
+        for (int i = 0; i < logs.Length; i++)
+        {
+            if (new FileInfo(logs[i]).Length > 9) return logs[i];
+        }
+        return null;
+    }
+
+    private static void Replay_CloneTimestampDoesNotLowerHighWater()
+    {
+        string root = StoreRoot("watch-store-replay-highwater");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret = WatchSecret();
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret);
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission atT0 = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x140), Hex32(0x240), t0), "10.66.0.1", EmptyWatchBody);
+        Expect(atT0.Accepted && atT0.AuthHighWaterUnixMs == t0, "baseline admission or high water is wrong");
+
+        WatchV1Admission futureEdge = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x141), Hex32(0x241), t0 + 120000), "10.66.0.1", EmptyWatchBody);
+        Expect(futureEdge.Accepted, "a timestamp at exactly +120000 ms was rejected");
+        WatchV1Admission pastEdge = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x142), Hex32(0x242), t0 - 120000), "10.66.0.1", EmptyWatchBody);
+        Expect(pastEdge.Accepted, "a timestamp at exactly -120000 ms was rejected");
+        Expect(pastEdge.AuthHighWaterUnixMs == t0 + 120000, "admitting an earlier timestamp lowered the high water");
+        WatchV1Admission futureBeyond = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x143), Hex32(0x243), t0 + 120001), "10.66.0.1", EmptyWatchBody);
+        Expect(!futureBeyond.Accepted, "a timestamp beyond +120000 ms was accepted");
+        Expect(futureBeyond.ErrorCode == "clock_skew", "future skew error code is " + futureBeyond.ErrorCode);
+        AssertSignedError(futureBeyond, secret, 401, "clock_skew");
+        WatchV1Admission pastBeyond = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x144), Hex32(0x244), t0 - 120001), "10.66.0.1", EmptyWatchBody);
+        Expect(!pastBeyond.Accepted, "a timestamp beyond -120000 ms was accepted");
+        Expect(pastBeyond.ErrorCode == "clock_skew", "past skew error code is " + pastBeyond.ErrorCode);
+        WatchV1Request malformed = StoreRequest("PC-001", "key-001", Hex32(0x145), Hex32(0x245), t0);
+        malformed.Timestamp = "2026-11-12 00:00:00.000Z";
+        WatchV1Admission malformedAdmission = store.TryAdmit(malformed, "10.66.0.1", EmptyWatchBody);
+        Expect(!malformedAdmission.Accepted, "a malformed timestamp was accepted");
+        Expect(malformedAdmission.ErrorCode == "bad_request", "malformed timestamp error code is " + malformedAdmission.ErrorCode);
+        AssertSignedError(malformedAdmission, secret, 400, "bad_request");
+
+        WatchV1Admission clone = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x146), Hex32(0x246), t0 + 120000), "10.66.0.1", EmptyWatchBody);
+        Expect(clone.Accepted, "a cloned timestamp with a fresh nonce was rejected");
+        Expect(clone.AuthHighWaterUnixMs == t0 + 120000, "a cloned timestamp lowered the high water");
+
+        clock.Ms = t0 - 3600000;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission backdated = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x147), Hex32(0x247), t0 - 3600000), "10.66.0.1", EmptyWatchBody);
+        Expect(backdated.Accepted, "the backdated admission after restart was rejected");
+        Expect(backdated.AuthHighWaterUnixMs == t0 + 120000,
+            "restart lowered the auth high water floor (expected " + (t0 + 120000) + " but got " + backdated.AuthHighWaterUnixMs + ")");
+        clock.Ms = t0 - 3595000;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission again = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x148), Hex32(0x248), t0 - 3595000), "10.66.0.1", EmptyWatchBody);
+        Expect(again.Accepted, "the second backdated admission was rejected");
+        Expect(again.AuthHighWaterUnixMs == t0 + 120000, "the second restart lowered the persisted high water floor");
+
+        clock.Ms = t0 + 299500;
+        WatchV1Admission retained = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x140), Hex32(0x249), t0 + 299500), "10.66.0.1", EmptyWatchBody);
+        Expect(!retained.Accepted, "a nonce inside the 300 s retention window was forgotten");
+        Expect(retained.ErrorCode == "nonce_replay", "retained nonce error code is " + retained.ErrorCode);
+        clock.Ms = t0 + 300000;
+        WatchV1Admission boundary = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x141), Hex32(0x250), t0 + 300000), "10.66.0.1", EmptyWatchBody);
+        Expect(!boundary.Accepted, "a nonce at the 300 s retention boundary was forgotten");
+        Expect(boundary.ErrorCode == "nonce_replay", "retention boundary error code is " + boundary.ErrorCode);
+        clock.Ms = t0 + 300500;
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission expired = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x140), Hex32(0x251), t0 + 300500), "10.66.0.1", EmptyWatchBody);
+        Expect(expired.Accepted, "a nonce beyond the 300 s retention window was still held after restart compaction");
+        EvidenceServerTests.Pass("Replay_CloneTimestampDoesNotLowerHighWater");
+    }
+
+    private static void Credential_RotationOverlapAndRevokedTombstone()
+    {
+        string root = StoreRoot("watch-store-credential");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        byte[] secret1 = WatchSecret();
+        byte[] secret2 = DeviceSecretOf(0xA2);
+        byte[] secret3 = DeviceSecretOf(0xA3);
+        byte[] secret4 = DeviceSecretOf(0xA4);
+        WatchV1CredentialSeed seed = SeedOf("PC-001", "key-001", secret1);
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission initial = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x160), Hex32(0x260), t0), "10.66.0.1", EmptyWatchBody);
+        Expect(initial.Accepted && initial.CredentialGeneration == 1, "the initial admission failed");
+
+        string error;
+        Expect(store.Rotate("PC-001", "key-002", secret2, out error), "rotate failed: " + error);
+        WatchV1SigningKey overlap = store.ReadSigningKey("PC-001", "key-001");
+        Expect(overlap != null && overlap.Active && !overlap.SigningOnly && overlap.CredentialGeneration == 2,
+            "the overlap key was not retained after rotation");
+        WatchV1SigningKey current = store.ReadSigningKey("PC-001", "key-002");
+        Expect(current != null && current.Active && current.CredentialGeneration == 2, "the new key was not active after rotation");
+        WatchV1Admission viaNew = store.TryAdmit(
+            StoreRequest("PC-001", "key-002", Hex32(0x161), Hex32(0x261), t0 + 1000), "10.66.0.1", EmptyWatchBody);
+        Expect(viaNew.Accepted && viaNew.CredentialGeneration == 2, "admission with the rotated key failed");
+        WatchV1Admission viaOverlap = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x162), Hex32(0x262), t0 + 2000), "10.66.0.1", EmptyWatchBody);
+        Expect(viaOverlap.Accepted, "admission with the overlap key failed during the dual-key window");
+
+        Expect(store.Rotate("PC-001", "key-003", secret3, out error), "the second rotate failed: " + error);
+        Expect(store.ReadSigningKey("PC-001", "key-001") == null, "the expired key was still readable after the second rotation");
+        WatchV1Admission viaExpired = store.TryAdmit(
+            StoreRequest("PC-001", "key-001", Hex32(0x163), Hex32(0x263), t0 + 3000), "10.66.0.1", EmptyWatchBody);
+        Expect(!viaExpired.Accepted, "the expired key was still accepted");
+        Expect(viaExpired.ErrorCode == "unknown_key", "expired key error code is " + viaExpired.ErrorCode);
+        Expect(viaExpired.SignedError == null, "an unknown key produced a signed error");
+        WatchV1Admission viaThird = store.TryAdmit(
+            StoreRequest("PC-001", "key-003", Hex32(0x164), Hex32(0x264), t0 + 3000), "10.66.0.1", EmptyWatchBody);
+        Expect(viaThird.Accepted && viaThird.CredentialGeneration == 3, "admission with the third key failed");
+
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1SigningKey overlapReloaded = store.ReadSigningKey("PC-001", "key-002");
+        Expect(overlapReloaded != null, "the overlap key was lost after restart");
+        WatchV1SigningKey currentReloaded = store.ReadSigningKey("PC-001", "key-003");
+        Expect(currentReloaded != null && currentReloaded.CredentialGeneration == 3, "the current key was lost after restart");
+        WatchV1Admission viaOverlapAfterRestart = store.TryAdmit(
+            StoreRequest("PC-001", "key-002", Hex32(0x165), Hex32(0x265), t0 + 4000), "10.66.0.1", EmptyWatchBody);
+        Expect(viaOverlapAfterRestart.Accepted && viaOverlapAfterRestart.CredentialGeneration == 3,
+            "overlap admission after restart failed");
+
+        Expect(!store.Rotate("PC-001", "key-003", secret4, out error), "rotating onto the current keyId succeeded");
+        Expect(error == "duplicate_key", "duplicate keyId error is " + error);
+        Expect(!store.Rotate("PC-001", "key-004", new byte[16], out error), "rotating with a short secret succeeded");
+        Expect(error == "bad_request", "short secret error is " + error);
+        Expect(!store.Rotate("PC-999", "key-004", secret4, out error), "rotating an unknown device succeeded");
+        Expect(error == "unknown_device", "unknown device error is " + error);
+
+        Expect(store.Revoke("PC-001", out error), "revoke failed: " + error);
+        WatchV1Admission revoked = store.TryAdmit(
+            StoreRequest("PC-001", "key-003", Hex32(0x166), Hex32(0x266), t0 + 5000), "10.66.0.1", EmptyWatchBody);
+        Expect(!revoked.Accepted, "the revoked device was admitted");
+        Expect(revoked.ErrorCode == "device_revoked", "revoked device error code is " + revoked.ErrorCode);
+        AssertSignedError(revoked, secret3, 403, "device_revoked");
+        WatchV1SigningKey tombstone = store.ReadSigningKey("PC-001", "key-003");
+        Expect(tombstone != null && tombstone.SigningOnly && !tombstone.Active, "the revoked key was not kept as signing-only");
+        Expect(!store.Rotate("PC-001", "key-004", secret4, out error), "rotating a revoked device succeeded");
+        Expect(store.Revoke("PC-001", out error), "the idempotent revoke failed");
+
+        store = new WatchV1CredentialStore(root, clock, null, seed);
+        WatchV1Admission revokedAfterRestart = store.TryAdmit(
+            StoreRequest("PC-001", "key-003", Hex32(0x167), Hex32(0x267), t0 + 6000), "10.66.0.1", EmptyWatchBody);
+        Expect(!revokedAfterRestart.Accepted, "the revocation tombstone was lost after restart");
+        Expect(revokedAfterRestart.ErrorCode == "device_revoked", "revoked-after-restart error code is " + revokedAfterRestart.ErrorCode);
+        AssertSignedError(revokedAfterRestart, secret3, 403, "device_revoked");
+        WatchV1SigningKey tombstoneReloaded = store.ReadSigningKey("PC-001", "key-003");
+        Expect(tombstoneReloaded != null && tombstoneReloaded.SigningOnly, "the signing-only tombstone was lost after restart");
+
+        ExpectReject(delegate
+        {
+            new WatchV1CredentialStore(StoreRoot("watch-store-invalid-seed"), clock, null,
+                SeedOf("PC-002", "key-001", new byte[16]));
+        }, "a short seed secret was accepted");
+        ExpectReject(delegate
+        {
+            new WatchV1CredentialStore(StoreRoot("watch-store-duplicate-seed"), clock, null,
+                SeedOf("PC-001", "key-001", secret1), SeedOf("PC-001", "key-002", secret2));
+        }, "duplicate seed deviceIds were accepted");
+        EvidenceServerTests.Pass("Credential_RotationOverlapAndRevokedTombstone");
+    }
+
+    private static void Replay_ConcurrentDevicesAdmitEachNonceOnce()
+    {
+        string root = StoreRoot("watch-store-concurrent");
+        long t0 = BaseWatchTime();
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = t0;
+        const int DeviceCount = 100;
+        const int RacersPerDevice = 2;
+        WatchV1CredentialSeed[] seeds = new WatchV1CredentialSeed[DeviceCount];
+        WatchV1Request[] requests = new WatchV1Request[DeviceCount];
+        for (int i = 0; i < DeviceCount; i++)
+        {
+            string deviceId = "PC-" + i.ToString("000");
+            seeds[i] = SeedOf(deviceId, "key-" + i.ToString("000"), DeviceSecretOf(i));
+            requests[i] = StoreRequest(deviceId, "key-" + i.ToString("000"), Hex32(0x1000 + i), Hex32(0x2000 + i), t0);
+        }
+        WatchV1CredentialStore store = new WatchV1CredentialStore(root, clock, null, seeds);
+        int[] acceptedCount = new int[DeviceCount];
+        string[] rejectionCode = new string[DeviceCount];
+        object gate = new object();
+        using (ManualResetEvent start = new ManualResetEvent(false))
+        {
+            Thread[] threads = new Thread[DeviceCount * RacersPerDevice];
+            Exception[] errors = new Exception[threads.Length];
+            for (int lane = 0; lane < threads.Length; lane++)
+            {
+                int racer = lane;
+                threads[lane] = new Thread(delegate()
+                {
+                    try
+                    {
+                        start.WaitOne();
+                        int device = racer % DeviceCount;
+                        WatchV1Admission admission = store.TryAdmit(requests[device], "10.66.0.1", EmptyWatchBody);
+                        lock (gate)
+                        {
+                            if (admission.Accepted) acceptedCount[device]++;
+                            else rejectionCode[device] = admission.ErrorCode;
+                        }
+                    }
+                    catch (Exception ex) { errors[racer] = ex; }
+                });
+                threads[lane].Start();
+            }
+            start.Set();
+            for (int i = 0; i < threads.Length; i++) threads[i].Join();
+            for (int i = 0; i < errors.Length; i++)
+            {
+                if (errors[i] != null) throw new Exception("concurrent racer " + i + " crashed: " + errors[i].Message);
+            }
+        }
+        for (int i = 0; i < DeviceCount; i++)
+        {
+            Expect(acceptedCount[i] == 1, "device " + i + " was admitted " + acceptedCount[i] + " times for one nonce");
+            if (acceptedCount[i] != 1)
+            {
+                break;
+            }
+        }
+        for (int i = 0; i < DeviceCount; i++)
+        {
+            Expect(rejectionCode[i] == "nonce_replay",
+                "device " + i + " losing racer error code is " + (rejectionCode[i] ?? "<null>"));
+            if (rejectionCode[i] != "nonce_replay")
+            {
+                break;
+            }
+        }
+        store = new WatchV1CredentialStore(root, clock, null, seeds);
+        for (int i = 0; i < DeviceCount; i++)
+        {
+            WatchV1Admission replay = store.TryAdmit(requests[i], "10.66.0.1", EmptyWatchBody);
+            Expect(!replay.Accepted && replay.ErrorCode == "nonce_replay",
+                "device " + i + " nonce was resurrected after restart (code " + replay.ErrorCode + ")");
+            if (replay.Accepted || replay.ErrorCode != "nonce_replay")
+            {
+                break;
+            }
+        }
+        EvidenceServerTests.Pass("Replay_ConcurrentDevicesAdmitEachNonceOnce");
     }
 
     private static WatchV1Request WatchDefault()

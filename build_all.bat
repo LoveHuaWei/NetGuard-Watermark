@@ -384,7 +384,7 @@ if !errorlevel! neq 0 (
 echo      - [OK] release\client\WatermarkService.exe
 
 echo [*] [4/4] Compiling WatermarkServer.exe...
-"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:anycpu /r:System.dll /r:System.Core.dll /out:"release\server\WatermarkServer.exe" WatermarkServer.cs WatchV1Protocol.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:anycpu /r:System.dll /r:System.Core.dll /out:"release\server\WatermarkServer.exe" WatermarkServer.cs WatchV1Protocol.cs WatermarkServer.WatchV1Store.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkServer.exe compilation failed!

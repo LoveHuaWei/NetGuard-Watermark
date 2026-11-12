@@ -30,6 +30,7 @@
   <ItemGroup>
     <Compile Include="..\WatermarkServer.cs" />
     <Compile Include="..\WatchV1Protocol.cs" />
+    <Compile Include="..\WatermarkServer.WatchV1Store.cs" />
     <Compile Include="..\ConfigBaked.cs" />
   </ItemGroup>
 

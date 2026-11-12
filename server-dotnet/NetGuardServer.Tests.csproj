@@ -13,6 +13,7 @@
     <Compile Include="..\WatermarkServer.cs" />
     <Compile Include="..\ConfigBaked.cs" />
     <Compile Include="..\WatchV1Protocol.cs" />
+    <Compile Include="..\WatermarkServer.WatchV1Store.cs" />
     <Compile Include="..\tests\EvidenceServerTests.cs" />
     <Compile Include="..\tests\WatchV1ServerTests.cs" />
   </ItemGroup>
