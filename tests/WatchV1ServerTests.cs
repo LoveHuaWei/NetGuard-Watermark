@@ -44,6 +44,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Registry_13thAbnormalReplacementWithinMinuteGets429", "WatchV1Registry", Registry_13thAbnormalReplacementWithinMinuteGets429));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_6001stDeviceGets429", "WatchV1Registry", Registry_6001stDeviceGets429));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_RevocationCannotStartNew200Write", "WatchV1Registry", Registry_RevocationCannotStartNew200Write));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_RevokeWriteIsForceClosedAfter35Seconds", "WatchV1Registry", Registry_RevokeWriteIsForceClosedAfter35Seconds));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_WallClockJumpDoesNotChangeDeadline", "WatchV1Registry", Registry_WallClockJumpDoesNotChangeDeadline));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_ObserverFaultIsLoggedAndNeverReset", "WatchV1Registry", Registry_ObserverFaultIsLoggedAndNeverReset));
     }
@@ -3202,6 +3203,73 @@ internal static class WatchV1ServerTests
             }
         }
         EvidenceServerTests.Pass("Registry_RevocationCannotStartNew200Write");
+    }
+
+    // Fix round 1: the revoked 403 write is a terminal write like every other
+    // terminal write - it carries the 35 s guard deadline and rides the
+    // in-flight list, so a writer that never calls back is force-closed
+    // exactly once and a late callback cannot release twice.
+    private static void Registry_RevokeWriteIsForceClosedAfter35Seconds()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("revoke-force", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        long start = 1000000L;
+        mono.Ms = start;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        string watchId = Hex32(0x1601);
+
+        FakeWatchWriter writer = new FakeWatchWriter();
+        writer.HoldCallback = true; // the 403 write's callback never fires on its own
+        WatchV1Request request = WatchRequestOf("PC-001", watchId, 1,
+            WatchTupleOf(publisher.LookupEffective("PC-001")), 28000, 7);
+        WatchV1PendingContext context = registry.TryRegister(request, writer).Context;
+        Expect(context != null && context.State == WatchV1WatchState.Pending, "the watch did not park");
+
+        WatchV1Response revoked = source.BuildError(request, 403, "device_revoked", 0L);
+        Expect(registry.CancelDevice("PC-001", revoked) == 1, "the revocation did not cancel the pending");
+        Expect(context.Terminal == WatchV1WatchTerminal.Revoke && context.TerminalCount == 1,
+            "the revocation terminal is " + context.Terminal);
+        Expect(writer.WriteCount == 1 && writer.Written[0].Status == 403,
+            "the revoked 403 write did not start through the pending writer");
+        Expect(context.WriteStarted, "the revoked write did not start");
+        // The in-flight revoked write is visible until it finishes.
+        Expect(context.State == WatchV1WatchState.Completing, "the revoked write is already terminal before its callback");
+        Expect(registry.InFlightCount == 1, "the in-flight revoked write is invisible (InFlightCount " + registry.InFlightCount + ")");
+
+        // One millisecond before the 35 s guard: still in flight.
+        mono.Ms = start + 34999L;
+        registry.AdvanceClock();
+        Expect(context.State == WatchV1WatchState.Completing,
+            "the revoked write was force-closed before the 35 s bound");
+        Expect(writer.AbortCount == 0 && writer.DisposeCount == 0,
+            "the in-flight revoked write was released before the 35 s bound");
+
+        // At the 35 s bound: exactly one abort + one release, one Completed.
+        mono.Ms = start + 35000L;
+        registry.AdvanceClock();
+        Expect(context.State == WatchV1WatchState.Completed,
+            "the revoked write was not force-closed at the 35 s bound (state " + context.State + ")");
+        Expect(context.TerminalCount == 1, "the force-closed revoked write reached " + context.TerminalCount + " terminals");
+        Expect(writer.AbortCount == 1, "the force-closed revoked writer saw " + writer.AbortCount + " aborts (expected exactly one)");
+        Expect(writer.DisposeCount == 1, "the force-closed revoked writer was released " + writer.DisposeCount + " times (expected exactly one)");
+        Expect(registry.InFlightCount == 0, "the force-closed revoked write is still in flight");
+
+        // A late write callback must not complete or release anything again.
+        writer.FireCallback(null);
+        Expect(context.State == WatchV1WatchState.Completed && context.TerminalCount == 1,
+            "a late revoked-write callback changed the completed context");
+        Expect(writer.AbortCount == 1 && writer.DisposeCount == 1,
+            "a late revoked-write callback released the writer a second time");
+
+        // No metric leak: the one context of this registry landed exactly once.
+        WatchV1RegistryMetrics metrics = registry.Metrics();
+        Expect(metrics.TerminalContexts == 1, "terminal contexts counted " + metrics.TerminalContexts + " instead of 1");
+        Expect(metrics.RevokeCompletions == 1, "revoke completions counted " + metrics.RevokeCompletions);
+        Expect(metrics.ForceClosedWrites == 1, "force-closed writes counted " + metrics.ForceClosedWrites);
+        Expect(metrics.InFlightWrites == 0 && metrics.PendingDevices == 0,
+            "the registry leaked in-flight or pending state");
+        EvidenceServerTests.Pass("Registry_RevokeWriteIsForceClosedAfter35Seconds");
     }
 
     private static void Registry_WallClockJumpDoesNotChangeDeadline()

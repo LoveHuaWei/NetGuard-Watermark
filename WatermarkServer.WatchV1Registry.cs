@@ -745,6 +745,7 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
     public int CancelDevice(string deviceId, WatchV1Response response)
     {
         if (deviceId == null) throw new ArgumentNullException("deviceId");
+        long now = _clock.MonotonicMs;
         WatchV1PendingContext pending;
         bool abortClose = false;
         lock (_sync)
@@ -760,6 +761,14 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
             if (response == null) _cancelCompletions++;
             else _revokeCompletions++;
             abortClose = response == null;
+            if (!abortClose)
+            {
+                // The revoked write is a terminal write like every other one: it
+                // carries the 35 s guard deadline and rides the in-flight list,
+                // so a writer that never calls back is force-closed exactly once.
+                pending.SetWriteGuardDeadline(now + ForceCloseAfterMs);
+                _completing.Add(pending);
+            }
         }
         if (abortClose)
         {
