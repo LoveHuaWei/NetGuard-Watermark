@@ -303,9 +303,10 @@ namespace NetGuard.Service
 
         private static byte[] PolicyHmacKeySv()
         {
-            string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardPolicyCache|v2.16";
-            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
-                return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+            // v3.5 Task 8: 单一密钥派生来源 —— 旧 30 秒拉取路径与 Watch v1 签名缓存
+            // (WatchV1ServicePolicyCache) 必须永远使用同一把本地 HMAC 密钥, 否则旧
+            // Guard/Overlay 将无法验证新签名。派生表达式保持逐字节不变。
+            return WatchV1ServicePolicyCache.LocalPolicyHmacKey();
         }
 
         // ══════════════ v2.19 截图存证保管库 (SYSTEM 独占, 用户不可读/不可删) ══════════════
@@ -1996,6 +1997,91 @@ namespace NetGuard.Service
                 new WatermarkWindowsService()
             };
             ServiceBase.Run(ServicesToRun);
+        }
+    }
+
+    /// <summary>
+    /// Task 8 (Watch v1): HKLM 签名策略缓存的注册表持久层。
+    /// 与旧 30 秒拉取路径写入同一个单值 HKLM\SOFTWARE\NetGuard\PolicyCache:
+    /// Load 一次只读打开, Save 一次 SetValue 原子写整条 wire (崩溃不可能撕裂),
+    /// 普通用户对 HKLM 只读。Wire 为 LF-only UTF-8 文本, REG_SZ 原样无损存取。
+    /// 真实 HKLM ACL 的现场验证在 Task 15。
+    /// </summary>
+    public sealed class WatchV1RegistryPolicyCacheStore : IWatchV1PolicyCacheStore
+    {
+        public const string ValueName = "PolicyCache";
+
+        public string Load()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
+                {
+                    if (k == null) return null;
+                    return k.GetValue(ValueName) as string;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public void Save(string wire)
+        {
+            if (wire == null) throw new ArgumentNullException("wire");
+            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(NgStorage.RegistryKeyPath))
+            {
+                if (k == null)
+                    throw new InvalidOperationException("cannot open HKLM\\" + NgStorage.RegistryKeyPath + " for writing");
+                k.SetValue(ValueName, wire, Microsoft.Win32.RegistryValueKind.String);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Task 8 (Watch v1): SYSTEM 服务的签名本地策略缓存接线 —— 本任务默认休眠,
+    /// Task 10 的 Watch supervisor 才真正接线; 在此之前 legacy 30 秒
+    /// PolicyPullTick 继续独占 HKLM\SOFTWARE\NetGuard\PolicyCache, 本类不参与
+    /// 任何循环。
+    ///
+    /// 本地 HMAC 密钥与网络设备密钥严格分离 (spec 11.4): LocalPolicyHmacKey 是
+    /// 旧 v2.16 拉取路径与所有旧 Guard/Overlay 验签方使用的同一派生
+    /// (SHA-256("&lt;UninstallKeyHash&gt;|NetGuardPolicyCache|v2.16")), PolicyHmacKeySv
+    /// 委托到这里保持单一来源; 绝不读取 HKLM\SOFTWARE\NetGuard\WatchV1Credentials
+    /// 的网络 secret 来签本地缓存。
+    /// </summary>
+    internal static class WatchV1ServicePolicyCache
+    {
+        /// <summary>本地策略缓存 HMAC 密钥 (与旧拉取路径逐字节同源)。</summary>
+        internal static byte[] LocalPolicyHmacKey()
+        {
+            string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardPolicyCache|v2.16";
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+        }
+
+        /// <summary>休眠接线点 (Task 10): 签名缓存写入器。</summary>
+        internal static WatchV1CacheWriter CreateWriter()
+        {
+            return new WatchV1CacheWriter(new WatchV1RegistryPolicyCacheStore(), LocalPolicyHmacKey(), null);
+        }
+
+        /// <summary>休眠接线点 (Task 10): 签名缓存验签读取器。</summary>
+        internal static WatchV1CacheReader CreateReader()
+        {
+            return new WatchV1CacheReader(new WatchV1RegistryPolicyCacheStore(), LocalPolicyHmacKey());
+        }
+
+        /// <summary>
+        /// 休眠接线点 (Task 10): Global\NetGuardPolicyCacheChanged 提示事件,
+        /// 受限 DACL (SYSTEM/Admin set+reset, 交互用户仅等待/读)。返回 null
+        /// 表示事件创建失败 (调用方记日志并退化为 2 秒轮询)。
+        /// </summary>
+        internal static WatchV1PolicyEvent CreateServicePolicyEvent()
+        {
+            return WatchV1PolicyEvent.CreateServiceEvent(
+                WatchV1PolicyEvent.ProductionName, WatchV1PolicyEvent.ServiceEventSddl);
         }
     }
 }

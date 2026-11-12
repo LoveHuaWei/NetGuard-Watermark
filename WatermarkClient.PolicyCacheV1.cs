@@ -1,0 +1,847 @@
+// ============================================================================
+// NetGuard Watch v1 signed local policy cache (WatermarkClient.PolicyCacheV1.cs)
+// Task 8 of the realtime policy watch plan: the signed HKLM wire schema, the
+// fixed SafeBaseline, the client-side anti-rollback, cacheSeq, and the local
+// change hint event.
+//
+//   WatchV1CacheState          ready | identity-pending | revoked.
+//   WatchV1CacheWriteResult    Written (the wire changed: cacheSeq+1, event
+//                              set+reset) | Unchanged (a true duplicate: no
+//                              write, no cacheSeq, no event - 204 and repeated
+//                              writes land here) | Rejected (invalid input or
+//                              anti-rollback refusal; HKLM never changes).
+//   WatchV1CacheSnapshot       one VERIFIED cache read: state, tuple, identity
+//                              hash/generation, cacheSeq, high-water, source
+//                              and the business KV.
+//   IWatchV1PolicyCacheStore   persistence for the ONE signed wire value
+//                              (HKLM\SOFTWARE\NetGuard\PolicyCache in the
+//                              service; file-backed fixtures in the tests).
+//                              Load/Save must stay ONE atomic single-value
+//                              read/write so a crash can never tear the wire.
+//   WatchV1PolicyCacheIdentity canonical identity hash (SHA-256) over the
+//                              normalized device/hostname/user/session/logon
+//                              and the remote endpoint IP - spec 8.3
+//                              watch_identity_hash.
+//   WatchV1SafeBaseline        the fixed, complete, legacy-readable SafeBaseline
+//                              KV: watermark forced on, screenshot block, shot
+//                              vault on, the rest fixed safe defaults,
+//                              policy_id=pol-local-safe-baseline,
+//                              policy_rev=0, policy_hash empty. identity-pending
+//                              and revoked write EXACTLY this KV so old
+//                              Guard/Overlay - even ignoring every watch_ line
+//                              - apply the safe baseline and never inherit the
+//                              previous user's content.
+//   WatchV1CacheWriter         WriteReady/WriteIdentityPending/WriteRevoked
+//                              with the spec 5.5 client-side anti-rollback:
+//                              higher rev accepted after the caller's
+//                              signature/correlation/schema/identity/hash
+//                              checks; equal rev idempotent ONLY for the
+//                              identical ready tuple+identity (never from
+//                              identity-pending, never a different tuple);
+//                              lower rev rejected without touching HKLM; the
+//                              first v1 write over a legacy or unverifiable
+//                              cache rebaselines (the legacy rev/FNV never
+//                              enter the comparison). A stale identity
+//                              generation can never regress the fence.
+//   WatchV1CacheReader         ReadVerified: verify the local HMAC, then parse
+//                              the fixed metadata. ANY deviation (missing or
+//                              tampered wire, CRLF, wrong hmac shape, bad
+//                              metadata, inconsistent state) fails closed to
+//                              null - the consumer then applies the same
+//                              fixed SafeBaseline.
+//   WatchV1PolicyEvent         the Global\NetGuardPolicyCacheChanged hint
+//                              event. The SYSTEM service creates it with a
+//                              restricted DACL (SYSTEM/Administrators may
+//                              set/reset; interactive users only wait and
+//                              read the state); consumers only OPEN it
+//                              wait-only, wait, re-read, re-verify and
+//                              compare cacheSeq, and never reset. The event
+//                              is a HINT only: a consumer that misses the
+//                              set/reset window is covered by the fixed
+//                              2-second local poll - never by a network
+//                              request.
+//
+// The LOCAL HMAC key is a constructor argument: the service derives it from
+// the build-baked uninstall key hash with the SAME legacy derivation every
+// old Guard/Overlay verifier uses (see WatermarkService.cs
+// WatchV1ServicePolicyCache.LocalPolicyHmacKey), so old consumers keep
+// verifying the new wires. The NETWORK device secret in
+// HKLM\SOFTWARE\NetGuard\WatchV1Credentials is a DIFFERENT key/domain and is
+// never read for the local cache (spec 11.4).
+//
+// Wire schema (spec 8.3): the single HKLM value holds the full UTF-8 text
+// with FIXED LF line endings; the first ten lines are the fixed metadata,
+// then the business KV block, and the LAST line is
+// "#hmac=<64 lowercase hex>" covering ALL preceding bytes:
+//
+//   watch_version=1
+//   watch_state=ready|identity-pending|revoked
+//   watch_policy_id=<policy id>            (empty only for the legacy mark)
+//   watch_effective_rev=<rev>              (0 for pending/revoked/legacy)
+//   watch_effective_hash=sha256:<64 hex>   (empty for pending/revoked/legacy)
+//   watch_identity_hash=<64 hex>
+//   watch_identity_generation=<generation>
+//   watch_cache_seq=<monotonic 64-bit seq> (204/duplicates never bump it)
+//   watch_high_water_rev=<rev>             (kept across identity-pending)
+//   watch_source=watch|version-poll|rebind|legacy|safe-baseline
+//   <business KV lines>
+//   #hmac=<64 lowercase hex>
+//
+// Compiled into WatermarkService.exe and the Watch v1 client test exe
+// (.NET 3.5 / C# 3: no Task/async/await, no System.Text.Json, no HttpClient,
+// no RegistryView, no post-3.5 APIs; System/System.Core only). The real HKLM
+// ACL and the real SYSTEM/normal-user event DACL behaviour are verified
+// on-site in Task 15; these tests cover the wire, anti-rollback, SafeBaseline
+// and event semantics with controlled stores.
+// ============================================================================
+
+using System;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public enum WatchV1CacheState
+{
+    Ready = 0,
+    IdentityPending = 1,
+    Revoked = 2
+}
+
+public enum WatchV1CacheWriteResult
+{
+    Written = 0,
+    Unchanged = 1,
+    Rejected = 2
+}
+
+/// <summary>
+/// One VERIFIED read of the signed local policy cache. Kv is the business KV
+/// block with LF line endings (no metadata, no hmac line) - exactly what the
+/// old Guard/Overlay line parsers consume.
+/// </summary>
+public sealed class WatchV1CacheSnapshot
+{
+    public WatchV1CacheSnapshot()
+    {
+        PolicyId = "";
+        EffectiveHash = "";
+        IdentityHash = "";
+        Source = "";
+        Kv = "";
+    }
+
+    public WatchV1CacheState State { get; set; }
+    public string PolicyId { get; set; }
+    public long EffectiveRev { get; set; }
+    public string EffectiveHash { get; set; }
+    public string IdentityHash { get; set; }
+    public long IdentityGeneration { get; set; }
+    public long CacheSeq { get; set; }
+    public long HighWaterRev { get; set; }
+    public string Source { get; set; }
+    public string Kv { get; set; }
+}
+
+/// <summary>
+/// Persistence for the ONE signed wire value. Implementations must keep
+/// Load/Save as ONE atomic single-value read/write (the registry store uses
+/// a single REG_SZ value; a crash can never tear the wire) and must store the
+/// text losslessly (the wire is LF-only UTF-8 text with no BOM).
+/// </summary>
+public interface IWatchV1PolicyCacheStore
+{
+    /// <summary>The raw signed wire text, or null when no cache exists.</summary>
+    string Load();
+
+    /// <summary>ONE atomic single-value write of the whole signed wire.</summary>
+    void Save(string wire);
+}
+
+/// <summary>
+/// The fixed, complete, legacy-readable SafeBaseline (spec 8.3).
+/// identity-pending and revoked write EXACTLY this KV, so a previous user's
+/// content can never leak: every KV field the old Guard/Overlay line parsers
+/// consume is replaced by a fixed safe default (watermark forced on,
+/// screenshot block, shot vault on). The two position keys badge_pos_x/y are
+/// omitted because their auto (-1) default is not expressible in the legacy
+/// KV range - only a cosmetic corner position could survive, never content.
+/// </summary>
+public static class WatchV1SafeBaseline
+{
+    public const string PolicyId = "pol-local-safe-baseline";
+
+    /// <summary>The fixed SafeBaseline KV (LF line endings, trailing LF).</summary>
+    public const string KvText =
+        "watermark_enabled=1\n" +
+        "screenshot_policy=block\n" +
+        "anti_capture=1\n" +
+        "shot_vault=on\n" +
+        "shot_vault_max_mb=512\n" +
+        "shot_vault_days=90\n" +
+        "template={username} | {dept} | {ip} | {time}\n" +
+        "dept=\u6838\u5fc3\u4e1a\u52a1\u7814\u53d1\u90e8\n" +
+        "time_format=yyyy-MM-dd HH:mm\n" +
+        "line_spacing=1.45\n" +
+        "opacity=22\n" +
+        "font_size=13\n" +
+        "font_family=Microsoft YaHei\n" +
+        "is_bold=0\n" +
+        "color_rgb=120,120,120\n" +
+        "spacing_x=380\n" +
+        "spacing_y=240\n" +
+        "angle=-22\n" +
+        "tile_offset_x=-100\n" +
+        "tile_offset_y=40\n" +
+        "adaptive_strength=80\n" +
+        "adaptive_color=1\n" +
+        "watermark_refresh_ms=1000\n" +
+        "wm_outline=0\n" +
+        "wm_outline_width=0\n" +
+        "wm_outline_alpha=0\n" +
+        "wm_outline_color_rgb=\n" +
+        "badge_enabled=1\n" +
+        "badge_per_monitor=1\n" +
+        "badge_hover_action=hide\n" +
+        "badge_hide_on_hover=1\n" +
+        "badge_text=\u6cc4\u9732\u5fc5\u7a76\uff0c\u62cd\u7167\u7559\u75d5\n" +
+        "badge_font_size=17\n" +
+        "badge_color=178,34,34\n" +
+        "badge_margin_right=40\n" +
+        "badge_margin_top=14\n" +
+        "badge_bg_alpha=80\n" +
+        "badge_text_alpha=235\n" +
+        "badge_bg_color=\n" +
+        "policy_id=" + PolicyId + "\n" +
+        "policy_rev=0\n" +
+        "policy_hash=\n";
+}
+
+/// <summary>
+/// The canonical identity hash of the signed local cache (spec 8.3
+/// watch_identity_hash): SHA-256 over NGIDH1 canonical device/hostname/user/
+/// session/logon plus the remote endpoint IP the ready write was signed for.
+/// The identity must already be normalized (WatchV1IdentityTracker); the hash
+/// is NFC-stable so a persisted generation and a re-read wire can never
+/// disagree.
+/// </summary>
+public static class WatchV1PolicyCacheIdentity
+{
+    public static string Hash(WatchV1Identity identity, string remoteEndpointIp)
+    {
+        if (identity == null) throw new ArgumentNullException("identity");
+        StringBuilder text = new StringBuilder(128);
+        text.Append("NGIDH1\n");
+        AppendField(text, "deviceId", Nfc(identity.DeviceId));
+        AppendField(text, "hostname", Nfc(identity.Hostname));
+        AppendField(text, "username", Nfc(identity.Username));
+        AppendField(text, "sessionId", identity.SessionId.ToString(CultureInfo.InvariantCulture));
+        AppendField(text, "logonId", identity.LogonId.ToString(CultureInfo.InvariantCulture));
+        AppendField(text, "remoteEndpointIp", Nfc(remoteEndpointIp));
+        byte[] hash;
+        using (SHA256 sha = SHA256.Create()) hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text.ToString()));
+        StringBuilder hex = new StringBuilder(hash.Length * 2);
+        for (int i = 0; i < hash.Length; i++) hex.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+        return hex.ToString();
+    }
+
+    private static void AppendField(StringBuilder text, string name, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value == null ? "" : value);
+        text.Append(name).Append('=').Append(bytes.Length.ToString(CultureInfo.InvariantCulture))
+            .Append(':').Append(value == null ? "" : value).Append('\n');
+    }
+
+    private static string Nfc(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        return value.Normalize(NormalizationForm.FormC);
+    }
+}
+
+/// <summary>
+/// The signed wire codec shared by the writer and the reader. Build emits the
+/// fixed metadata, the business KV and the final "#hmac=" line; TryParse
+/// verifies the local HMAC and every metadata invariant and fails closed on
+/// ANY deviation.
+/// </summary>
+internal static class WatchV1PolicyCacheWire
+{
+    internal const string HmacLinePrefix = "#hmac=";
+
+    internal static readonly string[] MetadataKeys = new string[]
+    {
+        "watch_version", "watch_state", "watch_policy_id", "watch_effective_rev",
+        "watch_effective_hash", "watch_identity_hash", "watch_identity_generation",
+        "watch_cache_seq", "watch_high_water_rev", "watch_source"
+    };
+
+    internal static string Build(WatchV1CacheState state, string policyId, long effectiveRev,
+        string effectiveHash, string identityHash, long identityGeneration, long cacheSeq,
+        long highWaterRev, string source, string kv, byte[] hmacKey)
+    {
+        StringBuilder body = new StringBuilder(256 + kv.Length);
+        body.Append("watch_version=1\n");
+        body.Append("watch_state=").Append(StateText(state)).Append('\n');
+        body.Append("watch_policy_id=").Append(policyId).Append('\n');
+        body.Append("watch_effective_rev=").Append(effectiveRev.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("watch_effective_hash=").Append(effectiveHash).Append('\n');
+        body.Append("watch_identity_hash=").Append(identityHash).Append('\n');
+        body.Append("watch_identity_generation=").Append(identityGeneration.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("watch_cache_seq=").Append(cacheSeq.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("watch_high_water_rev=").Append(highWaterRev.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("watch_source=").Append(source).Append('\n');
+        body.Append(kv);
+        if (kv.Length == 0 || kv[kv.Length - 1] != '\n') body.Append('\n');
+        string bodyText = body.ToString();
+        return bodyText + HmacLinePrefix + HmacHex(hmacKey, bodyText);
+    }
+
+    /// <summary>
+    /// Verifies the local HMAC and parses the fixed metadata. Returns false
+    /// (snapshot null) for ANY deviation: missing wire, CR anywhere, a
+    /// missing/misplaced/duplicated/uppercase hmac line, a wrong hmac, wrong
+    /// metadata order or values, a state/tuple/source inconsistency, or a KV
+    /// block that is empty or carries watch_-prefixed spoof lines.
+    /// </summary>
+    internal static bool TryParse(string wire, byte[] hmacKey, out WatchV1CacheSnapshot snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrEmpty(wire)) return false;
+        if (wire.IndexOf('\r') >= 0) return false;                      // fixed LF
+        int index = wire.LastIndexOf(HmacLinePrefix, StringComparison.Ordinal);
+        if (index <= 0) return false;
+        if (wire.IndexOf(HmacLinePrefix, StringComparison.Ordinal) != index) return false;  // exactly one hmac line
+        if (wire[wire.Length - 1] == '\n') return false;                // the hmac line ends the text
+        if (wire[index - 1] != '\n') return false;                      // on its own line
+        string mac = wire.Substring(index + HmacLinePrefix.Length);
+        if (!IsLowerHex64(mac)) return false;
+        string body = wire.Substring(0, index);
+        if (body.Length == 0 || body[body.Length - 1] != '\n') return false;
+        if (!string.Equals(HmacHex(hmacKey, body), mac, StringComparison.Ordinal)) return false;
+
+        string[] lines = body.Split('\n');                              // trailing "" from the final LF
+        if (lines.Length < MetadataKeys.Length + 2) return false;      // metadata + >=1 KV line
+        string[] values = new string[MetadataKeys.Length];
+        for (int i = 0; i < MetadataKeys.Length; i++)
+        {
+            string prefix = MetadataKeys[i] + "=";
+            if (!lines[i].StartsWith(prefix, StringComparison.Ordinal)) return false;
+            values[i] = lines[i].Substring(prefix.Length);
+        }
+        StringBuilder kv = new StringBuilder();
+        for (int i = MetadataKeys.Length; i < lines.Length - 1; i++)
+        {
+            if (lines[i].StartsWith("watch_", StringComparison.Ordinal)) return false;
+            kv.Append(lines[i]).Append('\n');
+        }
+        string kvText = kv.ToString();
+        if (kvText.Replace("\n", "").Length == 0) return false;
+
+        if (!string.Equals(values[0], "1", StringComparison.Ordinal)) return false;
+        WatchV1CacheState state;
+        if (!TryParseState(values[1], out state)) return false;
+        string policyId = values[2];
+        long effectiveRev;
+        if (!TryStrictDecimal(values[3], 0, out effectiveRev)) return false;
+        string effectiveHash = values[4];
+        if (!IsLowerHex64(values[5])) return false;
+        long identityGeneration;
+        if (!TryStrictDecimal(values[6], 1, out identityGeneration)) return false;
+        long cacheSeq;
+        if (!TryStrictDecimal(values[7], 1, out cacheSeq)) return false;
+        long highWaterRev;
+        if (!TryStrictDecimal(values[8], 0, out highWaterRev)) return false;
+        string source = values[9];
+        if (!IsKnownSource(source)) return false;
+
+        if (string.Equals(source, "legacy", StringComparison.Ordinal))
+        {
+            // The legacy mark (spec 10.1): a legacy-verified cache can ONLY be
+            // marked with the EMPTY v1 tuple and high-water 0 - its rev/FNV
+            // never enter the Watch anti-rollback.
+            if (state != WatchV1CacheState.Ready) return false;
+            if (policyId.Length != 0 || effectiveRev != 0 || effectiveHash.Length != 0 || highWaterRev != 0)
+                return false;
+        }
+        else if (state == WatchV1CacheState.Ready)
+        {
+            if (policyId.Length == 0) return false;
+            if (!IsSha256Hash(effectiveHash)) return false;
+            if (highWaterRev != effectiveRev) return false;
+        }
+        else
+        {
+            // identity-pending / revoked: the EXACT fixed SafeBaseline.
+            if (!string.Equals(policyId, WatchV1SafeBaseline.PolicyId, StringComparison.Ordinal)) return false;
+            if (effectiveRev != 0 || effectiveHash.Length != 0) return false;
+            if (!string.Equals(source, "safe-baseline", StringComparison.Ordinal)) return false;
+            if (!string.Equals(kvText, WatchV1SafeBaseline.KvText, StringComparison.Ordinal)) return false;
+        }
+
+        WatchV1CacheSnapshot parsed = new WatchV1CacheSnapshot();
+        parsed.State = state;
+        parsed.PolicyId = policyId;
+        parsed.EffectiveRev = effectiveRev;
+        parsed.EffectiveHash = effectiveHash;
+        parsed.IdentityHash = values[5];
+        parsed.IdentityGeneration = identityGeneration;
+        parsed.CacheSeq = cacheSeq;
+        parsed.HighWaterRev = highWaterRev;
+        parsed.Source = source;
+        parsed.Kv = kvText;
+        snapshot = parsed;
+        return true;
+    }
+
+    internal static string HmacHex(byte[] key, string body)
+    {
+        using (HMACSHA256 hmac = new HMACSHA256(key))
+        {
+            byte[] code = hmac.ComputeHash(Encoding.UTF8.GetBytes(body == null ? "" : body));
+            StringBuilder text = new StringBuilder(code.Length * 2);
+            for (int i = 0; i < code.Length; i++)
+                text.Append(code[i].ToString("x2", CultureInfo.InvariantCulture));
+            return text.ToString();
+        }
+    }
+
+    internal static bool IsSha256Hash(string text)
+    {
+        if (text == null || text.Length != 7 + 64) return false;
+        if (!text.StartsWith("sha256:", StringComparison.Ordinal)) return false;
+        return IsLowerHex64(text.Substring(7));
+    }
+
+    internal static bool IsLowerHex64(string text)
+    {
+        if (text == null || text.Length != 64) return false;
+        for (int i = 0; i < 64; i++)
+        {
+            char c = text[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    internal static string StateText(WatchV1CacheState state)
+    {
+        switch (state)
+        {
+            case WatchV1CacheState.Ready: return "ready";
+            case WatchV1CacheState.IdentityPending: return "identity-pending";
+            case WatchV1CacheState.Revoked: return "revoked";
+        }
+        throw new ArgumentOutOfRangeException("state");
+    }
+
+    private static bool TryParseState(string text, out WatchV1CacheState state)
+    {
+        state = WatchV1CacheState.Ready;
+        if (string.Equals(text, "ready", StringComparison.Ordinal)) { state = WatchV1CacheState.Ready; return true; }
+        if (string.Equals(text, "identity-pending", StringComparison.Ordinal)) { state = WatchV1CacheState.IdentityPending; return true; }
+        if (string.Equals(text, "revoked", StringComparison.Ordinal)) { state = WatchV1CacheState.Revoked; return true; }
+        return false;
+    }
+
+    private static bool IsKnownSource(string source)
+    {
+        return string.Equals(source, "watch", StringComparison.Ordinal)
+            || string.Equals(source, "version-poll", StringComparison.Ordinal)
+            || string.Equals(source, "rebind", StringComparison.Ordinal)
+            || string.Equals(source, "legacy", StringComparison.Ordinal)
+            || string.Equals(source, "safe-baseline", StringComparison.Ordinal);
+    }
+
+    /// <summary>Canonical decimal digits only: no sign, no leading zero.</summary>
+    private static bool TryStrictDecimal(string text, long minimum, out long value)
+    {
+        value = 0;
+        if (text == null || text.Length == 0 || text.Length > 19) return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (text[i] < '0' || text[i] > '9') return false;
+        }
+        if (text.Length > 1 && text[0] == '0') return false;
+        try
+        {
+            value = long.Parse(text, CultureInfo.InvariantCulture);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+        return value >= minimum;
+    }
+}
+
+/// <summary>
+/// Writes the signed local policy cache with the spec 5.5 client-side
+/// anti-rollback. Thread-safe (one gate serializes the read-decide-write).
+/// The caller (Task 10 supervisor) is responsible for the signature,
+/// request-correlation and effectiveHash recalculation checks; this writer
+/// performs the structural validation and the local revision fencing.
+/// </summary>
+public sealed class WatchV1CacheWriter
+{
+    private readonly IWatchV1PolicyCacheStore _store;
+    private readonly byte[] _hmacKey;
+    private readonly WatchV1PolicyEvent _event;
+    private readonly object _gate = new object();
+
+    public WatchV1CacheWriter(IWatchV1PolicyCacheStore store, byte[] localHmacKey, WatchV1PolicyEvent signalEvent)
+    {
+        if (store == null) throw new ArgumentNullException("store");
+        if (localHmacKey == null) throw new ArgumentNullException("localHmacKey");
+        _store = store;
+        _hmacKey = (byte[])localHmacKey.Clone();
+        _event = signalEvent;
+    }
+
+    /// <summary>
+    /// Writes a VERIFIED ready tuple (the caller already verified the
+    /// signature, request correlation, schema and the recalculated
+    /// effectiveHash). Returns Rejected without touching HKLM for a lower
+    /// rev, an equal rev that is not the identical ready tuple+identity, or
+    /// invalid input; Unchanged (no write, no cacheSeq, no event) for a true
+    /// duplicate; Written for an accepted new tuple. A missing, legacy or
+    /// unverifiable current cache has NO baseline: the first v1 write
+    /// rebaselines it (the legacy rev/FNV never enter the comparison).
+    /// </summary>
+    public WatchV1CacheWriteResult WriteReady(string policyId, long effectiveRev, string effectiveHash,
+        string kv, WatchV1Identity identity, string remoteEndpointIp, string source)
+    {
+        if (string.IsNullOrEmpty(policyId)) return WatchV1CacheWriteResult.Rejected;
+        if (policyId.IndexOf('\r') >= 0 || policyId.IndexOf('\n') >= 0) return WatchV1CacheWriteResult.Rejected;
+        if (effectiveRev < 1) return WatchV1CacheWriteResult.Rejected;
+        if (!WatchV1PolicyCacheWire.IsSha256Hash(effectiveHash)) return WatchV1CacheWriteResult.Rejected;
+        if (identity == null || identity.IdentityGeneration < 1) return WatchV1CacheWriteResult.Rejected;
+        if (!IsReadySource(source)) return WatchV1CacheWriteResult.Rejected;
+        string normalizedKv = NormalizeKv(kv);
+        if (normalizedKv == null) return WatchV1CacheWriteResult.Rejected;
+        string identityHash = WatchV1PolicyCacheIdentity.Hash(identity, remoteEndpointIp);
+
+        lock (_gate)
+        {
+            WatchV1CacheSnapshot current = ReadCurrent();
+            if (current != null)
+            {
+                if (effectiveRev < current.HighWaterRev) return WatchV1CacheWriteResult.Rejected;
+                if (effectiveRev == current.HighWaterRev)
+                {
+                    // Equal rev: idempotent ONLY for the identical ready
+                    // tuple AND identity. identity-pending/revoked can never
+                    // be cleared at the same rev, and a different tuple or
+                    // identity is always rejected.
+                    if (current.State == WatchV1CacheState.Ready
+                        && string.Equals(current.PolicyId, policyId, StringComparison.Ordinal)
+                        && string.Equals(current.EffectiveHash, effectiveHash, StringComparison.Ordinal)
+                        && string.Equals(current.IdentityHash, identityHash, StringComparison.Ordinal))
+                        return WatchV1CacheWriteResult.Unchanged;
+                    return WatchV1CacheWriteResult.Rejected;
+                }
+            }
+            long cacheSeq = (current == null ? 0 : current.CacheSeq) + 1;
+            string wire = WatchV1PolicyCacheWire.Build(WatchV1CacheState.Ready, policyId, effectiveRev,
+                effectiveHash, identityHash, identity.IdentityGeneration, cacheSeq, effectiveRev,
+                source, normalizedKv, _hmacKey);
+            _store.Save(wire);                       // ONE atomic write; failures propagate
+            if (_event != null) _event.Signal();      // only real writes signal
+            return WatchV1CacheWriteResult.Written;
+        }
+    }
+
+    /// <summary>
+    /// Enters identity-pending: writes the EXACT fixed SafeBaseline with the
+    /// NEW identity hash/generation, PRESERVES the watch high-water, bumps
+    /// cacheSeq and signals the event. A previous user's KV can never survive.
+    /// A repeated pending write for the SAME identity/generation is
+    /// Unchanged; a STALE identity generation (below the current fence) is
+    /// Rejected.
+    /// </summary>
+    public WatchV1CacheWriteResult WriteIdentityPending(WatchV1Identity identity, string remoteEndpointIp)
+    {
+        return WriteBaseline(WatchV1CacheState.IdentityPending, identity, remoteEndpointIp);
+    }
+
+    /// <summary>
+    /// Enters revoked after a valid device_revoked: writes the EXACT fixed
+    /// SafeBaseline, PRESERVES the watch high-water, bumps cacheSeq and
+    /// signals the event, and stops network policy requests (the supervisor,
+    /// Task 10). Idempotent when already revoked for the same identity.
+    /// </summary>
+    public WatchV1CacheWriteResult WriteRevoked(WatchV1Identity identity, string remoteEndpointIp)
+    {
+        return WriteBaseline(WatchV1CacheState.Revoked, identity, remoteEndpointIp);
+    }
+
+    private WatchV1CacheWriteResult WriteBaseline(WatchV1CacheState state, WatchV1Identity identity, string remoteEndpointIp)
+    {
+        if (identity == null || identity.IdentityGeneration < 1) return WatchV1CacheWriteResult.Rejected;
+        string identityHash = WatchV1PolicyCacheIdentity.Hash(identity, remoteEndpointIp);
+        lock (_gate)
+        {
+            WatchV1CacheSnapshot current = ReadCurrent();
+            if (current != null)
+            {
+                if (identity.IdentityGeneration < current.IdentityGeneration)
+                    return WatchV1CacheWriteResult.Rejected;   // stale identity cannot regress the fence
+                if (current.State == state
+                    && string.Equals(current.IdentityHash, identityHash, StringComparison.Ordinal)
+                    && current.IdentityGeneration == identity.IdentityGeneration)
+                    return WatchV1CacheWriteResult.Unchanged;
+            }
+            long cacheSeq = (current == null ? 0 : current.CacheSeq) + 1;
+            long highWaterRev = current == null ? 0 : current.HighWaterRev;
+            string wire = WatchV1PolicyCacheWire.Build(state, WatchV1SafeBaseline.PolicyId, 0, "",
+                identityHash, identity.IdentityGeneration, cacheSeq, highWaterRev,
+                "safe-baseline", WatchV1SafeBaseline.KvText, _hmacKey);
+            _store.Save(wire);                       // ONE atomic write; failures propagate
+            if (_event != null) _event.Signal();      // only real writes signal
+            return WatchV1CacheWriteResult.Written;
+        }
+    }
+
+    /// <summary>
+    /// The current verified cache, or null when absent/unverifiable (no
+    /// baseline: the next write rebaselines/repairs). A store READ failure
+    /// throws to the caller: the writer must never guess a baseline.
+    /// </summary>
+    private WatchV1CacheSnapshot ReadCurrent()
+    {
+        string wire = _store.Load();
+        WatchV1CacheSnapshot snapshot;
+        if (!WatchV1PolicyCacheWire.TryParse(wire, _hmacKey, out snapshot)) return null;
+        return snapshot;
+    }
+
+    private static bool IsReadySource(string source)
+    {
+        return string.Equals(source, "watch", StringComparison.Ordinal)
+            || string.Equals(source, "version-poll", StringComparison.Ordinal)
+            || string.Equals(source, "rebind", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Normalizes the business KV to the wire form: CRLF -> LF (the server KV
+    /// projection is CRLF on Windows), a trailing LF, and NO lone CR. A KV
+    /// with an embedded "#hmac=" line (which would break the OLD consumers'
+    /// last-line verification) or watch_-prefixed spoof lines is rejected.
+    /// </summary>
+    private static string NormalizeKv(string kv)
+    {
+        if (kv == null) return null;
+        string normalized = kv.Replace("\r\n", "\n");
+        if (normalized.IndexOf('\r') >= 0) return null;
+        if (normalized.IndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal) >= 0) return null;
+        if (normalized.Replace("\n", "").Length == 0) return null;
+        string[] lines = normalized.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("watch_", StringComparison.Ordinal)) return null;
+        }
+        if (normalized[normalized.Length - 1] != '\n') normalized += "\n";
+        return normalized;
+    }
+}
+
+/// <summary>
+/// Reads and VERIFIES the signed local policy cache. ReadVerified returns
+/// null (fail closed) whenever the wire is missing, tampered, malformed or
+/// inconsistent; the consumer then applies the same fixed SafeBaseline.
+/// </summary>
+public sealed class WatchV1CacheReader
+{
+    private readonly IWatchV1PolicyCacheStore _store;
+    private readonly byte[] _hmacKey;
+
+    public WatchV1CacheReader(IWatchV1PolicyCacheStore store, byte[] localHmacKey)
+    {
+        if (store == null) throw new ArgumentNullException("store");
+        if (localHmacKey == null) throw new ArgumentNullException("localHmacKey");
+        _store = store;
+        _hmacKey = (byte[])localHmacKey.Clone();
+    }
+
+    /// <summary>
+    /// The verified snapshot, or null on ANY failure (fail closed - never a
+    /// partially trusted read). Never performs a network request.
+    /// </summary>
+    public WatchV1CacheSnapshot ReadVerified()
+    {
+        try
+        {
+            string wire = _store.Load();
+            WatchV1CacheSnapshot snapshot;
+            if (!WatchV1PolicyCacheWire.TryParse(wire, _hmacKey, out snapshot)) return null;
+            return snapshot;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
+/// <summary>
+/// The local change HINT event (spec 8.4). The SYSTEM service creates the
+/// named event with a restricted DACL: SYSTEM/Administrators may set/reset
+/// (EVENT_ALL_ACCESS), interactive users (console and remote-interactive) may
+/// only wait (SYNCHRONIZE) and read the state. Consumers open it WAIT-ONLY
+/// (OpenEventW with SYNCHRONIZE - a CreateEvent-style open would request
+/// EVENT_ALL_ACCESS and be denied by the DACL), wait, then re-read, re-verify
+/// and compare cacheSeq; they must never reset. The event is a hint, NOT a
+/// security boundary: a lost event is covered by the fixed
+/// ConsumerPollIntervalMs local poll, never by a network request.
+/// </summary>
+public sealed class WatchV1PolicyEvent : IDisposable
+{
+    /// <summary>The production hint event name (global across sessions).</summary>
+    public const string ProductionName = "Global\\NetGuardPolicyCacheChanged";
+
+    /// <summary>
+    /// The restricted production DACL: SYSTEM and Administrators get
+    /// EVENT_ALL_ACCESS (set/reset); interactive users (S-1-5-4) and
+    /// remote-interactive users (S-1-5-14) get SYNCHRONIZE|EVENT_QUERY_STATE
+    /// only (wait/read). Consumers cannot reset.
+    /// </summary>
+    public const string ServiceEventSddl =
+        "D:(A;;0x1F0003;;;SY)(A;;0x1F0003;;;BA)(A;;0x120004;;;IU)(A;;0x120004;;;S-1-5-14)";
+
+    /// <summary>
+    /// The fixed consumer-side poll that compensates a lost hint event
+    /// WITHOUT any network request (spec 8.4).
+    /// </summary>
+    public const int ConsumerPollIntervalMs = 2000;
+
+    private readonly NativeEventHandle _handle;
+    private bool _disposed;
+
+    private WatchV1PolicyEvent(NativeEventHandle handle)
+    {
+        _handle = handle;
+    }
+
+    /// <summary>
+    /// Service-side creation with the given restricted DACL SDDL. The event
+    /// is manual-reset so ONE set releases every waiter; the service resets
+    /// it immediately after each real HKLM write (Signal). Returns null when
+    /// the event cannot be created (the caller logs and falls back to the
+    /// poll); opening an EXISTING event with the same name succeeds and
+    /// ignores the SDDL (it is only applied at creation).
+    /// </summary>
+    public static WatchV1PolicyEvent CreateServiceEvent(string name, string sddl)
+    {
+        if (string.IsNullOrEmpty(name)) throw new ArgumentException("event name is required", "name");
+        if (string.IsNullOrEmpty(sddl)) throw new ArgumentException("event DACL SDDL is required", "sddl");
+        IntPtr descriptor = IntPtr.Zero;
+        try
+        {
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SddlRevision, out descriptor, IntPtr.Zero))
+                return null;
+            SecurityAttributes attributes = new SecurityAttributes();
+            attributes.Length = Marshal.SizeOf(typeof(SecurityAttributes));
+            attributes.SecurityDescriptor = descriptor;
+            attributes.InheritHandle = false;
+            IntPtr raw = CreateEventW(ref attributes, true, false, name);
+            if (raw == IntPtr.Zero) return null;
+            return new WatchV1PolicyEvent(new NativeEventHandle(new SafeWaitHandle(raw, true)));
+        }
+        finally
+        {
+            if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+        }
+    }
+
+    /// <summary>
+    /// Consumer-side open: SYNCHRONIZE only (wait). Returns null when the
+    /// event does not exist yet (the service has not started) or the open is
+    /// denied; the caller retries on its poll tick.
+    /// </summary>
+    public static WatchV1PolicyEvent TryOpenConsumerEvent(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+        IntPtr raw = OpenEventW(SynchronizeRight, false, name);
+        if (raw == IntPtr.Zero) return null;
+        return new WatchV1PolicyEvent(new NativeEventHandle(new SafeWaitHandle(raw, true)));
+    }
+
+    /// <summary>
+    /// Service-only: signals the hint after a REAL HKLM write (set + reset).
+    /// Every waiter blocked at the set is released; a waiter that arrives
+    /// after the reset misses the hint and is covered by the poll.
+    /// </summary>
+    public bool Signal()
+    {
+        if (_handle == null) return false;
+        IntPtr raw = _handle.SafeWaitHandle.DangerousGetHandle();
+        if (raw == IntPtr.Zero) return false;
+        if (!SetEvent(raw)) return false;
+        return ResetEvent(raw);
+    }
+
+    /// <summary>Consumer-side wait (SYNCHRONIZE). True when the hint fired.</summary>
+    public bool WaitOne(int millisecondsTimeout)
+    {
+        if (_handle == null) return false;
+        return _handle.WaitOne(millisecondsTimeout, false);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_handle != null) _handle.Close();
+    }
+
+    private sealed class NativeEventHandle : WaitHandle
+    {
+        internal NativeEventHandle(SafeWaitHandle handle)
+        {
+            SafeWaitHandle = handle;
+        }
+    }
+
+    private const uint SddlRevision = 1;
+    private const uint SynchronizeRight = 0x00100000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string sddl, uint revision, out IntPtr securityDescriptor, IntPtr reserved);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateEventW(
+        ref SecurityAttributes attributes,
+        [MarshalAs(UnmanagedType.Bool)] bool manualReset,
+        [MarshalAs(UnmanagedType.Bool)] bool initialState,
+        string name);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenEventW(
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+        string name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetEvent(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ResetEvent(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+}
