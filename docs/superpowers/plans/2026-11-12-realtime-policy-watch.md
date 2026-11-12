@@ -245,7 +245,7 @@ Expected: 只能恢复完整旧代或新代；半代际拒绝 v1 admission，旧
 
 **Files:**
 - Create: `WatermarkServer.WatchV1Registry.cs`
-- Modify: `tests/WatchV1ServerTests.cs`, 两个 csproj, `build_all.bat`
+- Modify: `WatermarkServer.PolicyV1.cs`, `tests/WatchV1ServerTests.cs`, 两个 csproj, `build_all.bat`
 
 **Interfaces:**
 - Consumes: Task 2 admission、Task 4 publisher 通知。
