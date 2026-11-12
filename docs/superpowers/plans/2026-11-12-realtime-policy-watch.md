@@ -293,7 +293,7 @@ Expected: 所有 context 一个终局/一次 close，旧 409 不改变新请求�
 
 - [ ] **Step 1: 写真实 HTTP 失败测试**
 
-加入 `Http_ChangedReturnsSignedComplete200`、`Http_ReadyTimeoutReturnsSigned204`、`Http_IdentityPendingNeverReturns204`、`Http_TimeoutValidationAndUnsignedErrorsAreSafe`、`Http_AdminTokenCannotReplaceDeviceHmac`、`Http_CancelShutdownAndLateMutationHaveOneTerminal`、`Http_LegacyRoutesRemainUnchanged`、`Http_ResponseBodyOver4MiBIsNotReturned`、`Http_KvFlatAndTopLevelTupleAreEquivalent`。使用独立端口和真实 socket，不以直接调用 handler 代替。`Http_ResponseBodyOver4MiBIsNotReturned` 按线上完整响应 body（KV+flat+envelope 合计）判定：超过 4 MiB 不得返回 200，写出前按错误表返回签名错误；`Http_KvFlatAndTopLevelTupleAreEquivalent` 验证 200 body 中 KV/flat/顶层 effective tuple 任一不等价时不得返回 200。
+加入 `Http_ChangedReturnsSignedComplete200`、`Http_ReadyTimeoutReturnsSigned204`、`Http_IdentityPendingNeverReturns204`、`Http_TimeoutValidationAndUnsignedErrorsAreSafe`、`Http_AdminTokenCannotReplaceDeviceHmac`、`Http_RebindPrecedesWatchRegistrationAndUsesSocketIp`、`Http_WriterAbortAndLateCallbackAreSafe`、`Http_CancelShutdownAndLateMutationHaveOneTerminal`、`Http_LegacyRoutesRemainUnchanged`、`Http_ResponseBodyOver4MiBIsNotReturned`、`Http_KvFlatAndTopLevelTupleAreEquivalent`。使用独立端口和真实 socket，不以直接调用 handler 代替。`Http_ResponseBodyOver4MiBIsNotReturned` 按线上完整响应 body（KV+flat+envelope 合计）判定：超过 4 MiB 不得返回 200，写出前按错误表返回签名错误；`Http_KvFlatAndTopLevelTupleAreEquivalent` 验证 200 body 中 KV/flat/顶层 effective tuple 任一不等价时不得返回 200。`Http_WriterAbortAndLateCallbackAreSafe` 必须覆盖 BeginWrite 后 Abort、Dispose 后迟到回调及 revocation writer 永不回调的 35 秒强制关闭。
 
 - [ ] **Step 2: 运行 RED**
 
@@ -302,7 +302,7 @@ Expected: 新端点 404 或 pending 被现有统一 Close 提前截断。
 
 - [ ] **Step 3: 接入异步路由与响应认证**
 
-在管理员鉴权之外独立执行设备 HMAC；严格解析原始 query，GET body 必须为 0。v1 pending 不进入旧 QueueUserWorkItem 同步 Close 路径；200/204/4xx/429/500/503 按 NGRSP1 签名，unknown key 401 只能按不可信网络失败处理。停止时先关 admission，再有界 drain。4 MiB 上限必须按线上完整响应 body（KV+flat+envelope 合计 UTF-8 字节）在写出前判定，不得只分别限制 flat 与 KV 两个内容投影；任何 KV/flat/顶层 effective tuple 不等价不得返回 200。
+在管理员鉴权之外独立执行设备 HMAC；严格解析原始 query，GET body 必须为 0。显式 `timeoutMs` 只接受 25000～30000，省略物化为 28000，不能依赖 registry 较宽的内部范围。认证 rebind 必须先于 Watch 注册，身份比较使用 socket RemoteEndPoint，禁止自报 IP。v1 pending 不进入旧 QueueUserWorkItem 同步 Close 路径；200/204/4xx/429/500/503 按 NGRSP1 签名，unknown key 401 只能按不可信网络失败处理。HTTP writer 必须有 5 秒异步写超时，容忍 BeginWrite 后 Abort 和 Dispose 后迟到回调，不得崩溃或 double-close。启动时将 `ObserverFaultSink` 接入非阻塞、低基数的 `NgWarn`，不得留在 Console.Error。停止时先关 admission，再有界 drain。4 MiB 上限必须按线上完整响应 body（KV+flat+envelope 合计 UTF-8 字节）在写出前判定，不得只分别限制 flat 与 KV 两个内容投影；任何 KV/flat/顶层 effective tuple 不等价不得返回 200。
 
 - [ ] **Step 4: 运行 GREEN 与 legacy smoke**
 
