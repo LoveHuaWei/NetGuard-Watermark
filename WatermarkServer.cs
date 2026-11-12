@@ -3888,7 +3888,9 @@ namespace NetGuard.Server
         /// <summary>
         /// v2.16 服务端策略 JSON → KV 行 (与旧 policy_cache.txt 同格式, 终端解析器零改动)。
         /// </summary>
-        private static string BuildPolicyKvText(string json)
+        // Task 3 (Watch v1): internal —— WatermarkServer.PolicyV1.cs 投影器复用同一份 KV
+        //   投影逻辑, 不另写 KV 生成; 除可见性外声明与语义保持不变。
+        internal static string BuildPolicyKvText(string json)
         {
             try
             {
@@ -5568,12 +5570,14 @@ namespace NetGuard.Server
         //   字段, 全局改透明度/字号后部门会自动继承, 不必逐条重发。
         //   旧版全量 flat 仍然兼容: 所有字段都与旧全局不同时, 等价于全量。
         // ══════════════════════════════════════════════════════════════
-        private static readonly string[] FlatStringFields = new string[] {
+        // Task 3 (Watch v1): internal —— WatermarkServer.PolicyV1.cs 投影器与单测复用
+        //   同一份 flat 字段表, 不复制不漂移; 除可见性外声明保持不变。
+        internal static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "timeFormat", "fontFamily", "colorRgb", "screenshotPolicy",
             "wmOutlineColorRgb", "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
-        private static readonly string[] FlatNumberFields = new string[] {
+        internal static readonly string[] FlatNumberFields = new string[] {
             "opacity", "fontSize", "lineSpacing", "spacingX", "spacingY", "angle",
             "watermarkRefreshMs", "wmOutlineWidth", "wmOutlineAlpha",
             "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
@@ -5581,7 +5585,7 @@ namespace NetGuard.Server
             "tileOffsetX", "tileOffsetY", "adaptiveStrength",   // v3.0.2: 补齐——否则定向策略丢失三键
             "shot_vault_max_mb", "shot_vault_days"
         };
-        private static readonly string[] FlatBoolFields = new string[] {
+        internal static readonly string[] FlatBoolFields = new string[] {
             "isBold", "antiCapture", "adaptiveColor", "watermarkEnabled", "wmOutline", "badgeEnabled", "badgeHideOnHover", "badgePerMonitor"
         };
         // BuildFlatConfigFromPolicy 的缺省值统一表：历史 flat/差异策略缺键时不能落 0/false。
@@ -5631,7 +5635,9 @@ namespace NetGuard.Server
         }
 
         /// <summary>把"差异 JSON"覆盖到当前全局 flat 上, 生成该定向策略的有效 flat。</summary>
-        private static string BuildEffectiveFlat(string overrideJson, string baseFlat)
+        // Task 3 (Watch v1): internal —— WatermarkServer.PolicyV1.cs 单测与后续接线复用
+        //   继承后的有效 flat; 除可见性外声明与语义保持不变。
+        internal static string BuildEffectiveFlat(string overrideJson, string baseFlat)
         {
             if (string.IsNullOrEmpty(overrideJson)) overrideJson = "{}";
             if (string.IsNullOrEmpty(baseFlat)) baseFlat = "{}";

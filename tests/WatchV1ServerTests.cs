@@ -24,6 +24,11 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Replay_ConcurrentDevicesAdmitEachNonceOnce", "WatchV1Store", Replay_ConcurrentDevicesAdmitEachNonceOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Replay_InFlightNonceSurvivesBlockedFlushRetention", "WatchV1Store", Replay_InFlightNonceSurvivesBlockedFlushRetention));
         tests.Add(new EvidenceServerTests.TestEntry("Replay_DisposeFailureKeepsDurableCommitBoundary", "WatchV1Store", Replay_DisposeFailureKeepsDurableCommitBoundary));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_FlatKvAndTopLevelTupleMatch", "WatchV1Snapshot", Snapshot_FlatKvAndTopLevelTupleMatch));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_FormatAndRestartDoNotChangeHash", "WatchV1Snapshot", Snapshot_FormatAndRestartDoNotChangeHash));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_IdentityRebindWithSameContentChangesRevision", "WatchV1Snapshot", Snapshot_IdentityRebindWithSameContentChangesRevision));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_LegacyFnvNeverBecomesSha256", "WatchV1Snapshot", Snapshot_LegacyFnvNeverBecomesSha256));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_UnsupportedNumberOrOversizeFailsPublish", "WatchV1Snapshot", Snapshot_UnsupportedNumberOrOversizeFailsPublish));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -816,6 +821,353 @@ internal static class WatchV1ServerTests
         Expect(!replay.Accepted && replay.ErrorCode == "nonce_replay",
             "the durable nonce committed through the failing close was lost by compaction/restart (code " + replay.ErrorCode + ")");
         EvidenceServerTests.Pass("Replay_DisposeFailureKeepsDurableCommitBoundary");
+    }
+
+    // --- Task 3: immutable effective policy snapshots ---
+
+    // Test-local FNV-1a 64 fingerprint over the flat JSON, mirroring the legacy
+    // policyHash semantics (X16) so tests can feed and audit the legacy namespace.
+    private static string LegacyFnvOf(string json)
+    {
+        ulong hash = 14695981039346656037UL;
+        byte[] bytes = new UTF8Encoding(false, true).GetBytes(json == null ? "" : json);
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            hash ^= bytes[i];
+            hash *= 1099511628211UL;
+        }
+        return hash.ToString("X16");
+    }
+
+    private static string DefaultWatchEffectiveFlat()
+    {
+        return NetGuard.Server.Program.BuildEffectiveFlat("{}", "{}");
+    }
+
+    private static WatchV1IdentityBinding SnapshotIdentity(string username, long sessionId, long logonId, long generation)
+    {
+        return new WatchV1IdentityBinding("PC-001", "pc-001", username, sessionId, logonId, generation);
+    }
+
+    private static void ExpectPublishReject(string policyId, long effectiveRev, string flat, int legacyRev,
+        string legacyHash, WatchV1IdentityBinding identity, string message)
+    {
+        try { EffectivePolicyV1Projector.Project(policyId, effectiveRev, flat, legacyRev, legacyHash, identity); }
+        catch (WatchV1PublishException) { return; }
+        throw new Exception(message);
+    }
+
+    private static void Snapshot_FlatKvAndTopLevelTupleMatch()
+    {
+        string baseFlat = DefaultWatchEffectiveFlat();
+        string flat = NetGuard.Server.Program.BuildEffectiveFlat(
+            "{\"opacity\":200,\"template\":\"TGT\",\"badgeHoverAction\":\"hide\"}", baseFlat);
+        string legacyHash = LegacyFnvOf(flat);
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(
+            "pol-targeted-01", 42, flat, 9, legacyHash, identity);
+
+        Expect(snapshot.PolicyId == "pol-targeted-01", "snapshot policyId is " + snapshot.PolicyId);
+        Expect(snapshot.EffectiveRev == 42L, "snapshot effectiveRev is " + snapshot.EffectiveRev);
+        Expect(snapshot.Identity.DeviceId == "PC-001" && snapshot.Identity.Username == "alice",
+            "snapshot identity binding is wrong");
+
+        byte[] canonical = snapshot.Model.CanonicalBytes;
+        Expect(snapshot.EffectiveHash == "sha256:" + Sha256Hex(canonical),
+            "effectiveHash is not SHA-256 of the NGPOL1 model bytes");
+
+        WatchV1Policy expected = new WatchV1Policy();
+        expected.PolicyId = "pol-targeted-01";
+        expected.Fields["template"] = "TGT";
+        expected.Fields["dept"] = null;
+        expected.Fields["timeFormat"] = null;
+        expected.Fields["fontFamily"] = "Microsoft YaHei";
+        expected.Fields["colorRgb"] = null;
+        expected.Fields["screenshotPolicy"] = null;
+        expected.Fields["wmOutlineColorRgb"] = null;
+        expected.Fields["badgeHoverAction"] = "hide";
+        expected.Fields["badgeText"] = null;
+        expected.Fields["badgeColorRgb"] = null;
+        expected.Fields["badgeBgColorRgb"] = null;
+        expected.Fields["shot_vault"] = null;
+        expected.Fields["forensic_fetch"] = null;
+        expected.Fields["shot_auto_sync"] = null;
+        expected.Fields["opacity"] = 200L;
+        expected.Fields["fontSize"] = 16L;
+        expected.Fields["spacingX"] = 380L;
+        expected.Fields["spacingY"] = 240L;
+        expected.Fields["angle"] = -22L;
+        expected.Fields["watermarkRefreshMs"] = 1000L;
+        expected.Fields["wmOutlineWidth"] = 0L;
+        expected.Fields["wmOutlineAlpha"] = 0L;
+        expected.Fields["badgeFontSize"] = 17L;
+        expected.Fields["badgeMarginRight"] = 40L;
+        expected.Fields["badgeMarginTop"] = 14L;
+        expected.Fields["badgePosX"] = 1000L;
+        expected.Fields["badgePosY"] = 0L;
+        expected.Fields["badgeBgAlpha"] = 80L;
+        expected.Fields["badgeTextAlpha"] = 235L;
+        expected.Fields["tileOffsetX"] = -100L;
+        expected.Fields["tileOffsetY"] = 40L;
+        expected.Fields["adaptiveStrength"] = 80L;
+        expected.Fields["shot_vault_max_mb"] = 512L;
+        expected.Fields["shot_vault_days"] = 90L;
+        expected.Fields["lineSpacing"] = "1.45";
+        expected.Fields["isBold"] = false;
+        expected.Fields["antiCapture"] = false;
+        expected.Fields["adaptiveColor"] = true;
+        expected.Fields["watermarkEnabled"] = true;
+        expected.Fields["wmOutline"] = false;
+        expected.Fields["badgeEnabled"] = true;
+        expected.Fields["badgeHideOnHover"] = true;
+        expected.Fields["badgePerMonitor"] = true;
+        AssertBytes(WatchV1Canonical.PolicyBytes(expected), canonical, "NGPOL1 model bytes");
+        Expect(snapshot.Model.Fields.Count == 43, "model field count is " + snapshot.Model.Fields.Count);
+        Expect(ContainsBytes(canonical, Bytes("key=11:lineSpacing\ntype=1:s\nvalue=4:1.45\n")),
+            "lineSpacing is not carried as the canonical decimal string");
+        Expect(!ContainsBytes(canonical, Bytes("updatedAt")), "updatedAt leaked into the NGPOL1 model");
+        Expect(!ContainsBytes(canonical, Bytes("policyRev")), "policyRev leaked into the NGPOL1 model");
+
+        byte[] flatBytes = Encoding.UTF8.GetBytes(snapshot.FlatJson);
+        Expect(ContainsBytes(flatBytes, Bytes("\"effectivePolicyId\":\"pol-targeted-01\"")),
+            "flat is missing the effectivePolicyId field");
+        Expect(ContainsBytes(flatBytes, Bytes("\"effectiveRev\":42")), "flat is missing the effectiveRev field");
+        Expect(ContainsBytes(flatBytes, Bytes("\"effectiveHash\":\"" + snapshot.EffectiveHash + "\"")),
+            "flat is missing the effectiveHash field");
+        Expect(ContainsBytes(flatBytes, Bytes("\"policyRev\":9")), "flat is missing the legacy policyRev field");
+        Expect(ContainsBytes(flatBytes, Bytes("\"policyHash\":\"" + legacyHash + "\"")),
+            "flat is missing the legacy policyHash field");
+        Expect(snapshot.FlatEffectivePolicyId == "pol-targeted-01",
+            "flat effectivePolicyId is " + snapshot.FlatEffectivePolicyId);
+        Expect(snapshot.FlatEffectiveRev == 42L.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "flat effectiveRev is " + snapshot.FlatEffectiveRev);
+        Expect(snapshot.FlatEffectiveHash == snapshot.EffectiveHash, "flat effectiveHash does not match the top level");
+        Expect(snapshot.LegacyPolicyRev == 9 && snapshot.LegacyPolicyHash == legacyHash,
+            "snapshot legacy pair is wrong");
+
+        byte[] kvBytes = Encoding.UTF8.GetBytes(snapshot.Kv);
+        Expect(ContainsBytes(kvBytes, Bytes("template=TGT")), "KV is missing the inherited template");
+        Expect(ContainsBytes(kvBytes, Bytes("opacity=200")), "KV is missing the targeted opacity");
+        Expect(ContainsBytes(kvBytes, Bytes("line_spacing=1.45")), "KV is missing the line_spacing decimal");
+        Expect(ContainsBytes(kvBytes, Bytes("watermark_enabled=1")), "KV is missing watermark_enabled");
+        Expect(ContainsBytes(kvBytes, Bytes("badge_hover_action=hide")), "KV is missing badge_hover_action");
+        Expect(ContainsBytes(kvBytes, Bytes("policy_rev=9")), "KV is missing the legacy policy_rev");
+        Expect(ContainsBytes(kvBytes, Bytes("policy_hash=" + legacyHash)), "KV is missing the legacy policy_hash");
+        Expect(ContainsBytes(kvBytes, Bytes("effective_policy_id=pol-targeted-01")),
+            "KV is missing the effective_policy_id");
+        Expect(ContainsBytes(kvBytes, Bytes("effective_rev=42")), "KV is missing the effective_rev");
+        Expect(ContainsBytes(kvBytes, Bytes("effective_hash=" + snapshot.EffectiveHash)),
+            "KV is missing the effective_hash");
+        Expect(snapshot.KvEffectivePolicyId == "pol-targeted-01",
+            "KV effectivePolicyId is " + snapshot.KvEffectivePolicyId);
+        Expect(snapshot.KvEffectiveRev == 42L.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "KV effectiveRev is " + snapshot.KvEffectiveRev);
+        Expect(snapshot.KvEffectiveHash == snapshot.EffectiveHash, "KV effectiveHash does not match the top level");
+        EvidenceServerTests.Pass("Snapshot_FlatKvAndTopLevelTupleMatch");
+    }
+
+    private static string WithUpdatedAt(string flat, string timestamp)
+    {
+        int at = flat.IndexOf("\"updatedAt\":\"", StringComparison.Ordinal);
+        Expect(at >= 0, "flat has no updatedAt field");
+        int start = at + 13;
+        int end = flat.IndexOf('"', start);
+        Expect(end > start, "flat updatedAt value is unterminated");
+        return flat.Substring(0, start) + timestamp + flat.Substring(end);
+    }
+
+    private static void Snapshot_FormatAndRestartDoNotChangeHash()
+    {
+        string flat = DefaultWatchEffectiveFlat();
+        string legacyHash = LegacyFnvOf(flat);
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot first = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 7, legacyHash, identity);
+        EffectivePolicyV1Snapshot second = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 7, legacyHash, identity);
+        Expect(first.EffectiveHash == second.EffectiveHash, "rebuilding the same snapshot changed the hash");
+        Expect(first.FlatJson == second.FlatJson && first.Kv == second.Kv,
+            "rebuilding the same snapshot changed the projections");
+
+        string retimed = WithUpdatedAt(flat, "1999-01-01 00:00:00");
+        Expect(retimed != flat, "updatedAt replacement did not change the flat");
+        EffectivePolicyV1Snapshot otherTime = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, retimed, 7, legacyHash, identity);
+        Expect(otherTime.EffectiveHash == first.EffectiveHash, "an updatedAt change changed the effective hash");
+
+        string spaced = flat.Replace("\":", "\" : ").Replace(",", ", ");
+        Expect(spaced != flat, "whitespace reformatting did not change the flat text");
+        EffectivePolicyV1Snapshot reformatted = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, spaced, 7, legacyHash, identity);
+        Expect(reformatted.EffectiveHash == first.EffectiveHash, "a whitespace reformat changed the effective hash");
+
+        string decomposed = NetGuard.Server.Program.BuildEffectiveFlat("{\"template\":\"cafe\u0301\"}", "{}");
+        string precomposed = NetGuard.Server.Program.BuildEffectiveFlat("{\"template\":\"caf\u00e9\"}", "{}");
+        EffectivePolicyV1Snapshot decomposedSnapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, decomposed, 7, LegacyFnvOf(decomposed), identity);
+        EffectivePolicyV1Snapshot precomposedSnapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, precomposed, 7, LegacyFnvOf(precomposed), identity);
+        Expect(decomposedSnapshot.EffectiveHash == precomposedSnapshot.EffectiveHash,
+            "NFC-equivalent templates produced different hashes");
+
+        string padded = flat.Replace("\"lineSpacing\":1.45", "\"lineSpacing\":1.450");
+        Expect(padded != flat, "lineSpacing padding replacement did not change the flat");
+        EffectivePolicyV1Snapshot paddedSnapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, padded, 7, legacyHash, identity);
+        Expect(paddedSnapshot.EffectiveHash == first.EffectiveHash,
+            "a lineSpacing formatting difference changed the effective hash");
+        Expect(ContainsBytes(Encoding.UTF8.GetBytes(paddedSnapshot.Kv), Bytes("line_spacing=1.45")),
+            "KV does not carry the canonical lineSpacing decimal");
+        EvidenceServerTests.Pass("Snapshot_FormatAndRestartDoNotChangeHash");
+    }
+
+    private static void Snapshot_IdentityRebindWithSameContentChangesRevision()
+    {
+        string flat = DefaultWatchEffectiveFlat();
+        string legacyHash = LegacyFnvOf(flat);
+        WatchV1IdentityBinding alice = SnapshotIdentity("alice", 5, 100, 3);
+        WatchV1IdentityBinding bob = SnapshotIdentity("bob", 6, 101, 4);
+        EffectivePolicyV1Snapshot before = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 7, legacyHash, alice);
+        EffectivePolicyV1Snapshot rebound = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 42, flat, 7, legacyHash, bob);
+
+        Expect(rebound.EffectiveHash == before.EffectiveHash,
+            "a same-content identity rebind changed the effective hash");
+        Expect(!before.Model.Fields.ContainsKey("username") && !before.Model.Fields.ContainsKey("deviceId") &&
+               !before.Model.Fields.ContainsKey("hostname") && !before.Model.Fields.ContainsKey("ip"),
+            "identity fields leaked into the policy model");
+        Expect(rebound.EffectiveRev > before.EffectiveRev, "same-content rebind did not raise the revision");
+        Expect(rebound.EffectiveRev == 42L, "rebound effectiveRev is " + rebound.EffectiveRev);
+        Expect(rebound.FlatEffectiveHash == before.FlatEffectiveHash,
+            "flat effectiveHash moved with the rebind");
+        Expect(rebound.FlatEffectiveRev == 42L.ToString(System.Globalization.CultureInfo.InvariantCulture) &&
+               rebound.KvEffectiveRev == 42L.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "the rebind revision did not reach the flat/KV projections");
+        Expect(rebound.Identity.Username == "bob" && rebound.Identity.IdentityGeneration == 4 &&
+               rebound.Identity.LogonId == 101 && rebound.Identity.SessionId == 6,
+            "rebound identity binding is wrong");
+        Expect(before.Identity.Username == "alice" && before.Identity.IdentityGeneration == 3,
+            "the original identity binding was mutated");
+        EvidenceServerTests.Pass("Snapshot_IdentityRebindWithSameContentChangesRevision");
+    }
+
+    private static bool IsLegacyFnvText(string value)
+    {
+        if (value == null || value.Length != 16) return false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if ((c < '0' || c > '9') && (c < 'A' || c > 'F')) return false;
+        }
+        return true;
+    }
+
+    private static bool IsSha256Text(string value)
+    {
+        if (value == null || value.Length != 71) return false;
+        if (!value.StartsWith("sha256:", StringComparison.Ordinal)) return false;
+        for (int i = 7; i < value.Length; i++)
+        {
+            char c = value[i];
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
+        }
+        return true;
+    }
+
+    private static void Snapshot_LegacyFnvNeverBecomesSha256()
+    {
+        string flat = DefaultWatchEffectiveFlat();
+        string fnv = LegacyFnvOf(flat);
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 7, fnv, identity);
+
+        Expect(snapshot.LegacyPolicyHash == fnv, "legacy FNV hash did not pass through unchanged");
+        Expect(snapshot.LegacyPolicyRev == 7, "legacy rev did not pass through unchanged");
+        Expect(snapshot.LegacyPolicyHash != snapshot.EffectiveHash, "legacy FNV equals the effective SHA-256");
+        Expect(IsLegacyFnvText(snapshot.LegacyPolicyHash), "legacy hash is not 16 uppercase hex characters");
+        Expect(IsSha256Text(snapshot.EffectiveHash), "effective hash is not sha256:<64 lowercase hex>");
+        Expect(!snapshot.Model.Fields.ContainsKey("policyRev") && !snapshot.Model.Fields.ContainsKey("policyHash") &&
+               !snapshot.Model.Fields.ContainsKey("policy_rev") && !snapshot.Model.Fields.ContainsKey("policy_hash"),
+            "legacy fields leaked into the policy model");
+
+        byte[] flatBytes = Encoding.UTF8.GetBytes(snapshot.FlatJson);
+        Expect(ContainsBytes(flatBytes, Bytes("\"policyRev\":7")), "flat lost the legacy policyRev");
+        Expect(ContainsBytes(flatBytes, Bytes("\"policyHash\":\"" + fnv + "\"")), "flat lost the legacy policyHash");
+        byte[] kvBytes = Encoding.UTF8.GetBytes(snapshot.Kv);
+        Expect(ContainsBytes(kvBytes, Bytes("policy_rev=7")), "KV lost the legacy policy_rev");
+        Expect(ContainsBytes(kvBytes, Bytes("policy_hash=" + fnv)), "KV lost the legacy policy_hash");
+        Expect(ContainsBytes(kvBytes, Bytes("effective_hash=" + snapshot.EffectiveHash)), "KV lost the effective_hash");
+
+        EffectivePolicyV1Snapshot sameNumber = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 41, fnv, identity);
+        Expect(sameNumber.LegacyPolicyRev == 41 && sameNumber.EffectiveRev == 41L,
+            "equal-value namespaces are wrong");
+        byte[] sameFlat = Encoding.UTF8.GetBytes(sameNumber.FlatJson);
+        Expect(ContainsBytes(sameFlat, Bytes("\"policyRev\":41")) &&
+               ContainsBytes(sameFlat, Bytes("\"effectiveRev\":41")),
+            "flat does not carry both 41 namespaces");
+
+        ExpectPublishReject("pol-default-01", 41, flat, 7, snapshot.EffectiveHash, identity,
+            "a SHA-256 legacy hash was accepted");
+        ExpectPublishReject("pol-default-01", 41, flat, 7, "0123456789abcdef", identity,
+            "a lowercase legacy hash was accepted");
+        ExpectPublishReject("pol-default-01", 41, flat, 7, "deadbeef", identity,
+            "a short legacy hash was accepted");
+        EvidenceServerTests.Pass("Snapshot_LegacyFnvNeverBecomesSha256");
+    }
+
+    private static void Snapshot_UnsupportedNumberOrOversizeFailsPublish()
+    {
+        string flat = DefaultWatchEffectiveFlat();
+        string legacyHash = LegacyFnvOf(flat);
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 41, flat, 7, legacyHash, identity) != null,
+            "the unmodified default flat failed to publish");
+
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("\"opacity\":31", "\"opacity\":12.5"), 7, legacyHash,
+            identity, "a non-integer float was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("\"opacity\":31", "\"opacity\":31.0"), 7, legacyHash,
+            identity, "a trailing-zero float was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("\"opacity\":31", "\"opacity\":NaN"), 7, legacyHash,
+            identity, "NaN was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("\"opacity\":31", "\"opacity\":Infinity"), 7, legacyHash,
+            identity, "Infinity was published");
+        string hugeDecimal = new string('9', 321) + ".9";
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("\"lineSpacing\":1.45", "\"lineSpacing\":" + hugeDecimal),
+            7, legacyHash, identity, "an overflowing decimal was published");
+        ExpectPublishReject("pol-default-01", 41,
+            flat.Replace("\"fontFamily\":\"Microsoft YaHei\"", "\"fontFamily\":123"), 7, legacyHash,
+            identity, "a number in a string field was published");
+        ExpectPublishReject("pol-default-01", 41,
+            flat.Replace("\"watermarkEnabled\":true", "\"watermarkEnabled\":\"true\""), 7, legacyHash,
+            identity, "a string in a bool field was published");
+        ExpectPublishReject("pol-default-01", 41,
+            flat.Replace("\"template\":\"\"", "\"template\":{\"a\":1}"), 7, legacyHash,
+            identity, "a nested value was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("}", ",\"nestedKey\":[1,2]}"), 7, legacyHash,
+            identity, "a nested unknown value was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("}", ",\"unknownKey\":1}"), 7, legacyHash,
+            identity, "an unknown scalar field was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("}", ",\"policyRev\":7}"), 7, legacyHash,
+            identity, "revision metadata inside the projector input was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("}", ",\"effectiveHash\":\"sha256:0\"}"), 7, legacyHash,
+            identity, "effective metadata inside the projector input was published");
+        ExpectPublishReject("pol-default-01", 41, flat.Replace("}", ",\"opacity\":31}"), 7, legacyHash,
+            identity, "a duplicate field was published");
+
+        string bigTemplate = new string('A', 4190000);
+        string bigFlat = NetGuard.Server.Program.BuildEffectiveFlat(
+            "{\"template\":\"" + bigTemplate + "\"}", "{}");
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 41, bigFlat, 7, LegacyFnvOf(bigFlat), identity) != null,
+            "a flat under the 4 MiB limit failed to publish");
+        string overTemplate = new string('A', 4200000);
+        string overFlat = NetGuard.Server.Program.BuildEffectiveFlat(
+            "{\"template\":\"" + overTemplate + "\"}", "{}");
+        ExpectPublishReject("pol-default-01", 41, overFlat, 7, LegacyFnvOf(overFlat), identity,
+            "an over-limit flat was published");
+        EvidenceServerTests.Pass("Snapshot_UnsupportedNumberOrOversizeFailsPublish");
     }
 
     private static WatchV1Request WatchDefault()
