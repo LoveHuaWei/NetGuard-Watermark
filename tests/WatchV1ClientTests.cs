@@ -48,6 +48,8 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Cache_EqualLowerAndMismatchedRevisionRules", "PolicyCache", Cache_EqualLowerAndMismatchedRevisionRules));
         tests.Add(new TestEntry("Cache_TamperedHmacIsIgnored", "PolicyCache", Cache_TamperedHmacIsIgnored));
         tests.Add(new TestEntry("Cache_EventLossRecoveredByTwoSecondPoll", "PolicyCache", Cache_EventLossRecoveredByTwoSecondPoll));
+        tests.Add(new TestEntry("Cache_StoreReadFailureDoesNotRebaselineOrWrite", "PolicyCache", Cache_StoreReadFailureDoesNotRebaselineOrWrite));
+        tests.Add(new TestEntry("Cache_ReadyRejectsStaleIdentityEvenWithHigherRev", "PolicyCache", Cache_ReadyRejectsStaleIdentityEvenWithHigherRev));
         return tests;
     }
 
@@ -686,6 +688,7 @@ internal static class WatchV1ClientTests
         private readonly UTF8Encoding _utf8 = new UTF8Encoding(false);
         internal int Saves;
         internal int Loads;
+        internal bool ThrowOnLoad;
 
         internal FilePolicyCacheStore(string dir)
         {
@@ -695,15 +698,11 @@ internal static class WatchV1ClientTests
 
         public string Load()
         {
+            // Fix I2: null only means "the file genuinely does not exist"; read
+            // failures PROPAGATE (the same contract as the production store).
             Loads++;
-            try
-            {
-                return File.Exists(_path) ? File.ReadAllText(_path, _utf8) : null;
-            }
-            catch
-            {
-                return null;
-            }
+            if (ThrowOnLoad) throw new IOException("simulated HKLM policy cache read failure");
+            return File.Exists(_path) ? File.ReadAllText(_path, _utf8) : null;
         }
 
         public void Save(string wire)
@@ -927,7 +926,14 @@ internal static class WatchV1ClientTests
         WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
         WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
         string hashA = ShaHex('a');
-        string kvA = BuildReadyKv("\u7edd\u5bc6\u90e8\u95e8A", "pol-target-42", 4242, hashA);
+        // the previous user also carries a CUSTOM badge corner, badge text and
+        // emp_id - the SafeBaseline must RESET all of them, old merge semantics
+        // must retain none
+        string kvA = BuildReadyKv("\u7edd\u5bc6\u90e8\u95e8A", "pol-target-42", 4242, hashA)
+            + "badge_pos_x=300\r\n"
+            + "badge_pos_y=200\r\n"
+            + "badge_text=custom-badge-A\r\n"
+            + "emp_id=EMP-A-001\r\n";
         Expect(writer.WriteReady("pol-target-42", 4242, hashA, kvA, userA, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Written,
             "the user-A ready write failed");
 
@@ -974,6 +980,23 @@ internal static class WatchV1ClientTests
         Expect(legacy["shot_vault"] == "on", "the old parser does not see the vault on");
         Expect(!pendingWire.Contains(previousUserSecretSetting),
             "the whole pending wire leaked the previous user's setting");
+        // Fix I1: the custom badge corner/text and the previous user's emp_id
+        // are RESET by the fixed SafeBaseline - old merge semantics retains none
+        Expect(pendingKv.Contains("badge_pos_x=1000\n"),
+            "the pending KV did not reset the custom badge corner x");
+        Expect(pendingKv.Contains("badge_pos_y=0\n"),
+            "the pending KV did not reset the custom badge corner y");
+        Expect(pendingKv.Contains("emp_id=\n"),
+            "the pending KV did not reset the previous user's emp_id");
+        Expect(legacy["badge_pos_x"] == "1000" && legacy["badge_pos_y"] == "0",
+            "the old consumer retains the previous user's custom badge corner");
+        Expect(legacy["emp_id"].Length == 0,
+            "the old consumer retains the previous user's emp_id");
+        Expect(legacy["badge_text"] == LegacyParseLines(WatchV1SafeBaseline.KvText)["badge_text"],
+            "the old consumer retains the previous user's custom badge text");
+        Expect(!pendingWire.Contains("custom-badge-A") && !pendingWire.Contains("EMP-A-001")
+            && !pendingWire.Contains("badge_pos_x=300"),
+            "the pending wire leaked the previous user's custom badge/emp_id");
 
         // a repeated pending write for the SAME identity/generation is Unchanged
         Expect(writer.WriteIdentityPending(userB, "10.1.2.3") == WatchV1CacheWriteResult.Unchanged,
@@ -990,7 +1013,11 @@ internal static class WatchV1ClientTests
         WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
         WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
         string hashA = ShaHex('a');
-        string kvA = BuildReadyKv("\u7edd\u5bc6\u90e8\u95e8A", "pol-target-42", 4242, hashA);
+        string kvA = BuildReadyKv("\u7edd\u5bc6\u90e8\u95e8A", "pol-target-42", 4242, hashA)
+            + "badge_pos_x=300\r\n"
+            + "badge_pos_y=200\r\n"
+            + "badge_text=custom-badge-A\r\n"
+            + "emp_id=EMP-A-001\r\n";
         Expect(writer.WriteReady("pol-target-42", 4242, hashA, kvA, userA, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Written,
             "the ready write before revocation failed");
 
@@ -1008,6 +1035,17 @@ internal static class WatchV1ClientTests
         string revokedWire = store.Load();
         Expect(!revokedWire.Contains("\u7edd\u5bc6\u90e8\u95e8A"), "the revoked wire leaked the previous user's setting");
         Expect(VerifyHmacAndLf(revokedWire), "the revoked wire is not old-verifier compatible");
+        // Fix I1: the custom badge corner/text and the previous user's emp_id
+        // are RESET by the fixed revoked SafeBaseline as well
+        Dictionary<string, string> revokedLegacy = LegacyParseLines(revokedWire);
+        Expect(revokedLegacy["badge_pos_x"] == "1000" && revokedLegacy["badge_pos_y"] == "0",
+            "the old consumer retains the custom badge corner through revoked");
+        Expect(revokedLegacy["emp_id"].Length == 0,
+            "the old consumer retains the previous user's emp_id through revoked");
+        Expect(revokedLegacy["badge_text"] == LegacyParseLines(WatchV1SafeBaseline.KvText)["badge_text"],
+            "the old consumer retains the custom badge text through revoked");
+        Expect(!revokedWire.Contains("custom-badge-A") && !revokedWire.Contains("EMP-A-001"),
+            "the revoked wire leaked the previous user's custom badge/emp_id");
 
         // a revoked cache is idempotent: repeated revoked writes are Unchanged
         Expect(writer.WriteRevoked(userA, "10.1.2.3") == WatchV1CacheWriteResult.Unchanged,
@@ -1218,6 +1256,119 @@ internal static class WatchV1ClientTests
             }
         }
         Console.WriteLine("PASS Cache_EventLossRecoveredByTwoSecondPoll");
+    }
+
+    /// <summary>
+    /// Fix I2: a store whose Load FAILS must never masquerade as "no baseline".
+    /// The writer must propagate the failure and must never rebaseline, Save,
+    /// signal the event, or change the trusted wire/high-water.
+    /// </summary>
+    private static void Cache_StoreReadFailureDoesNotRebaselineOrWrite()
+    {
+        string dir = FixtureDir("cache-store-failure");
+        FilePolicyCacheStore store = new FilePolicyCacheStore(dir);
+        string eventName = "Local\\ng-cache-test-" + Guid.NewGuid().ToString("N");
+        using (WatchV1PolicyEvent serviceEvent = WatchV1PolicyEvent.CreateServiceEvent(eventName, TestEventSddl))
+        using (WatchV1PolicyEvent consumer = WatchV1PolicyEvent.TryOpenConsumerEvent(eventName))
+        {
+            Expect(serviceEvent != null, "the service event could not be created");
+            Expect(consumer != null, "the consumer could not open the event wait-only");
+            WatchV1CacheWriter writer = new WatchV1CacheWriter(store, LocalPolicyKey(), serviceEvent);
+            WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
+            WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
+            string hashA = ShaHex('a');
+            string kv = BuildReadyKv("\u90e8\u95e8A", "pol-target-42", 10, hashA);
+            Expect(writer.WriteReady("pol-target-42", 10, hashA, kv, userA, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Written,
+                "the ready write failed");
+            string wireBefore = store.Load();
+            Expect(!string.IsNullOrEmpty(wireBefore), "the ready wire was not persisted");
+
+            // a consumer is blocked on the hint event while the reads fail
+            bool[] woke = new bool[1];
+            ManualResetEvent gate = new ManualResetEvent(false);
+            Thread waiter = new Thread((ThreadStart)delegate
+            {
+                gate.Set();
+                try { woke[0] = consumer.WaitOne(5000); }
+                catch (Exception) { woke[0] = false; }
+            });
+            waiter.Start();
+            Expect(gate.WaitOne(5000), "the waiter thread never started");
+            Thread.Sleep(150);
+
+            // the simulated HKLM read failure: every write must FAIL/propagate
+            // (never a silent rebaseline that loses the trusted high-water)
+            store.ThrowOnLoad = true;
+            ExpectReject(delegate
+            {
+                writer.WriteReady("pol-default-01", 5000, ShaHex('f'), kv, userA, "10.1.2.3", "watch");
+            }, "a store read failure rebaselined a HIGHER rev instead of propagating the failure");
+            ExpectReject(delegate { writer.WriteIdentityPending(userA, "10.1.2.3"); },
+                "a store read failure wrote an identity-pending baseline instead of propagating the failure");
+            ExpectReject(delegate { writer.WriteRevoked(userA, "10.1.2.3"); },
+                "a store read failure wrote a revoked baseline instead of propagating the failure");
+            waiter.Join(5000);
+            Expect(!woke[0], "a store read failure signaled the change event");
+            store.ThrowOnLoad = false;
+
+            // the trusted wire and high-water are byte-identical and intact
+            Expect(store.Saves == 1, "a store read failure wrote the wire");
+            Expect(store.Load() == wireBefore, "a store read failure changed the trusted wire");
+            WatchV1CacheSnapshot kept = reader.ReadVerified();
+            Expect(kept != null && kept.State == WatchV1CacheState.Ready
+                && kept.PolicyId == "pol-target-42" && kept.EffectiveRev == 10
+                && kept.HighWaterRev == 10 && kept.CacheSeq == 1,
+                "a store read failure changed the trusted high-water/metadata");
+        }
+        Console.WriteLine("PASS Cache_StoreReadFailureDoesNotRebaselineOrWrite");
+    }
+
+    /// <summary>
+    /// Fix I3: a STALE identity generation can never write a ready tuple again,
+    /// even at a much higher rev; a legitimate 200 (generation at or above the
+    /// current fence) is unaffected.
+    /// </summary>
+    private static void Cache_ReadyRejectsStaleIdentityEvenWithHigherRev()
+    {
+        string dir = FixtureDir("cache-stale-identity");
+        FilePolicyCacheStore store = new FilePolicyCacheStore(dir);
+        WatchV1CacheWriter writer = new WatchV1CacheWriter(store, LocalPolicyKey(), null);
+        WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
+        WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
+        string hashA = ShaHex('a');
+        string kv = BuildReadyKv("\u90e8\u95e8A", "pol-target-42", 10, hashA);
+        Expect(writer.WriteReady("pol-target-42", 10, hashA, kv, userA, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Written,
+            "the first ready write failed");
+
+        // user B takes the console -> identity-pending at generation 8
+        WatchV1Identity userB = CacheId("user-b", 2, 200, 8);
+        Expect(writer.WriteIdentityPending(userB, "10.1.2.3") == WatchV1CacheWriteResult.Written,
+            "the identity-pending write failed");
+        string pendingWire = store.Load();
+        WatchV1CacheSnapshot pending = reader.ReadVerified();
+        Expect(pending != null && pending.State == WatchV1CacheState.IdentityPending
+            && pending.IdentityGeneration == 8 && pending.HighWaterRev == 10,
+            "the pending metadata did not round-trip");
+
+        // user A's STALE generation-7 identity can never write ready again, not
+        // even at a much higher rev - the fence cannot be regressed
+        Expect(writer.WriteReady("pol-default-01", 5000, ShaHex('b'), kv, userA, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Rejected,
+            "a stale identity generation wrote a ready tuple at a higher rev");
+        Expect(store.Load() == pendingWire,
+            "a stale higher-rev ready write changed the pending wire byte-for-byte");
+        WatchV1CacheSnapshot stillPending = reader.ReadVerified();
+        Expect(stillPending != null && stillPending.State == WatchV1CacheState.IdentityPending
+            && stillPending.IdentityGeneration == 8 && stillPending.HighWaterRev == 10,
+            "a stale higher-rev ready write changed the pending metadata");
+
+        // a LEGITIMATE signed 200 for the CURRENT generation still makes it ready
+        Expect(writer.WriteReady("pol-default-01", 11, ShaHex('c'), kv, userB, "10.1.2.3", "watch") == WatchV1CacheWriteResult.Written,
+            "a legitimate current-generation 200 was rejected after pending");
+        WatchV1CacheSnapshot ready = reader.ReadVerified();
+        Expect(ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 11
+            && ready.IdentityGeneration == 8 && ready.CacheSeq == 3,
+            "the legitimate current-generation 200 did not become ready");
+        Console.WriteLine("PASS Cache_ReadyRejectsStaleIdentityEvenWithHigherRev");
     }
 
     private static WatchV1Request WatchDefault()

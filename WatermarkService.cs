@@ -2006,6 +2006,8 @@ namespace NetGuard.Service
     /// Load 一次只读打开, Save 一次 SetValue 原子写整条 wire (崩溃不可能撕裂),
     /// 普通用户对 HKLM 只读。Wire 为 LF-only UTF-8 文本, REG_SZ 原样无损存取。
     /// 真实 HKLM ACL 的现场验证在 Task 15。
+    /// Fix I2: Load 的 null 只表示键/值真的不存在; 读异常向 writer 传播,
+    /// 绝不伪装成"无基线"导致 writer 静默 rebase 而丢失可信高水位。
     /// </summary>
     public sealed class WatchV1RegistryPolicyCacheStore : IWatchV1PolicyCacheStore
     {
@@ -2013,17 +2015,17 @@ namespace NetGuard.Service
 
         public string Load()
         {
-            try
+            // Fix I2: null 只表示键/值真不存在。读失败 (安全/IO 异常) 与
+            // 非 REG_SZ 的损坏值都向上抛出, 由 writer 失败关闭而不是 rebase。
+            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
             {
-                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
-                {
-                    if (k == null) return null;
-                    return k.GetValue(ValueName) as string;
-                }
-            }
-            catch
-            {
-                return null;
+                if (k == null) return null;
+                object raw = k.GetValue(ValueName);
+                if (raw == null) return null;
+                string text = raw as string;
+                if (text == null)
+                    throw new InvalidOperationException("HKLM\\" + NgStorage.RegistryKeyPath + "\\" + ValueName + " is not a REG_SZ policy cache value");
+                return text;
             }
         }
 

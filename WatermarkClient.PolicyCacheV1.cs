@@ -53,8 +53,8 @@
 //                              event. The SYSTEM service creates it with a
 //                              restricted DACL (SYSTEM/Administrators may
 //                              set/reset; interactive users only wait and
-//                              read the state); consumers only OPEN it
-//                              wait-only, wait, re-read, re-verify and
+//                              read, no modify right); consumers only OPEN
+//                              it wait-only, wait, re-read, re-verify and
 //                              compare cacheSeq, and never reset. The event
 //                              is a HINT only: a consumer that misses the
 //                              set/reset window is covered by the fixed
@@ -163,11 +163,12 @@ public interface IWatchV1PolicyCacheStore
 /// <summary>
 /// The fixed, complete, legacy-readable SafeBaseline (spec 8.3).
 /// identity-pending and revoked write EXACTLY this KV, so a previous user's
-/// content can never leak: every KV field the old Guard/Overlay line parsers
+/// content can never leak: EVERY KV field the old Guard/Overlay line parsers
 /// consume is replaced by a fixed safe default (watermark forced on,
-/// screenshot block, shot vault on). The two position keys badge_pos_x/y are
-/// omitted because their auto (-1) default is not expressible in the legacy
-/// KV range - only a cosmetic corner position could survive, never content.
+/// screenshot block, shot vault on). The badge corner is reset to the server's
+/// own proportional defaults (badge_pos_x=1000, badge_pos_y=0 - expressible
+/// in the legacy 0..1000 range), and emp_id is reset to the empty string.
+/// No old-consumer merge semantic can retain any previous-user value.
 /// </summary>
 public static class WatchV1SafeBaseline
 {
@@ -211,9 +212,12 @@ public static class WatchV1SafeBaseline
         "badge_color=178,34,34\n" +
         "badge_margin_right=40\n" +
         "badge_margin_top=14\n" +
+        "badge_pos_x=1000\n" +
+        "badge_pos_y=0\n" +
         "badge_bg_alpha=80\n" +
         "badge_text_alpha=235\n" +
         "badge_bg_color=\n" +
+        "emp_id=\n" +
         "policy_id=" + PolicyId + "\n" +
         "policy_rev=0\n" +
         "policy_hash=\n";
@@ -504,11 +508,12 @@ public sealed class WatchV1CacheWriter
     /// Writes a VERIFIED ready tuple (the caller already verified the
     /// signature, request correlation, schema and the recalculated
     /// effectiveHash). Returns Rejected without touching HKLM for a lower
-    /// rev, an equal rev that is not the identical ready tuple+identity, or
-    /// invalid input; Unchanged (no write, no cacheSeq, no event) for a true
-    /// duplicate; Written for an accepted new tuple. A missing, legacy or
-    /// unverifiable current cache has NO baseline: the first v1 write
-    /// rebaselines it (the legacy rev/FNV never enter the comparison).
+    /// rev, an equal rev that is not the identical ready tuple+identity, a
+    /// STALE identity generation (below the current fence, even at a higher
+    /// rev), or invalid input; Unchanged (no write, no cacheSeq, no event)
+    /// for a true duplicate; Written for an accepted new tuple. A missing,
+    /// legacy or unverifiable current cache has NO baseline: the first v1
+    /// write rebaselines it (the legacy rev/FNV never enter the comparison).
     /// </summary>
     public WatchV1CacheWriteResult WriteReady(string policyId, long effectiveRev, string effectiveHash,
         string kv, WatchV1Identity identity, string remoteEndpointIp, string source)
@@ -528,6 +533,10 @@ public sealed class WatchV1CacheWriter
             WatchV1CacheSnapshot current = ReadCurrent();
             if (current != null)
             {
+                // Fix I3: a STALE identity generation can never write the cache
+                // again, not even at a higher rev - a legitimate signed 200
+                // always carries the current or a higher generation.
+                if (identity.IdentityGeneration < current.IdentityGeneration) return WatchV1CacheWriteResult.Rejected;
                 if (effectiveRev < current.HighWaterRev) return WatchV1CacheWriteResult.Rejected;
                 if (effectiveRev == current.HighWaterRev)
                 {
@@ -688,8 +697,9 @@ public sealed class WatchV1CacheReader
 /// <summary>
 /// The local change HINT event (spec 8.4). The SYSTEM service creates the
 /// named event with a restricted DACL: SYSTEM/Administrators may set/reset
-/// (EVENT_ALL_ACCESS), interactive users (console and remote-interactive) may
-/// only wait (SYNCHRONIZE) and read the state. Consumers open it WAIT-ONLY
+/// (EVENT_ALL_ACCESS), interactive users (console and remote-interactive) get
+/// SYNCHRONIZE|READ_CONTROL only - wait and read the object's security
+/// descriptor, no modify right. Consumers open it WAIT-ONLY
 /// (OpenEventW with SYNCHRONIZE - a CreateEvent-style open would request
 /// EVENT_ALL_ACCESS and be denied by the DACL), wait, then re-read, re-verify
 /// and compare cacheSeq; they must never reset. The event is a hint, NOT a
@@ -704,8 +714,11 @@ public sealed class WatchV1PolicyEvent : IDisposable
     /// <summary>
     /// The restricted production DACL: SYSTEM and Administrators get
     /// EVENT_ALL_ACCESS (set/reset); interactive users (S-1-5-4) and
-    /// remote-interactive users (S-1-5-14) get SYNCHRONIZE|EVENT_QUERY_STATE
-    /// only (wait/read). Consumers cannot reset.
+    /// remote-interactive users (S-1-5-14) get 0x120004 = SYNCHRONIZE|
+    /// READ_CONTROL|0x4 - wait and read the security descriptor (bit 0x4 is
+    /// not a defined event-specific access right); NO modify right, so
+    /// consumers cannot set or reset. (Windows events have no
+    /// EVENT_QUERY_STATE right; the verified DACL string is unchanged.)
     /// </summary>
     public const string ServiceEventSddl =
         "D:(A;;0x1F0003;;;SY)(A;;0x1F0003;;;BA)(A;;0x120004;;;IU)(A;;0x120004;;;S-1-5-14)";
