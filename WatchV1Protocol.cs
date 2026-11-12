@@ -375,7 +375,7 @@ public static class WatchV1StrictJson
 
     private static HashSet<string> BuildAllowed(string[] allowedFields)
     {
-        if (allowedFields == null) return null;
+        if (allowedFields == null) throw new ArgumentNullException("allowedFields");
         HashSet<string> allowed = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < allowedFields.Length; i++)
         {

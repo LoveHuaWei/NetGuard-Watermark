@@ -13,6 +13,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_Response204AndClockSkewVectorsMatch", "WatchV1Protocol", Protocol_Response204AndClockSkewVectorsMatch));
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_Utf8LengthNfcAndInteger64AreExact", "WatchV1Protocol", Protocol_Utf8LengthNfcAndInteger64AreExact));
         tests.Add(new EvidenceServerTests.TestEntry("Protocol_DuplicateUnknownAndInvalidUtf8AreRejected", "WatchV1Protocol", Protocol_DuplicateUnknownAndInvalidUtf8AreRejected));
+        tests.Add(new EvidenceServerTests.TestEntry("Protocol_NullAllowedFieldsCannotDisableStrictSchema", "WatchV1Protocol", Protocol_NullAllowedFieldsCannotDisableStrictSchema));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -140,6 +141,19 @@ internal static class WatchV1ServerTests
         Expect(decoded["policyId"] == "x+y", "percent-encoded plus was not decoded");
         Expect(decoded["effectiveHash"] == "%2B", "query was percent-decoded more than once");
         EvidenceServerTests.Pass("Protocol_DuplicateUnknownAndInvalidUtf8AreRejected");
+    }
+
+    private static void Protocol_NullAllowedFieldsCannotDisableStrictSchema()
+    {
+        ExpectReject(delegate
+        {
+            WatchV1StrictJson.ParseObject(Bytes("{\"unexpected\":1}"), (string[])null);
+        }, "null JSON allowlist disabled strict schema");
+        ExpectReject(delegate
+        {
+            WatchV1StrictJson.ParseQuery("unexpected=1", (string[])null);
+        }, "null query allowlist disabled strict schema");
+        EvidenceServerTests.Pass("Protocol_NullAllowedFieldsCannotDisableStrictSchema");
     }
 
     private static WatchV1Request WatchDefault()
