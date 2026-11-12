@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -29,6 +30,11 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Protocol_Utf8LengthNfcAndInteger64AreExact", "Protocol", Protocol_Utf8LengthNfcAndInteger64AreExact));
         tests.Add(new TestEntry("Protocol_DuplicateUnknownAndInvalidUtf8AreRejected", "Protocol", Protocol_DuplicateUnknownAndInvalidUtf8AreRejected));
         tests.Add(new TestEntry("Protocol_NullAllowedFieldsCannotDisableStrictSchema", "Protocol", Protocol_NullAllowedFieldsCannotDisableStrictSchema));
+        tests.Add(new TestEntry("Identity_SameUserNewLogonAdvancesGeneration", "Identity", Identity_SameUserNewLogonAdvancesGeneration));
+        tests.Add(new TestEntry("Identity_UnlockSameIdentityDoesNotAdvance", "Identity", Identity_UnlockSameIdentityDoesNotAdvance));
+        tests.Add(new TestEntry("Identity_LogoutUsesEmptyUserAndZeroSession", "Identity", Identity_LogoutUsesEmptyUserAndZeroSession));
+        tests.Add(new TestEntry("Identity_RestartPreservesGeneration", "Identity", Identity_RestartPreservesGeneration));
+        tests.Add(new TestEntry("Identity_ReinstallCannotLowerServerFence", "Identity", Identity_ReinstallCannotLowerServerFence));
         return tests;
     }
 
@@ -55,6 +61,27 @@ internal static class WatchV1ClientTests
         selected.Clear();
         Expect(SelectTests(registered, "All", selected) == 0 && selected.Count == registered.Count,
             "reserved All suite did not select the complete client suite");
+        string root;
+        string suite;
+        Expect(ParseArguments(new string[] { "C:\\tmp\\fresh-root", "--suite", "Identity" }, out root, out suite) == 0
+            && root == "C:\\tmp\\fresh-root" && suite == "Identity",
+            "root before --suite was not accepted as the first non-option argument");
+        Expect(ParseArguments(new string[] { "--suite", "Identity", "C:\\tmp\\fresh-root" }, out root, out suite) == 0
+            && root == "C:\\tmp\\fresh-root" && suite == "Identity",
+            "root after --suite was not accepted as the first non-option argument");
+        Expect(ParseArguments(new string[] { "C:\\tmp\\fresh-root" }, out root, out suite) == 0
+            && root == "C:\\tmp\\fresh-root" && suite == "All",
+            "a bare root must not be treated as the suite name");
+        Expect(ParseArguments(new string[] { "C:\\tmp\\fresh-root", "C:\\other-root" }, out root, out suite) == 2,
+            "a second root argument was not rejected with exit code 2");
+        Expect(ParseArguments(new string[] { "--suite" }, out root, out suite) == 2,
+            "a --suite without a value was not rejected with exit code 2");
+        Expect(ParseArguments(new string[] { "--suite", "Identity", "--suite", "Protocol" }, out root, out suite) == 2,
+            "a repeated --suite was not rejected with exit code 2");
+        Expect(ParseArguments(new string[] { "--unknown" }, out root, out suite) == 2,
+            "an unknown option was not rejected with exit code 2");
+        Expect(ParseArguments(new string[] { "" }, out root, out suite) == 2,
+            "an empty argument was not rejected with exit code 2");
         Console.WriteLine("PASS Runner_UnknownSuiteFails");
     }
 
@@ -180,6 +207,279 @@ internal static class WatchV1ClientTests
             WatchV1StrictJson.ParseQuery("unexpected=1", (string[])null);
         }, "null query allowlist disabled strict schema");
         Console.WriteLine("PASS Protocol_NullAllowedFieldsCannotDisableStrictSchema");
+    }
+
+    // ================= Task 7: client identity, session, and logon fencing =================
+
+    private static string _fixtureRoot;
+
+    private static string FixtureDir(string name)
+    {
+        string dir = Path.Combine(_fixtureRoot, name + "-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private sealed class FakeIdentitySource : IWatchV1IdentitySource
+    {
+        private readonly Queue<WatchV1Identity> _script = new Queue<WatchV1Identity>();
+        private WatchV1Identity _last;
+
+        internal FakeIdentitySource(params WatchV1Identity[] script)
+        {
+            for (int i = 0; i < script.Length; i++) _script.Enqueue(script[i]);
+        }
+
+        public WatchV1Identity Read()
+        {
+            if (_script.Count > 0) _last = _script.Dequeue();
+            return _last == null ? new WatchV1Identity() : _last.Clone();
+        }
+    }
+
+    private sealed class FileIdentityStore : IWatchV1IdentityStore
+    {
+        private readonly string _path;
+
+        internal FileIdentityStore(string dir, string name)
+        {
+            Directory.CreateDirectory(dir);
+            _path = Path.Combine(dir, name + ".identity");
+        }
+
+        public WatchV1Identity Load()
+        {
+            try
+            {
+                if (!File.Exists(_path)) return null;
+                return WatchV1IdentityCodec.Decode(File.ReadAllText(_path));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public void Save(WatchV1Identity identity)
+        {
+            File.WriteAllText(_path, WatchV1IdentityCodec.Encode(identity));
+        }
+    }
+
+    /// <summary>
+    /// Mirror of the spec 5.1 server fence rule the client must respect: a lower
+    /// generation is stale identity and never lowers the recorded high-water.
+    /// </summary>
+    private sealed class FakeServerFence
+    {
+        private long _generation;
+
+        internal long Generation
+        {
+            get { return _generation; }
+        }
+
+        internal bool TryAccept(WatchV1Identity identity)
+        {
+            if (identity.IdentityGeneration < _generation) return false;
+            _generation = identity.IdentityGeneration;
+            return true;
+        }
+    }
+
+    private static WatchV1Identity Id(string username, long sessionId, long logonId)
+    {
+        WatchV1Identity identity = new WatchV1Identity();
+        identity.DeviceId = "PC-001";
+        identity.Hostname = "pc-001";
+        identity.Username = username;
+        identity.SessionId = sessionId;
+        identity.LogonId = logonId;
+        return identity;
+    }
+
+    private static void Identity_SameUserNewLogonAdvancesGeneration()
+    {
+        FakeIdentitySource source = new FakeIdentitySource(
+            Id("user-a", 1, 100),
+            Id("user-a", 1, 200),
+            Id("user-a", 1, 200),
+            Id("user-b", 2, 300),
+            Id("user-a", 1, 100));
+        WatchV1IdentityTracker tracker = new WatchV1IdentityTracker(
+            source, new FileIdentityStore(FixtureDir("identity-relogon"), "store"));
+
+        WatchV1Identity before = tracker.ReadCurrent();
+        Expect(before.Username == "user-a" && before.SessionId == 1 && before.LogonId == 100,
+            "first read did not observe the scripted console identity");
+        Expect(before.IdentityGeneration == 1, "the first baseline generation must be 1");
+
+        WatchV1Identity afterRelogon = tracker.ReadCurrent();
+        Expect(afterRelogon.LogonId != before.LogonId,
+            "a same-session relogon did not change the logonId");
+        Expect(afterRelogon.Username == "user-a" && afterRelogon.SessionId == 1 && afterRelogon.LogonId == 200,
+            "a reused sessionId must keep distinguishing the new logon by logonId");
+        Expect(afterRelogon.IdentityGeneration == before.IdentityGeneration + 1,
+            "a same-sessionId reuse with a new logonId did not advance the identity generation");
+
+        WatchV1Identity afterUnlock = tracker.ReadCurrent();
+        Expect(afterUnlock.IdentityGeneration == afterRelogon.IdentityGeneration,
+            "an unlock of the same identity advanced the identity generation");
+        Expect(afterUnlock.LogonId == afterRelogon.LogonId,
+            "an unlock of the same identity changed the logonId");
+
+        WatchV1Identity afterRdpConnect = tracker.ReadCurrent();
+        Expect(afterRdpConnect.Username == "user-b" && afterRdpConnect.SessionId == 2
+            && afterRdpConnect.IdentityGeneration == afterRelogon.IdentityGeneration + 1,
+            "an RDP connect switching the active console user did not advance the identity generation");
+
+        WatchV1Identity afterRdpDisconnect = tracker.ReadCurrent();
+        Expect(afterRdpDisconnect.Username == "user-a" && afterRdpDisconnect.SessionId == 1
+            && afterRdpDisconnect.LogonId == 100
+            && afterRdpDisconnect.IdentityGeneration == afterRdpConnect.IdentityGeneration + 1,
+            "an RDP disconnect back to the previous console logon did not advance the identity generation");
+        Expect(tracker.ReadCurrent().IdentityGeneration == afterRdpDisconnect.IdentityGeneration,
+            "an unchanged identity advanced the identity generation");
+        Console.WriteLine("PASS Identity_SameUserNewLogonAdvancesGeneration");
+    }
+
+    private static void Identity_UnlockSameIdentityDoesNotAdvance()
+    {
+        WatchV1Identity sloppyCase = Id("User-A ", 1, 100);
+        WatchV1Identity rdpReconnect = Id("user-a", 1, 100);
+        WatchV1Identity hostCase = Id("user-a", 1, 100);
+        hostCase.Hostname = "PC-001";
+        WatchV1Identity repeated = Id("user-a", 1, 100);
+        FakeIdentitySource source = new FakeIdentitySource(sloppyCase, rdpReconnect, hostCase, repeated);
+        WatchV1IdentityTracker tracker = new WatchV1IdentityTracker(
+            source, new FileIdentityStore(FixtureDir("identity-unlock"), "store"));
+
+        WatchV1Identity first = tracker.ReadCurrent();
+        Expect(first.Username == "user-a" && first.Hostname == "pc-001" && first.IdentityGeneration == 1,
+            "the identity was not normalized to the case-folded trimmed form");
+
+        WatchV1Identity afterRdpReconnect = tracker.ReadCurrent();
+        Expect(afterRdpReconnect.IdentityGeneration == first.IdentityGeneration,
+            "an RDP reconnect of the same logon advanced the identity generation");
+        WatchV1Identity afterHostCase = tracker.ReadCurrent();
+        Expect(afterHostCase.IdentityGeneration == first.IdentityGeneration && afterHostCase.Hostname == "pc-001",
+            "a hostname that differs only by case folded to a different identity");
+        WatchV1Identity afterRepeat = tracker.ReadCurrent();
+        Expect(afterRepeat.IdentityGeneration == first.IdentityGeneration,
+            "an unchanged device/hostname/user/session/logon advanced the identity generation");
+        Console.WriteLine("PASS Identity_UnlockSameIdentityDoesNotAdvance");
+    }
+
+    private static void Identity_LogoutUsesEmptyUserAndZeroSession()
+    {
+        WatchV1Identity straySession = Id("", 5, 555);
+        FakeIdentitySource source = new FakeIdentitySource(
+            Id("user-a", 1, 100),
+            Id("", 0, 0),
+            straySession,
+            Id("user-b", 2, 300));
+        WatchV1IdentityTracker tracker = new WatchV1IdentityTracker(
+            source, new FileIdentityStore(FixtureDir("identity-logout"), "store"));
+
+        WatchV1Identity logon = tracker.ReadCurrent();
+        Expect(logon.Username == "user-a" && logon.IdentityGeneration == 1,
+            "the scripted logon did not establish generation 1");
+
+        WatchV1Identity logout = tracker.ReadCurrent();
+        Expect(logout.IdentityGeneration == logon.IdentityGeneration + 1,
+            "a logout to no active user did not advance the identity generation");
+        Expect(logout.Username.Length == 0 && logout.SessionId == 0 && logout.LogonId == 0,
+            "no active user must read as an empty username with sessionId and logonId 0");
+
+        WatchV1Identity stillOut = tracker.ReadCurrent();
+        Expect(stillOut.IdentityGeneration == logout.IdentityGeneration
+            && stillOut.Username.Length == 0 && stillOut.SessionId == 0 && stillOut.LogonId == 0,
+            "a stray session id without a username was not canonicalized to the no-active-user identity");
+
+        WatchV1Identity relogon = tracker.ReadCurrent();
+        Expect(relogon.Username == "user-b" && relogon.IdentityGeneration == logout.IdentityGeneration + 1,
+            "a logon after logout did not advance the identity generation");
+        Console.WriteLine("PASS Identity_LogoutUsesEmptyUserAndZeroSession");
+    }
+
+    private static void Identity_RestartPreservesGeneration()
+    {
+        string dir = FixtureDir("identity-restart");
+        FileIdentityStore store = new FileIdentityStore(dir, "durable");
+        WatchV1IdentityTracker first = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-a", 1, 100), Id("user-b", 2, 200)), store);
+        WatchV1Identity a = first.ReadCurrent();
+        WatchV1Identity b = first.ReadCurrent();
+        Expect(a.IdentityGeneration == 1 && b.IdentityGeneration == 2,
+            "the scripted identity changes did not advance 1 then 2");
+
+        WatchV1IdentityTracker restarted = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-b", 2, 200)), new FileIdentityStore(dir, "durable"));
+        WatchV1Identity afterRestart = restarted.ReadCurrent();
+        Expect(afterRestart.IdentityGeneration == b.IdentityGeneration,
+            "a process restart with an unchanged identity advanced the identity generation");
+        Expect(afterRestart.Username == "user-b" && afterRestart.LogonId == 200,
+            "a process restart did not restore the persisted identity");
+        Expect(restarted.ReadCurrent().IdentityGeneration == afterRestart.IdentityGeneration,
+            "a repeated read after restart advanced the identity generation");
+
+        WatchV1IdentityTracker changed = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-a", 1, 400)), new FileIdentityStore(dir, "durable"));
+        WatchV1Identity afterChange = changed.ReadCurrent();
+        Expect(afterChange.IdentityGeneration == afterRestart.IdentityGeneration + 1,
+            "an identity change after restart did not continue from the persisted high-water");
+
+        WatchV1IdentityTracker loggedOut = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("", 0, 0), Id("", 0, 0)), new FileIdentityStore(dir, "durable"));
+        WatchV1Identity pending = loggedOut.ReadCurrent();
+        WatchV1Identity pendingRestart = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("", 0, 0)), new FileIdentityStore(dir, "durable")).ReadCurrent();
+        Expect(pending.IdentityGeneration == afterChange.IdentityGeneration + 1
+            && pending.Username.Length == 0 && pending.SessionId == 0 && pending.LogonId == 0,
+            "the no-active-user identity did not advance or persist");
+        Expect(pendingRestart.IdentityGeneration == pending.IdentityGeneration,
+            "a restart while logged out advanced the identity generation");
+        Console.WriteLine("PASS Identity_RestartPreservesGeneration");
+    }
+
+    private static void Identity_ReinstallCannotLowerServerFence()
+    {
+        FakeServerFence fence = new FakeServerFence();
+        FileIdentityStore firstStore = new FileIdentityStore(FixtureDir("identity-reinstall"), "store");
+        WatchV1IdentityTracker installed = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-a", 1, 100), Id("user-b", 2, 200)), firstStore);
+
+        WatchV1Identity first = installed.ReadCurrent();
+        Expect(fence.TryAccept(first), "the server fence rejected the first baseline");
+        WatchV1Identity second = installed.ReadCurrent();
+        Expect(fence.TryAccept(second), "the server fence rejected a legal identity change");
+        Expect(fence.Generation == 2, "the server fence did not follow the accepted generations");
+
+        FileIdentityStore reinstalledStore = new FileIdentityStore(FixtureDir("identity-reinstall"), "fresh");
+        WatchV1IdentityTracker reinstalled = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-b", 2, 200)), reinstalledStore);
+        WatchV1Identity lost = reinstalled.ReadCurrent();
+        Expect(lost.NeedsProvisioning,
+            "a lost high-water was silently reset instead of entering NeedsProvisioning");
+        Expect(lost.IdentityGeneration == 1,
+            "a reinstall must not keep claiming the previous local generation");
+        Expect(!fence.TryAccept(lost),
+            "a reinstalled generation-1 identity lowered the server fence");
+        Expect(fence.Generation == 2,
+            "the server fence high-water was lowered by the reinstall");
+
+        WatchV1Identity reregistered = Id("user-b", 2, 200);
+        reregistered.IdentityGeneration = 3;
+        reregistered.Provisioned = true;
+        reinstalledStore.Save(reregistered);
+        WatchV1Identity restored = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-b", 2, 200)), reinstalledStore).ReadCurrent();
+        Expect(!restored.NeedsProvisioning && restored.IdentityGeneration == 3,
+            "a safe re-registration did not restore a provisioned baseline above the server fence");
+        Expect(fence.TryAccept(restored),
+            "the server fence rejected the higher re-registered generation");
+        Expect(fence.Generation == 3, "the server fence did not follow the re-registered generation");
+        Console.WriteLine("PASS Identity_ReinstallCannotLowerServerFence");
     }
 
     private static WatchV1Request WatchDefault()
@@ -345,14 +645,14 @@ internal static class WatchV1ClientTests
 
     private static int Main(string[] args)
     {
-        string suite = "All";
-        if (args.Length == 2 && args[0] == "--suite")
-            suite = args[1];
-        else if (args.Length != 0)
-        {
-            Console.WriteLine("Usage: WatchV1ClientTests.exe [--suite <name>]");
+        string root;
+        string suite;
+        if (ParseArguments(args, out root, out suite) != 0)
             return 2;
-        }
+        if (root == null)
+            root = Path.Combine(Path.GetTempPath(), "watch-v1-client-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        _fixtureRoot = root;
 
         List<TestEntry> tests = RegisteredTests();
         List<TestEntry> selected = new List<TestEntry>();
@@ -379,5 +679,52 @@ internal static class WatchV1ClientTests
         }
         Console.WriteLine("WATCH_V1_CLIENT_TESTS=" + passed + " FAILURES=" + failed);
         return failed == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Command Contract argument parsing: the first non-option argument is the
+    /// data root directory, "--suite" must be followed by a suite name, "All"
+    /// stays reserved, an unknown suite or a usage error exits 2. The root is
+    /// never treated as a suite name.
+    /// </summary>
+    private static int ParseArguments(string[] args, out string root, out string suite)
+    {
+        root = null;
+        suite = "All";
+        bool suiteSeen = false;
+        if (args == null) return 0;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == null || args[i].Length == 0)
+            {
+                Console.WriteLine("Empty argument: " + (args[i] == null ? "(null)" : "(empty)"));
+                return 2;
+            }
+            if (args[i] == "--suite")
+            {
+                if (suiteSeen || i + 1 >= args.Length)
+                {
+                    Console.WriteLine("Usage: WatchV1ClientTests.exe [temp-root] [--suite <name>]");
+                    return 2;
+                }
+                suiteSeen = true;
+                suite = args[++i];
+            }
+            else if (args[i][0] == '-')
+            {
+                Console.WriteLine("Unknown option: " + args[i]);
+                return 2;
+            }
+            else if (root == null)
+            {
+                root = args[i];
+            }
+            else
+            {
+                Console.WriteLine("Unexpected argument: " + args[i]);
+                return 2;
+            }
+        }
+        return 0;
     }
 }
