@@ -36,6 +36,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes", "WatchV1Publisher", Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_MigrationStartsAboveEveryLegacyRevision", "WatchV1Publisher", Publisher_MigrationStartsAboveEveryLegacyRevision));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_CrashRestoresOnlyCompleteGeneration", "WatchV1Publisher", Publisher_CrashRestoresOnlyCompleteGeneration));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration", "WatchV1Publisher", Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -1436,11 +1437,12 @@ internal static class WatchV1ServerTests
             "a legacy-visible global update must increment the compat rev exactly once");
         Expect(globalUpdate.ChangedDeviceIds.Length == 1 && PublisherContains(globalUpdate.ChangedDeviceIds, "PC-003"),
             "the default device must be the only changed device");
+        // Fix round 1 (I1): the wake set is exactly the changed set - unchanged devices are never woken.
+        Expect(globalUpdate.AffectedDeviceIds.Length == 1 && PublisherContains(globalUpdate.AffectedDeviceIds, "PC-003"),
+            "a global update must wake only the devices whose tuple changed");
         Expect(publisher.LookupEffective("PC-003").EffectiveRev == 59L, "the default device must follow the global update");
         Expect(publisher.LookupEffective("PC-001").EffectiveRev == 58L && publisher.LookupEffective("PC-002").EffectiveRev == 58L,
             "targeted devices with unchanged content must keep their revisions");
-        Expect(globalUpdate.AffectedDeviceIds.Length == 3 && PublisherIsStripeOrdered(globalUpdate.AffectedDeviceIds),
-            "a global update must wake every device in stripe order");
 
         // (b) targeted upsert with a content change
         WatchV1TargetedDefinition t1b = PublisherTargeted("pol-t1", "PC-001,PC-002", "{\"opacity\":112}");
@@ -1456,7 +1458,7 @@ internal static class WatchV1ServerTests
             "both matched devices must take the new revision");
         Expect(publisher.LookupEffective("PC-003").EffectiveRev == 59L, "unrelated devices must keep their effectiveRev");
 
-        // (c) scope narrowing: the dropped device falls back, the kept device is only woken
+        // (c) scope narrowing: the dropped device falls back, the kept device is only re-projected
         WatchV1TargetedDefinition t1c = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":112}");
         WatchV1PublishResult narrowed = publisher.Publish(
             new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t1"),
@@ -1466,8 +1468,12 @@ internal static class WatchV1ServerTests
             "the dropped device must be woken with a new revision");
         Expect(publisher.LookupEffective("PC-001").EffectiveRev == 60L,
             "a still-matched device with unchanged content keeps its revision");
-        Expect(PublisherContains(narrowed.AffectedDeviceIds, "PC-001") && PublisherContains(narrowed.AffectedDeviceIds, "PC-002"),
-            "the old and new scope union must both be affected");
+        // Fix round 1 (I1): the still-matched device was inside the old/new scope union but its
+        // tuple did not change, so it must not be woken.
+        Expect(narrowed.AffectedDeviceIds.Length == 1 && PublisherContains(narrowed.AffectedDeviceIds, "PC-002"),
+            "the wake set must be exactly the changed device, not the scope union");
+        Expect(!PublisherContains(narrowed.AffectedDeviceIds, "PC-001"),
+            "a device inside the scope union whose tuple did not change must not be woken");
         Expect(narrowed.ChangedDeviceIds.Length == 1 && PublisherContains(narrowed.ChangedDeviceIds, "PC-002"),
             "only the dropped device actually changed");
 
@@ -1750,7 +1756,9 @@ internal static class WatchV1ServerTests
             new WatchV1Mutation(WatchV1MutationKind.DepartmentChange, "policy/dept", ""),
             PublisherDefsWithDept(globalA, new string[] { "PC-003", "dept-x" }, t1, t2));
         Expect(deptSet.Generation.Value == 7L, "setting the department tag must allocate a revision");
-        Expect(deptSet.AffectedDeviceIds.Length == 3, "a department change wakes every device");
+        // Fix round 1 (I1): a department change wakes exactly the devices whose tuple changed.
+        Expect(deptSet.AffectedDeviceIds.Length == 1 && PublisherContains(deptSet.AffectedDeviceIds, "PC-003"),
+            "only the tagged device is woken by the department change");
         Expect(deptSet.ChangedDeviceIds.Length == 1 && PublisherContains(deptSet.ChangedDeviceIds, "PC-003"),
             "only the tagged device changes");
         Expect(publisher.LookupEffective("PC-003").PolicyId == "pol-t2" && publisher.LookupEffective("PC-003").EffectiveRev == 7L,
@@ -2010,6 +2018,117 @@ internal static class WatchV1ServerTests
         ExpectReject(delegate { missing.Recover(defsBase); }, "a missing generation state file was accepted");
         Expect(!missing.IsUsable, "a missing state file must reject v1 admission");
         EvidenceServerTests.Pass("Publisher_CrashRestoresOnlyCompleteGeneration");
+    }
+
+    // C1 regression: the public, unauthenticated legacy heartbeat (self-reported
+    // device/hostname/username/ip) must never reach the Watch v1 publisher - forged
+    // matching inputs must not rebind a device, register a device, allocate a revision,
+    // touch the compat rev, or persist anything. Bindings are established only by the
+    // authenticated v1 watch/rebind paths of the later tasks.
+    private static Dictionary<string, byte[]> PublisherPersistedSnapshot(string root)
+    {
+        Dictionary<string, byte[]> files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        if (!Directory.Exists(root)) return files;
+        string[] paths = Directory.GetFiles(root);
+        for (int i = 0; i < paths.Length; i++)
+        {
+            files[Path.GetFileName(paths[i])] = File.ReadAllBytes(paths[i]);
+        }
+        return files;
+    }
+
+    private static void AssertSamePersistedSnapshot(Dictionary<string, byte[]> before, string root, string label)
+    {
+        Dictionary<string, byte[]> after = PublisherPersistedSnapshot(root);
+        Expect(before.Count == after.Count, label + ": the persisted file set changed (" + before.Count + " -> " + after.Count + ")");
+        foreach (KeyValuePair<string, byte[]> pair in before)
+        {
+            byte[] afterBytes;
+            Expect(after.TryGetValue(pair.Key, out afterBytes), label + ": persisted file disappeared: " + pair.Key);
+            if (afterBytes == null) continue;
+            Expect(afterBytes.Length == pair.Value.Length, label + ": persisted file changed size: " + pair.Key);
+            for (int i = 0; i < pair.Value.Length; i++)
+            {
+                Expect(afterBytes[i] == pair.Value[i], label + ": persisted file changed content: " + pair.Key);
+            }
+        }
+    }
+
+    private static void Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration()
+    {
+        string root = PublisherRoot("legacy-heartbeat");
+        string global = PublisherGlobalFlat("{}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":111}");
+        WatchV1DeviceIdentity realPc1 = PublisherIdentity("PC-001", "", "10.66.0.1");
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        publisher.MigrateFromLegacy(PublisherDefs(global, t1), new WatchV1DeviceIdentity[] { realPc1 }, 40, 41);
+        PolicyGeneration before = publisher.Generation;
+        int legacyBefore = publisher.LegacyRev;
+        int deviceCountBefore = publisher.DeviceCount;
+        WatchV1EffectiveTuple tupleBefore = publisher.LookupEffective("PC-001");
+        Dictionary<string, byte[]> persistedBefore = PublisherPersistedSnapshot(root);
+        Expect(persistedBefore.Count >= 2, "the migrated generation state must be durable");
+        Expect(!publisher.RequiresRebind(realPc1), "the real identity must not require a rebind before the attack");
+
+        // Drive the REAL legacy heartbeat processing path with the live publisher wired in.
+        // The server config is seeded so the rebind path itself is viable - the regression
+        // must prove the hook is gone, not that an empty config hides it.
+        object savedCurrent = PublisherProgramField("_currentConfigJson");
+        object savedRegistry = Activator.CreateInstance(PublisherProgramField("_clientRegistry").GetType(),
+            new object[] { PublisherProgramField("_clientRegistry") });
+        object savedRegistryDirty = PublisherProgramField("_registryDirty");
+        object savedRegistryDataVersion = PublisherProgramField("_registryDataVersion");
+        object savedPolicyDataVersion = PublisherProgramField("_policyDataVersion");
+        try
+        {
+            PublisherSetProgramField("_currentConfigJson", NetGuard.Server.Program.BuildEffectiveFlat("{}", "{}"));
+            PublisherSetProgramField("_watchPolicyPublisher", publisher);
+            Type identityType = PublisherProgramType.GetNestedType("EndpointIdentity",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            MethodInfo recordHeartbeat = PublisherProgramType.GetMethod("RecordClientHeartbeat",
+                BindingFlags.NonPublic | BindingFlags.Static, null, new Type[] { typeof(string), identityType }, null);
+            Expect(recordHeartbeat != null, "the legacy heartbeat entry point was not found");
+            // Forged matching inputs for an EXISTING device (identity rewrite attack).
+            recordHeartbeat.Invoke(null, new object[]
+            {
+                "{\"deviceId\":\"PC-001\",\"hostname\":\"evil-host\",\"username\":\"attacker\"," +
+                "\"ip\":\"10.9.9.9\",\"mac\":\"AA:BB:CC:DD:EE:01\",\"status\":\"online\"}", null
+            });
+            // Forged brand-new device (registration attack).
+            recordHeartbeat.Invoke(null, new object[]
+            {
+                "{\"deviceId\":\"PC-EVIL\",\"hostname\":\"evil-host\",\"username\":\"attacker\"," +
+                "\"ip\":\"10.9.9.9\",\"mac\":\"AA:BB:CC:DD:EE:02\",\"status\":\"online\"}", null
+            });
+        }
+        finally
+        {
+            PublisherSetProgramField("_currentConfigJson", savedCurrent);
+            PublisherSetProgramField("_clientRegistry", savedRegistry);
+            PublisherSetProgramField("_registryDirty", savedRegistryDirty);
+            PublisherSetProgramField("_registryDataVersion", savedRegistryDataVersion);
+            PublisherSetProgramField("_policyDataVersion", savedPolicyDataVersion);
+            PublisherSetProgramField("_watchPolicyPublisher", null);
+        }
+
+        Expect(publisher.Generation.Value == before.Value,
+            "a forged legacy heartbeat changed the policy generation");
+        Expect(publisher.LegacyRev == legacyBefore, "a forged legacy heartbeat changed the compat rev");
+        Expect(publisher.DeviceCount == deviceCountBefore,
+            "a forged legacy heartbeat registered or removed a device binding");
+        Expect(!publisher.RequiresRebind(realPc1),
+            "a forged legacy heartbeat changed the stored binding of a real device");
+        WatchV1EffectiveTuple tupleAfter = publisher.LookupEffective("PC-001");
+        Expect(tupleAfter != null && tupleAfter.PolicyId == tupleBefore.PolicyId &&
+               tupleAfter.EffectiveRev == tupleBefore.EffectiveRev &&
+               tupleAfter.EffectiveHash == tupleBefore.EffectiveHash &&
+               tupleAfter.LegacyRev == tupleBefore.LegacyRev &&
+               tupleAfter.LegacyHash == tupleBefore.LegacyHash,
+            "a forged legacy heartbeat changed the effective tuple of a real device");
+        Expect(publisher.LookupEffective("PC-EVIL") == null,
+            "a forged legacy heartbeat registered an unknown device");
+        AssertSamePersistedSnapshot(persistedBefore, root, "a forged legacy heartbeat persisted publisher state");
+        EvidenceServerTests.Pass("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration");
     }
 
     private static WatchV1Request WatchDefault()

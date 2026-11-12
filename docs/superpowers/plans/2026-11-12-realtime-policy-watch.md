@@ -269,7 +269,7 @@ Expected: registry 缺失或出现 double completion/owner 竞争失败。
 
 - [ ] **Step 3: 实现 registry 与固定 scheduler**
 
-用 `Pending -> Completing -> Completed` 原子竞争唯一完成权；注册与发布在同一 device stripe 顺序化并二次检查 generation。使用固定小集合单调 deadline scheduler，禁止 Thread.Sleep、阻塞 WaitOne、每 waiter Task/线程；实现 6000 上限、12 次/分钟异常替换和 35 秒清理边界。
+用 `Pending -> Completing -> Completed` 原子竞争唯一完成权；注册与发布在同一 device stripe 顺序化并二次检查 generation。使用固定小集合单调 deadline scheduler，禁止 Thread.Sleep、阻塞 WaitOne、每 waiter Task/线程；实现 6000 上限、12 次/分钟异常替换和 35 秒清理边界。Task 4 评审裁定（fix round 1）：observer 回调在 publisher 锁内执行，observer 不得阻塞、不得反序取锁（不得在回调内再请求任何 server 锁），也不得在回调内发起新的 Publish/Rebind；publisher 的 `ObserverFaults` 计数变化必须产生低基数可观测日志（原因类型维度，不得含 secret/策略明文），不得静默清零。
 
 - [ ] **Step 4: 运行 GREEN 与资源上限检查**
 
@@ -647,6 +647,8 @@ Expected: 当前服务端未启用 v1 或报告缺少 final tuple/资源字段�
 - [ ] **Step 4: 执行目标麒麟发布前验收**
 
 在 Kylin V10 ARM64、相同 self-contained .NET 8 发布模式和生产等效网络执行：两轮各 2 小时 5000 Watch、2 小时 5000 全版本降级、restart/cancel/auth 风暴及 durable replay，`LimitNOFILE=65536` 只作为测试环境上限。门槛：p95≤1 秒/p99≤2 秒；204 p99≤timeout+500 ms；99.9% 5 秒/全部 30 秒收敛；健康恢复后 60 秒重连；500→5000 线程增量≤32；private bytes 增量≤512 MiB 且跨轮无增长；fd 峰值≤32768；6001st 429；全版本降级实测 1000～2500 version 请求/秒；240 秒内退出降级；零 double-write、double-close 和 pending 泄漏。记录真实输出，任何失败阻止 canary。
+
+Task 4 评审裁定（fix round 1）追加的必测场景——5000 台首次认证注册冷启动：空发布器状态（无既有 manifest 绑定）上 5000 台设备依序完成首次认证 re-registration，实测 publisher 总状态写入字节数、每设备发布 fsync 次数与单次 fsync 时延分布、`_configLock` 最长持有时间、全部设备 effective tuple 收敛时间与最终 generation 数。既有 2 小时稳态压测不能替代或覆盖该场景。任何一项超限（写入量/时延/锁持有不可接受或收敛不完整）即触发 publisher 首注册批处理/增量状态文件设计返工，返工落地并复测通过前禁止 canary。
 
 - [ ] **Step 5: 执行 Windows/部署现场矩阵并记录结论**
 

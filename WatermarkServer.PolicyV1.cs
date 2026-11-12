@@ -823,9 +823,15 @@ public static class EffectivePolicyV1Projector
 //     generation (definitions, device bindings, per-device tuples, legacy
 //     projection, hash algorithm version, checksum, manifest) through the Task 2
 //     durability primitives, atomically replaces the in-memory state, and then
-//     notifies the observers (Task 5 subscribes here). No-ops (identical
-//     rewrite, deleting a nonexistent id, display-only changes, pure key
-//     rotation, unchanged identity) allocate nothing and notify nobody.
+//     notifies the observers (Task 5 subscribes here) with exactly the devices
+//     whose tuple or identity binding changed - unrelated devices are never
+//     woken. No-ops (identical rewrite, deleting a nonexistent id, display-only
+//     changes, pure key rotation, unchanged identity) allocate nothing and
+//     notify nobody.
+//   - Device bindings are established ONLY by the authenticated v1 watch/rebind
+//     paths (Tasks 5-11). The unauthenticated legacy heartbeat never reaches the
+//     publisher: its device/hostname/username/ip are self-reported and forgeable
+//     (fix round 1 C1).
 //   - The manifest is the only commit point. State files are content-addressed
 //     by generation, so a crash at any temp-file, replace, or directory-flush
 //     point always leaves a complete old or new generation recoverable; a half
@@ -1040,9 +1046,10 @@ public sealed class WatchV1EffectiveTuple
 }
 
 /// <summary>
-/// The outcome of one Publish/Rebind/MigrateFromLegacy call. AffectedDeviceIds
-/// is the old-scope/new-scope union (the wake set, device-stripe ordered);
-/// ChangedDeviceIds are the devices whose tuple or binding actually changed.
+/// The outcome of one Publish/Rebind/MigrateFromLegacy call. AffectedDeviceIds and
+/// ChangedDeviceIds are both exactly the devices whose tuple (or, for Rebind, identity
+/// binding) actually changed - the wake set - in device stripe order. Unrelated devices
+/// are never woken and keep their effectiveRev.
 /// </summary>
 public sealed class WatchV1PublishResult
 {
@@ -1194,8 +1201,9 @@ public sealed class WatchV1Publisher
     }
 
     /// <summary>
-    /// Cheap rebind pre-check for hot paths (heartbeats): true only when the
-    /// identity inputs differ from the stored binding (or the device is new).
+    /// Cheap rebind pre-check for the authenticated v1 watch/rebind paths: true only when
+    /// the identity inputs differ from the stored binding (or the device is new). The
+    /// unauthenticated legacy heartbeat never reaches this (fix round 1 C1).
     /// </summary>
     public bool RequiresRebind(WatchV1DeviceIdentity identity)
     {
@@ -1260,13 +1268,16 @@ public sealed class WatchV1Publisher
                     changed.Add(deviceId);
                 }
             }
-            List<string> affected = AffectedUnion(_state, newTuples, deviceOrder, mutation);
+            // Fix round 1 (I1): the wake set is exactly the devices whose tuple (or, for
+            // Rebind, identity binding) actually changed. The old/new scope union is still
+            // what gets re-projected (every device is recomputed in stripe order), but
+            // unrelated devices are never woken.
             GenerationState newState = new GenerationState(generation, newLegacyRev, next, nextKeys,
                 _state.Bindings, newTuples);
             PersistState(newState);
             _state = newState;
             WatchV1PublishResult result = new WatchV1PublishResult(new PolicyGeneration(generation), false,
-                affected.ToArray(), changed.ToArray(), newLegacyRev, true);
+                changed.ToArray(), changed.ToArray(), newLegacyRev, true);
             NotifyLocked(result);
             return result;
         }
@@ -1277,6 +1288,9 @@ public sealed class WatchV1Publisher
     /// is a no-op; a changed one allocates exactly one R for that device even
     /// when the effective content is identical, and increments the legacy
     /// compat rev only when the device's effective tuple also changed.
+    /// Bindings are established ONLY by the authenticated v1 watch/rebind paths
+    /// (Tasks 5-11); the unauthenticated legacy heartbeat must never call this
+    /// (fix round 1 C1).
     /// </summary>
     public WatchV1PublishResult Rebind(WatchV1DeviceIdentity identity, WatchV1Definitions definitions)
     {
@@ -1888,35 +1902,6 @@ public sealed class WatchV1Publisher
             if (token.Length > 0 && !tokens.Contains(token)) tokens.Add(token);
         }
         return tokens.ToArray();
-    }
-
-    private static List<string> AffectedUnion(GenerationState current, Dictionary<string, DeviceTuple> newTuples,
-        List<string> deviceOrder, WatchV1Mutation mutation)
-    {
-        // Old hit set (stored tuple resolves to the mutated policy) union new hit set
-        // (recomputed tuple resolves to it), both in device stripe order. Global routes
-        // wake every device.
-        List<string> affected = new List<string>();
-        bool allDevices = mutation.Kind == WatchV1MutationKind.GlobalUpdate ||
-            mutation.Kind == WatchV1MutationKind.ScreenshotOverride ||
-            mutation.Kind == WatchV1MutationKind.DepartmentChange;
-        for (int i = 0; i < deviceOrder.Count; i++)
-        {
-            string deviceId = deviceOrder[i];
-            if (allDevices)
-            {
-                affected.Add(deviceId);
-                continue;
-            }
-            DeviceTuple oldTuple;
-            current.Tuples.TryGetValue(deviceId, out oldTuple);
-            DeviceTuple newTuple;
-            newTuples.TryGetValue(deviceId, out newTuple);
-            if ((oldTuple != null && oldTuple.PolicyId == mutation.TargetId) ||
-                (newTuple != null && newTuple.PolicyId == mutation.TargetId))
-                affected.Add(deviceId);
-        }
-        return affected;
     }
 
     private static List<string> StripeOrderedDeviceIds(Dictionary<string, DeviceBinding> bindings)

@@ -4298,12 +4298,9 @@ namespace NetGuard.Server
                 {
                     _registryLock.ExitWriteLock();
                 }
-                // Task 4 (Watch v1): 资产/匹配输入变化 (deviceId/hostname/username/对端 IP)
-                // 走统一发布器 re-registration; 身份未变化时只做绑定比对, 不分配 R。
-                if (identity.DeviceId != null && identity.DeviceId.Trim().Length > 0)
-                {
-                    WatchV1NoteIdentity(identity.DeviceId, identity.Hostname, identity.Username, identity.EffectiveIp);
-                }
+                // Task 4 fix round 1 (C1): legacy heartbeat 是公开免认证通道且 ip 可自报, 不得接入
+                // Watch v1 发布器 —— 攻击者可伪造 device/hostname/username/ip 改写任意设备匹配输入。
+                // 设备绑定只能由后续任务的认证 v1 watch/rebind 路径建立, 本任务不实现认证端点。
                 if (hbIsNew)
                 {
                     NgInfo("CLIENT", "终端首次注册", new string[] { "device=" + sanDev, "hostname=" + sanHost, "ip=" + sanIp, "user=" + sanUser, "group=" + resolvedGroup, "policyRev=" + resolvedRev });
@@ -6105,12 +6102,13 @@ namespace NetGuard.Server
 
         // ── Task 4 (Watch v1): 统一策略 mutation publisher 接线 ──────────────────
         // 设计 (spec 5.3/5.4/10.1): 全局/定向/部门/回滚/截图覆盖写路径在完成自身状态提交后
-        // 调用 WatchV1PublishPolicyMutation, 心跳的资产/匹配输入变化调用 WatchV1NoteIdentity。
-        // 发布器按 device stripe 顺序计算受影响旧新集合并集, 只为实际 mutation 分配一个 R,
-        // 并把定义、设备绑定、每设备 effective tuple、legacy 兼容投影、hash 算法版本、checksum
-        // 与 manifest 原子持久化后再替换内存并通知 (Task 5 订阅)。
+        // 调用 WatchV1PublishPolicyMutation。发布器按 device stripe 顺序重算受影响设备, 只为
+        // 实际 mutation 分配一个 R, 并把定义、设备绑定、每设备 effective tuple、legacy 兼容投影、
+        // hash 算法版本、checksum 与 manifest 原子持久化后再替换内存并通知 (Task 5 订阅)。
         // 发布器只服务 v1: 任何投影/持久化失败都只记录低基数日志并关闭 v1 admission,
         // 旧 legacy 路径行为完全不变。
+        // 边界 (fix round 1 C1): 公开免认证的 legacy 心跳与任何自报身份入口都不接入发布器;
+        // 设备绑定 (Rebind/RequiresRebind) 只能由后续任务的认证 v1 watch/rebind 端点调用。
         // ─────────────────────────────────────────────────────────────────────────
 
         private static WatchV1Publisher _watchPolicyPublisher = null;
@@ -6208,25 +6206,6 @@ namespace NetGuard.Server
                 catch (WatchV1PublishException ex) { WatchV1LogPublishFailure(route, ex); }
                 catch (Exception ex) { WatchV1LogPublishFailure(route, ex); }
             }
-        }
-
-        private static void WatchV1NoteIdentity(string deviceId, string hostname, string username, string ip)
-        {
-            // 心跳热路径: RequiresRebind 只做绑定比对, 身份未变化时不取任何锁、不做 I/O。
-            // 认证 re-registration / 资产匹配输入变化才走发布器 Rebind (同内容 rebind 也分配新 R)。
-            WatchV1Publisher publisher = _watchPolicyPublisher;
-            if (publisher == null || !publisher.IsUsable) return;
-            try
-            {
-                WatchV1DeviceIdentity identity = new WatchV1DeviceIdentity(deviceId, hostname, username, ip, 0, 0, 1);
-                if (!publisher.RequiresRebind(identity)) return;
-                lock (_configLock)
-                {
-                    publisher.Rebind(identity, BuildWatchDefinitions());
-                }
-            }
-            catch (WatchV1PublishException ex) { WatchV1LogPublishFailure("identity", ex); }
-            catch (Exception ex) { WatchV1LogPublishFailure("identity", ex); }
         }
 
         private static void WatchV1LogPublishFailure(string route, Exception ex)
