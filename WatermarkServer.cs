@@ -181,6 +181,7 @@ namespace NetGuard.Server
             LoadTargetedPolicies();   // v2.8: 恢复定向策略库
             LoadGroups();             // v2.21: 恢复终端分组定义
             LoadDeptTags();           // v2.29.2: 恢复终端部门标签 (定向策略 dept: 维度)
+            WatchV1OpenPublisher();   // Task 4 (Watch v1): 统一策略发布器 / legacy rebaseline 或崩溃恢复
 
             // FIX C1: 审计存储改造 —— 启动时预热内存环形缓冲，并拉起唯一一个后台写线程
             //         (请求线程不再直接写审计文件，也不再每批写控制台)
@@ -260,6 +261,9 @@ namespace NetGuard.Server
                 // FIX-B B-6: 全局策略变化 → 定向/分组结果缓存与 /api/clients 快照整体失效
                 BumpPolicyDataVersion();
                 BumpRegistryDataVersion();
+                // Task 4 (Watch v1): 全网 update / 非 saveOnly 全局保存 / 全局回滚走统一发布器,
+                // 只分配一个 R; saveOnly 与启动加载 (bumpRev=false) 不进入发布器。
+                if (bumpRev) WatchV1PublishPolicyMutation(WatchV1MutationKind.GlobalUpdate, "policy/global", "");
             }
         }
 
@@ -306,7 +310,9 @@ namespace NetGuard.Server
             catch { }
         }
 
-        private static string ComputePolicyHash(string json)
+        // Task 3/4 (Watch v1): internal —— WatermarkServer.PolicyV1.cs 的快照/发布器复用同一份
+        //   legacy FNV-1a 指纹 (X16 命名空间), 不另写指纹算法; 除可见性外声明与语义保持不变。
+        internal static string ComputePolicyHash(string json)
         {
             // FNV-1a 64bit 指纹: 用于终端比对策略是否真的一致 (毫秒级, 无依赖)
             ulong hash = 14695981039346656037UL;
@@ -4292,6 +4298,12 @@ namespace NetGuard.Server
                 {
                     _registryLock.ExitWriteLock();
                 }
+                // Task 4 (Watch v1): 资产/匹配输入变化 (deviceId/hostname/username/对端 IP)
+                // 走统一发布器 re-registration; 身份未变化时只做绑定比对, 不分配 R。
+                if (identity.DeviceId != null && identity.DeviceId.Trim().Length > 0)
+                {
+                    WatchV1NoteIdentity(identity.DeviceId, identity.Hostname, identity.Username, identity.EffectiveIp);
+                }
                 if (hbIsNew)
                 {
                     NgInfo("CLIENT", "终端首次注册", new string[] { "device=" + sanDev, "hostname=" + sanHost, "ip=" + sanIp, "user=" + sanUser, "group=" + resolvedGroup, "policyRev=" + resolvedRev });
@@ -4566,6 +4578,9 @@ namespace NetGuard.Server
                 else _deptTags[deviceId] = dept;
             }
             SaveDeptTags();
+            // Task 4 (Watch v1): 部门标签设置/修改/清除是匹配输入变化, 走统一发布器;
+            // 写入相同标签时发布器按定义比较判为 no-op, 不分配 R。
+            WatchV1PublishPolicyMutation(WatchV1MutationKind.DepartmentChange, "policy/dept", deviceId);
         }
 
         private static void LoadGroups()
@@ -4966,6 +4981,8 @@ namespace NetGuard.Server
             BumpPolicyDataVersion();
             BumpRegistryDataVersion();
             SaveTargetedPolicies();
+            // Task 4 (Watch v1): 定向 upsert / scope 改窄 / 定向回滚走统一发布器 (一个 R)。
+            WatchV1PublishPolicyMutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", id);
         }
 
         private static bool DeleteTargetedPolicyById(string id)
@@ -4989,6 +5006,9 @@ namespace NetGuard.Server
                 BumpPolicyDataVersion();
                 BumpRegistryDataVersion();
                 SaveTargetedPolicies();
+                // Task 4 (Watch v1): 两种定向删除路由 (/api/targeted/{id} 与控制台策略删除)
+                // 都汇聚到这里, 走统一发布器; 删除不存在的 id 不会到达此处, 不分配 R。
+                WatchV1PublishPolicyMutation(WatchV1MutationKind.TargetedDelete, "policy/targeted", id);
             }
             return removed;
         }
@@ -6078,7 +6098,146 @@ namespace NetGuard.Server
                 // FIX-B B-6: 截图策略批量覆盖后定向有效策略变了 → 缓存整体失效
                 BumpPolicyDataVersion();
                 BumpRegistryDataVersion();
+                // Task 4 (Watch v1): 批量截图覆盖走统一发布器; 覆盖结果与现状相同时为 no-op。
+                WatchV1PublishPolicyMutation(WatchV1MutationKind.ScreenshotOverride, "policy/screenshot", "");
             }
+        }
+
+        // ── Task 4 (Watch v1): 统一策略 mutation publisher 接线 ──────────────────
+        // 设计 (spec 5.3/5.4/10.1): 全局/定向/部门/回滚/截图覆盖写路径在完成自身状态提交后
+        // 调用 WatchV1PublishPolicyMutation, 心跳的资产/匹配输入变化调用 WatchV1NoteIdentity。
+        // 发布器按 device stripe 顺序计算受影响旧新集合并集, 只为实际 mutation 分配一个 R,
+        // 并把定义、设备绑定、每设备 effective tuple、legacy 兼容投影、hash 算法版本、checksum
+        // 与 manifest 原子持久化后再替换内存并通知 (Task 5 订阅)。
+        // 发布器只服务 v1: 任何投影/持久化失败都只记录低基数日志并关闭 v1 admission,
+        // 旧 legacy 路径行为完全不变。
+        // ─────────────────────────────────────────────────────────────────────────
+
+        private static WatchV1Publisher _watchPolicyPublisher = null;
+
+        private static int MaxTargetedPolicyRev()
+        {
+            lock (_targetedLock)
+            {
+                int max = 0;
+                for (int i = 0; i < _targetedPolicies.Count; i++)
+                {
+                    if (_targetedPolicies[i] != null && _targetedPolicies[i].Rev > max) max = _targetedPolicies[i].Rev;
+                }
+                return max;
+            }
+        }
+
+        private static WatchV1Definitions BuildWatchDefinitions()
+        {
+            // 同一请求线程可重入 _configLock (Monitor); 与 UpsertTargetedPolicyCore 的
+            // configLock → targetedLock/deptLock 顺序一致, 无反向取锁路径。
+            string globalFlat;
+            lock (_configLock) { globalFlat = _currentConfigJson; }
+            List<WatchV1TargetedDefinition> targeted = new List<WatchV1TargetedDefinition>();
+            lock (_targetedLock)
+            {
+                for (int i = 0; i < _targetedPolicies.Count; i++)
+                {
+                    TargetedPolicy tp = _targetedPolicies[i];
+                    if (tp == null) continue;
+                    WatchV1TargetedDefinition definition = new WatchV1TargetedDefinition();
+                    definition.Id = tp.Id;
+                    definition.Scope = tp.Scope;
+                    definition.Flat = tp.FlatJson;
+                    targeted.Add(definition);
+                }
+            }
+            Dictionary<string, string> deptTags = new Dictionary<string, string>(StringComparer.Ordinal);
+            lock (_deptLock)
+            {
+                foreach (KeyValuePair<string, string> pair in _deptTags)
+                {
+                    deptTags[pair.Key] = pair.Value == null ? "" : pair.Value;
+                }
+            }
+            WatchV1Definitions definitions = new WatchV1Definitions();
+            definitions.GlobalFlat = globalFlat;
+            definitions.Targeted = targeted;
+            definitions.DeptTags = deptTags;
+            return definitions;
+        }
+
+        private static void WatchV1OpenPublisher()
+        {
+            // 首次开启 v1 admission 前的一次性 rebaseline: R = max(既有 Watch 高水位, legacy
+            // 全局 rev, 所有 legacy 定向 rev) + 1; 已有 manifest 时走崩溃恢复, 重启本身不增加 R。
+            // 迁移/恢复失败只关闭 v1 (发布器为 null), 不影响启动与旧路径。
+            try
+            {
+                WatchV1Publisher publisher = new WatchV1Publisher(DataPath("watch-policy"), null);
+                if (publisher.HasPersistedState) publisher.Recover(BuildWatchDefinitions());
+                else publisher.MigrateFromLegacy(BuildWatchDefinitions(), new WatchV1DeviceIdentity[0],
+                    _policyRev, MaxTargetedPolicyRev());
+                _watchPolicyPublisher = publisher;
+                NgInfo("WATCHV1", "Watch v1 策略发布器已就绪", new string[] {
+                    "generation=" + publisher.Generation.Value,
+                    "legacyRev=" + publisher.LegacyRev,
+                    "devices=" + publisher.DeviceCount });
+            }
+            catch (WatchV1PublishException ex)
+            {
+                _watchPolicyPublisher = null;
+                WatchV1LogPublishFailure("startup", ex);
+            }
+            catch (Exception ex)
+            {
+                _watchPolicyPublisher = null;
+                WatchV1LogPublishFailure("startup", ex);
+            }
+        }
+
+        private static void WatchV1PublishPolicyMutation(WatchV1MutationKind kind, string route, string targetId)
+        {
+            // 所有策略 mutation 挂钩在 _configLock 内串行, 保证发布器看到的定义顺序与
+            // mutation 顺序一致 (UpdateConfigCache / ApplyScreenshotToTargeted 的调用点是
+            // 重入, 其余挂钧在此处首次取锁)。
+            WatchV1Publisher publisher = _watchPolicyPublisher;
+            if (publisher == null || !publisher.IsUsable) return;
+            lock (_configLock)
+            {
+                try
+                {
+                    publisher.Publish(new WatchV1Mutation(kind, route, targetId), BuildWatchDefinitions());
+                }
+                catch (WatchV1PublishException ex) { WatchV1LogPublishFailure(route, ex); }
+                catch (Exception ex) { WatchV1LogPublishFailure(route, ex); }
+            }
+        }
+
+        private static void WatchV1NoteIdentity(string deviceId, string hostname, string username, string ip)
+        {
+            // 心跳热路径: RequiresRebind 只做绑定比对, 身份未变化时不取任何锁、不做 I/O。
+            // 认证 re-registration / 资产匹配输入变化才走发布器 Rebind (同内容 rebind 也分配新 R)。
+            WatchV1Publisher publisher = _watchPolicyPublisher;
+            if (publisher == null || !publisher.IsUsable) return;
+            try
+            {
+                WatchV1DeviceIdentity identity = new WatchV1DeviceIdentity(deviceId, hostname, username, ip, 0, 0, 1);
+                if (!publisher.RequiresRebind(identity)) return;
+                lock (_configLock)
+                {
+                    publisher.Rebind(identity, BuildWatchDefinitions());
+                }
+            }
+            catch (WatchV1PublishException ex) { WatchV1LogPublishFailure("identity", ex); }
+            catch (Exception ex) { WatchV1LogPublishFailure("identity", ex); }
+        }
+
+        private static void WatchV1LogPublishFailure(string route, Exception ex)
+        {
+            // 低基数可观测日志: 只记录路由与异常类型 (固定受控词表), 不携带设备 secret、
+            // 策略明文或敏感正文; WatchV1PublishException 本体继续抛给调用方, 不静默吞掉。
+            // 60 秒节流避免 fleet 冷启动身份风暴刷爆日志。
+            NgWarnThrottled("WATCHV1", "Watch v1 策略发布失败", new string[] {
+                "route=" + route,
+                "error=" + ex.GetType().Name,
+                "usable=" + (_watchPolicyPublisher != null && _watchPolicyPublisher.IsUsable ? "true" : "false") }, 60);
         }
 
         private static string JsonQuote(string value)

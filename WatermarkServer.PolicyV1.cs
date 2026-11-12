@@ -35,12 +35,14 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 
 public sealed class WatchV1PublishException : Exception
 {
     public WatchV1PublishException(string message) : base(message) { }
+    public WatchV1PublishException(string message, Exception inner) : base(message, inner) { }
 }
 
 /// <summary>
@@ -806,5 +808,1412 @@ public static class EffectivePolicyV1Projector
             string.CompareOrdinal(json, position, expected, 0, expected.Length) != 0)
             throw new WatchV1PublishException("invalid literal in the flat object: expected " + expected);
         position += expected.Length;
+    }
+}
+
+// ============================================================================
+// Task 4: the unified Watch v1 mutation publisher, the durable policy
+// generation manifest, and the one-time legacy rebaseline (spec sections 5.3,
+// 5.4, and 10.1).
+//
+//   - WatchV1Publisher owns the global monotonic 64-bit policyGeneration, the
+//     per-device effectiveRev map, the per-device legacy compat rev/FNV pair,
+//     and the durable generation state under <root>.
+//   - Every actual mutation allocates exactly one R, persists the complete new
+//     generation (definitions, device bindings, per-device tuples, legacy
+//     projection, hash algorithm version, checksum, manifest) through the Task 2
+//     durability primitives, atomically replaces the in-memory state, and then
+//     notifies the observers (Task 5 subscribes here). No-ops (identical
+//     rewrite, deleting a nonexistent id, display-only changes, pure key
+//     rotation, unchanged identity) allocate nothing and notify nobody.
+//   - The manifest is the only commit point. State files are content-addressed
+//     by generation, so a crash at any temp-file, replace, or directory-flush
+//     point always leaves a complete old or new generation recoverable; a half
+//     generation rejects v1 admission while the legacy paths keep working.
+//   - A process restart never increases R: Recover reloads the durable state
+//     and only republishes when the legacy definitions changed while v1 was
+//     down. effectiveHash is always recomputed deterministically from the
+//     canonical definitions - never from wall clock time, random salts, or
+//     restart counts.
+//   - The legacy int32 compat rev does its own checked increment: at most once
+//     per legacy-visible mutation, seeded at migration above every legacy rev,
+//     never lowered, never wrapped, and the 64-bit effectiveRev is never
+//     truncated into it.
+//
+// Shared source contract: C# 3 / .NET Framework 3.5 and .NET 8. No
+// Task/async/await, no System.Text.Json, no post-.NET 3.5 APIs.
+// ============================================================================
+
+/// <summary>The server mutation route a publish came from (low-cardinality).</summary>
+public enum WatchV1MutationKind
+{
+    /// <summary>Fleet-wide update, non-saveOnly global save, inheritance recompute, global rollback.</summary>
+    GlobalUpdate = 0,
+    /// <summary>Targeted upsert including scope narrowing and targeted rollback.</summary>
+    TargetedUpsert = 1,
+    /// <summary>Both targeted delete routes (console policy delete and targeted release).</summary>
+    TargetedDelete = 2,
+    /// <summary>Department tag set, modify, and clear.</summary>
+    DepartmentChange = 3,
+    /// <summary>Batch screenshot mode override over the targeted policies.</summary>
+    ScreenshotOverride = 4
+}
+
+/// <summary>One actual policy mutation: its route and, for targeted routes, the policy id.</summary>
+public sealed class WatchV1Mutation
+{
+    private readonly WatchV1MutationKind _kind;
+    private readonly string _route;
+    private readonly string _targetId;
+
+    public WatchV1Mutation(WatchV1MutationKind kind, string route)
+        : this(kind, route, "")
+    {
+    }
+
+    public WatchV1Mutation(WatchV1MutationKind kind, string route, string targetId)
+    {
+        if (route == null || route.Trim().Length == 0)
+            throw new WatchV1PublishException("mutation route is required");
+        _kind = kind;
+        _route = route.Trim();
+        _targetId = targetId == null ? "" : targetId.Trim();
+    }
+
+    public WatchV1MutationKind Kind { get { return _kind; } }
+    public string Route { get { return _route; } }
+    public string TargetId { get { return _targetId; } }
+}
+
+/// <summary>
+/// The global monotonic 64-bit policy generation (the mutation high-water).
+/// A restart never increases it; only an actual mutation does. Never compared
+/// against or truncated into the legacy int32 rev namespace.
+/// </summary>
+public struct PolicyGeneration : IEquatable<PolicyGeneration>
+{
+    private readonly long _value;
+
+    public PolicyGeneration(long value)
+    {
+        if (value < 0) throw new WatchV1PublishException("generation must not be negative");
+        _value = value;
+    }
+
+    public long Value { get { return _value; } }
+    public static PolicyGeneration None { get { return new PolicyGeneration(0L); } }
+
+    public bool Equals(PolicyGeneration other)
+    {
+        return _value == other._value;
+    }
+
+    public override bool Equals(object obj)
+    {
+        return obj is PolicyGeneration && Equals((PolicyGeneration)obj);
+    }
+
+    public override int GetHashCode()
+    {
+        return _value.GetHashCode();
+    }
+
+    public override string ToString()
+    {
+        return _value.ToString(CultureInfo.InvariantCulture);
+    }
+
+    public static bool operator ==(PolicyGeneration left, PolicyGeneration right)
+    {
+        return left._value == right._value;
+    }
+
+    public static bool operator !=(PolicyGeneration left, PolicyGeneration right)
+    {
+        return left._value != right._value;
+    }
+}
+
+/// <summary>
+/// The asset/matching identity of one registered device. Only these inputs are
+/// policy matching inputs; a change to any of them is a re-registration that
+/// allocates a new revision even when the effective content stays the same.
+/// </summary>
+public sealed class WatchV1DeviceIdentity
+{
+    private const int MaxPartLength = 256;
+
+    private readonly string _deviceId;
+    private readonly string _hostname;
+    private readonly string _username;
+    private readonly string _ip;
+    private readonly long _sessionId;
+    private readonly long _logonId;
+    private readonly long _identityGeneration;
+
+    public WatchV1DeviceIdentity(string deviceId, string hostname, string username, string ip,
+        long sessionId, long logonId, long identityGeneration)
+    {
+        string trimmedDeviceId = deviceId == null ? "" : deviceId.Trim();
+        if (trimmedDeviceId.Length == 0)
+            throw new WatchV1PublishException("identity binding requires a deviceId");
+        if (trimmedDeviceId.Length > MaxPartLength)
+            throw new WatchV1PublishException("identity deviceId is too long");
+        if (sessionId < 0 || logonId < 0 || identityGeneration < 0)
+            throw new WatchV1PublishException("identity generation values must not be negative");
+        _deviceId = trimmedDeviceId;
+        _hostname = BoundedPart(hostname);
+        _username = BoundedPart(username);
+        _ip = BoundedPart(ip);
+        _sessionId = sessionId;
+        _logonId = logonId;
+        _identityGeneration = identityGeneration;
+    }
+
+    public string DeviceId { get { return _deviceId; } }
+    public string Hostname { get { return _hostname; } }
+    public string Username { get { return _username; } }
+    public string Ip { get { return _ip; } }
+    public long SessionId { get { return _sessionId; } }
+    public long LogonId { get { return _logonId; } }
+    public long IdentityGeneration { get { return _identityGeneration; } }
+
+    private static string BoundedPart(string value)
+    {
+        string trimmed = value == null ? "" : value.Trim();
+        if (trimmed.Length > MaxPartLength)
+            throw new WatchV1PublishException("identity part is too long");
+        return trimmed;
+    }
+}
+
+/// <summary>One targeted policy definition: id, scope, and the sparse override flat.</summary>
+public sealed class WatchV1TargetedDefinition
+{
+    public string Id { get; set; }
+    public string Scope { get; set; }
+    public string Flat { get; set; }
+}
+
+/// <summary>
+/// A complete snapshot of the server's policy definitions: the global flat, the
+/// targeted policy list (in resolution order), and the device department tags.
+/// The publisher never mutates the caller's collections.
+/// </summary>
+public sealed class WatchV1Definitions
+{
+    public string GlobalFlat { get; set; }
+    public IList<WatchV1TargetedDefinition> Targeted { get; set; }
+    public IDictionary<string, string> DeptTags { get; set; }
+}
+
+/// <summary>
+/// One device's immutable effective tuple: the v1 64-bit revision/hash pair and
+/// the independent legacy int32/FNV compat pair.
+/// </summary>
+public sealed class WatchV1EffectiveTuple
+{
+    private readonly string _deviceId;
+    private readonly string _policyId;
+    private readonly long _effectiveRev;
+    private readonly string _effectiveHash;
+    private readonly int _legacyRev;
+    private readonly string _legacyHash;
+
+    internal WatchV1EffectiveTuple(string deviceId, string policyId, long effectiveRev, string effectiveHash,
+        int legacyRev, string legacyHash)
+    {
+        _deviceId = deviceId;
+        _policyId = policyId;
+        _effectiveRev = effectiveRev;
+        _effectiveHash = effectiveHash;
+        _legacyRev = legacyRev;
+        _legacyHash = legacyHash;
+    }
+
+    public string DeviceId { get { return _deviceId; } }
+    public string PolicyId { get { return _policyId; } }
+    public long EffectiveRev { get { return _effectiveRev; } }
+    public string EffectiveHash { get { return _effectiveHash; } }
+    public int LegacyRev { get { return _legacyRev; } }
+    public string LegacyHash { get { return _legacyHash; } }
+}
+
+/// <summary>
+/// The outcome of one Publish/Rebind/MigrateFromLegacy call. AffectedDeviceIds
+/// is the old-scope/new-scope union (the wake set, device-stripe ordered);
+/// ChangedDeviceIds are the devices whose tuple or binding actually changed.
+/// </summary>
+public sealed class WatchV1PublishResult
+{
+    private readonly PolicyGeneration _generation;
+    private readonly bool _noOp;
+    private readonly string[] _affectedDeviceIds;
+    private readonly string[] _changedDeviceIds;
+    private readonly int _legacyRev;
+    private readonly bool _legacyRevAdvanced;
+
+    internal WatchV1PublishResult(PolicyGeneration generation, bool noOp, string[] affectedDeviceIds,
+        string[] changedDeviceIds, int legacyRev, bool legacyRevAdvanced)
+    {
+        _generation = generation;
+        _noOp = noOp;
+        _affectedDeviceIds = affectedDeviceIds;
+        _changedDeviceIds = changedDeviceIds;
+        _legacyRev = legacyRev;
+        _legacyRevAdvanced = legacyRevAdvanced;
+    }
+
+    public PolicyGeneration Generation { get { return _generation; } }
+    public bool NoOp { get { return _noOp; } }
+    public string[] AffectedDeviceIds { get { return _affectedDeviceIds; } }
+    public string[] ChangedDeviceIds { get { return _changedDeviceIds; } }
+    public int LegacyRev { get { return _legacyRev; } }
+    public bool LegacyRevAdvanced { get { return _legacyRevAdvanced; } }
+}
+
+/// <summary>
+/// Observer for successful policy generations. Task 5's registry subscribes
+/// here to complete pending watches. OnWatchV1Published runs while the
+/// publisher lock is held (a Monitor), so an observer may read back into the
+/// publisher on its own thread, but it must not block on other threads.
+/// </summary>
+public interface IWatchV1PublishObserver
+{
+    void OnWatchV1Published(WatchV1PublishResult result);
+}
+
+public sealed class WatchV1Publisher
+{
+    private const int StateFormatVersion = 1;
+    private const int ManifestFormatVersion = 1;
+    private const int DeviceStripeCount = 16; // matches WatchV1CredentialStore.ShardCount
+    private const int MaxStringLength = 16 * 1024 * 1024;
+    private const int MaxDefinitions = 100000;
+    private const int MaxDevices = 200000;
+    private const string ManifestFileName = "policy-manifest.bin";
+    private const string ManifestTempName = "policy-manifest.bin.tmp";
+    private const string StateFilePrefix = "policy-state-";
+    private const string StateFileSuffix = ".bin";
+
+    private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    private static readonly WatchV1IdentityBinding ComparisonIdentity =
+        new WatchV1IdentityBinding("policy-comparison", "", "", 0, 0, 0);
+    private static readonly byte[] StateHeader = new byte[]
+    {
+        (byte)'N', (byte)'G', (byte)'W', (byte)'P', (byte)'O', (byte)'L', (byte)'1', (byte)'\n'
+    };
+    private static readonly byte[] ManifestHeader = new byte[]
+    {
+        (byte)'N', (byte)'G', (byte)'W', (byte)'P', (byte)'M', (byte)'F', (byte)'1', (byte)'\n'
+    };
+
+    private readonly string _root;
+    private readonly IWatchV1Durability _durability;
+    private readonly object _sync = new object();
+    private readonly List<IWatchV1PublishObserver> _observers = new List<IWatchV1PublishObserver>();
+    private GenerationState _state;
+    private bool _poisoned;
+    private int _observerFaults;
+
+    public WatchV1Publisher(string rootDirectory, IWatchV1Durability durability)
+    {
+        if (rootDirectory == null || rootDirectory.Trim().Length == 0)
+            throw new ArgumentNullException("rootDirectory");
+        _root = rootDirectory;
+        _durability = durability ?? new WatchV1FileDurability();
+    }
+
+    public bool IsUsable
+    {
+        get { lock (_sync) { return _state != null && !_poisoned; } }
+    }
+
+    public PolicyGeneration Generation
+    {
+        get { lock (_sync) { return _state == null ? PolicyGeneration.None : new PolicyGeneration(_state.Generation); } }
+    }
+
+    public int LegacyRev
+    {
+        get { lock (_sync) { return _state == null ? 0 : _state.LegacyRev; } }
+    }
+
+    public int DeviceCount
+    {
+        get { lock (_sync) { return _state == null ? 0 : _state.Bindings.Count; } }
+    }
+
+    public int ObserverFaults
+    {
+        get { lock (_sync) { return _observerFaults; } }
+    }
+
+    public bool HasPersistedState
+    {
+        get { return File.Exists(Path.Combine(_root, ManifestFileName)); }
+    }
+
+    public WatchV1EffectiveTuple LookupEffective(string deviceId)
+    {
+        if (deviceId == null) return null;
+        lock (_sync)
+        {
+            if (_state == null) return null;
+            DeviceTuple tuple;
+            if (!_state.Tuples.TryGetValue(deviceId, out tuple)) return null;
+            return new WatchV1EffectiveTuple(tuple.DeviceId, tuple.PolicyId, tuple.EffectiveRev,
+                tuple.EffectiveHash, tuple.LegacyRev, tuple.LegacyHash);
+        }
+    }
+
+    /// <summary>A copied per-device effectiveRev map; mutating it never touches the publisher.</summary>
+    public IDictionary<string, WatchV1EffectiveTuple> EffectiveTuples
+    {
+        get
+        {
+            Dictionary<string, WatchV1EffectiveTuple> copy =
+                new Dictionary<string, WatchV1EffectiveTuple>(StringComparer.Ordinal);
+            lock (_sync)
+            {
+                if (_state == null) return copy;
+                foreach (KeyValuePair<string, DeviceTuple> pair in _state.Tuples)
+                {
+                    copy[pair.Key] = new WatchV1EffectiveTuple(pair.Value.DeviceId, pair.Value.PolicyId,
+                        pair.Value.EffectiveRev, pair.Value.EffectiveHash, pair.Value.LegacyRev, pair.Value.LegacyHash);
+                }
+            }
+            return copy;
+        }
+    }
+
+    public void RegisterObserver(IWatchV1PublishObserver observer)
+    {
+        if (observer == null) throw new ArgumentNullException("observer");
+        lock (_sync) _observers.Add(observer);
+    }
+
+    /// <summary>
+    /// Cheap rebind pre-check for hot paths (heartbeats): true only when the
+    /// identity inputs differ from the stored binding (or the device is new).
+    /// </summary>
+    public bool RequiresRebind(WatchV1DeviceIdentity identity)
+    {
+        if (identity == null) throw new ArgumentNullException("identity");
+        lock (_sync)
+        {
+            if (_state == null || _poisoned) return false;
+            DeviceBinding existing;
+            if (!_state.Bindings.TryGetValue(identity.DeviceId, out existing)) return true;
+            return !existing.SameIdentity(identity);
+        }
+    }
+
+    /// <summary>
+    /// Publish one actual policy mutation. Computes the per-device tuples in
+    /// device stripe order from the new definitions, allocates exactly one R,
+    /// persists the complete generation, swaps memory, and notifies. A no-op
+    /// (identical definitions) allocates nothing.
+    /// </summary>
+    public WatchV1PublishResult Publish(WatchV1Mutation mutation, WatchV1Definitions definitions)
+    {
+        if (mutation == null) throw new ArgumentNullException("mutation");
+        PreparedDefinitions next = Prepare(definitions);
+        lock (_sync)
+        {
+            RequireUsableState();
+            DefinitionKeys nextKeys = BuildKeys(next);
+            if (KeysEqual(_state.Keys, nextKeys))
+            {
+                return new WatchV1PublishResult(new PolicyGeneration(_state.Generation), true,
+                    new string[0], new string[0], _state.LegacyRev, false);
+            }
+            int newLegacyRev;
+            try { checked { newLegacyRev = _state.LegacyRev + 1; } }
+            catch (OverflowException) { throw new WatchV1PublishException("legacy_rev_exhausted"); }
+            long generation = NextGeneration(_state.Generation);
+
+            List<string> deviceOrder = StripeOrderedDeviceIds(_state.Bindings);
+            Dictionary<string, DeviceTuple> newTuples = new Dictionary<string, DeviceTuple>(StringComparer.Ordinal);
+            List<string> changed = new List<string>();
+            for (int i = 0; i < deviceOrder.Count; i++)
+            {
+                string deviceId = deviceOrder[i];
+                DeviceBinding binding = _state.Bindings[deviceId];
+                ComputedTuple computed = ComputeTuple(binding, next);
+                DeviceTuple stored;
+                _state.Tuples.TryGetValue(deviceId, out stored);
+                // The change test is the deterministic pair only: the legacy FNV hash covers
+                // the raw effective flat, whose updatedAt member the legacy projection always
+                // stamps with the wall clock, so it is assigned on change but never used to
+                // detect one.
+                if (stored != null && stored.PolicyId == computed.PolicyId &&
+                    stored.EffectiveHash == computed.EffectiveHash)
+                {
+                    // Unchanged tuple: the device keeps its effectiveRev and compat rev.
+                    newTuples[deviceId] = stored;
+                }
+                else
+                {
+                    newTuples[deviceId] = new DeviceTuple(deviceId, computed.PolicyId, generation,
+                        computed.EffectiveHash, newLegacyRev, computed.LegacyHash);
+                    changed.Add(deviceId);
+                }
+            }
+            List<string> affected = AffectedUnion(_state, newTuples, deviceOrder, mutation);
+            GenerationState newState = new GenerationState(generation, newLegacyRev, next, nextKeys,
+                _state.Bindings, newTuples);
+            PersistState(newState);
+            _state = newState;
+            WatchV1PublishResult result = new WatchV1PublishResult(new PolicyGeneration(generation), false,
+                affected.ToArray(), changed.ToArray(), newLegacyRev, true);
+            NotifyLocked(result);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Re-register one device's asset/matching identity. An unchanged identity
+    /// is a no-op; a changed one allocates exactly one R for that device even
+    /// when the effective content is identical, and increments the legacy
+    /// compat rev only when the device's effective tuple also changed.
+    /// </summary>
+    public WatchV1PublishResult Rebind(WatchV1DeviceIdentity identity, WatchV1Definitions definitions)
+    {
+        if (identity == null) throw new ArgumentNullException("identity");
+        PreparedDefinitions next = Prepare(definitions);
+        lock (_sync)
+        {
+            RequireUsableState();
+            DeviceBinding existing;
+            _state.Bindings.TryGetValue(identity.DeviceId, out existing);
+            if (existing != null && existing.SameIdentity(identity))
+            {
+                return new WatchV1PublishResult(new PolicyGeneration(_state.Generation), true,
+                    new string[0], new string[0], _state.LegacyRev, false);
+            }
+            DefinitionKeys nextKeys = BuildKeys(next);
+            long generation = NextGeneration(_state.Generation);
+            DeviceBinding binding = new DeviceBinding(identity.DeviceId, identity.Hostname, identity.Username,
+                identity.Ip, identity.SessionId, identity.LogonId, identity.IdentityGeneration);
+            ComputedTuple computed = ComputeTuple(binding, next);
+            DeviceTuple stored;
+            _state.Tuples.TryGetValue(identity.DeviceId, out stored);
+            // Same deterministic change test as Publish: policyId + effective hash only.
+            bool contentChanged = stored == null || stored.PolicyId != computed.PolicyId ||
+                stored.EffectiveHash != computed.EffectiveHash;
+            // A brand-new device changes nothing an old client can see, so its compat rev
+            // is the current counter value; only a known device's resolution/content change
+            // is a legacy-visible dynamic rebind and increments the checked counter.
+            bool legacyVisible = stored != null && contentChanged;
+            int newLegacyRev = _state.LegacyRev;
+            if (legacyVisible)
+            {
+                try { checked { newLegacyRev = _state.LegacyRev + 1; } }
+                catch (OverflowException) { throw new WatchV1PublishException("legacy_rev_exhausted"); }
+            }
+            int tupleLegacyRev = stored == null
+                ? newLegacyRev
+                : (contentChanged ? newLegacyRev : stored.LegacyRev);
+            Dictionary<string, DeviceBinding> newBindings =
+                new Dictionary<string, DeviceBinding>(_state.Bindings, StringComparer.Ordinal);
+            newBindings[identity.DeviceId] = binding;
+            Dictionary<string, DeviceTuple> newTuples =
+                new Dictionary<string, DeviceTuple>(_state.Tuples, StringComparer.Ordinal);
+            newTuples[identity.DeviceId] = new DeviceTuple(identity.DeviceId, computed.PolicyId, generation,
+                computed.EffectiveHash, tupleLegacyRev, computed.LegacyHash);
+            GenerationState newState = new GenerationState(generation, newLegacyRev, next, nextKeys,
+                newBindings, newTuples);
+            PersistState(newState);
+            _state = newState;
+            string[] one = new string[] { identity.DeviceId };
+            WatchV1PublishResult result = new WatchV1PublishResult(new PolicyGeneration(generation), false,
+                one, one, newLegacyRev, legacyVisible);
+            NotifyLocked(result);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// One-time rebaseline before v1 admission opens (spec 10.1). R starts at
+    /// max(existing watch high-water, legacy global rev, every legacy targeted
+    /// rev) + 1 and every registered device is stamped with effectiveRev = R.
+    /// The migration itself is not legacy-visible, so the compat rev is seeded
+    /// above every legacy rev without incrementing.
+    /// </summary>
+    public WatchV1PublishResult MigrateFromLegacy(WatchV1Definitions definitions,
+        IList<WatchV1DeviceIdentity> devices, int legacyGlobalRev, int maxLegacyTargetedRev)
+    {
+        PreparedDefinitions next = Prepare(definitions);
+        if (devices == null) devices = new WatchV1DeviceIdentity[0];
+        if (legacyGlobalRev < 0 || maxLegacyTargetedRev < 0)
+            throw new WatchV1PublishException("legacy_rev_negative");
+        lock (_sync)
+        {
+            if (_poisoned) throw new WatchV1PublishException("publisher_unavailable");
+            long watchHighWater = _state != null ? _state.Generation : ReadManifestGenerationBestEffort();
+            int currentLegacyRev = _state != null ? _state.LegacyRev : 0;
+            long legacyMax = Math.Max((long)legacyGlobalRev, (long)maxLegacyTargetedRev);
+            long generation = NextGeneration(Math.Max(watchHighWater, legacyMax));
+            // The compat rev is seeded at the highest rev any old client could have seen and
+            // never lowered below the current counter.
+            int legacyBase = (int)Math.Min(Math.Max((long)currentLegacyRev, legacyMax), (long)int.MaxValue);
+            DefinitionKeys nextKeys = BuildKeys(next);
+            Dictionary<string, DeviceBinding> bindings = new Dictionary<string, DeviceBinding>(StringComparer.Ordinal);
+            Dictionary<string, DeviceTuple> tuples = new Dictionary<string, DeviceTuple>(StringComparer.Ordinal);
+            for (int i = 0; i < devices.Count; i++)
+            {
+                WatchV1DeviceIdentity identity = devices[i];
+                if (identity == null) throw new WatchV1PublishException("definitions_invalid");
+                if (bindings.ContainsKey(identity.DeviceId))
+                    throw new WatchV1PublishException("duplicate_migration_device");
+                DeviceBinding binding = new DeviceBinding(identity.DeviceId, identity.Hostname, identity.Username,
+                    identity.Ip, identity.SessionId, identity.LogonId, identity.IdentityGeneration);
+                ComputedTuple computed = ComputeTuple(binding, next);
+                bindings[identity.DeviceId] = binding;
+                tuples[identity.DeviceId] = new DeviceTuple(identity.DeviceId, computed.PolicyId, generation,
+                    computed.EffectiveHash, legacyBase, computed.LegacyHash);
+            }
+            List<string> deviceOrder = StripeOrderedDeviceIds(bindings);
+            GenerationState newState = new GenerationState(generation, legacyBase, next, nextKeys, bindings, tuples);
+            PersistState(newState);
+            _state = newState;
+            _poisoned = false;
+            WatchV1PublishResult result = new WatchV1PublishResult(new PolicyGeneration(generation), false,
+                deviceOrder.ToArray(), deviceOrder.ToArray(), legacyBase, false);
+            NotifyLocked(result);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Restart recovery (spec 5.4). Loads the generation named by the durable
+    /// manifest, verifies the state checksum and that every device tuple
+    /// reprojects from the canonical definitions, and only then swaps memory.
+    /// Any half generation rejects v1 admission (the legacy paths keep working).
+    /// A restart with unchanged definitions never increases R.
+    /// </summary>
+    public void Recover(WatchV1Definitions definitions)
+    {
+        PreparedDefinitions next = Prepare(definitions);
+        lock (_sync)
+        {
+            if (_state != null) throw new WatchV1PublishException("already_recovered");
+            string manifestPath = Path.Combine(_root, ManifestFileName);
+            if (!File.Exists(manifestPath)) throw new WatchV1PublishException("recover_no_manifest");
+            byte[] manifestBytes;
+            try { manifestBytes = File.ReadAllBytes(manifestPath); }
+            catch (Exception) { throw new WatchV1PublishException("recover_manifest_unreadable"); }
+            long manifestGeneration;
+            string stateFileName;
+            byte[] stateChecksum;
+            ParseManifest(manifestBytes, out manifestGeneration, out stateFileName, out stateChecksum);
+            byte[] stateBytes;
+            try { stateBytes = File.ReadAllBytes(Path.Combine(_root, stateFileName)); }
+            catch (Exception) { throw new WatchV1PublishException("recover_state_unreadable"); }
+            if (!BytesEqual(Sha256Of(stateBytes), stateChecksum))
+                throw new WatchV1PublishException("recover_checksum_mismatch");
+            GenerationState state = ParseState(stateBytes, manifestGeneration);
+            // The device map must be consistent with the canonical definitions: every tuple
+            // reprojects to exactly its stored hashes, so a committed R can never be served
+            // from stale content.
+            List<string> deviceOrder = StripeOrderedDeviceIds(state.Bindings);
+            for (int i = 0; i < deviceOrder.Count; i++)
+            {
+                string deviceId = deviceOrder[i];
+                DeviceBinding binding = state.Bindings[deviceId];
+                DeviceTuple stored = state.Tuples[deviceId];
+                ComputedTuple computed = ComputeTuple(binding, state.Definitions);
+                // Only the deterministic pair can verify: the legacy FNV hashes the raw
+                // effective flat with its wall-clock updatedAt member, so it is restored from
+                // the durable state and never recomputed.
+                if (computed.PolicyId != stored.PolicyId || computed.EffectiveHash != stored.EffectiveHash)
+                    throw new WatchV1PublishException("recover_definition_mismatch");
+            }
+            _state = state;
+            _poisoned = false;
+            DeleteOrphanStateFilesLocked(stateFileName);
+        }
+        // Catch-up: legacy mutations that happened while v1 was down are one actual
+        // mutation (one R). With unchanged definitions this is a no-op, so a restart
+        // never increases R.
+        Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "recovery/catchup"), definitions);
+    }
+
+    // --- persistence ---------------------------------------------------------
+
+    private void PersistState(GenerationState state)
+    {
+        byte[] stateBytes = EncodeState(state);
+        byte[] checksum = Sha256Of(stateBytes);
+        string stateFinalName = StateFileNameOf(state.Generation);
+        string stateFinal = Path.Combine(_root, stateFinalName);
+        string stateTemp = stateFinal + ".tmp";
+        string manifestFinal = Path.Combine(_root, ManifestFileName);
+        string manifestTemp = Path.Combine(_root, ManifestTempName);
+        byte[] manifestBytes = EncodeManifest(state.Generation, stateFinalName, checksum);
+        try
+        {
+            // New generation state first: temp file + flush, then the manifest temp file +
+            // flush, atomically replace the manifest (the only commit point), then flush the
+            // directory (spec 5.4).
+            _durability.EnsureDirectory(_root);
+            _durability.DeleteFile(stateTemp);
+            WriteDurableFile(stateTemp, stateBytes);
+            _durability.AtomicReplace(stateTemp, stateFinal);
+            _durability.DeleteFile(manifestTemp);
+            WriteDurableFile(manifestTemp, manifestBytes);
+            _durability.AtomicReplace(manifestTemp, manifestFinal);
+            _durability.SyncDirectory(_root);
+        }
+        catch (Exception ex)
+        {
+            // Nothing half-published in memory and no observer notified; v1 stays closed
+            // until Recover decides which complete generation survives.
+            _poisoned = true;
+            throw new WatchV1PublishException("persist_failed", ex);
+        }
+        // Best-effort cleanup of superseded generation files: the new manifest is durable,
+        // so a failure here never fails the committed publish.
+        DeleteOrphanStateFilesLocked(stateFinalName);
+    }
+
+    private void WriteDurableFile(string path, byte[] bytes)
+    {
+        IWatchV1DurableFile file = null;
+        try
+        {
+            file = _durability.OpenAppend(path);
+            file.Append(bytes, 0, bytes.Length);
+            file.FlushToDisk();
+        }
+        finally
+        {
+            if (file != null) file.Dispose();
+        }
+    }
+
+    private void DeleteOrphanStateFilesLocked(string keepStateFileName)
+    {
+        try
+        {
+            string[] states = Directory.GetFiles(_root, StateFilePrefix + "*" + StateFileSuffix);
+            for (int i = 0; i < states.Length; i++)
+            {
+                if (string.Equals(Path.GetFileName(states[i]), keepStateFileName, StringComparison.Ordinal)) continue;
+                _durability.DeleteFile(states[i]);
+            }
+            string[] temps = Directory.GetFiles(_root, "*.tmp");
+            for (int i = 0; i < temps.Length; i++) _durability.DeleteFile(temps[i]);
+        }
+        catch (Exception)
+        {
+            // Cleanup is best effort; the manifest still names a complete generation.
+        }
+    }
+
+    private long ReadManifestGenerationBestEffort()
+    {
+        try
+        {
+            string manifestPath = Path.Combine(_root, ManifestFileName);
+            if (!File.Exists(manifestPath)) return 0;
+            byte[] bytes = File.ReadAllBytes(manifestPath);
+            long generation;
+            string stateFileName;
+            byte[] checksum;
+            ParseManifest(bytes, out generation, out stateFileName, out checksum);
+            return generation;
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
+    private static string StateFileNameOf(long generation)
+    {
+        return StateFilePrefix + generation.ToString(CultureInfo.InvariantCulture) + StateFileSuffix;
+    }
+
+    private static byte[] EncodeState(GenerationState state)
+    {
+        List<byte> buffer = new List<byte>(4096);
+        AppendBytes(buffer, StateHeader);
+        AppendInt32(buffer, StateFormatVersion);
+        AppendInt64(buffer, state.Generation);
+        AppendInt32(buffer, state.LegacyRev);
+        AppendString(buffer, state.Definitions.GlobalFlat);
+        AppendInt32(buffer, state.Definitions.Targeted.Count);
+        for (int i = 0; i < state.Definitions.Targeted.Count; i++)
+        {
+            AppendString(buffer, state.Definitions.Targeted[i].Id);
+            AppendString(buffer, state.Definitions.Targeted[i].Scope);
+            AppendString(buffer, state.Definitions.Targeted[i].Flat);
+        }
+        AppendInt32(buffer, state.Definitions.DeptTags.Count);
+        foreach (KeyValuePair<string, string> pair in state.Definitions.DeptTags)
+        {
+            AppendString(buffer, pair.Key);
+            AppendString(buffer, pair.Value);
+        }
+        AppendInt32(buffer, state.Bindings.Count);
+        foreach (KeyValuePair<string, DeviceBinding> pair in state.Bindings)
+        {
+            AppendString(buffer, pair.Value.DeviceId);
+            AppendString(buffer, pair.Value.Hostname);
+            AppendString(buffer, pair.Value.Username);
+            AppendString(buffer, pair.Value.Ip);
+            AppendInt64(buffer, pair.Value.SessionId);
+            AppendInt64(buffer, pair.Value.LogonId);
+            AppendInt64(buffer, pair.Value.IdentityGeneration);
+        }
+        AppendInt32(buffer, state.Tuples.Count);
+        foreach (KeyValuePair<string, DeviceTuple> pair in state.Tuples)
+        {
+            AppendString(buffer, pair.Value.DeviceId);
+            AppendString(buffer, pair.Value.PolicyId);
+            AppendInt64(buffer, pair.Value.EffectiveRev);
+            AppendInt32(buffer, pair.Value.LegacyRev);
+            AppendString(buffer, pair.Value.EffectiveHash);
+            AppendString(buffer, pair.Value.LegacyHash);
+        }
+        return buffer.ToArray();
+    }
+
+    private static byte[] EncodeManifest(long generation, string stateFileName, byte[] checksum)
+    {
+        List<byte> buffer = new List<byte>(128);
+        AppendBytes(buffer, ManifestHeader);
+        AppendInt32(buffer, ManifestFormatVersion);
+        AppendInt64(buffer, generation);
+        AppendString(buffer, stateFileName);
+        AppendBytes(buffer, checksum);
+        return buffer.ToArray();
+    }
+
+    private static void ParseManifest(byte[] bytes, out long generation, out string stateFileName,
+        out byte[] checksum)
+    {
+        StateReader reader = new StateReader(bytes, "recover_manifest_corrupt");
+        reader.Expect(ManifestHeader);
+        int version = reader.ReadInt32();
+        if (version != ManifestFormatVersion)
+            throw new WatchV1PublishException("recover_manifest_corrupt");
+        generation = reader.ReadInt64();
+        if (generation < 0) throw new WatchV1PublishException("recover_manifest_corrupt");
+        stateFileName = reader.ReadString();
+        // The manifest may only name its own generation's state file; this also
+        // rejects any path escaping the store root.
+        if (stateFileName != StateFileNameOf(generation))
+            throw new WatchV1PublishException("recover_manifest_corrupt");
+        checksum = reader.ReadBytes(32);
+        reader.ExpectEnd();
+    }
+
+    private GenerationState ParseState(byte[] bytes, long manifestGeneration)
+    {
+        StateReader reader = new StateReader(bytes, "recover_state_corrupt");
+        reader.Expect(StateHeader);
+        int version = reader.ReadInt32();
+        if (version != StateFormatVersion) throw new WatchV1PublishException("recover_state_corrupt");
+        long generation = reader.ReadInt64();
+        if (generation != manifestGeneration) throw new WatchV1PublishException("recover_state_corrupt");
+        int legacyRev = reader.ReadInt32();
+        if (legacyRev < 0) throw new WatchV1PublishException("recover_state_corrupt");
+        string globalFlat = reader.ReadString();
+        if (globalFlat == null || globalFlat.Trim().Length == 0)
+            throw new WatchV1PublishException("recover_state_corrupt");
+        int targetedCount = reader.ReadInt32();
+        if (targetedCount < 0 || targetedCount > MaxDefinitions)
+            throw new WatchV1PublishException("recover_state_corrupt");
+        List<PreparedTargeted> targeted = new List<PreparedTargeted>(targetedCount);
+        for (int i = 0; i < targetedCount; i++)
+        {
+            string id = reader.ReadString();
+            string scope = reader.ReadString();
+            string flat = reader.ReadString();
+            if (id == null || id.Trim().Length == 0)
+                throw new WatchV1PublishException("recover_state_corrupt");
+            targeted.Add(new PreparedTargeted(id, scope, flat));
+        }
+        int deptCount = reader.ReadInt32();
+        if (deptCount < 0 || deptCount > MaxDefinitions)
+            throw new WatchV1PublishException("recover_state_corrupt");
+        Dictionary<string, string> dept = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < deptCount; i++)
+        {
+            string deviceId = reader.ReadString();
+            string deptValue = reader.ReadString();
+            if (deviceId != null && deviceId.Length > 0)
+                dept[Lower(deviceId)] = deptValue == null ? "" : deptValue;
+        }
+        int deviceCount = reader.ReadInt32();
+        if (deviceCount < 0 || deviceCount > MaxDevices)
+            throw new WatchV1PublishException("recover_state_corrupt");
+        Dictionary<string, DeviceBinding> bindings = new Dictionary<string, DeviceBinding>(StringComparer.Ordinal);
+        for (int i = 0; i < deviceCount; i++)
+        {
+            string deviceId = reader.ReadString();
+            string hostname = reader.ReadString();
+            string username = reader.ReadString();
+            string ip = reader.ReadString();
+            long sessionId = reader.ReadInt64();
+            long logonId = reader.ReadInt64();
+            long identityGeneration = reader.ReadInt64();
+            if (sessionId < 0 || logonId < 0 || identityGeneration < 0)
+                throw new WatchV1PublishException("recover_state_corrupt");
+            if (deviceId == null || deviceId.Trim().Length == 0)
+                throw new WatchV1PublishException("recover_state_corrupt");
+            if (bindings.ContainsKey(deviceId)) throw new WatchV1PublishException("recover_state_corrupt");
+            bindings[deviceId] = new DeviceBinding(deviceId, hostname, username, ip,
+                sessionId, logonId, identityGeneration);
+        }
+        int tupleCount = reader.ReadInt32();
+        if (tupleCount != deviceCount) throw new WatchV1PublishException("recover_state_corrupt");
+        Dictionary<string, DeviceTuple> tuples = new Dictionary<string, DeviceTuple>(StringComparer.Ordinal);
+        for (int i = 0; i < tupleCount; i++)
+        {
+            string deviceId = reader.ReadString();
+            string policyId = reader.ReadString();
+            long effectiveRev = reader.ReadInt64();
+            int tupleLegacyRev = reader.ReadInt32();
+            string effectiveHash = reader.ReadString();
+            string legacyHash = reader.ReadString();
+            if (effectiveRev < 0 || tupleLegacyRev < 0 || effectiveRev > generation)
+                throw new WatchV1PublishException("recover_state_corrupt");
+            if (!bindings.ContainsKey(deviceId)) throw new WatchV1PublishException("recover_state_corrupt");
+            if (tuples.ContainsKey(deviceId)) throw new WatchV1PublishException("recover_state_corrupt");
+            tuples[deviceId] = new DeviceTuple(deviceId, policyId, effectiveRev, effectiveHash, tupleLegacyRev, legacyHash);
+        }
+        reader.ExpectEnd();
+        PreparedDefinitions definitions = new PreparedDefinitions(globalFlat, targeted, dept);
+        DefinitionKeys keys = BuildKeys(definitions);
+        return new GenerationState(generation, legacyRev, definitions, keys, bindings, tuples);
+    }
+
+    // --- definitions preparation and keys -------------------------------------
+
+    private static PreparedDefinitions Prepare(WatchV1Definitions definitions)
+    {
+        if (definitions == null) throw new ArgumentNullException("definitions");
+        if (definitions.GlobalFlat == null || definitions.GlobalFlat.Trim().Length == 0)
+            throw new WatchV1PublishException("definitions_invalid");
+        List<PreparedTargeted> targeted = new List<PreparedTargeted>();
+        if (definitions.Targeted != null)
+        {
+            for (int i = 0; i < definitions.Targeted.Count; i++)
+            {
+                WatchV1TargetedDefinition definition = definitions.Targeted[i];
+                if (definition == null) throw new WatchV1PublishException("definitions_invalid");
+                if (definition.Id == null || definition.Id.Trim().Length == 0)
+                    throw new WatchV1PublishException("definitions_invalid");
+                targeted.Add(new PreparedTargeted(definition.Id.Trim(), definition.Scope, definition.Flat));
+            }
+        }
+        Dictionary<string, string> dept = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (definitions.DeptTags != null)
+        {
+            foreach (KeyValuePair<string, string> pair in definitions.DeptTags)
+            {
+                if (pair.Key == null) continue;
+                dept[Lower(pair.Key)] = pair.Value == null ? "" : pair.Value;
+            }
+        }
+        return new PreparedDefinitions(definitions.GlobalFlat, targeted, dept);
+    }
+
+    private static DefinitionKeys BuildKeys(PreparedDefinitions definitions)
+    {
+        // Projects every definition so unrepresentable content fails the publish before a
+        // revision is allocated (fail closed: v1 goes down, the legacy path keeps working).
+        byte[] globalModel = CanonicalModelBytes("pol-default-01", definitions.GlobalFlat);
+        string[] ids = new string[definitions.Targeted.Count];
+        string[] scopeKeys = new string[definitions.Targeted.Count];
+        byte[][] models = new byte[definitions.Targeted.Count][];
+        for (int i = 0; i < definitions.Targeted.Count; i++)
+        {
+            PreparedTargeted targeted = definitions.Targeted[i];
+            ids[i] = targeted.Id;
+            scopeKeys[i] = targeted.ScopeKey;
+            models[i] = CanonicalModelBytes(targeted.Id,
+                NetGuard.Server.Program.BuildEffectiveFlat(targeted.Flat, definitions.GlobalFlat));
+        }
+        Dictionary<string, string> dept = new Dictionary<string, string>(definitions.DeptTags, StringComparer.Ordinal);
+        return new DefinitionKeys(globalModel, ids, scopeKeys, models, dept);
+    }
+
+    private static byte[] CanonicalModelBytes(string policyId, string effectiveFlat)
+    {
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(policyId, 0, effectiveFlat, 0,
+            NetGuard.Server.Program.ComputePolicyHash(effectiveFlat), ComparisonIdentity);
+        return snapshot.Model.CanonicalBytes;
+    }
+
+    private static bool KeysEqual(DefinitionKeys left, DefinitionKeys right)
+    {
+        if (!BytesEqual(left.GlobalModel, right.GlobalModel)) return false;
+        if (left.TargetedIds.Length != right.TargetedIds.Length) return false;
+        for (int i = 0; i < left.TargetedIds.Length; i++)
+        {
+            if (left.TargetedIds[i] != right.TargetedIds[i]) return false;
+            if (left.TargetedScopeKeys[i] != right.TargetedScopeKeys[i]) return false;
+            if (!BytesEqual(left.TargetedModels[i], right.TargetedModels[i])) return false;
+        }
+        if (left.DeptTags.Count != right.DeptTags.Count) return false;
+        foreach (KeyValuePair<string, string> pair in left.DeptTags)
+        {
+            string value;
+            if (!right.DeptTags.TryGetValue(pair.Key, out value) || value != pair.Value) return false;
+        }
+        return true;
+    }
+
+    // --- per-device resolution -------------------------------------------------
+
+    private static ComputedTuple ComputeTuple(DeviceBinding binding, PreparedDefinitions definitions)
+    {
+        PreparedTargeted matched = MatchPolicy(binding, definitions);
+        string policyId = matched != null ? matched.Id : "pol-default-01";
+        string effectiveFlat = matched != null
+            ? NetGuard.Server.Program.BuildEffectiveFlat(matched.Flat, definitions.GlobalFlat)
+            : definitions.GlobalFlat;
+        string legacyHash = NetGuard.Server.Program.ComputePolicyHash(effectiveFlat);
+        // The revision inputs are placeholders: the hashes never depend on them, and the
+        // assigned revisions are stamped by the caller onto the tuple it keeps.
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(policyId, 0, effectiveFlat, 0,
+            legacyHash, new WatchV1IdentityBinding(binding.DeviceId, binding.Hostname, binding.Username,
+                binding.SessionId, binding.LogonId, binding.IdentityGeneration));
+        return new ComputedTuple(policyId, snapshot.EffectiveHash, legacyHash);
+    }
+
+    // Mirrors NetGuard.Server.Program.ResolveTargetedPolicy exactly (deviceId/host exact,
+    // username exact, ip exact, dept tag, longest ip: prefix, longest host: prefix; list
+    // order wins inside a pass) over the publisher's own prepared snapshot so the old
+    // and new hit sets of a mutation can be computed deterministically.
+    private static PreparedTargeted MatchPolicy(DeviceBinding binding, PreparedDefinitions definitions)
+    {
+        string deviceId = Lower(binding.DeviceId);
+        string hostname = Lower(binding.Hostname);
+        string username = Lower(binding.Username);
+        string ip = Lower(binding.Ip);
+        if (deviceId.Length == 0 && hostname.Length == 0 && username.Length == 0 && ip.Length == 0) return null;
+        List<PreparedTargeted> list = definitions.Targeted;
+        for (int pass = 0; pass < 3; pass++)
+        {
+            for (int k = 0; k < list.Count; k++)
+            {
+                PreparedTargeted targeted = list[k];
+                string[] tokens = targeted.Tokens;
+                if (tokens == null || tokens.Length == 0) continue;
+                if (pass == 0 && deviceId.Length > 0 && Array.IndexOf(tokens, deviceId) >= 0) return targeted;
+                if (pass == 0 && hostname.Length > 0 && Array.IndexOf(tokens, "host:" + hostname) >= 0) return targeted;
+                if (pass == 1 && username.Length > 0 && Array.IndexOf(tokens, username) >= 0) return targeted;
+                if (pass == 2 && ip.Length > 0 && Array.IndexOf(tokens, ip) >= 0) return targeted;
+            }
+        }
+        if (deviceId.Length > 0)
+        {
+            string dept;
+            if (definitions.DeptTags.TryGetValue(deviceId, out dept) && dept != null && dept.Trim().Length > 0)
+            {
+                string deptToken = "dept:" + dept.Trim().ToLowerInvariant();
+                for (int k = 0; k < list.Count; k++)
+                {
+                    if (list[k].Tokens != null && Array.IndexOf(list[k].Tokens, deptToken) >= 0) return list[k];
+                }
+            }
+        }
+        if (ip.Length > 0)
+        {
+            PreparedTargeted best = null;
+            int bestLength = -1;
+            for (int k = 0; k < list.Count; k++)
+            {
+                string[] tokens = list[k].Tokens;
+                if (tokens == null) continue;
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    string prefix = PrefixOf(tokens[t], "ip:");
+                    if (prefix.Length > 0 && prefix.Length > bestLength &&
+                        ip.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        best = list[k];
+                        bestLength = prefix.Length;
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        if (hostname.Length > 0)
+        {
+            PreparedTargeted best = null;
+            int bestLength = -1;
+            for (int k = 0; k < list.Count; k++)
+            {
+                string[] tokens = list[k].Tokens;
+                if (tokens == null) continue;
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    string prefix = PrefixOf(tokens[t], "host:");
+                    if (prefix.Length > 0 && prefix.Length > bestLength &&
+                        hostname.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        best = list[k];
+                        bestLength = prefix.Length;
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        return null;
+    }
+
+    private static string PrefixOf(string token, string kind)
+    {
+        if (string.IsNullOrEmpty(token)) return "";
+        if (!token.StartsWith(kind, StringComparison.OrdinalIgnoreCase)) return "";
+        return token.Substring(kind.Length).Trim().TrimEnd('*').Trim();
+    }
+
+    private static string[] ParseScopeTokens(string scope)
+    {
+        if (string.IsNullOrEmpty(scope)) return new string[0];
+        char[] separators = new char[] { ',', ';', '\n', '\r', '|', ' ' };
+        string[] parts = scope.Split(separators, StringSplitOptions.RemoveEmptyEntries);
+        List<string> tokens = new List<string>(parts.Length);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string token = parts[i].Trim().ToLowerInvariant();
+            if (token.Length > 0 && !tokens.Contains(token)) tokens.Add(token);
+        }
+        return tokens.ToArray();
+    }
+
+    private static List<string> AffectedUnion(GenerationState current, Dictionary<string, DeviceTuple> newTuples,
+        List<string> deviceOrder, WatchV1Mutation mutation)
+    {
+        // Old hit set (stored tuple resolves to the mutated policy) union new hit set
+        // (recomputed tuple resolves to it), both in device stripe order. Global routes
+        // wake every device.
+        List<string> affected = new List<string>();
+        bool allDevices = mutation.Kind == WatchV1MutationKind.GlobalUpdate ||
+            mutation.Kind == WatchV1MutationKind.ScreenshotOverride ||
+            mutation.Kind == WatchV1MutationKind.DepartmentChange;
+        for (int i = 0; i < deviceOrder.Count; i++)
+        {
+            string deviceId = deviceOrder[i];
+            if (allDevices)
+            {
+                affected.Add(deviceId);
+                continue;
+            }
+            DeviceTuple oldTuple;
+            current.Tuples.TryGetValue(deviceId, out oldTuple);
+            DeviceTuple newTuple;
+            newTuples.TryGetValue(deviceId, out newTuple);
+            if ((oldTuple != null && oldTuple.PolicyId == mutation.TargetId) ||
+                (newTuple != null && newTuple.PolicyId == mutation.TargetId))
+                affected.Add(deviceId);
+        }
+        return affected;
+    }
+
+    private static List<string> StripeOrderedDeviceIds(Dictionary<string, DeviceBinding> bindings)
+    {
+        List<string> ids = new List<string>(bindings.Keys);
+        ids.Sort(delegate(string left, string right)
+        {
+            int leftStripe = WatchV1Fnv.Hash32(left) % DeviceStripeCount;
+            int rightStripe = WatchV1Fnv.Hash32(right) % DeviceStripeCount;
+            if (leftStripe != rightStripe) return leftStripe.CompareTo(rightStripe);
+            return string.CompareOrdinal(left, right);
+        });
+        return ids;
+    }
+
+    private void RequireUsableState()
+    {
+        if (_state == null) throw new WatchV1PublishException("publisher_not_initialized");
+        if (_poisoned) throw new WatchV1PublishException("publisher_unavailable");
+    }
+
+    private static long NextGeneration(long current)
+    {
+        try { checked { return current + 1; } }
+        catch (OverflowException) { throw new WatchV1PublishException("generation_exhausted"); }
+    }
+
+    private void NotifyLocked(WatchV1PublishResult result)
+    {
+        for (int i = 0; i < _observers.Count; i++)
+        {
+            try { _observers[i].OnWatchV1Published(result); }
+            catch (Exception) { _observerFaults++; }
+        }
+    }
+
+    private static string Lower(string value)
+    {
+        return value == null ? "" : value.Trim().ToLowerInvariant();
+    }
+
+    private static bool BytesEqual(byte[] left, byte[] right)
+    {
+        if (left.Length != right.Length) return false;
+        for (int i = 0; i < left.Length; i++) if (left[i] != right[i]) return false;
+        return true;
+    }
+
+    private static byte[] Sha256Of(byte[] bytes)
+    {
+        using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(bytes);
+    }
+
+    private static void AppendBytes(List<byte> buffer, byte[] bytes)
+    {
+        for (int i = 0; i < bytes.Length; i++) buffer.Add(bytes[i]);
+    }
+
+    private static void AppendInt32(List<byte> buffer, int value)
+    {
+        buffer.Add((byte)(value & 0xFF));
+        buffer.Add((byte)((value >> 8) & 0xFF));
+        buffer.Add((byte)((value >> 16) & 0xFF));
+        buffer.Add((byte)((value >> 24) & 0xFF));
+    }
+
+    private static void AppendInt64(List<byte> buffer, long value)
+    {
+        AppendInt32(buffer, unchecked((int)(value & 0xFFFFFFFFL)));
+        AppendInt32(buffer, unchecked((int)((value >> 32) & 0xFFFFFFFFL)));
+    }
+
+    private static void AppendString(List<byte> buffer, string value)
+    {
+        byte[] bytes = StrictUtf8.GetBytes(value == null ? "" : value);
+        AppendInt32(buffer, bytes.Length);
+        AppendBytes(buffer, bytes);
+    }
+
+    // --- internal state --------------------------------------------------------
+
+    private sealed class PreparedTargeted
+    {
+        internal readonly string Id;
+        internal readonly string Scope;
+        internal readonly string Flat;
+        internal readonly string[] Tokens;
+        internal readonly string ScopeKey;
+
+        internal PreparedTargeted(string id, string scope, string flat)
+        {
+            Id = id;
+            Scope = scope == null ? "" : scope;
+            Flat = flat;
+            Tokens = ParseScopeTokens(Scope);
+            ScopeKey = string.Join("\u0001", Tokens);
+        }
+    }
+
+    private sealed class PreparedDefinitions
+    {
+        internal readonly string GlobalFlat;
+        internal readonly List<PreparedTargeted> Targeted;
+        internal readonly Dictionary<string, string> DeptTags;
+
+        internal PreparedDefinitions(string globalFlat, List<PreparedTargeted> targeted,
+            Dictionary<string, string> deptTags)
+        {
+            GlobalFlat = globalFlat;
+            Targeted = targeted;
+            DeptTags = deptTags;
+        }
+    }
+
+    private sealed class DefinitionKeys
+    {
+        internal readonly byte[] GlobalModel;
+        internal readonly string[] TargetedIds;
+        internal readonly string[] TargetedScopeKeys;
+        internal readonly byte[][] TargetedModels;
+        internal readonly Dictionary<string, string> DeptTags;
+
+        internal DefinitionKeys(byte[] globalModel, string[] targetedIds, string[] targetedScopeKeys,
+            byte[][] targetedModels, Dictionary<string, string> deptTags)
+        {
+            GlobalModel = globalModel;
+            TargetedIds = targetedIds;
+            TargetedScopeKeys = targetedScopeKeys;
+            TargetedModels = targetedModels;
+            DeptTags = deptTags;
+        }
+    }
+
+    private sealed class ComputedTuple
+    {
+        internal readonly string PolicyId;
+        internal readonly string EffectiveHash;
+        internal readonly string LegacyHash;
+
+        internal ComputedTuple(string policyId, string effectiveHash, string legacyHash)
+        {
+            PolicyId = policyId;
+            EffectiveHash = effectiveHash;
+            LegacyHash = legacyHash;
+        }
+    }
+
+    private sealed class DeviceBinding
+    {
+        internal readonly string DeviceId;
+        internal readonly string Hostname;
+        internal readonly string Username;
+        internal readonly string Ip;
+        internal readonly long SessionId;
+        internal readonly long LogonId;
+        internal readonly long IdentityGeneration;
+
+        internal DeviceBinding(string deviceId, string hostname, string username, string ip,
+            long sessionId, long logonId, long identityGeneration)
+        {
+            DeviceId = deviceId;
+            Hostname = hostname == null ? "" : hostname;
+            Username = username == null ? "" : username;
+            Ip = ip == null ? "" : ip;
+            SessionId = sessionId;
+            LogonId = logonId;
+            IdentityGeneration = identityGeneration;
+        }
+
+        internal bool SameIdentity(WatchV1DeviceIdentity identity)
+        {
+            return DeviceId == identity.DeviceId && Hostname == identity.Hostname &&
+                Username == identity.Username && Ip == identity.Ip &&
+                SessionId == identity.SessionId && LogonId == identity.LogonId &&
+                IdentityGeneration == identity.IdentityGeneration;
+        }
+    }
+
+    private sealed class DeviceTuple
+    {
+        internal readonly string DeviceId;
+        internal readonly string PolicyId;
+        internal readonly long EffectiveRev;
+        internal readonly string EffectiveHash;
+        internal readonly int LegacyRev;
+        internal readonly string LegacyHash;
+
+        internal DeviceTuple(string deviceId, string policyId, long effectiveRev, string effectiveHash,
+            int legacyRev, string legacyHash)
+        {
+            DeviceId = deviceId;
+            PolicyId = policyId;
+            EffectiveRev = effectiveRev;
+            EffectiveHash = effectiveHash;
+            LegacyRev = legacyRev;
+            LegacyHash = legacyHash;
+        }
+    }
+
+    private sealed class GenerationState
+    {
+        internal readonly long Generation;
+        internal readonly int LegacyRev;
+        internal readonly PreparedDefinitions Definitions;
+        internal readonly DefinitionKeys Keys;
+        internal readonly Dictionary<string, DeviceBinding> Bindings;
+        internal readonly Dictionary<string, DeviceTuple> Tuples;
+
+        internal GenerationState(long generation, int legacyRev, PreparedDefinitions definitions,
+            DefinitionKeys keys, Dictionary<string, DeviceBinding> bindings,
+            Dictionary<string, DeviceTuple> tuples)
+        {
+            Generation = generation;
+            LegacyRev = legacyRev;
+            Definitions = definitions;
+            Keys = keys;
+            Bindings = bindings;
+            Tuples = tuples;
+        }
+    }
+
+    /// <summary>
+    /// Strict little-endian reader over the generation state bytes. Any bounds,
+    /// header, or UTF-8 violation throws WatchV1PublishException with the given
+    /// fixed corrupt reason, so recovery never guesses.
+    /// </summary>
+    private sealed class StateReader
+    {
+        private readonly byte[] _bytes;
+        private readonly string _corruptReason;
+        private int _position;
+
+        internal StateReader(byte[] bytes, string corruptReason)
+        {
+            _bytes = bytes;
+            _corruptReason = corruptReason;
+            _position = 0;
+        }
+
+        internal void Expect(byte[] header)
+        {
+            if (_bytes.Length < header.Length) throw new WatchV1PublishException(_corruptReason);
+            for (int i = 0; i < header.Length; i++)
+            {
+                if (_bytes[i] != header[i]) throw new WatchV1PublishException(_corruptReason);
+            }
+            _position = header.Length;
+        }
+
+        internal int ReadInt32()
+        {
+            Require(4);
+            int value = _bytes[_position] | (_bytes[_position + 1] << 8) |
+                (_bytes[_position + 2] << 16) | (_bytes[_position + 3] << 24);
+            _position += 4;
+            return value;
+        }
+
+        internal long ReadInt64()
+        {
+            Require(8);
+            long value = 0;
+            for (int i = 7; i >= 0; i--) value = (value << 8) | _bytes[_position + i];
+            _position += 8;
+            return value;
+        }
+
+        internal string ReadString()
+        {
+            int length = ReadInt32();
+            if (length < 0 || length > MaxStringLength) throw new WatchV1PublishException(_corruptReason);
+            Require(length);
+            string value;
+            try { value = StrictUtf8.GetString(_bytes, _position, length); }
+            catch (Exception) { throw new WatchV1PublishException(_corruptReason); }
+            _position += length;
+            return value;
+        }
+
+        internal byte[] ReadBytes(int length)
+        {
+            if (length < 0 || length > MaxStringLength) throw new WatchV1PublishException(_corruptReason);
+            Require(length);
+            byte[] value = new byte[length];
+            Buffer.BlockCopy(_bytes, _position, value, 0, length);
+            _position += length;
+            return value;
+        }
+
+        internal void ExpectEnd()
+        {
+            if (_position != _bytes.Length) throw new WatchV1PublishException(_corruptReason);
+        }
+
+        private void Require(int count)
+        {
+            if (_position > _bytes.Length - count) throw new WatchV1PublishException(_corruptReason);
+        }
     }
 }

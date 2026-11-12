@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -30,6 +31,11 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_LegacyFnvNeverBecomesSha256", "WatchV1Snapshot", Snapshot_LegacyFnvNeverBecomesSha256));
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_UnsupportedNumberOrOversizeFailsPublish", "WatchV1Snapshot", Snapshot_UnsupportedNumberOrOversizeFailsPublish));
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_ModelFieldsCannotMutateCanonicalBytes", "WatchV1Snapshot", Snapshot_ModelFieldsCannotMutateCanonicalBytes));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_AllMutationRoutesAdvanceExactlyOnce", "WatchV1Publisher", Publisher_AllMutationRoutesAdvanceExactlyOnce));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_NoOpAndSaveOnlyDoNotAdvance", "WatchV1Publisher", Publisher_NoOpAndSaveOnlyDoNotAdvance));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes", "WatchV1Publisher", Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_MigrationStartsAboveEveryLegacyRevision", "WatchV1Publisher", Publisher_MigrationStartsAboveEveryLegacyRevision));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_CrashRestoresOnlyCompleteGeneration", "WatchV1Publisher", Publisher_CrashRestoresOnlyCompleteGeneration));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -1207,6 +1213,803 @@ internal static class WatchV1ServerTests
         Expect(snapshot.Model.Fields["opacity"] is long && (long)snapshot.Model.Fields["opacity"] == 31L,
             "the read surface lost opacity after mutations");
         EvidenceServerTests.Pass("Snapshot_ModelFieldsCannotMutateCanonicalBytes");
+    }
+
+    // --- Task 4: unified mutation publisher, durable manifest, and rebaseline ---
+
+    private static readonly Type PublisherProgramType = typeof(NetGuard.Server.Program);
+
+    private static object PublisherProgramField(string name)
+    {
+        FieldInfo field = PublisherProgramType.GetField(name, BindingFlags.NonPublic | BindingFlags.Static);
+        if (field == null) throw new MissingFieldException(PublisherProgramType.FullName, name);
+        return field.GetValue(null);
+    }
+
+    private static void PublisherSetProgramField(string name, object value)
+    {
+        FieldInfo field = PublisherProgramType.GetField(name, BindingFlags.NonPublic | BindingFlags.Static);
+        if (field == null) throw new MissingFieldException(PublisherProgramType.FullName, name);
+        field.SetValue(null, value);
+    }
+
+    private static object PublisherInvokeProgram(string name, Type[] parameterTypes, object[] arguments)
+    {
+        MethodInfo method = PublisherProgramType.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static, null, parameterTypes, null);
+        if (method == null) throw new MissingMethodException(PublisherProgramType.FullName, name);
+        return method.Invoke(null, arguments);
+    }
+
+    private sealed class CountingPublisherObserver : IWatchV1PublishObserver
+    {
+        private readonly List<WatchV1PublishResult> _results = new List<WatchV1PublishResult>();
+
+        public int Count { get { return _results.Count; } }
+
+        public void OnWatchV1Published(WatchV1PublishResult result)
+        {
+            _results.Add(result);
+        }
+    }
+
+    // Counts every IWatchV1Durability call so the crash matrix can fail at each
+    // critical fault point of one publish: state temp append/flush/dispose, state
+    // replace, manifest temp append/flush/dispose, manifest replace, directory flush.
+    private sealed class FaultPublisherDurability : IWatchV1Durability
+    {
+        private readonly IWatchV1Durability _inner = new WatchV1FileDurability();
+        public readonly List<string> Operations = new List<string>();
+        public int FailAt = -1;
+
+        public void EnsureDirectory(string path) { Record("ensure"); _inner.EnsureDirectory(path); }
+        public void DeleteFile(string path) { Record("delete"); _inner.DeleteFile(path); }
+        public IWatchV1DurableFile OpenAppend(string path) { Record("open"); return new FaultFile(_inner.OpenAppend(path), this); }
+        public void AtomicReplace(string sourcePath, string destinationPath) { Record("replace"); _inner.AtomicReplace(sourcePath, destinationPath); }
+        public void SyncDirectory(string path) { Record("syncdir"); _inner.SyncDirectory(path); }
+
+        private void Record(string op)
+        {
+            if (FailAt >= 0 && FailAt == Operations.Count)
+            {
+                Operations.Add(op + "!");
+                throw new IOException("injected " + op + " failure");
+            }
+            Operations.Add(op);
+        }
+
+        private sealed class FaultFile : IWatchV1DurableFile
+        {
+            private readonly IWatchV1DurableFile _file;
+            private readonly FaultPublisherDurability _owner;
+
+            internal FaultFile(IWatchV1DurableFile file, FaultPublisherDurability owner)
+            {
+                _file = file;
+                _owner = owner;
+            }
+
+            public void Append(byte[] buffer, int offset, int count) { _owner.Record("append"); _file.Append(buffer, offset, count); }
+            public void FlushToDisk() { _owner.Record("flush"); _file.FlushToDisk(); }
+            public long Length { get { return _file.Length; } }
+            public void Truncate(long length) { _file.Truncate(length); }
+
+            public void Dispose()
+            {
+                // Release the real handle first so the injected close failure cannot leak a
+                // lock into later restart assertions inside the same process.
+                _file.Dispose();
+                if (_owner.FailAt >= 0 && _owner.FailAt == _owner.Operations.Count)
+                {
+                    _owner.Operations.Add("dispose!");
+                    throw new IOException("injected dispose failure");
+                }
+                _owner.Operations.Add("dispose");
+            }
+        }
+    }
+
+    private static string PublisherRoot(string name)
+    {
+        return StoreRoot("watch-publisher-" + name);
+    }
+
+    private static string PublisherGlobalFlat(string overrideJson)
+    {
+        return NetGuard.Server.Program.BuildEffectiveFlat(overrideJson, "{}");
+    }
+
+    // The targeted flat is the sparse override flat (TargetedPolicy.FlatJson semantics):
+    // absent fields inherit the global exactly like the live mutation paths.
+    private static WatchV1TargetedDefinition PublisherTargeted(string id, string scope, string flat)
+    {
+        WatchV1TargetedDefinition def = new WatchV1TargetedDefinition();
+        def.Id = id;
+        def.Scope = scope;
+        def.Flat = flat;
+        return def;
+    }
+
+    private static WatchV1Definitions PublisherDefs(string globalFlat)
+    {
+        return PublisherDefsCore(globalFlat, null, new WatchV1TargetedDefinition[0]);
+    }
+
+    private static WatchV1Definitions PublisherDefs(string globalFlat, params WatchV1TargetedDefinition[] targeted)
+    {
+        return PublisherDefsCore(globalFlat, null, targeted);
+    }
+
+    private static WatchV1Definitions PublisherDefsWithDept(string globalFlat, string[] deptPairs,
+        params WatchV1TargetedDefinition[] targeted)
+    {
+        return PublisherDefsCore(globalFlat, deptPairs, targeted);
+    }
+
+    private static WatchV1Definitions PublisherDefsCore(string globalFlat, string[] deptPairs,
+        WatchV1TargetedDefinition[] targeted)
+    {
+        WatchV1Definitions defs = new WatchV1Definitions();
+        defs.GlobalFlat = globalFlat;
+        defs.Targeted = new List<WatchV1TargetedDefinition>(targeted == null ? new WatchV1TargetedDefinition[0] : targeted);
+        Dictionary<string, string> dept = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (deptPairs != null)
+        {
+            for (int i = 0; i + 1 < deptPairs.Length; i += 2) dept[deptPairs[i]] = deptPairs[i + 1];
+        }
+        defs.DeptTags = dept;
+        return defs;
+    }
+
+    private static WatchV1DeviceIdentity PublisherIdentity(string deviceId, string username, string ip)
+    {
+        return new WatchV1DeviceIdentity(deviceId, deviceId.ToLowerInvariant(), username, ip, 0, 0, 1);
+    }
+
+    private static WatchV1DeviceIdentity[] PublisherDevices(params string[] deviceIds)
+    {
+        List<WatchV1DeviceIdentity> devices = new List<WatchV1DeviceIdentity>();
+        for (int i = 0; i < deviceIds.Length; i++)
+            devices.Add(PublisherIdentity(deviceIds[i], "", "10.66.0." + (i + 1)));
+        return devices.ToArray();
+    }
+
+    private static bool PublisherContains(string[] values, string value)
+    {
+        for (int i = 0; i < values.Length; i++) if (values[i] == value) return true;
+        return false;
+    }
+
+    private static bool PublisherIsStripeOrdered(string[] ids)
+    {
+        for (int i = 1; i < ids.Length; i++)
+        {
+            int prev = WatchV1Fnv.Hash32(ids[i - 1]) % 16;
+            int cur = WatchV1Fnv.Hash32(ids[i]) % 16;
+            if (prev != cur)
+            {
+                if (prev > cur) return false;
+            }
+            else if (string.CompareOrdinal(ids[i - 1], ids[i]) >= 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void Publisher_AllMutationRoutesAdvanceExactlyOnce()
+    {
+        string root = PublisherRoot("routes");
+        string globalA = PublisherGlobalFlat("{}");
+        string globalB = PublisherGlobalFlat("{\"opacity\":200}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001,PC-002", "{\"opacity\":111}");
+        WatchV1DeviceIdentity[] devices = PublisherDevices("PC-001", "PC-002", "PC-003");
+        CountingPublisherObserver observer = new CountingPublisherObserver();
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        publisher.RegisterObserver(observer);
+        Expect(!publisher.IsUsable, "a fresh publisher must not be usable before migration or recovery");
+
+        WatchV1PublishResult migrated = publisher.MigrateFromLegacy(
+            PublisherDefs(globalA, t1), devices, 40, 57);
+        Expect(migrated.Generation.Value == Math.Max(0, Math.Max(40, 57)) + 1L,
+            "migration generation must start above every legacy revision");
+        Expect(migrated.LegacyRev == 57 && !migrated.LegacyRevAdvanced,
+            "migration seeds the compat rev above every legacy rev without incrementing");
+        Expect(observer.Count == 1, "migration must notify exactly once");
+        Expect(migrated.AffectedDeviceIds.Length == 3 && PublisherIsStripeOrdered(migrated.AffectedDeviceIds),
+            "migration must affect every registered device in stripe order");
+        string pc1HashAt58 = publisher.LookupEffective("PC-001").EffectiveHash;
+        string defaultHashAt58 = publisher.LookupEffective("PC-003").EffectiveHash;
+        Expect(publisher.LookupEffective("PC-001").PolicyId == "pol-t1" && publisher.LookupEffective("PC-002").PolicyId == "pol-t1",
+            "the targeted scope match is wrong");
+        Expect(publisher.LookupEffective("PC-003").PolicyId == "pol-default-01", "the default policy id is wrong");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 58L && publisher.LookupEffective("PC-002").EffectiveRev == 58L &&
+               publisher.LookupEffective("PC-003").EffectiveRev == 58L,
+            "migration must stamp every registered device with the rebaseline revision");
+
+        // (a) fleet-wide update / non-saveOnly global save: only the default device's content changes
+        WatchV1PublishResult globalUpdate = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+            PublisherDefs(globalB, t1));
+        Expect(globalUpdate.Generation.Value == 59L, "a global update must allocate exactly one revision");
+        Expect(globalUpdate.LegacyRev == 58 && globalUpdate.LegacyRevAdvanced,
+            "a legacy-visible global update must increment the compat rev exactly once");
+        Expect(globalUpdate.ChangedDeviceIds.Length == 1 && PublisherContains(globalUpdate.ChangedDeviceIds, "PC-003"),
+            "the default device must be the only changed device");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 59L, "the default device must follow the global update");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 58L && publisher.LookupEffective("PC-002").EffectiveRev == 58L,
+            "targeted devices with unchanged content must keep their revisions");
+        Expect(globalUpdate.AffectedDeviceIds.Length == 3 && PublisherIsStripeOrdered(globalUpdate.AffectedDeviceIds),
+            "a global update must wake every device in stripe order");
+
+        // (b) targeted upsert with a content change
+        WatchV1TargetedDefinition t1b = PublisherTargeted("pol-t1", "PC-001,PC-002", "{\"opacity\":112}");
+        WatchV1PublishResult upsert = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t1"),
+            PublisherDefs(globalB, t1b));
+        Expect(upsert.Generation.Value == 60L, "a targeted upsert must allocate exactly one revision");
+        Expect(upsert.LegacyRev == 59, "the compat rev must advance exactly once per legacy-visible mutation");
+        Expect(upsert.ChangedDeviceIds.Length == 2 && PublisherIsStripeOrdered(upsert.ChangedDeviceIds) &&
+               PublisherContains(upsert.ChangedDeviceIds, "PC-001") && PublisherContains(upsert.ChangedDeviceIds, "PC-002"),
+            "the upsert must change both matched devices in stripe order");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 60L && publisher.LookupEffective("PC-002").EffectiveRev == 60L,
+            "both matched devices must take the new revision");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 59L, "unrelated devices must keep their effectiveRev");
+
+        // (c) scope narrowing: the dropped device falls back, the kept device is only woken
+        WatchV1TargetedDefinition t1c = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":112}");
+        WatchV1PublishResult narrowed = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t1"),
+            PublisherDefs(globalB, t1c));
+        Expect(narrowed.Generation.Value == 61L, "scope narrowing must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-002").EffectiveRev == 61L && publisher.LookupEffective("PC-002").PolicyId == "pol-default-01",
+            "the dropped device must be woken with a new revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 60L,
+            "a still-matched device with unchanged content keeps its revision");
+        Expect(PublisherContains(narrowed.AffectedDeviceIds, "PC-001") && PublisherContains(narrowed.AffectedDeviceIds, "PC-002"),
+            "the old and new scope union must both be affected");
+        Expect(narrowed.ChangedDeviceIds.Length == 1 && PublisherContains(narrowed.ChangedDeviceIds, "PC-002"),
+            "only the dropped device actually changed");
+
+        // (d) targeted delete: the last matched device falls back
+        WatchV1PublishResult deleted = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedDelete, "policy/targeted", "pol-t1"),
+            PublisherDefs(globalB));
+        Expect(deleted.Generation.Value == 62L, "a targeted delete must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 62L && publisher.LookupEffective("PC-001").PolicyId == "pol-default-01",
+            "the deleted policy device must fall back to the default");
+        Expect(deleted.AffectedDeviceIds.Length == 1 && PublisherContains(deleted.AffectedDeviceIds, "PC-001"),
+            "the delete must wake the old scope");
+        Expect(publisher.LookupEffective("PC-002").EffectiveRev == 61L && publisher.LookupEffective("PC-003").EffectiveRev == 59L,
+            "unrelated devices must keep their revisions");
+
+        // (e) department set / modify / clear
+        WatchV1TargetedDefinition t2 = PublisherTargeted("pol-t2", "dept:dept-finance", "{\"fontSize\":20}");
+        WatchV1PublishResult deptPolicy = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t2"),
+            PublisherDefs(globalB, t2));
+        Expect(deptPolicy.Generation.Value == 63L, "a dept-scoped upsert must allocate a revision even with no tagged device");
+        Expect(deptPolicy.ChangedDeviceIds.Length == 0 && deptPolicy.AffectedDeviceIds.Length == 0,
+            "an unpopulated dept policy wakes nobody");
+        WatchV1PublishResult deptSet = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.DepartmentChange, "policy/dept", ""),
+            PublisherDefsWithDept(globalB, new string[] { "PC-002", "dept-finance" }, t2));
+        Expect(deptSet.Generation.Value == 64L, "setting a department tag must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-002").EffectiveRev == 64L && publisher.LookupEffective("PC-002").PolicyId == "pol-t2",
+            "the tagged device must match the dept policy");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 62L && publisher.LookupEffective("PC-003").EffectiveRev == 59L,
+            "unrelated devices must keep their revisions");
+        WatchV1PublishResult deptClear = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.DepartmentChange, "policy/dept", ""),
+            PublisherDefs(globalB, t2));
+        Expect(deptClear.Generation.Value == 65L, "clearing a department tag must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-002").EffectiveRev == 65L && publisher.LookupEffective("PC-002").PolicyId == "pol-default-01",
+            "clearing the tag must fall back to the default");
+
+        // (f) screenshot override over the targeted policies
+        WatchV1TargetedDefinition t3 = PublisherTargeted("pol-t3", "PC-003", "{\"screenshotPolicy\":\"allow\"}");
+        WatchV1PublishResult shotUpsert = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t3"),
+            PublisherDefs(globalB, t2, t3));
+        Expect(shotUpsert.Generation.Value == 66L, "a screenshot-scoped upsert must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 66L && publisher.LookupEffective("PC-003").PolicyId == "pol-t3",
+            "the screenshot-scoped device must take the new revision");
+        WatchV1TargetedDefinition t3b = PublisherTargeted("pol-t3", "PC-003", "{\"screenshotPolicy\":\"block\"}");
+        WatchV1PublishResult shotOverride = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.ScreenshotOverride, "policy/screenshot", ""),
+            PublisherDefs(globalB, t2, t3b));
+        Expect(shotOverride.Generation.Value == 67L, "a screenshot override must allocate exactly one revision");
+        Expect(shotOverride.ChangedDeviceIds.Length == 1 && PublisherContains(shotOverride.ChangedDeviceIds, "PC-003"),
+            "only the overridden device changes");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 67L, "the overridden device must take the new revision");
+
+        // (g) global rollback restores the historical hash with a higher revision
+        WatchV1PublishResult globalRollback = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/rollback"),
+            PublisherDefs(globalA, t2, t3b));
+        Expect(globalRollback.Generation.Value == 68L, "a global rollback must allocate a higher revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 68L && publisher.LookupEffective("PC-002").EffectiveRev == 68L &&
+               publisher.LookupEffective("PC-003").EffectiveRev == 68L,
+            "the global rollback must wake every default device with a new revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveHash == defaultHashAt58,
+            "a rollback must legally restore the historical hash with a higher revision");
+
+        // (h) targeted rollback: the historical policy returns under a higher revision
+        WatchV1TargetedDefinition t1Back = PublisherTargeted("pol-t1", "PC-001,PC-002", "{\"opacity\":111}");
+        WatchV1PublishResult targetedRollback = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/rollback", "pol-t1"),
+            PublisherDefs(globalA, t2, t3b, t1Back));
+        Expect(targetedRollback.Generation.Value == 69L, "a targeted rollback must allocate a higher revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 69L && publisher.LookupEffective("PC-002").EffectiveRev == 69L,
+            "the targeted rollback must wake both devices");
+        Expect(publisher.LookupEffective("PC-001").EffectiveHash == pc1HashAt58,
+            "the targeted rollback must legally restore the historical revision content");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 68L, "unrelated devices must keep their revisions");
+
+        // (i) re-registration: a same-content identity rebind still allocates a new revision
+        WatchV1DeviceIdentity pc1Same = PublisherIdentity("PC-001", "", "10.66.0.1");
+        Expect(!publisher.RequiresRebind(pc1Same), "an unchanged identity must not require a rebind");
+        WatchV1PublishResult rebindNoOp = publisher.Rebind(pc1Same,
+            PublisherDefs(globalA, t2, t3b, t1Back));
+        Expect(rebindNoOp.NoOp && rebindNoOp.Generation.Value == 69L, "an identical rebind must be a no-op");
+        WatchV1DeviceIdentity pc1Renamed = new WatchV1DeviceIdentity("PC-001", "pc-001", "alice", "10.66.0.1", 0, 0, 1);
+        WatchV1PublishResult rebindRenamed = publisher.Rebind(pc1Renamed,
+            PublisherDefs(globalA, t2, t3b, t1Back));
+        Expect(rebindRenamed.Generation.Value == 70L, "a re-registration must allocate exactly one revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 70L,
+            "a same-content identity rebind must still allocate a new revision");
+        Expect(publisher.LookupEffective("PC-001").EffectiveHash == pc1HashAt58,
+            "the identity rebind must not change the content hash");
+        Expect(!rebindRenamed.LegacyRevAdvanced && publisher.LegacyRev == 68,
+            "a rebind that does not change effective content must not increment the compat rev");
+
+        // (j) a rebind that does change effective content increments the compat rev
+        WatchV1TargetedDefinition t4 = PublisherTargeted("pol-t4", "alice", "{\"fontSize\":21}");
+        WatchV1PublishResult userPolicy = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t4"),
+            PublisherDefs(globalA, t2, t3b, t1Back, t4));
+        Expect(userPolicy.Generation.Value == 71L, "a username-scoped upsert must allocate exactly one revision");
+        WatchV1PublishResult deleteT3 = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedDelete, "policy/targeted", "pol-t3"),
+            PublisherDefs(globalA, t2, t1Back, t4));
+        Expect(deleteT3.Generation.Value == 72L, "the delete must allocate exactly one revision");
+        WatchV1DeviceIdentity pc3Alice = new WatchV1DeviceIdentity("PC-003", "pc-003", "alice", "10.66.0.3", 0, 0, 1);
+        WatchV1PublishResult rebindChanged = publisher.Rebind(pc3Alice,
+            PublisherDefs(globalA, t2, t1Back, t4));
+        Expect(rebindChanged.Generation.Value == 73L, "an identity rebind that changes content must allocate a revision");
+        Expect(rebindChanged.LegacyRevAdvanced && publisher.LegacyRev == 71,
+            "a rebind that changes the device's effective content must increment the compat rev");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 73L && publisher.LookupEffective("PC-003").PolicyId == "pol-t4",
+            "the rebind must re-resolve the device");
+
+        Expect(observer.Count == 16, "every actual mutation must notify exactly once (got " + observer.Count + ")");
+
+        // restart: recovery must not increase the generation
+        WatchV1Publisher restarted = new WatchV1Publisher(root, null);
+        Expect(restarted.HasPersistedState, "the manifest must be durable");
+        restarted.Recover(PublisherDefs(globalA, t2, t1Back, t4));
+        Expect(restarted.IsUsable, "recovery after restart must be usable");
+        Expect(restarted.Generation.Value == 73L, "a process restart must not increase the generation");
+        Expect(restarted.LegacyRev == 71, "a process restart must not change the compat rev");
+        string[] allDevices = new string[] { "PC-001", "PC-002", "PC-003" };
+        for (int i = 0; i < allDevices.Length; i++)
+        {
+            WatchV1EffectiveTuple beforeTuple = publisher.LookupEffective(allDevices[i]);
+            WatchV1EffectiveTuple afterTuple = restarted.LookupEffective(allDevices[i]);
+            Expect(afterTuple.PolicyId == beforeTuple.PolicyId && afterTuple.EffectiveRev == beforeTuple.EffectiveRev &&
+                   afterTuple.EffectiveHash == beforeTuple.EffectiveHash && afterTuple.LegacyRev == beforeTuple.LegacyRev &&
+                   afterTuple.LegacyHash == beforeTuple.LegacyHash,
+                   "restart changed the tuple of " + allDevices[i]);
+        }
+        EvidenceServerTests.Pass("Publisher_AllMutationRoutesAdvanceExactlyOnce");
+    }
+
+    private static void Publisher_NoOpAndSaveOnlyDoNotAdvance()
+    {
+        string root = PublisherRoot("noop");
+        string global = PublisherGlobalFlat("{}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":111}");
+        WatchV1DeviceIdentity[] devices = PublisherDevices("PC-001", "PC-002");
+        CountingPublisherObserver observer = new CountingPublisherObserver();
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        publisher.RegisterObserver(observer);
+        publisher.MigrateFromLegacy(PublisherDefs(global, t1), devices, 40, 41);
+        PolicyGeneration before = publisher.Generation;
+        int legacyBefore = publisher.LegacyRev;
+        Expect(observer.Count == 1, "only the migration has notified so far");
+
+        // fully identical rewrite: only the update timestamp and whitespace differ
+        string retimedGlobal = WithUpdatedAt(global, "1999-01-01 00:00:00");
+        WatchV1TargetedDefinition t1Same = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":111}");
+        WatchV1PublishResult identical = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t1"),
+            PublisherDefs(retimedGlobal, t1Same));
+        Expect(identical.NoOp, "a fully identical rewrite must be a no-op");
+        Expect(identical.Generation.Value == before.Value, "a no-op must not allocate a revision");
+        Expect(!identical.LegacyRevAdvanced && publisher.LegacyRev == legacyBefore, "a no-op must not increment the compat rev");
+        Expect(identical.AffectedDeviceIds.Length == 0 && identical.ChangedDeviceIds.Length == 0,
+            "a no-op must wake nobody");
+        Expect(observer.Count == 1, "a no-op must not notify");
+
+        // delete of a nonexistent id
+        WatchV1PublishResult deleteMissing = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedDelete, "policy/targeted", "pol-missing"),
+            PublisherDefs(retimedGlobal, t1Same));
+        Expect(deleteMissing.NoOp && deleteMissing.Generation.Value == before.Value,
+            "deleting a nonexistent id must not allocate a revision");
+
+        // identical global rewrite with reformatted whitespace
+        string spacedGlobal = global.Replace("\":", "\" : ");
+        WatchV1PublishResult spaced = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+            PublisherDefs(spacedGlobal, t1Same));
+        Expect(spaced.NoOp && spaced.Generation.Value == before.Value,
+            "a display-only reformat must not allocate a revision");
+
+        // saveOnly: the console saveOnly route never reaches a policy mutation path
+        object savedUi = PublisherProgramField("_uiPoliciesJson");
+        try
+        {
+            int legacyRevBefore = (int)PublisherProgramField("_policyRev");
+            PublisherInvokeProgram("SaveUiPolicies", new Type[] { typeof(string) },
+                new object[] { "{\"id\":\"pol-saveonly\",\"name\":\"SaveOnly Draft\"}" });
+            Expect((int)PublisherProgramField("_policyRev") == legacyRevBefore, "saveOnly must not increment the legacy rev");
+            Expect(publisher.Generation.Value == before.Value, "saveOnly must not allocate a policy revision");
+        }
+        finally
+        {
+            PublisherSetProgramField("_uiPoliciesJson", savedUi);
+        }
+
+        // pure key rotation must not allocate a policy revision
+        FakeWatchClock clock = new FakeWatchClock();
+        clock.Ms = BaseWatchTime();
+        WatchV1CredentialStore store = new WatchV1CredentialStore(StoreRoot("watch-publisher-noop-rotate"), clock, null,
+            SeedOf("PC-001", "key-001", WatchSecret()));
+        string rotateError;
+        Expect(store.Rotate("PC-001", "key-002", DeviceSecretOf(0xB1), out rotateError), "rotate failed: " + rotateError);
+        Expect(publisher.Generation.Value == before.Value, "a pure key rotation must not allocate a policy revision");
+
+        // unchanged identity heartbeats are no-ops
+        Expect(!publisher.RequiresRebind(devices[0]), "an unchanged identity must not require a rebind");
+        WatchV1PublishResult rebindNoOp = publisher.Rebind(devices[0], PublisherDefs(global, t1));
+        Expect(rebindNoOp.NoOp && rebindNoOp.Generation.Value == before.Value,
+            "an identical rebind must not allocate a revision");
+        Expect(observer.Count == 1, "no-op rebinds must not notify");
+
+        // unrelated devices keep their revisions through all of the above
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 42L && publisher.LookupEffective("PC-002").EffectiveRev == 42L,
+            "no-op routes must keep every device's effectiveRev");
+        Expect(publisher.LegacyRev == 41, "no-op routes must keep the compat rev");
+        EvidenceServerTests.Pass("Publisher_NoOpAndSaveOnlyDoNotAdvance");
+    }
+
+    private static void Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes()
+    {
+        string root = PublisherRoot("wake");
+        string globalA = PublisherGlobalFlat("{}");
+        string globalB = PublisherGlobalFlat("{\"opacity\":200}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001,PC-002", "{\"opacity\":111}");
+        WatchV1DeviceIdentity[] devices = PublisherDevices("PC-001", "PC-002", "PC-003");
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        publisher.MigrateFromLegacy(PublisherDefs(globalA, t1), devices, 0, 0);
+        string pc1HashAtGen1 = publisher.LookupEffective("PC-001").EffectiveHash;
+        string pc2HashAtGen1 = publisher.LookupEffective("PC-002").EffectiveHash;
+        string pc3HashAtGen1 = publisher.LookupEffective("PC-003").EffectiveHash;
+
+        // targeted delete wakes the complete old scope, the new scope is empty
+        WatchV1PublishResult deleted = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedDelete, "policy/targeted", "pol-t1"),
+            PublisherDefs(globalA));
+        Expect(deleted.Generation.Value == 2L, "the delete must allocate exactly one revision");
+        Expect(deleted.AffectedDeviceIds.Length == 2 && PublisherContains(deleted.AffectedDeviceIds, "PC-001") &&
+               PublisherContains(deleted.AffectedDeviceIds, "PC-002") && PublisherIsStripeOrdered(deleted.AffectedDeviceIds),
+            "the delete must wake the whole old scope");
+        Expect(deleted.ChangedDeviceIds.Length == 2, "both old-scope devices fall back to the default");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 1L, "the delete must not touch unrelated devices");
+
+        // a global change so the rollback below actually changes content
+        WatchV1PublishResult globalChange = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+            PublisherDefs(globalB));
+        Expect(globalChange.Generation.Value == 3L, "the global change must allocate exactly one revision");
+        Expect(globalChange.AffectedDeviceIds.Length == 3 && PublisherIsStripeOrdered(globalChange.AffectedDeviceIds),
+            "a global change must wake every device");
+
+        // global rollback restores the historical hash under a higher revision
+        WatchV1PublishResult globalRollback = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/rollback"),
+            PublisherDefs(globalA));
+        Expect(globalRollback.Generation.Value == 4L, "the global rollback must allocate a higher revision");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 4L && publisher.LookupEffective("PC-003").EffectiveHash == pc3HashAtGen1,
+            "the global rollback must restore the historical hash with a higher revision");
+
+        // targeted rollback: the historical policy returns and wakes its old and new scopes
+        WatchV1PublishResult targetedRollback = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/rollback", "pol-t1"),
+            PublisherDefs(globalA, t1));
+        Expect(targetedRollback.Generation.Value == 5L, "the targeted rollback must allocate a higher revision");
+        Expect(targetedRollback.AffectedDeviceIds.Length == 2 && PublisherContains(targetedRollback.AffectedDeviceIds, "PC-001") &&
+               PublisherContains(targetedRollback.AffectedDeviceIds, "PC-002"),
+            "the targeted rollback must wake both newly matched devices");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 5L && publisher.LookupEffective("PC-001").EffectiveHash == pc1HashAtGen1,
+            "the targeted rollback must restore the historical revision content");
+        Expect(publisher.LookupEffective("PC-002").EffectiveRev == 5L && publisher.LookupEffective("PC-002").EffectiveHash == pc2HashAtGen1,
+            "the targeted rollback must restore the historical revision content");
+        Expect(publisher.LookupEffective("PC-003").EffectiveRev == 4L, "unrelated devices must keep their revisions");
+
+        // department set / clear wake the device through the old and new resolution
+        WatchV1TargetedDefinition t2 = PublisherTargeted("pol-t2", "dept:dept-x", "{\"fontSize\":20}");
+        WatchV1PublishResult deptPolicy = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted", "pol-t2"),
+            PublisherDefs(globalA, t1, t2));
+        Expect(deptPolicy.Generation.Value == 6L, "the dept-scoped upsert must allocate a revision");
+        Expect(deptPolicy.AffectedDeviceIds.Length == 0 && deptPolicy.ChangedDeviceIds.Length == 0,
+            "an unpopulated dept policy wakes nobody");
+        WatchV1PublishResult deptSet = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.DepartmentChange, "policy/dept", ""),
+            PublisherDefsWithDept(globalA, new string[] { "PC-003", "dept-x" }, t1, t2));
+        Expect(deptSet.Generation.Value == 7L, "setting the department tag must allocate a revision");
+        Expect(deptSet.AffectedDeviceIds.Length == 3, "a department change wakes every device");
+        Expect(deptSet.ChangedDeviceIds.Length == 1 && PublisherContains(deptSet.ChangedDeviceIds, "PC-003"),
+            "only the tagged device changes");
+        Expect(publisher.LookupEffective("PC-003").PolicyId == "pol-t2" && publisher.LookupEffective("PC-003").EffectiveRev == 7L,
+            "the tagged device must match the dept policy");
+        WatchV1PublishResult deptClear = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.DepartmentChange, "policy/dept", ""),
+            PublisherDefs(globalA, t1, t2));
+        Expect(deptClear.Generation.Value == 8L, "clearing the department tag must allocate a revision");
+        Expect(deptClear.ChangedDeviceIds.Length == 1 && PublisherContains(deptClear.ChangedDeviceIds, "PC-003"),
+            "only the untagged device changes");
+        Expect(publisher.LookupEffective("PC-003").PolicyId == "pol-default-01" && publisher.LookupEffective("PC-003").EffectiveRev == 8L,
+            "clearing the tag must fall back to the default");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 5L && publisher.LookupEffective("PC-002").EffectiveRev == 5L,
+            "unrelated devices must keep their revisions");
+        EvidenceServerTests.Pass("Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes");
+    }
+
+    private static void Publisher_MigrationStartsAboveEveryLegacyRevision()
+    {
+        string root = PublisherRoot("migrate");
+        string global = PublisherGlobalFlat("{}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":111}");
+        WatchV1DeviceIdentity[] devices = PublisherDevices("PC-001", "PC-002");
+        WatchV1Definitions defs = PublisherDefs(global, t1);
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        WatchV1PublishResult migrated = publisher.MigrateFromLegacy(defs, devices, 40, 57);
+        long watchHighWater = 0;
+        Expect(migrated.Generation.Value == Math.Max(watchHighWater, Math.Max(40, 57)) + 1L,
+            "migration must start above every legacy revision");
+        Expect(migrated.LegacyRev == 57 && !migrated.LegacyRevAdvanced,
+            "migration seeds the compat rev without incrementing");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 58L && publisher.LookupEffective("PC-002").EffectiveRev == 58L,
+            "every registered device starts at the rebaseline revision");
+        Expect(publisher.LookupEffective("PC-001").LegacyRev == 57 && publisher.LookupEffective("PC-002").LegacyRev == 57,
+            "the compat rev is seeded from the highest legacy rev");
+
+        // a legacy-visible mutation then increments the compat rev exactly once
+        WatchV1PublishResult changed = publisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+            PublisherDefs(PublisherGlobalFlat("{\"opacity\":200}"), t1));
+        Expect(changed.Generation.Value == 59L && changed.LegacyRev == 58 && changed.LegacyRevAdvanced,
+            "the next legacy-visible mutation must increment the compat rev exactly once");
+
+        // re-migration on the live instance floors at the existing watch high-water
+        WatchV1PublishResult remigrated = publisher.MigrateFromLegacy(defs, devices, 45, 57);
+        Expect(remigrated.Generation.Value == Math.Max(59, Math.Max(45, 57)) + 1L,
+            "re-migration must floor at the existing watch high-water");
+        Expect(remigrated.LegacyRev == 58, "re-migration must not lower the compat rev");
+        Expect(publisher.LookupEffective("PC-001").EffectiveRev == 60L && publisher.LookupEffective("PC-002").EffectiveRev == 60L,
+            "re-migration re-stamps every device");
+
+        // a fresh publisher instance floors at the durable manifest generation
+        WatchV1Publisher fresh = new WatchV1Publisher(root, null);
+        Expect(fresh.HasPersistedState, "the manifest must be durable");
+        WatchV1PublishResult refloored = fresh.MigrateFromLegacy(defs, devices, 45, 57);
+        Expect(refloored.Generation.Value == Math.Max(60, Math.Max(45, 57)) + 1L,
+            "migration must floor at the durable generation high-water");
+
+        // int64 generations never wrap or truncate near the int32 exhaustion boundary
+        string rootBig = PublisherRoot("migrate-int64");
+        WatchV1Publisher big = new WatchV1Publisher(rootBig, null);
+        int near = int.MaxValue - 5;
+        WatchV1PublishResult bigMigrated = big.MigrateFromLegacy(defs, devices, near, 100);
+        Expect(bigMigrated.Generation.Value == (long)int.MaxValue - 4,
+            "the v1 generation must exceed the int32 legacy namespace without truncation");
+        Expect(bigMigrated.LegacyRev == near, "the compat rev must seed at the highest legacy rev");
+        long generation = bigMigrated.Generation.Value;
+        for (int i = 0; i < 5; i++)
+        {
+            WatchV1PublishResult step = big.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":" + (150 + i) + "}"), t1));
+            Expect(step.Generation.Value == generation + 1 + i,
+                "the v1 generation must keep advancing beyond int32");
+            Expect(step.LegacyRev == near + 1 + i,
+                "the compat rev must advance exactly once per legacy-visible mutation");
+        }
+        Expect(big.Generation.Value == (long)int.MaxValue + 1, "the generation must pass int.MaxValue as int64");
+        Expect(big.LegacyRev == int.MaxValue, "the compat rev must reach int.MaxValue without wrapping");
+        ExpectReject(delegate
+        {
+            big.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":199}"), t1));
+        }, "a mutation that would wrap the compat rev must fail the publish");
+        ExpectReject(delegate
+        {
+            big.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":198}"), t1));
+        }, "the next publish must keep failing while the compat rev is exhausted");
+        Expect(big.Generation.Value == (long)int.MaxValue + 1, "a failed publish must not advance the generation");
+        Expect(big.LegacyRev == int.MaxValue, "a failed publish must not change the compat rev");
+        Expect(big.IsUsable, "the committed generation must stay readable when the compat rev is exhausted");
+
+        // restart recovers the complete generation without increasing R
+        WatchV1Publisher recovered = new WatchV1Publisher(rootBig, null);
+        recovered.Recover(PublisherDefs(PublisherGlobalFlat("{\"opacity\":154}"), t1));
+        Expect(recovered.IsUsable && recovered.Generation.Value == (long)int.MaxValue + 1,
+            "a restart must not increase the generation");
+        Expect(recovered.LegacyRev == int.MaxValue, "a restart must not change the compat rev");
+        EvidenceServerTests.Pass("Publisher_MigrationStartsAboveEveryLegacyRevision");
+    }
+
+    private static void Publisher_CrashRestoresOnlyCompleteGeneration()
+    {
+        string globalA = PublisherGlobalFlat("{}");
+        string globalB = PublisherGlobalFlat("{\"opacity\":200}");
+        string globalC = PublisherGlobalFlat("{\"opacity\":210}");
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", "{\"opacity\":111}");
+        WatchV1DeviceIdentity[] devices = PublisherDevices("PC-001", "PC-002");
+        WatchV1Definitions defsBase = PublisherDefs(globalA, t1);
+        WatchV1Definitions defsUpdated = PublisherDefs(globalB, t1);
+        WatchV1Definitions defsThird = PublisherDefs(globalC, t1);
+
+        // learn the deterministic publish operation layout from one clean run
+        string layoutRoot = PublisherRoot("crash-layout");
+        FaultPublisherDurability layoutDurability = new FaultPublisherDurability();
+        WatchV1Publisher layoutPublisher = new WatchV1Publisher(layoutRoot, layoutDurability);
+        layoutPublisher.MigrateFromLegacy(defsBase, devices, 40, 57);
+        int migrationOps = layoutDurability.Operations.Count;
+        string defaultHashA = layoutPublisher.LookupEffective("PC-002").EffectiveHash;
+        WatchV1PublishResult layoutPublish = layoutPublisher.Publish(
+            new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"), defsUpdated);
+        Expect(layoutPublish.Generation.Value == 59L, "the layout publish failed");
+        int totalOps = layoutDurability.Operations.Count;
+        string[] expectedCritical = new string[] {
+            "ensure", "delete", "open", "append", "flush", "dispose", "replace",
+            "delete", "open", "append", "flush", "dispose", "replace", "syncdir" };
+        int lastCritical = -1;
+        for (int i = migrationOps; i < totalOps; i++)
+        {
+            if (layoutDurability.Operations[i] == "syncdir") lastCritical = i - migrationOps;
+        }
+        Expect(lastCritical == expectedCritical.Length - 1,
+            "the publish layout must end with the manifest replace and the directory flush (last critical op " + lastCritical + ")");
+        for (int i = 0; i < expectedCritical.Length; i++)
+        {
+            Expect(layoutDurability.Operations[migrationOps + i] == expectedCritical[i],
+                "publish op " + i + " is " + layoutDurability.Operations[migrationOps + i] + " instead of " + expectedCritical[i]);
+        }
+        string defaultHashB = layoutPublisher.LookupEffective("PC-002").EffectiveHash;
+        Expect(defaultHashA != defaultHashB, "the crash matrix needs a content-changing publish");
+
+        // fault matrix: fail at each critical durability point, restart, and require that
+        // only a complete old or new generation recovers
+        for (int fault = 0; fault <= lastCritical; fault++)
+        {
+            string root = PublisherRoot("crash-" + fault);
+            FaultPublisherDurability durability = new FaultPublisherDurability();
+            WatchV1Publisher publisher = new WatchV1Publisher(root, durability);
+            WatchV1PublishResult migrated = publisher.MigrateFromLegacy(defsBase, devices, 40, 57);
+            Expect(migrated.Generation.Value == 58L, "fault " + fault + ": the clean migration failed");
+            durability.FailAt = migrationOps + fault;
+            ExpectReject(delegate
+            {
+                publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"), defsUpdated);
+            }, "fault " + fault + " (" + expectedCritical[fault] + ") did not fail the publish");
+            Expect(!publisher.IsUsable, "fault " + fault + ": a failed publish must fail closed until recovery");
+            Expect(publisher.Generation.Value == 58L, "fault " + fault + ": a failed publish advanced the in-memory generation");
+
+            WatchV1Publisher restarted = new WatchV1Publisher(root, null);
+            Expect(restarted.HasPersistedState, "fault " + fault + ": the manifest must exist");
+            restarted.Recover(defsUpdated);
+            Expect(restarted.IsUsable, "fault " + fault + ": recovery must yield a complete generation");
+            long generation = restarted.Generation.Value;
+            Expect(generation == 58L || generation == 59L,
+                "fault " + fault + ": recovered generation " + generation + " is neither the old nor the new generation");
+            if (generation == 58L)
+            {
+                Expect(restarted.LegacyRev == 57, "fault " + fault + ": old generation compat rev is wrong");
+                Expect(restarted.LookupEffective("PC-002").EffectiveRev == 58L, "fault " + fault + ": old generation rev is wrong");
+                Expect(restarted.LookupEffective("PC-002").EffectiveHash == defaultHashA, "fault " + fault + ": old generation hash is wrong");
+            }
+            else
+            {
+                Expect(restarted.LegacyRev == 58, "fault " + fault + ": new generation compat rev is wrong");
+                Expect(restarted.LookupEffective("PC-002").EffectiveRev == 59L, "fault " + fault + ": new generation rev is wrong");
+                Expect(restarted.LookupEffective("PC-002").EffectiveHash == defaultHashB, "fault " + fault + ": new generation hash is wrong");
+            }
+            Expect(restarted.LookupEffective("PC-001").EffectiveRev == 58L && restarted.LookupEffective("PC-001").PolicyId == "pol-t1",
+                "fault " + fault + ": the targeted device must be consistent in both generations");
+
+            WatchV1PublishResult next = restarted.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"), defsThird);
+            Expect(next.Generation.Value == generation + 1,
+                "fault " + fault + ": a publish after recovery must advance from the recovered generation");
+            Expect(restarted.IsUsable, "fault " + fault + ": the publisher must stay usable after recovery");
+        }
+
+        // half generation: a corrupted state file under a complete manifest rejects v1 admission
+        string corruptRoot = PublisherRoot("crash-corrupt");
+        WatchV1Publisher cleanPublisher = new WatchV1Publisher(corruptRoot, null);
+        cleanPublisher.MigrateFromLegacy(defsBase, devices, 40, 57);
+        cleanPublisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"), defsUpdated);
+        string stateFile = Path.Combine(corruptRoot, "policy-state-59.bin");
+        Expect(File.Exists(stateFile), "the new generation state file must exist");
+        byte[] stateBytes = File.ReadAllBytes(stateFile);
+        stateBytes[stateBytes.Length - 1] ^= 0x01;
+        File.WriteAllBytes(stateFile, stateBytes);
+        WatchV1Publisher corrupt = new WatchV1Publisher(corruptRoot, null);
+        ExpectReject(delegate { corrupt.Recover(defsUpdated); }, "a corrupted generation state file was accepted");
+        Expect(!corrupt.IsUsable, "a half generation must reject v1 admission");
+
+        // the legacy path keeps working while v1 admission is closed
+        object savedCurrent = PublisherProgramField("_currentConfigJson");
+        object savedCached = PublisherProgramField("_cachedConfigBytes");
+        object savedKv = PublisherProgramField("_globalKvBytes");
+        object savedPolicyRev = PublisherProgramField("_policyRev");
+        object savedPolicyHash = PublisherProgramField("_policyHash");
+        object savedPolicyUpdatedAt = PublisherProgramField("_policyUpdatedAt");
+        object savedTargeted = PublisherProgramField("_targetedPolicies");
+        object savedPolicyDataVersion = PublisherProgramField("_policyDataVersion");
+        object savedRegistryDataVersion = PublisherProgramField("_registryDataVersion");
+        object savedRegistryDirty = PublisherProgramField("_registryDirty");
+        try
+        {
+            PublisherSetProgramField("_watchPolicyPublisher", corrupt);
+            string legacyFlat = NetGuard.Server.Program.BuildEffectiveFlat("{\"opacity\":77}", "{}");
+            int legacyRevBefore = (int)PublisherProgramField("_policyRev");
+            PublisherInvokeProgram("UpdateConfigCache", new Type[] { typeof(string), typeof(bool) },
+                new object[] { legacyFlat, true });
+            Expect((int)PublisherProgramField("_policyRev") == legacyRevBefore + 1,
+                "the legacy path must stay usable while v1 admission is closed");
+        }
+        finally
+        {
+            PublisherSetProgramField("_currentConfigJson", savedCurrent);
+            PublisherSetProgramField("_cachedConfigBytes", savedCached);
+            PublisherSetProgramField("_globalKvBytes", savedKv);
+            PublisherSetProgramField("_policyRev", savedPolicyRev);
+            PublisherSetProgramField("_policyHash", savedPolicyHash);
+            PublisherSetProgramField("_policyUpdatedAt", savedPolicyUpdatedAt);
+            PublisherSetProgramField("_targetedPolicies", savedTargeted);
+            PublisherSetProgramField("_policyDataVersion", savedPolicyDataVersion);
+            PublisherSetProgramField("_registryDataVersion", savedRegistryDataVersion);
+            PublisherSetProgramField("_registryDirty", savedRegistryDirty);
+            PublisherSetProgramField("_watchPolicyPublisher", null);
+        }
+
+        // manifest corruption also rejects recovery
+        string manifestRoot = PublisherRoot("crash-manifest");
+        WatchV1Publisher manifestPublisher = new WatchV1Publisher(manifestRoot, null);
+        manifestPublisher.MigrateFromLegacy(defsBase, devices, 40, 57);
+        string manifestFile = Path.Combine(manifestRoot, "policy-manifest.bin");
+        byte[] manifestBytes = File.ReadAllBytes(manifestFile);
+        manifestBytes[manifestBytes.Length - 1] ^= 0x01;
+        File.WriteAllBytes(manifestFile, manifestBytes);
+        WatchV1Publisher manifestCorrupt = new WatchV1Publisher(manifestRoot, null);
+        ExpectReject(delegate { manifestCorrupt.Recover(defsBase); }, "a corrupted manifest was accepted");
+        Expect(!manifestCorrupt.IsUsable, "a corrupted manifest must reject v1 admission");
+
+        // a missing state file rejects recovery too
+        string missingRoot = PublisherRoot("crash-missing");
+        WatchV1Publisher missingPublisher = new WatchV1Publisher(missingRoot, null);
+        missingPublisher.MigrateFromLegacy(defsBase, devices, 40, 57);
+        File.Delete(Path.Combine(missingRoot, "policy-state-58.bin"));
+        WatchV1Publisher missing = new WatchV1Publisher(missingRoot, null);
+        ExpectReject(delegate { missing.Recover(defsBase); }, "a missing generation state file was accepted");
+        Expect(!missing.IsUsable, "a missing state file must reject v1 admission");
+        EvidenceServerTests.Pass("Publisher_CrashRestoresOnlyCompleteGeneration");
     }
 
     private static WatchV1Request WatchDefault()
