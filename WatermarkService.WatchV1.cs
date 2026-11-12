@@ -4,20 +4,27 @@
 //
 //   WatchV1ConsoleIdentitySource   resolves the REAL active console identity:
 //                                  the active session comes from the existing
-//                                  WTS helper (WTSEnumerateSessions prefers the
-//                                  active console session, then any WTSActive
-//                                  session such as RDP; none active means no
-//                                  active user). The username comes from
+//                                  WTS helper (WTSEnumerateSessions; the
+//                                  deterministic selection prefers the active
+//                                  console session, otherwise the SMALLEST
+//                                  active sessionId - see WatchV1SessionSelection).
+//                                  The username comes from
 //                                  WTSQuerySessionInformation(WTSUserName) and
 //                                  the logonId from GetTokenInformation on the
 //                                  user token returned by WTSQueryUserToken
 //                                  (TOKEN_STATISTICS.AuthenticationId), so
 //                                  sessionId reuse by a new logon is detected
 //                                  and SYSTEM never impersonates the user
-//                                  through WindowsIdentity.GetCurrent(). Any
-//                                  resolution failure reads as the fixed
-//                                  no-active-user identity: empty username,
-//                                  sessionId 0, logonId 0.
+//                                  through WindowsIdentity.GetCurrent(). A VALID
+//                                  no-active-user identity (empty username,
+//                                  sessionId 0, logonId 0) is returned ONLY
+//                                  when the enumeration proved there is no
+//                                  active session; every other failure
+//                                  (enumeration, user token, name, statistics,
+//                                  negative logon LUID) is UNRESOLVED (null)
+//                                  so the tracker keeps the persisted identity
+//                                  and a transient WTS failure never fabricates
+//                                  a logout.
 //   WatchV1RegistryIdentityStore   persists the 64-bit identityGeneration and
 //                                  the last seen identity as ONE REG_SZ under
 //                                  HKLM\SOFTWARE\NetGuard - machine state the
@@ -28,9 +35,14 @@
 //                                  NeedsProvisioning instead of silently
 //                                  resetting a high-water.
 //   WatchV1CredentialProvider       READ-ONLY provisioned device credentials
-//                                  (deviceId/keyId/>= 256-bit hex secret).
-//                                  Missing, partial, or malformed values read as
-//                                  not provisioned (NeedsProvisioning). This
+//                                  (deviceId/keyId/>= 256-bit hex secret) from
+//                                  the dedicated HKLM\SOFTWARE\NetGuard\
+//                                  WatchV1Credentials SUBKEY (Task 14 creates
+//                                  it with a SYSTEM/Administrators-only ACL;
+//                                  normal users must NOT be able to read the
+//                                  secret, unlike the root key). Missing,
+//                                  partial, or malformed values read as not
+//                                  provisioned (NeedsProvisioning). This
 //                                  provider NEVER creates or writes a default
 //                                  device secret; real provisioning is Task 14.
 //
@@ -66,91 +78,79 @@ namespace NetGuard.Service
             WatchV1Identity identity = new WatchV1Identity();
             identity.DeviceId = _deviceId;
             identity.Hostname = Environment.MachineName;
-            int sessionId;
-            long logonId;
-            string username;
+            int[] sessionIds;
+            int[] sessionStates;
             try
             {
-                if (!TryResolve(out sessionId, out logonId, out username))
-                    return identity;   // no active user: empty username, sessionId 0, logonId 0
+                // A VALID no-active-user identity (empty username, sessionId 0,
+                // logonId 0) is reported ONLY when the enumeration succeeded and
+                // proved there is no active session. Every other failure - the
+                // enumeration itself, or the active session's user token, name,
+                // or logon id - is UNRESOLVED (null): the tracker must keep the
+                // persisted identity, so a transient WTS failure can never
+                // fabricate a logout.
+                if (!TryEnumerateSessions(out sessionIds, out sessionStates))
+                    return null;
+                int console = ConsoleSessionId();
+                int active = WatchV1SessionSelection.SelectActiveSession(sessionIds, sessionStates, console);
+                if (active < 0)
+                    return identity;   // enumerated: determined there is no active session
+                long logonId;
+                if (!TryReadLogonId(active, out logonId))
+                    return null;       // active session, token/statistics unreadable: unresolved
+                if (logonId < 0)
+                    return null;       // a negative logon LUID cannot be a legal fence value: unresolved
+                string username = SessionUserName(active);
+                if (username.Length == 0)
+                    return null;       // active session without a readable user name: unresolved
+                identity.Username = username;
+                identity.SessionId = active;
+                identity.LogonId = logonId;
+                return identity;
             }
             catch
             {
-                return identity;   // any resolution failure reads as no active user
+                return null;   // any resolution failure is unresolved, never a faked logout
             }
-            identity.Username = username;
-            identity.SessionId = sessionId;
-            identity.LogonId = logonId;
-            return identity;
         }
 
-        private bool TryResolve(out int sessionId, out long logonId, out string username)
+        private static int ConsoleSessionId()
         {
-            sessionId = -1;
-            logonId = 0;
-            username = "";
-            // The active session, then the user token + TokenStatistics for the
-            // logonId, then the session user name. Any failure means no active
-            // user - a half-resolved identity is never reported.
-            if (!TryReadActiveSession(out sessionId)) return false;
-            if (!TryReadLogonId(sessionId, out logonId)) return false;
-            username = SessionUserName(sessionId);
-            return username.Length > 0;
+            uint console = SessionHelper.WTSGetActiveConsoleSessionId();
+            return console == 0xFFFFFFFF ? -1 : (int)console;
         }
 
         /// <summary>
-        /// The active session: the active console session when it is WTSActive,
-        /// otherwise the first WTSActive session (an RDP session), otherwise
-        /// none. When session enumeration is unavailable the raw console session
-        /// id is used as the legacy fallback.
+        /// Enumerates all sessions. Returns false when enumeration itself fails
+        /// (the caller must treat that as UNRESOLVED, not as "no active user" -
+        /// the old raw-console fallback is gone because it cannot prove the
+        /// session set). A successful enumeration with zero sessions is a valid
+        /// "no active user" answer.
         /// </summary>
-        private static bool TryReadActiveSession(out int sessionId)
+        private static bool TryEnumerateSessions(out int[] sessionIds, out int[] sessionStates)
         {
-            sessionId = -1;
+            sessionIds = new int[0];
+            sessionStates = new int[0];
             IntPtr buffer = IntPtr.Zero;
             try
             {
-                uint console = SessionHelper.WTSGetActiveConsoleSessionId();
                 int count = 0;
-                bool enumerated = false;
-                try
+                if (!SessionHelper.WTSEnumerateSessions(IntPtr.Zero, 0, 1, out buffer, out count))
+                    return false;
+                if (count < 0) count = 0;
+                sessionIds = new int[count];
+                sessionStates = new int[count];
+                if (count == 0 || buffer == IntPtr.Zero) return true;
+                int size = Marshal.SizeOf(typeof(SessionHelper.WTS_SESSION_INFO));
+                for (int i = 0; i < count; i++)
                 {
-                    enumerated = SessionHelper.WTSEnumerateSessions(IntPtr.Zero, 0, 1, out buffer, out count);
+                    IntPtr item = (IntPtr)((long)buffer + ((long)i * size));
+                    SessionHelper.WTS_SESSION_INFO session =
+                        (SessionHelper.WTS_SESSION_INFO)Marshal.PtrToStructure(item, typeof(SessionHelper.WTS_SESSION_INFO));
+                    sessionIds[i] = session.SessionID;
+                    sessionStates[i] = session.State;
                 }
-                catch
-                {
-                    enumerated = false;
-                }
-                if (enumerated && buffer != IntPtr.Zero && count > 0)
-                {
-                    int size = Marshal.SizeOf(typeof(SessionHelper.WTS_SESSION_INFO));
-                    int firstActive = -1;
-                    for (int i = 0; i < count; i++)
-                    {
-                        IntPtr item = (IntPtr)((long)buffer + ((long)i * size));
-                        SessionHelper.WTS_SESSION_INFO session =
-                            (SessionHelper.WTS_SESSION_INFO)Marshal.PtrToStructure(item, typeof(SessionHelper.WTS_SESSION_INFO));
-                        if (session.State != WTSActive) continue;
-                        if (session.SessionID == (int)console)
-                        {
-                            sessionId = session.SessionID;
-                            return true;
-                        }
-                        if (firstActive < 0) firstActive = session.SessionID;
-                    }
-                    if (firstActive >= 0)
-                    {
-                        sessionId = firstActive;
-                        return true;
-                    }
-                    return false;   // sessions enumerated, none active: no active user
-                }
-                if (console != 0xFFFFFFFF)
-                {
-                    sessionId = (int)console;   // legacy fallback (no session enumeration)
-                    return true;
-                }
-                return false;
+                return true;
             }
             finally
             {
@@ -234,7 +234,6 @@ namespace NetGuard.Service
             return (long)(((ulong)value.HighPart << 32) | value.LowPart);
         }
 
-        private const int WTSActive = 0;
         private const int WTSUserName = 5;
         private const int TokenStatisticsClass = 10;
 
@@ -312,15 +311,24 @@ namespace NetGuard.Service
     }
 
     /// <summary>
-    /// Read-only provisioned device credentials from
-    /// HKLM\SOFTWARE\NetGuard (SYSTEM/Administrators-readable machine state).
-    /// TryRead() returns null exactly when the device is not provisioned, and
-    /// this provider never creates or writes a default device secret: real
-    /// provisioning is Task 14. A partial or malformed credential (missing
-    /// keyId, invalid hex, secret under 256 bits) reads as missing.
+    /// Read-only provisioned device credentials from the dedicated
+    /// HKLM\SOFTWARE\NetGuard\WatchV1Credentials SUBKEY. Task 14 provisioning
+    /// creates that subkey with an ACL that allows SYSTEM/Administrators
+    /// READ/WRITE ONLY - normal users cannot read the secret (unlike the root
+    /// key HKLM\SOFTWARE\NetGuard, whose PolicyCache Guard/Overlay must keep
+    /// reading as normal users). The provider reads EXACTLY the value names
+    /// WatchDeviceId / WatchKeyId / WatchDeviceSecret (hex REG_SZ, >= 32 bytes
+    /// = 256 bits) and NEVER creates or writes any of them; the non-secret
+    /// WatchV1Identity record stays in the root key. Task 15 verifies on-site
+    /// that a normal user cannot read the secret.
+    /// TryRead() returns null exactly when the device is not provisioned. A
+    /// partial or malformed credential (missing keyId, invalid hex, secret
+    /// under 256 bits) reads as missing (fail closed), never as a weaker
+    /// usable secret.
     /// </summary>
     public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
     {
+        public const string CredentialSubKeyName = "WatchV1Credentials";
         public const string DeviceIdValueName = "WatchDeviceId";
         public const string KeyIdValueName = "WatchKeyId";
         public const string DeviceSecretValueName = "WatchDeviceSecret";
@@ -330,9 +338,10 @@ namespace NetGuard.Service
         {
             try
             {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    NgStorage.RegistryKeyPath + "\\" + CredentialSubKeyName, false))
                 {
-                    if (key == null) return null;
+                    if (key == null) return null;   // subkey not provisioned (Task 14 creates it)
                     string deviceId = key.GetValue(DeviceIdValueName) as string;
                     string keyId = key.GetValue(KeyIdValueName) as string;
                     string secretHex = key.GetValue(DeviceSecretValueName) as string;

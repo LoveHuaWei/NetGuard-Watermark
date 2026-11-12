@@ -605,7 +605,7 @@ Expected: Watch 模式无独立策略 HTTP，legacy 模式行为不变，R 43 �
 
 - [ ] **Step 1: 写兼容矩阵与 provisioning 失败测试**
 
-加入 `Rollout_FourServerClientCombinationsMatchGuarantees`、`Rollout_PartialBundleDoesNotClaimSingleCache`、`Rollout_VersionFeaturesDeclareExactV1Capabilities`、`Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy`、`Provisioning_DoesNotEmbedDeviceSecretInPublicPackage`、`Provisioning_ReRegistrationRestoresLostGenerationSafely`、`Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges`。
+加入 `Rollout_FourServerClientCombinationsMatchGuarantees`、`Rollout_PartialBundleDoesNotClaimSingleCache`、`Rollout_VersionFeaturesDeclareExactV1Capabilities`、`Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy`、`Provisioning_DoesNotEmbedDeviceSecretInPublicPackage`、`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey`、`Provisioning_ReRegistrationRestoresLostGenerationSafely`、`Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges`。`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey` 必须锁定：设备凭证只读自专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials`（`WatchV1CredentialProvider.CredentialSubKeyName`），值名精确为 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`，缺子键/缺值/部分值一律 TryRead 返回 null（NeedsProvisioning），且不得写根键 `HKLM\SOFTWARE\NetGuard` 下任何凭证值；根键的 `WatchV1Identity` 身份记录不受影响。
 
 - [ ] **Step 2: 运行 RED**
 
@@ -614,7 +614,7 @@ Expected: 缺少安全配发、混合模式误用或控制台尚无只读状态�
 
 - [ ] **Step 3: 实现配发和分阶段开关**
 
-设备 secret 至少 256 bit，存 SYSTEM/Administrators 可读机器容器；公共 ConfigBaked/安装包不含设备 secret。实现 `/api/version.features` 的精确能力声明、re-registration 审批、每设备 Legacy 回退且 revision 不回降；已建立 v1 信任后，无签名 404/401 或伪造能力缺失不得降级。`/api/watch/status` 只接受管理员认证，设备 HMAC 不得读取全网状态。补齐 pending/oldest age/scheduler lag、publish/fallback/replay/heartbeat/audit 和资源指标，metrics label 不含 deviceId/username。控制台只读展示 tuple/状态，按钮不得触发未保存策略 mutation。systemd 停止时限覆盖停止 admission＋有界关闭，不把 LimitNOFILE 当容量证据。
+设备 secret 至少 256 bit。Task 14 必须创建专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials` 并把该子键 ACL 设为仅 SYSTEM/Administrators 可读写（普通用户不可读——不得硬化根键 `HKLM\SOFTWARE\NetGuard`，Guard/Overlay 普通用户仍需读取 PolicyCache），向该子键写入精确值名 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`（hex REG_SZ ≥ 32 字节）；`WatchV1CredentialProvider`（Task 7）只从该子键只读这些精确值名，永不创建/写入默认 secret。非 secret 的 `WatchV1Identity` 身份记录仍存根键。公共 ConfigBaked/安装包不含设备 secret。实现 `/api/version.features` 的精确能力声明、re-registration 审批、每设备 Legacy 回退且 revision 不回降；已建立 v1 信任后，无签名 404/401 或伪造能力缺失不得降级。`/api/watch/status` 只接受管理员认证，设备 HMAC 不得读取全网状态。补齐 pending/oldest age/scheduler lag、publish/fallback/replay/heartbeat/audit 和资源指标，metrics label 不含 deviceId/username。控制台只读展示 tuple/状态，按钮不得触发未保存策略 mutation。systemd 停止时限覆盖停止 admission＋有界关闭，不把 LimitNOFILE 当容量证据。
 
 - [ ] **Step 4: 运行 GREEN、控制台和旧二进制验证**
 
@@ -658,7 +658,7 @@ Task 4 评审裁定（fix round 1）追加的必测场景——5000 台首次认
 
 - [ ] **Step 5: 执行 Windows/部署现场矩阵并记录结论**
 
-完成 Win7 无 .NET 4、XP SP3+.NET 3.5 SP1、SYSTEM HKLM ACL、普通用户写拒绝、旧二进制、RDP/session、吊销和 XP TLS 独立验证。XP WDA-block 不得误报支持；只有实际通过的矩阵才在 spec/plan 标记完成。
+完成 Win7 无 .NET 4、XP SP3+.NET 3.5 SP1、SYSTEM HKLM ACL、普通用户写拒绝、旧二进制、RDP/session、吊销和 XP TLS 独立验证。XP WDA-block 不得误报支持；只有实际通过的矩阵才在 spec/plan 标记完成。Task 14 凭证子键现场验证：普通用户读取 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials\WatchDeviceSecret` 必须失败（该子键 ACL 仅 SYSTEM/Administrators 可读写、普通用户不可读），SYSTEM/Administrators 可读写；根键 `WatchV1Identity` 身份记录普通用户保持只读，Guard/Overlay 对根键 PolicyCache 的普通用户读取不受影响。
 
 - [ ] **Step 6: 全量回归与提交验收证据**
 
@@ -672,3 +672,4 @@ Run: `SERVER_TEST All`、`CLIENT_TEST All`、`GUARD_TEST All`、`RENDER_TEST`、
 - 每个任务完成后必须由未参与实现的 reviewer 同时检查 spec compliance 与 code quality；Critical/Important 未关闭不得进入下一任务。
 - Tasks 1～14 的 GREEN 只代表实现/集成证据，不代表 Task 15 的目标容量、物理兼容或现场安全验收。
 - canary 必须按阶段 3 的 50 台完整 bundle 执行；5%→25%→50%→100% 的扩展、heartbeatV1Enabled 和旧通道退役均需单独批准，不属于本计划自动执行范围。
+- Task 7 交接（fix round 1 冻结的客户端身份契约，Task 10 supervisor 必须遵守）：`IWatchV1IdentitySource.Read()` 返回 null 表示 unresolved（瞬时 WTS 故障：枚举失败，或活动会话的 token/名称/statistics 不可读，或负 logonId）；tracker 遇 unresolved 保持上次持久化身份/generation，不 advance 不 persist，无持久化基线时只返回 NeedsProvisioning（generation 0、不落盘），不得伪造 logout。合法 empty/0/0 只能来自枚举成功且确定无活动会话。活动会话选择是确定性的：console-active 优先，否则最小 active sessionId（`WatchV1SessionSelection`）。`Advance()` 无基线按 ReadCurrent 首次基线处理（generation 1、provisioned=false）：Task 10 不得对未配发设备调用 Advance 并把 generation 1 当作 fencing 权威发送；NeedsProvisioning（身份基线缺失或凭证缺失）一律 no-watch。设备凭证只读自 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials` 子键（Task 14 创建并硬化 ACL，见 Task 14 Step 1/3 要求；Task 15 现场验证普通用户读 secret 失败）。

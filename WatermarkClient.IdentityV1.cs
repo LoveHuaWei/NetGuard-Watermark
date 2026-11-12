@@ -6,9 +6,11 @@
 //   WatchV1Identity        the fenced identity: normalized device/hostname/
 //                          username/sessionId/logonId, the persisted 64-bit
 //                          identityGeneration, and the provisioned flag.
-//   IWatchV1IdentitySource resolves the current active console identity. A
-//                          source with no active user reports the fixed empty
-//                          username / sessionId 0 / logonId 0 triple.
+//   IWatchV1IdentitySource resolves the current active console identity. Read()
+//                          returns null when the identity is UNRESOLVED (a
+//                          transient failure); the valid no-active-user
+//                          identity (empty/0/0) only when the resolution PROVED
+//                          there is no active session.
 //   IWatchV1IdentityStore  persists the generation high-water and the last
 //                          seen identity as ONE durable record in
 //                          SYSTEM/Administrators-writable machine state, so a
@@ -18,10 +20,15 @@
 //                          (a same-sessionId reuse with a NEW logonId advances;
 //                          same-identity unlock/RDP reconnect events and pure
 //                          process restarts do not) and persists every advance
-//                          before it is returned. A lost baseline (fresh
-//                          install or reinstall) is NEVER silently reset: it
-//                          reads as NeedsProvisioning and must be rebuilt only
-//                          through safe re-registration (Task 14 provisioning).
+//                          before it is returned. An UNRESOLVED source never
+//                          advances or persists: the persisted identity is
+//                          kept (no fabricated logout, no SafeBaseline churn);
+//                          with no baseline it reads NeedsProvisioning and must
+//                          be rebuilt only through safe re-registration (Task
+//                          14 provisioning).
+//   WatchV1SessionSelection deterministic active-session selection over an
+//                          enumerated session set: the active console session,
+//                          otherwise the smallest active sessionId, else none.
 //   WatchV1Credential /    provisioned device credentials, read/missing only:
 //   IWatchV1CredentialProvider  TryRead() returns null exactly when the device
 //                          is not provisioned (NeedsProvisioning), and
@@ -93,6 +100,14 @@ public sealed class WatchV1Identity
 /// <summary>
 /// Resolves the current active console identity (device/hostname/username/
 /// sessionId/logonId). The identity source never knows the generation.
+///
+/// Read() returns NULL when the identity is UNRESOLVED - a transient failure
+/// such as session enumeration failing or the active session's user token or
+/// name being unreadable. A returned identity is always a RESOLVED state, and
+/// the valid no-active-user identity (empty username, sessionId 0, logonId 0)
+/// may be returned ONLY when the resolution actually proved there is no active
+/// session. The tracker must keep the persisted identity/generation on null
+/// and never treat an unresolved read as a logout.
 /// </summary>
 public interface IWatchV1IdentitySource
 {
@@ -134,12 +149,22 @@ public sealed class WatchV1IdentityTracker
     /// actually changed since the persisted record. Every advance is persisted
     /// before it is returned. The caller gets a private copy: mutating it never
     /// changes the tracked state.
+    ///
+    /// An UNRESOLVED source (Read() returns null) never advances and never
+    /// persists: the persisted identity/generation is returned unchanged, so a
+    /// transient WTS failure can never fabricate a logout (an A to empty
+    /// "change" that churns the generation and the SafeBaseline). With no
+    /// persisted baseline an unresolved source returns a NeedsProvisioning
+    /// state with generation 0 (never persisted, never a fencing baseline).
     /// </summary>
     public WatchV1Identity ReadCurrent()
     {
         lock (_gate)
         {
-            WatchV1Identity observed = Normalize(_source.Read());
+            WatchV1Identity observed = _source.Read();
+            if (observed == null)
+                return Unresolved();
+            observed = Normalize(observed);
             WatchV1Identity record = LoadRecord();
             if (record == null)
                 return EstablishBaseline(observed);
@@ -154,12 +179,23 @@ public sealed class WatchV1IdentityTracker
     /// (a local endpoint change or a signed endpoint_rebind_required, Task 10).
     /// The generation stays 64-bit and monotonic and is persisted before the
     /// result is returned.
+    ///
+    /// An UNRESOLVED source (Read() returns null) never advances: the persisted
+    /// identity/generation is returned unchanged. With no durable baseline this
+    /// establishes the generation-1 baseline exactly like ReadCurrent on a fresh
+    /// store (Provisioned stays false); an endpoint rebind on an unprovisioned
+    /// device must NOT rely on this - provisioning (Task 14) establishes the
+    /// provisioned baseline, and the supervisor must treat NeedsProvisioning as
+    /// no-watch rather than sending generation 1 as fencing authority.
     /// </summary>
     public WatchV1Identity Advance()
     {
         lock (_gate)
         {
-            WatchV1Identity observed = Normalize(_source.Read());
+            WatchV1Identity observed = _source.Read();
+            if (observed == null)
+                return Unresolved();
+            observed = Normalize(observed);
             WatchV1Identity record = LoadRecord();
             if (record == null)
                 return EstablishBaseline(observed);
@@ -180,6 +216,23 @@ public sealed class WatchV1IdentityTracker
             if (record != null)
                 _store.Save(record);
         }
+    }
+
+    /// <summary>
+    /// An unresolved source read: the persisted identity/generation unchanged
+    /// (no advance, no persist), or - with no durable baseline - a
+    /// NeedsProvisioning state with generation 0 that is never persisted. An
+    /// unresolved read must never be treated as a logout.
+    /// </summary>
+    private WatchV1Identity Unresolved()
+    {
+        WatchV1Identity record = LoadRecord();
+        if (record != null)
+            return record.Clone();
+        WatchV1Identity pending = new WatchV1Identity();
+        pending.IdentityGeneration = 0;
+        pending.Provisioned = false;
+        return pending;
     }
 
     private WatchV1Identity LoadRecord()
@@ -214,6 +267,16 @@ public sealed class WatchV1IdentityTracker
         return advanced.Clone();
     }
 
+    /// <summary>
+    /// Normalizes an observed identity. deviceId is NFC only (the request
+    /// canonical case-folds hostname/username but not deviceId); hostname and
+    /// username fold exactly like the request canonical form, so the identity
+    /// compared here and the identity signed on the wire can never disagree.
+    /// The TRIM is local: a source may report padded values and the tracker
+    /// still compares them against the trimmed persisted form, so sources do
+    /// not need their own trimming. A caller must never pass null here -
+    /// unresolved sources (null) are handled before normalization.
+    /// </summary>
     private static WatchV1Identity Normalize(WatchV1Identity observed)
     {
         WatchV1Identity normalized = new WatchV1Identity();
@@ -249,6 +312,37 @@ public sealed class WatchV1IdentityTracker
     {
         if (string.IsNullOrEmpty(value)) return "";
         return Nfc(value).ToLowerInvariant().Normalize(NormalizationForm.FormC);
+    }
+}
+
+/// <summary>
+/// Deterministic active-session selection over an enumerated session set:
+/// the active console session when it is among the active sessions, otherwise
+/// the SMALLEST sessionId among the active sessions (the same session set
+/// always selects the same session regardless of enumeration order), or -1
+/// when no session in the set is active. WTSActive is 0 (WTS_CONNECTSTATE_CLASS).
+/// Kept pure (no P/Invoke) so the selection rule is directly testable.
+/// </summary>
+public static class WatchV1SessionSelection
+{
+    public const int WtsActive = 0;
+
+    /// <param name="sessionIds">Session ids, one entry per enumerated session.</param>
+    /// <param name="states">WTS_CONNECTSTATE_CLASS values parallel to sessionIds.</param>
+    /// <param name="consoleSessionId">The WTSGetActiveConsoleSessionId value, or -1 when there is no console session.</param>
+    /// <returns>The selected active session id, or -1 when no session is active.</returns>
+    public static int SelectActiveSession(int[] sessionIds, int[] states, int consoleSessionId)
+    {
+        if (sessionIds == null || states == null) return -1;
+        int count = Math.Min(sessionIds.Length, states.Length);
+        int smallestActive = -1;
+        for (int i = 0; i < count; i++)
+        {
+            if (states[i] != WtsActive) continue;
+            if (sessionIds[i] == consoleSessionId) return sessionIds[i];
+            if (smallestActive < 0 || sessionIds[i] < smallestActive) smallestActive = sessionIds[i];
+        }
+        return smallestActive;
     }
 }
 

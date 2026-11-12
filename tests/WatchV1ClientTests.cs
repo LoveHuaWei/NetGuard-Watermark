@@ -35,6 +35,9 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Identity_LogoutUsesEmptyUserAndZeroSession", "Identity", Identity_LogoutUsesEmptyUserAndZeroSession));
         tests.Add(new TestEntry("Identity_RestartPreservesGeneration", "Identity", Identity_RestartPreservesGeneration));
         tests.Add(new TestEntry("Identity_ReinstallCannotLowerServerFence", "Identity", Identity_ReinstallCannotLowerServerFence));
+        tests.Add(new TestEntry("Identity_UnresolvedSourceKeepsPersistedIdentityAndGeneration", "Identity", Identity_UnresolvedSourceKeepsPersistedIdentityAndGeneration));
+        tests.Add(new TestEntry("Identity_SessionSelectionIsDeterministic", "Identity", Identity_SessionSelectionIsDeterministic));
+        tests.Add(new TestEntry("Identity_CodecRoundTripAndRejectsVector", "Identity", Identity_CodecRoundTripAndRejectsVector));
         return tests;
     }
 
@@ -233,7 +236,7 @@ internal static class WatchV1ClientTests
         public WatchV1Identity Read()
         {
             if (_script.Count > 0) _last = _script.Dequeue();
-            return _last == null ? new WatchV1Identity() : _last.Clone();
+            return _last == null ? null : _last.Clone();
         }
     }
 
@@ -244,7 +247,12 @@ internal static class WatchV1ClientTests
         internal FileIdentityStore(string dir, string name)
         {
             Directory.CreateDirectory(dir);
-            _path = Path.Combine(dir, name + ".identity");
+            _path = System.IO.Path.Combine(dir, name + ".identity");
+        }
+
+        internal string FilePath
+        {
+            get { return _path; }
         }
 
         public WatchV1Identity Load()
@@ -480,6 +488,180 @@ internal static class WatchV1ClientTests
             "the server fence rejected the higher re-registered generation");
         Expect(fence.Generation == 3, "the server fence did not follow the re-registered generation");
         Console.WriteLine("PASS Identity_ReinstallCannotLowerServerFence");
+    }
+
+    private static void Identity_UnresolvedSourceKeepsPersistedIdentityAndGeneration()
+    {
+        FileIdentityStore store = new FileIdentityStore(FixtureDir("identity-unresolved"), "store");
+        FakeIdentitySource source = new FakeIdentitySource(
+            Id("user-a", 1, 100),
+            null,
+            null,
+            Id("", 0, 0));
+        WatchV1IdentityTracker tracker = new WatchV1IdentityTracker(source, store);
+
+        WatchV1Identity before = tracker.ReadCurrent();
+        Expect(before.Username == "user-a" && before.SessionId == 1 && before.LogonId == 100
+            && before.IdentityGeneration == 1,
+            "the resolved baseline was not established at generation 1");
+
+        string recordBefore = File.ReadAllText(store.FilePath);
+        WatchV1Identity unresolved = tracker.ReadCurrent();
+        Expect(unresolved.Username == "user-a" && unresolved.SessionId == 1 && unresolved.LogonId == 100,
+            "an unresolved source replaced the persisted identity with a faked logout");
+        Expect(unresolved.IdentityGeneration == before.IdentityGeneration,
+            "an unresolved source advanced the identity generation");
+        string recordAfterUnresolved = File.ReadAllText(store.FilePath);
+        Expect(recordAfterUnresolved == recordBefore,
+            "an unresolved source changed the persisted identity record");
+
+        WatchV1Identity stillUnresolved = tracker.ReadCurrent();
+        Expect(stillUnresolved.Username == "user-a" && stillUnresolved.IdentityGeneration == before.IdentityGeneration,
+            "a repeated unresolved source did not keep the persisted identity and generation");
+
+        WatchV1Identity logout = tracker.ReadCurrent();
+        Expect(logout.Username.Length == 0 && logout.SessionId == 0 && logout.LogonId == 0,
+            "the determined no-active-user identity was not reported as the fixed empty triple");
+        Expect(logout.IdentityGeneration == before.IdentityGeneration + 1,
+            "a determined logout after the unresolved window did not advance exactly once");
+        Expect(tracker.ReadCurrent().IdentityGeneration == logout.IdentityGeneration,
+            "a repeated determined no-active-user state advanced the generation again");
+
+        FileIdentityStore freshStore = new FileIdentityStore(FixtureDir("identity-unresolved"), "fresh");
+        WatchV1Identity unresolvedSeed = null;
+        WatchV1IdentityTracker freshTracker =
+            new WatchV1IdentityTracker(new FakeIdentitySource(unresolvedSeed), freshStore);
+        WatchV1Identity pending = freshTracker.ReadCurrent();
+        Expect(pending.NeedsProvisioning,
+            "an unresolved source without a persisted baseline did not read as NeedsProvisioning");
+        Expect(pending.IdentityGeneration == 0,
+            "an unresolved NeedsProvisioning state claimed a fencing generation");
+        Expect(freshStore.Load() == null,
+            "an unresolved source without a baseline persisted a fabricated identity");
+        Console.WriteLine("PASS Identity_UnresolvedSourceKeepsPersistedIdentityAndGeneration");
+    }
+
+    private static void Identity_SessionSelectionIsDeterministic()
+    {
+        int[] activeStates = new int[] { 0, 0, 0 };
+        int[][] consoleActiveOrders = new int[][]
+        {
+            new int[] { 2, 1, 5 },
+            new int[] { 5, 2, 1 },
+            new int[] { 1, 5, 2 }
+        };
+        for (int i = 0; i < consoleActiveOrders.Length; i++)
+        {
+            Expect(WatchV1SessionSelection.SelectActiveSession(consoleActiveOrders[i], activeStates, 1) == 1,
+                "the active console session must win regardless of enumeration order");
+        }
+
+        int[][] rdpActiveOrders = new int[][]
+        {
+            new int[] { 4, 2, 7 },
+            new int[] { 7, 4, 2 },
+            new int[] { 2, 7, 4 }
+        };
+        for (int i = 0; i < rdpActiveOrders.Length; i++)
+        {
+            Expect(WatchV1SessionSelection.SelectActiveSession(rdpActiveOrders[i], activeStates, 1) == 2,
+                "the smallest active sessionId must win when the console session is not active");
+        }
+
+        int[] mixedIds = new int[] { 1, 3, 9 };
+        int[] mixedStates = new int[] { 4, 0, 0 };   // console disconnected, 3 and 9 active
+        Expect(WatchV1SessionSelection.SelectActiveSession(mixedIds, mixedStates, 1) == 3,
+            "only active sessions participate in the selection");
+        int[] noneActiveIds = new int[] { 1, 2 };
+        int[] noneActiveStates = new int[] { 1, 4 };
+        Expect(WatchV1SessionSelection.SelectActiveSession(noneActiveIds, noneActiveStates, 1) == -1,
+            "a session set with no active session must select none");
+        Expect(WatchV1SessionSelection.SelectActiveSession(new int[0], new int[0], 1) == -1,
+            "an empty enumerated session set must select none");
+        Expect(WatchV1SessionSelection.SelectActiveSession(rdpActiveOrders[0], activeStates, -1) == 2,
+            "a missing console session id must not break the smallest-active selection");
+        Console.WriteLine("PASS Identity_SessionSelectionIsDeterministic");
+    }
+
+    private static void Identity_CodecRoundTripAndRejectsVector()
+    {
+        WatchV1Identity identity = new WatchV1Identity();
+        identity.DeviceId = "PC-001";
+        identity.Hostname = "pc-001";
+        identity.Username = "user-a";
+        identity.SessionId = 3;
+        identity.LogonId = 9999999999L;
+        identity.IdentityGeneration = 7;
+        identity.Provisioned = true;
+        WatchV1Identity decoded = WatchV1IdentityCodec.Decode(WatchV1IdentityCodec.Encode(identity));
+        Expect(decoded != null && decoded.DeviceId == "PC-001" && decoded.Hostname == "pc-001"
+            && decoded.Username == "user-a" && decoded.SessionId == 3 && decoded.LogonId == 9999999999L
+            && decoded.IdentityGeneration == 7 && decoded.Provisioned && !decoded.NeedsProvisioning,
+            "the encode/decode round trip lost a field");
+
+        WatchV1Identity awkward = new WatchV1Identity();
+        awkward.DeviceId = "|:5";
+        awkward.Hostname = "";
+        awkward.Username = "e\u0301=:\n\u96ea";
+        awkward.SessionId = 0;
+        awkward.LogonId = 0;
+        awkward.IdentityGeneration = 1;
+        WatchV1Identity awkwardDecoded = WatchV1IdentityCodec.Decode(WatchV1IdentityCodec.Encode(awkward));
+        Expect(awkwardDecoded != null && awkwardDecoded.DeviceId == "|:5" && awkwardDecoded.Hostname.Length == 0
+            && awkwardDecoded.Username == "e\u0301=:\n\u96ea" && awkwardDecoded.SessionId == 0 && awkwardDecoded.LogonId == 0,
+            "length-prefixed fields did not survive the round trip with separators and empty strings");
+
+        Expect(WatchV1IdentityCodec.Encode(identity).StartsWith("NGID1|", StringComparison.Ordinal),
+            "the record prefix changed");
+
+        ExpectReject(delegate { WatchV1IdentityCodec.Encode(null); }, "Encode accepted a null identity");
+        WatchV1Identity zeroGeneration = new WatchV1Identity();
+        zeroGeneration.IdentityGeneration = 0;
+        ExpectReject(delegate { WatchV1IdentityCodec.Encode(zeroGeneration); }, "Encode accepted generation 0");
+        WatchV1Identity negativeSession = new WatchV1Identity();
+        negativeSession.IdentityGeneration = 1;
+        negativeSession.SessionId = -1;
+        ExpectReject(delegate { WatchV1IdentityCodec.Encode(negativeSession); }, "Encode accepted a negative sessionId");
+
+        string good = "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100";
+        Expect(WatchV1IdentityCodec.Decode(good) != null, "the known-good vector was rejected");
+        string[] bad = new string[]
+        {
+            null,
+            "",
+            "NGID2|1|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",          // bad prefix
+            "NGID1|01|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",        // leading zero generation
+            "NGID1|-1|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",        // signed generation
+            "NGID1|9999999999999999999|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",  // 19 digits overflow
+            "NGID1|19999999999999999999|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",  // 20 digits
+            "NGID1|0|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",         // generation 0 record
+            "NGID1|1|2|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",         // non-canonical provisioned flag
+            "NGID1|1|01|D6:PC-001|H6:pc-001|U6:user-a|S1|L100",        // multi-char provisioned flag
+            "NGID1|1|0|X6:PC-001|H6:pc-001|U6:user-a|S1|L100",         // wrong device tag
+            "NGID1|1|0|D6:PC-001|T6:pc-001|U6:user-a|S1|L100",         // wrong hostname tag
+            "NGID1|1|0|D6:PC-001|H6:pc-001|V6:user-a|S1|L100",         // wrong username tag
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|T1|L100",         // wrong session tag
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S1|K100",         // wrong logon tag
+            "NGID1|1|0|D99:PC-001|H6:pc-001|U6:user-a|S1|L100",        // device length out of bounds
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S-1|L100",         // signed session
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S9999999999999999999|L100",  // session overflow
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S1|L-100",        // signed logon
+            good + "X",                                                // trailing garbage
+            "NGID1|1|0|D6:PC-001|H6:pc-001|U6:user-a|S1"               // truncated record
+        };
+        for (int i = 0; i < bad.Length; i++)
+        {
+            Expect(WatchV1IdentityCodec.Decode(bad[i]) == null,
+                "a malformed record vector was accepted: " + (bad[i] == null ? "(null)" : bad[i]));
+        }
+
+        FileIdentityStore corruptStore = new FileIdentityStore(FixtureDir("identity-codec"), "corrupt");
+        File.WriteAllText(corruptStore.FilePath, "not a NGID1 record at all");
+        WatchV1Identity corrupt = new WatchV1IdentityTracker(
+            new FakeIdentitySource(Id("user-a", 1, 100)), corruptStore).ReadCurrent();
+        Expect(corrupt.NeedsProvisioning && corrupt.IdentityGeneration == 1,
+            "a corrupted record was silently reset with fencing authority instead of NeedsProvisioning");
+        Console.WriteLine("PASS Identity_CodecRoundTripAndRejectsVector");
     }
 
     private static WatchV1Request WatchDefault()
