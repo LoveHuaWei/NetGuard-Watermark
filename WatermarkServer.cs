@@ -6137,8 +6137,14 @@ namespace NetGuard.Server
         {
             // 同一请求线程可重入 _configLock (Monitor); 与 UpsertTargetedPolicyCore 的
             // configLock → targetedLock/deptLock 顺序一致, 无反向取锁路径。
+            // Fix round 1 (C1): 严格 projector 要求每个已声明字段都在 flat 里, 而生产
+            // 默认/旧配置合法地缺新字段 (wmOutlineColorRgb 等), raw 配置直接进 projector
+            // 会让启动迁移与 Recover 永远失败。定义构建点在这里用既有 BuildEffectiveFlat
+            // ("{}" 作 override、raw 配置作 base) 标准化 GlobalFlat: 配置已有值原样保留,
+            // 缺失字段按 DefaultFlatValue 补齐。legacy 侧 (raw KV 落盘 / /api/policy/
+            // _policyRev/_policyHash) 继续使用 raw 配置, 一个字节都不变。
             string globalFlat;
-            lock (_configLock) { globalFlat = _currentConfigJson; }
+            lock (_configLock) { globalFlat = BuildEffectiveFlat("{}", _currentConfigJson); }
             List<WatchV1TargetedDefinition> targeted = new List<WatchV1TargetedDefinition>();
             lock (_targetedLock)
             {
@@ -7955,9 +7961,8 @@ namespace NetGuard.Server
     //     fence。stale (409) / conflict (409) / 合法更高 generation rebind / 首次注册
     //     在设备 stripe 锁内串行决定; rebind (发布器分配 R 并持久化) 必须先于 Watch
     //     注册。同 generation 的 endpoint 变化无 CIDR 能力, fail-closed (403
-    //     endpoint_forbidden); fence 冷且 durable binding 不同 (服务重启后) 无法分类
-    //     stale/conflict/合法, fail-closed (403 identity_forbidden), 审批 rebind 属
-    //     Task 11。
+    //     endpoint_forbidden); fence 冷 (服务重启后) 按 durable binding 的只读投影
+    //     (publisher.LookupBinding) 分类 stale/conflict/合法 rebind, 不再有永久 403。
     //   - WatchV1HttpService: 传输校验 (严格原始 query, GET body 为 0, URI <= 4096,
     //     timeoutMs 显式仅 25000~30000 / 省略物化 28000) -> key 解析 -> 设备 HMAC
     //     constant-time 验签 -> durable replay admission -> shutdown 检查 ->
@@ -9073,19 +9078,52 @@ namespace NetGuard.Server
                         // ruling: never seeded from the unauthenticated legacy heartbeat).
                         return RebindLocked(identity, out status, out errorCode);
                     }
-                    if (!_publisher.RequiresRebind(identity))
+                    // Fix round 1 (I1): the fence is cold (server restart) but the durable
+                    // binding is readable (publisher LookupBinding), so the changed identity is
+                    // classified against the STORED binding generation exactly like the warm
+                    // path - never the old fail-closed 403.
+                    WatchV1DeviceIdentity stored = _publisher.LookupBinding(identity.DeviceId);
+                    if (stored == null)
                     {
-                        // The durable binding equals the declared identity exactly (the
-                        // steady state after a server restart): idempotent continue.
-                        _fence.Accept(identity);
+                        // A tuple without a binding is inconsistent durable state: fail closed.
+                        status = 503;
+                        errorCode = "unavailable";
+                        return false;
+                    }
+                    if (stored.IdentityGeneration < identity.IdentityGeneration)
+                    {
+                        // A higher generation with a legal dynamic identity change rebinds.
+                        return RebindLocked(identity, out status, out errorCode);
+                    }
+                    if (stored.IdentityGeneration > identity.IdentityGeneration)
+                    {
+                        status = 409;
+                        errorCode = "stale_identity";
+                        return false;
+                    }
+                    if (SameIdentity(stored, identity))
+                    {
+                        // The durable binding equals the declared identity exactly (the steady
+                        // state after a server restart): seed the fence, idempotent continue.
+                        _fence.Accept(stored);
+                        if (_publisher.RequiresRebind(identity))
+                        {
+                            status = 409;
+                            errorCode = "stale_identity";
+                            return false;
+                        }
                         return true;
                     }
-                    // The fence is cold (server restart) and the durable binding differs.
-                    // Classifying stale vs conflict vs a legal rebind needs the stored
-                    // generation, which the publisher does not expose; the approved rebind
-                    // path is Task 11. Fail closed until then.
-                    status = 403;
-                    errorCode = "identity_forbidden";
+                    if (SameIdentityExceptIp(stored, identity))
+                    {
+                        // Same generation, same declared identity, different socket
+                        // RemoteEndPoint: no CIDR capability in Task 6, so fail closed.
+                        status = 403;
+                        errorCode = "endpoint_forbidden";
+                        return false;
+                    }
+                    status = 409;
+                    errorCode = "identity_conflict";
                     return false;
                 }
                 if (identity.IdentityGeneration < accepted.IdentityGeneration)

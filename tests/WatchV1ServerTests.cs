@@ -61,6 +61,8 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Http_LegacyRoutesRemainUnchanged", "WatchV1Http", delegate { HttpNamed("Http_LegacyRoutesRemainUnchanged", Http_LegacyRoutesRemainUnchanged); }));
         tests.Add(new EvidenceServerTests.TestEntry("Http_ResponseBodyOver4MiBIsNotReturned", "WatchV1Http", delegate { HttpNamed("Http_ResponseBodyOver4MiBIsNotReturned", Http_ResponseBodyOver4MiBIsNotReturned); }));
         tests.Add(new EvidenceServerTests.TestEntry("Http_KvFlatAndTopLevelTupleAreEquivalent", "WatchV1Http", delegate { HttpNamed("Http_KvFlatAndTopLevelTupleAreEquivalent", Http_KvFlatAndTopLevelTupleAreEquivalent); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_ProductionDefaultConfigStartsAndRecovers", "WatchV1Http", delegate { HttpNamed("Http_ProductionDefaultConfigStartsAndRecovers", Http_ProductionDefaultConfigStartsAndRecovers); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_RestartAcceptsHigherGenerationFromDurableBinding", "WatchV1Http", delegate { HttpNamed("Http_RestartAcceptsHigherGenerationFromDurableBinding", Http_RestartAcceptsHigherGenerationFromDurableBinding); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -4684,8 +4686,8 @@ internal static class WatchV1ServerTests
         }
 
         // Server restart with the durable binding intact: the steady-state identity is
-        // idempotent after the restart; a changed identity cannot be classified while the
-        // fence is cold (no binding read exists yet), so it fails closed.
+        // idempotent after the restart (the changed-identity matrix after a restart is
+        // covered by Http_RestartAcceptsHigherGenerationFromDurableBinding).
         byte[] restartSecret = WatchSecret();
         string policyId;
         long boundRev;
@@ -4705,24 +4707,11 @@ internal static class WatchV1ServerTests
         using (WatchHttpHarness restarted = new WatchHttpHarness("rebind-restart", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
             SeedOf("PC-001", "key-001", restartSecret)))
         {
-            // A changed identity while the fence is cold (fresh service process) cannot be
-            // classified - stale vs conflict vs a legal rebind needs the stored generation,
-            // which the publisher does not expose - so Task 6 fails closed until the approved
-            // rebind path (Task 11) can classify it.
-            WatchTestRequest changedIdentity = restarted.NextRequest("PC-001", "key-001", restartSecret);
-            changedIdentity.Hostname = "PC-001";
-            WatchHttpFreshIds(changedIdentity);
-            changedIdentity.IdentityGeneration = 2;
-            changedIdentity.Username = "alice";
-            WatchHttpResponse forbidden = restarted.Send(changedIdentity);
-            WatchAssertSigned(forbidden, "/api/policy/watch", changedIdentity, restartSecret, 403);
-            Expect(forbidden.BodyText.Contains("identity_forbidden"),
-                "a fence-cold changed identity did not fail closed with identity_forbidden");
-            Expect(restarted.Publisher.LookupEffective("PC-001").EffectiveRev == boundRev,
-                "a fence-cold changed identity changed the durable binding");
-
             // Steady state after restart: the identical declared identity is accepted
-            // idempotently (the durable binding matches the request exactly).
+            // idempotently (the durable binding matches the request exactly). The
+            // changed-identity matrix after a restart (higher generation rebinds, lower is
+            // stale, different is conflict) is covered by
+            // Http_RestartAcceptsHigherGenerationFromDurableBinding.
             WatchTestRequest same = restarted.NextRequest("PC-001", "key-001", restartSecret);
             same.Hostname = "PC-001";
             WatchHttpFreshIds(same);
@@ -5135,6 +5124,231 @@ internal static class WatchV1ServerTests
             Expect(WatchJsonText(healedResponse.BodyText, "effectiveHash") == effectiveHash,
                 "the healed full-policy response lost the effective hash");
             EvidenceServerTests.Pass("Http_KvFlatAndTopLevelTupleAreEquivalent");
+        }
+    }
+
+    /// <summary>
+    /// The literal production default policy LoadOrCreateDefaultConfig writes on a fresh
+    /// data root (fix round 1 C1): it legitimately lacks the newer declared fields
+    /// (wmOutlineColorRgb, watermarkRefreshMs, ...), so the raw config must never reach the
+    /// strict projector unnormalized.
+    /// </summary>
+    private static string ProductionDefaultConfigJson()
+    {
+        return "{\n" +
+            "  \"template\": \"{username} | {dept} | {ip} | {time}\",\n" +
+            "  \"dept\": \"核心业务研发部\",\n" +
+            "  \"timeFormat\": \"yyyy-MM-dd HH:mm\",\n" +
+            "  \"lineSpacing\": 1.45,\n" +
+            "  \"opacity\": 22,\n" +
+            "  \"fontSize\": 13,\n" +
+            "  \"fontFamily\": \"Microsoft YaHei\",\n" +
+            "  \"isBold\": false,\n" +
+            "  \"wmOutline\": false,\n" +
+            "  \"colorRgb\": \"120,130,145\",\n" +
+            "  \"spacingX\": 380,\n" +
+            "  \"tileOffsetX\": -100,\n" +
+            "  \"tileOffsetY\": 40,\n" +
+            "  \"adaptiveStrength\": 80,\n" +
+            "  \"spacingY\": 240,\n" +
+            "  \"angle\": -22,\n" +
+            "  \"antiCapture\": false,\n" +
+            "  \"screenshotPolicy\": \"audit\",\n" +
+            "  \"adaptiveColor\": true,\n" +
+            "  \"watermarkEnabled\": true,\n" +
+            "  \"badgeEnabled\": true,\n" +
+            "  \"badgeHideOnHover\": true,\n" +
+            "  \"badgeHoverAction\": \"hide\",\n" +
+            "  \"badgePerMonitor\": true,\n" +
+            "  \"badgeText\": \"泄露必究，拍照留痕\",\n" +
+            "  \"badgeFontSize\": 17,\n" +
+            "  \"badgeColorRgb\": \"178,34,34\",\n" +
+            "  \"badgeMarginRight\": 40,\n" +
+            "  \"badgeMarginTop\": 14,\n" +
+            "  \"badgePosX\": 1000,\n" +
+            "  \"badgePosY\": 0,\n" +
+            "  \"badgeBgAlpha\": 80,\n" +
+            "  \"badgeTextAlpha\": 235,\n" +
+            "  \"badgeBgColorRgb\": \"\",\n" +
+            "  \"shot_vault\": \"on\",\n" +
+            "  \"shot_vault_max_mb\": 512,\n" +
+            "  \"shot_vault_days\": 90,\n" +
+            "  \"forensic_fetch\": \"on\",\n" +
+            "  \"shot_auto_sync\": \"off\",\n" +
+            "  \"updatedAt\": \"2026-11-12 00:00:00\"\n" +
+            "}";
+    }
+
+    private static void Http_ProductionDefaultConfigStartsAndRecovers()
+    {
+        // Fix round 1 C1: the real production definitions builder must normalize the raw
+        // default config, so both the first MigrateFromLegacy and a restart Recover succeed,
+        // and no legacy projection (raw config, legacy KV text, legacy rev/hash) changes.
+        string defaultConfig = ProductionDefaultConfigJson();
+        string legacyKvBefore = NetGuard.Server.Program.BuildPolicyKvText(defaultConfig);
+        object savedConfig = PublisherProgramField("_currentConfigJson");
+        object savedRev = PublisherProgramField("_policyRev");
+        object savedHash = PublisherProgramField("_policyHash");
+        try
+        {
+            PublisherSetProgramField("_currentConfigJson", defaultConfig);
+            string root = StoreRoot("watch-http-prod-default-recover");
+            string policyRoot = Path.Combine(root, "policy");
+
+            // First boot: the real definitions builder over the raw default config.
+            WatchV1Definitions defs = (WatchV1Definitions)PublisherInvokeProgram(
+                "BuildWatchDefinitions", new Type[0], new object[0]);
+            Expect(defs != null && !string.IsNullOrEmpty(defs.GlobalFlat), "BuildWatchDefinitions returned no global flat");
+            Expect(defs.GlobalFlat != defaultConfig,
+                "the global flat was passed to the projector raw (the strict projector fails on it)");
+            Expect(defs.GlobalFlat.IndexOf("wmOutlineColorRgb", StringComparison.Ordinal) >= 0 &&
+                   defs.GlobalFlat.IndexOf("watermarkRefreshMs", StringComparison.Ordinal) >= 0,
+                "the normalized global flat does not complete the missing declared fields");
+            WatchV1Publisher first = new WatchV1Publisher(policyRoot, null);
+            Expect(!first.HasPersistedState, "a fresh root must not carry persisted watch state");
+            WatchV1PublishResult migrated = first.MigrateFromLegacy(defs, new WatchV1DeviceIdentity[0], 0, 0);
+            Expect(first.IsUsable, "the production default config did not migrate: startup would fail closed forever");
+            Expect(migrated.Generation.Value == 1L && first.Generation.Value == 1L,
+                "the first migration generation is not 1");
+
+            // Restart: recover from the same durable roots through the same definitions builder.
+            WatchV1Definitions defsAgain = (WatchV1Definitions)PublisherInvokeProgram(
+                "BuildWatchDefinitions", new Type[0], new object[0]);
+            WatchV1Publisher recovered = new WatchV1Publisher(policyRoot, null);
+            Expect(recovered.HasPersistedState, "the durable generation did not persist");
+            recovered.Recover(defsAgain);
+            Expect(recovered.IsUsable, "recover from the production default config failed");
+            Expect(recovered.Generation.Value == 1L, "a restart must not increase R");
+
+            // Legacy projections unchanged: the definitions builder never touches the raw
+            // config, the legacy KV text, or the legacy rev/hash namespace.
+            Expect((string)PublisherProgramField("_currentConfigJson") == defaultConfig,
+                "the definitions builder mutated the raw _currentConfigJson");
+            Expect(NetGuard.Server.Program.BuildPolicyKvText(defaultConfig) == legacyKvBefore,
+                "the legacy KV projection of the raw config changed");
+            Expect((int)PublisherProgramField("_policyRev") == (int)savedRev &&
+                   (string)PublisherProgramField("_policyHash") == (string)savedHash,
+                "the definitions builder changed the legacy rev/hash namespace");
+        }
+        finally
+        {
+            PublisherSetProgramField("_currentConfigJson", savedConfig);
+            PublisherSetProgramField("_policyRev", savedRev);
+            PublisherSetProgramField("_policyHash", savedHash);
+        }
+        EvidenceServerTests.Pass("Http_ProductionDefaultConfigStartsAndRecovers");
+    }
+
+    private static void Http_RestartAcceptsHigherGenerationFromDurableBinding()
+    {
+        // Fix round 1 I1: after a real restart from the durable roots, a changed identity is
+        // classified against the STORED binding generation (read-only LookupBinding) instead
+        // of failing closed forever: higher generation rebinds, the same generation is
+        // idempotent, a lower generation is stale, a different identity conflicts.
+        byte[] secret = WatchSecret();
+        string policyId;
+        long boundRev;
+        string boundHash;
+        using (WatchHttpHarness first = new WatchHttpHarness("restart-rebind", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = first.NextRequest("PC-001", "key-001", secret);
+            bind.Hostname = "PC-001";
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = first.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            policyId = WatchJsonText(changed.BodyText, "policyId");
+            boundRev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            boundHash = WatchJsonText(changed.BodyText, "effectiveHash");
+        }
+
+        using (WatchHttpHarness restarted = new WatchHttpHarness("restart-rebind", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Higher generation with a legal dynamic identity change: one rebind mutation
+            // BEFORE registration, so the watch answers 200 with a higher effectiveRev.
+            WatchTestRequest higher = restarted.NextRequest("PC-001", "key-001", secret);
+            higher.Hostname = "PC-001";
+            WatchHttpFreshIds(higher);
+            higher.IdentityGeneration = 2;
+            higher.Username = "alice";
+            higher.PolicyId = policyId;
+            higher.EffectiveRev = boundRev;
+            higher.EffectiveHash = boundHash;
+            WatchHttpResponse rebound = restarted.Send(higher);
+            WatchAssertSigned(rebound, "/api/policy/watch", higher, secret, 200);
+            long reboundRev = WatchJsonNumber(rebound.BodyText, "effectiveRev");
+            Expect(reboundRev > boundRev, "the post-restart higher-generation rebind did not allocate a higher revision");
+            Expect(WatchJsonText(rebound.BodyText, "username") == "alice",
+                "the post-restart 200 did not carry the rebound identity");
+            Expect(WatchJsonText(rebound.BodyText, "effectiveHash") == boundHash,
+                "the identity rebind changed the effective content hash");
+            Expect(restarted.Service.Fence.Current("PC-001").IdentityGeneration == 2,
+                "the fence did not take the post-restart rebind");
+
+            // Same generation + same identity: idempotent continue (parks, 204 at the deadline).
+            WatchTestRequest same = restarted.NextRequest("PC-001", "key-001", secret);
+            same.Hostname = "PC-001";
+            WatchHttpFreshIds(same);
+            same.IdentityGeneration = 2;
+            same.Username = "alice";
+            same.PolicyId = policyId;
+            same.EffectiveRev = reboundRev;
+            same.EffectiveHash = boundHash;
+            WatchSocketClient steady = restarted.Connect("127.0.0.1");
+            steady.Send(restarted.BuildHead(same, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return restarted.Registry.PendingCount == 1; }, 10000),
+                "the same-generation identity after restart was not accepted idempotently");
+            restarted.Mono.Ms += 28001;
+            restarted.Registry.AdvanceClock();
+            WatchHttpResponse steadyResponse = steady.ReadResponse();
+            WatchAssertSigned(steadyResponse, "/api/policy/watch", same, secret, 204);
+            steady.Dispose();
+
+            // Lower generation: stale_identity, no rebind, no high-water reset.
+            WatchTestRequest stale = restarted.NextRequest("PC-001", "key-001", secret);
+            stale.Hostname = "PC-001";
+            WatchHttpFreshIds(stale);
+            stale.IdentityGeneration = 1;
+            stale.Username = "";
+            stale.PolicyId = policyId;
+            stale.EffectiveRev = reboundRev;
+            stale.EffectiveHash = boundHash;
+            WatchHttpResponse staleResponse = restarted.Send(stale);
+            WatchAssertSigned(staleResponse, "/api/policy/watch", stale, secret, 409);
+            Expect(staleResponse.BodyText.Contains("stale_identity"),
+                "a lower generation after restart was not classified stale_identity");
+
+            // Same generation + different declared identity: identity_conflict, no rebind.
+            WatchTestRequest conflict = restarted.NextRequest("PC-001", "key-001", secret);
+            conflict.Hostname = "PC-001";
+            WatchHttpFreshIds(conflict);
+            conflict.IdentityGeneration = 2;
+            conflict.Username = "bob";
+            conflict.PolicyId = policyId;
+            conflict.EffectiveRev = reboundRev;
+            conflict.EffectiveHash = boundHash;
+            WatchHttpResponse conflictResponse = restarted.Send(conflict);
+            WatchAssertSigned(conflictResponse, "/api/policy/watch", conflict, secret, 409);
+            Expect(conflictResponse.BodyText.Contains("identity_conflict"),
+                "a conflicting identity after restart was not classified identity_conflict");
+
+            // Same generation + same identity + a different socket RemoteEndPoint: fail closed.
+            WatchTestRequest otherIp = restarted.NextRequest("PC-001", "key-001", secret);
+            otherIp.Hostname = "PC-001";
+            WatchHttpFreshIds(otherIp);
+            otherIp.IdentityGeneration = 2;
+            otherIp.Username = "alice";
+            otherIp.PolicyId = policyId;
+            otherIp.EffectiveRev = reboundRev;
+            otherIp.EffectiveHash = boundHash;
+            WatchHttpResponse endpointChange = restarted.Send(otherIp, "::1");
+            WatchAssertSigned(endpointChange, "/api/policy/watch", otherIp, secret, 403);
+            Expect(endpointChange.BodyText.Contains("endpoint_forbidden"),
+                "a same-generation endpoint change after restart did not fail closed");
+            Expect(restarted.Publisher.LookupEffective("PC-001").EffectiveRev == reboundRev,
+                "a fenced post-restart request changed the device tuple");
+            EvidenceServerTests.Pass("Http_RestartAcceptsHigherGenerationFromDurableBinding");
         }
     }
 }

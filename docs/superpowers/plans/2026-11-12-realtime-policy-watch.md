@@ -286,14 +286,20 @@ Expected: 所有 context 一个终局/一次 close，旧 409 不改变新请求�
 
 **Files:**
 - Modify: `WatermarkServer.cs`, `WatermarkServer.WatchV1Registry.cs`, `tests/WatchV1ServerTests.cs`, `tests/server_smoke.sh`
+- Modify (fix round 1, controller-authorized): `WatermarkServer.PolicyV1.cs`（仅只读 `LookupBinding`）与本计划文档；`server_smoke.sh` 实际无需改动。
 
 **Interfaces:**
 - Consumes: Tasks 1～5 全部服务端接口。
 - Produces: `/api/policy/watch`、`/api/policy/version`、带 `watchVersion=1` 的 `/api/policy`；`HttpListener` v1 异步 response adapter 和有界 shutdown。
+- Produces (fix round 1): `WatchV1Publisher.LookupBinding(deviceId)` 只读 binding 投影（identityGeneration fence 冷启动分类）。
 
 - [ ] **Step 1: 写真实 HTTP 失败测试**
 
 加入 `Http_ChangedReturnsSignedComplete200`、`Http_ReadyTimeoutReturnsSigned204`、`Http_IdentityPendingNeverReturns204`、`Http_TimeoutValidationAndUnsignedErrorsAreSafe`、`Http_AdminTokenCannotReplaceDeviceHmac`、`Http_RebindPrecedesWatchRegistrationAndUsesSocketIp`、`Http_WriterAbortAndLateCallbackAreSafe`、`Http_CancelShutdownAndLateMutationHaveOneTerminal`、`Http_LegacyRoutesRemainUnchanged`、`Http_ResponseBodyOver4MiBIsNotReturned`、`Http_KvFlatAndTopLevelTupleAreEquivalent`。使用独立端口和真实 socket，不以直接调用 handler 代替。`Http_ResponseBodyOver4MiBIsNotReturned` 按线上完整响应 body（KV+flat+envelope 合计）判定：超过 4 MiB 不得返回 200，写出前按错误表返回签名错误；`Http_KvFlatAndTopLevelTupleAreEquivalent` 验证 200 body 中 KV/flat/顶层 effective tuple 任一不等价时不得返回 200。`Http_WriterAbortAndLateCallbackAreSafe` 必须覆盖 BeginWrite 后 Abort、Dispose 后迟到回调及 revocation writer 永不回调的 35 秒强制关闭。
+
+Fix round 1 追加两个回归（先 RED 后 GREEN）：
+- `Http_ProductionDefaultConfigStartsAndRecovers`：用字面生产默认配置（缺 `wmOutlineColorRgb` 等新字段）经真实 `BuildWatchDefinitions` 验证首次 `MigrateFromLegacy` 与重启 `Recover` 都成功且 generation 不增，断言 legacy 投影字节不变（raw 配置、legacy KV 文本、`_policyRev`/`_policyHash`）；修复点在定义构建处用既有 `BuildEffectiveFlat("{}", _currentConfigJson)` 标准化 GlobalFlat，不改 projector、不改 legacy 路径。修复后真机 smoke 的 v1 探针必须从 unknown 503 变为无 seed 的 unsigned 401 `unknown_key`。
+- `Http_RestartAcceptsHigherGenerationFromDurableBinding`：真实 durable roots 重启后，fence 冷启动按只读 `LookupBinding` 分类：更高 generation 合法身份 rebind 并返回更高 rev 的 200（不再是永久 403 `identity_forbidden`）；同 generation 同身份幂等、低 generation `stale_identity`、同 generation 不同身份 `identity_conflict`、同 generation 不同 socket endpoint 仍 fail-closed `endpoint_forbidden`；不降低高水位、不扩张固定资产/CIDR。
 
 - [ ] **Step 2: 运行 RED**
 

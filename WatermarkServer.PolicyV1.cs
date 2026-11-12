@@ -1174,6 +1174,29 @@ public sealed class WatchV1Publisher
         }
     }
 
+    /// <summary>
+    /// Read-only lookup of one device's stored identity binding (spec 5.1: the fence state -
+    /// the accepted binding and its identityGeneration). Returns null when the device is not
+    /// bound. The result is a fresh immutable copy built from the durable binding: callers can
+    /// never observe or mutate the publisher's internal state through it. Publisher lock only,
+    /// so it composes with the registry/fence orders (never the reverse direction).
+    /// Task 6 uses this to classify a changed identity after a server restart instead of
+    /// failing closed; it never lowers the stored generation, expands a fixed binding, or
+    /// mutates anything.
+    /// </summary>
+    public WatchV1DeviceIdentity LookupBinding(string deviceId)
+    {
+        if (deviceId == null) return null;
+        lock (_sync)
+        {
+            if (_state == null) return null;
+            DeviceBinding binding;
+            if (!_state.Bindings.TryGetValue(deviceId, out binding) || binding == null) return null;
+            return new WatchV1DeviceIdentity(binding.DeviceId, binding.Hostname, binding.Username,
+                binding.Ip, binding.SessionId, binding.LogonId, binding.IdentityGeneration);
+        }
+    }
+
     /// <summary>A copied per-device effectiveRev map; mutating it never touches the publisher.</summary>
     public IDictionary<string, WatchV1EffectiveTuple> EffectiveTuples
     {
