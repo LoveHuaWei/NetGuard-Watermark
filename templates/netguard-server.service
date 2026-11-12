@@ -30,6 +30,10 @@ Environment=LC_ALL=C.UTF-8
 # 不设置时日志和数据都在 /opt/netguard/server 下 (logs\ 与 *.jsonl, 自动保留清理)
 #Environment=NG_LOG_DIR=/var/log/netguard
 #Environment=NG_DATA_ROOT=/var/lib/netguard
+# 服务端存证清理 (独立于客户端 shot_vault_* 策略), 默认 20480 MB / 90 天;
+# 无效值回退默认值; NG_EVIDENCE_DAYS=0 仅禁用按天清理, 配额仍然有效。
+#Environment=NG_EVIDENCE_MAX_MB=20480
+#Environment=NG_EVIDENCE_DAYS=90
 
 [Install]
 WantedBy=multi-user.target

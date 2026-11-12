@@ -1578,8 +1578,30 @@ namespace NetGuard.Server
             catch { return ""; }
         }
 
-        private const int EvidenceRetentionDays = 90;
-        private static readonly long EvidenceMaxBytes = 2L * 1024 * 1024 * 1024;
+        // 服务端存证清理配置独立于下发给客户端的 shot_vault_* 策略。
+        // 配额必须大于 0；保留天数允许为 0（仅禁用按天清理，配额仍然有效）。
+        private static int ReadEvidenceEnvironment(string name, int defaultValue, bool allowZero)
+        {
+            string raw = null;
+            try { raw = Environment.GetEnvironmentVariable(name); } catch { }
+            int value;
+            if (!int.TryParse(raw, out value) || value < 0 || (!allowZero && value == 0)) return defaultValue;
+            return value;
+        }
+
+        private static int EvidenceRetentionDays
+        {
+            get
+            {
+                int days = ReadEvidenceEnvironment("NG_EVIDENCE_DAYS", 90, true);
+                return days <= 3650 ? days : 90;
+            }
+        }
+
+        private static long EvidenceMaxBytes
+        {
+            get { return 1024L * 1024L * ReadEvidenceEnvironment("NG_EVIDENCE_MAX_MB", 20480, false); }
+        }
 
         private static void TrimEvidenceDir(long maxBytes)
         {
@@ -1974,8 +1996,12 @@ namespace NetGuard.Server
                 _lastRetentionUtc = DateTime.UtcNow;
                 CleanupFileFamily("watermark_audit_", 30, 2L * 1024 * 1024 * 1024, true);
                 CleanupFileFamily("watermark_client_errors_", 30, 1L * 1024 * 1024 * 1024, false);
-                TrimEvidenceDir(EvidenceMaxBytes);
-                NgDebug("MAINT", "保留期清理完成", new string[] { "audit=30d/2GB", "clientErrors=30d/1GB", "evidence=90d/2GB" });
+                long evidenceMaxBytes = EvidenceMaxBytes;
+                int evidenceRetentionDays = EvidenceRetentionDays;
+                TrimEvidenceDir(evidenceMaxBytes);
+                NgDebug("MAINT", "保留期清理完成", new string[] {
+                    "audit=30d/2GB", "clientErrors=30d/1GB",
+                    "evidence=" + evidenceRetentionDays + "d/" + (evidenceMaxBytes / (1024 * 1024)) + "MB" });
             }
             catch { }
         }
@@ -5021,16 +5047,24 @@ namespace NetGuard.Server
             {
                 List<string> policies = SplitTopLevelJsonObjects(
                     string.IsNullOrEmpty(_uiPoliciesJson) ? "[]" : _uiPoliciesJson);
-                string id = ExtractJsonString(normalized, "id");
-                bool replaced = false;
-                for (int i = 0; i < policies.Count; i++)
+                // 历史版本可能已写入缺 id / 空 id 的半截策略；每次保存时一并清除。
+                for (int i = policies.Count - 1; i >= 0; i--)
                 {
-                    if (!string.Equals(ExtractJsonString(policies[i], "id"), id, StringComparison.OrdinalIgnoreCase)) continue;
-                    policies[i] = normalized;
-                    replaced = true;
-                    break;
+                    if (string.IsNullOrEmpty(ExtractJsonString(policies[i], "id"))) policies.RemoveAt(i);
                 }
-                if (!replaced) policies.Add(normalized);
+                string id = ExtractJsonString(normalized, "id");
+                if (!string.IsNullOrEmpty(id))
+                {
+                    bool replaced = false;
+                    for (int i = 0; i < policies.Count; i++)
+                    {
+                        if (!string.Equals(ExtractJsonString(policies[i], "id"), id, StringComparison.OrdinalIgnoreCase)) continue;
+                        policies[i] = normalized;
+                        replaced = true;
+                        break;
+                    }
+                    if (!replaced) policies.Add(normalized);
+                }
                 _uiPoliciesJson = "[" + string.Join(",", policies.ToArray()) + "]";
                 try { WriteFileAtomic(UiPoliciesFile, _uiPoliciesJson); } // FIX C14: 原子写
                 catch { }

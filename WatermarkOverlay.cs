@@ -4089,12 +4089,17 @@ namespace NetGuard.Watermark
                             if (hovAction == "hide" && _badgeHoverHiddenPer != null
                                 && bi < _badgeHoverHiddenPer.Count && _badgeHoverHiddenPer[bi]) continue;
                             Rectangle badgeRect = badgeRects[bi];
-                            using (GraphicsPath rp = RoundedRectPath(badgeRect, 8f))
-                            using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, _badgeBgAlpha)), bgr, bgg, bgb)))
-                            using (Pen borderPen = new Pen(Color.FromArgb(Math.Min(255, _badgeBgAlpha + 60), bgr, bgg, bgb), 1f))
+                            // badgeBgAlpha=0 与控制台“无底色”语义一致: 底纹和边框都不绘制;
+                            // 文字及其独立反差描边仍按 badgeTextAlpha 正常绘制。
+                            if (_badgeBgAlpha > 0)
                             {
-                                g.FillPath(bgBrush, rp);
-                                g.DrawPath(borderPen, rp);
+                                using (GraphicsPath rp = RoundedRectPath(badgeRect, 8f))
+                                using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, _badgeBgAlpha)), bgr, bgg, bgb)))
+                                using (Pen borderPen = new Pen(Color.FromArgb(Math.Min(255, _badgeBgAlpha + 60), bgr, bgg, bgb), 1f))
+                                {
+                                    g.FillPath(bgBrush, rp);
+                                    g.DrawPath(borderPen, rp);
+                                }
                             }
                             using (GraphicsPath gp = new GraphicsPath())
                             using (SolidBrush tb = new SolidBrush(bcol))
@@ -5914,7 +5919,7 @@ namespace NetGuard.Watermark
         {
             public int KeyR = -1, KeyG = -1, KeyB = -1;   // 颜色键: KeyR<0 = 全局墨色组
             public int InkR, InkG, InkB;                  // MixInk 后的实际墨色
-            public GraphicsPath Gp = null;                // 该组 run 的文字路径 (仅自适应模式构建)
+            public GraphicsPath Gp = null;                // 该组 run 的文字路径 (自适应或非自适应 outline=true 时构建)
             public SolidBrush Fill = null;
             public SolidBrush Dark = null;                // 描边底色 (固定, 与旧实现一致)
             public SolidBrush Light = null;               // 描边亮色 (固定, 与旧实现一致)
@@ -5948,18 +5953,18 @@ namespace NetGuard.Watermark
         /// <summary>
         /// v3.0.10: 墨色分组构建 —— 按 run 颜色键 (Cr&lt;0 归全局组, 否则 (Cr,Cg,Cb) 各成一组) 去重,
         /// 每组算 MixInk 墨色 + fill/dark/light 画刷 + 描边 pen (penWidth 按块内最大字号),
-        /// 自适应模式下为每组构建过滤文字路径, 并把每个 run 的 Brush 指到所属组填充画刷。返回组列表
+        /// 自适应模式或非自适应 outline=true 时为每组构建过滤文字路径, 并把每个 run 的 Brush 指到所属组填充画刷。返回组列表
         /// (组数 = 去重颜色数, 通常 1~3)。
         /// </summary>
         private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
-                                                int fillAlpha, int outlineAlpha, bool adaptive,
+                                                int fillAlpha, int outlineAlpha, bool buildTextPath,
                                                 List<WmBorder> borders)
         {
-            return BuildInkGroups(g, fonts, wl, fillAlpha, outlineAlpha, adaptive, borders, null);
+            return BuildInkGroups(g, fonts, wl, fillAlpha, outlineAlpha, buildTextPath, borders, null);
         }
 
         private List<WmInkGroup> BuildInkGroups(Graphics g, WmFontCache fonts, WmLine[] wl,
-                                                int fillAlpha, int outlineAlpha, bool adaptive,
+                                                int fillAlpha, int outlineAlpha, bool buildTextPath,
                                                 List<WmBorder> borders, WatermarkStyleContext context)
         {
             WatermarkStyleContext outlineContext = context ?? LegacyOutlineContext();
@@ -6009,7 +6014,7 @@ namespace NetGuard.Watermark
                     grp.CustomPen = new Pen(Color.FromArgb(grp.OutlineStyle.Alpha,
                         grp.OutlineStyle.R, grp.OutlineStyle.G, grp.OutlineStyle.B), grp.OutlineStyle.Width);
                 }
-                if (adaptive)
+                if (buildTextPath)
                 {
                     grp.Gp = AppendWmRuns(new GraphicsPath(), g, fonts, wl, kr, kg, kb);
                 }
@@ -6550,8 +6555,8 @@ namespace NetGuard.Watermark
         /// 删除线 → 表格边框 (groups[0].BorderDraws, per-table 粗度/颜色分桶)。
         /// v3.0.17: outline=false 时自适应分支跳过两遍描边 (dark/light DrawPath 及其平移),
         /// 只做单遍 FillPath —— 字又细又实, 消除低透明度下描边 alpha 下限 35 造成的发粗/中空感;
-        /// outline=true 与旧实现逐位一致。非自适应分支保留 DrawString 填充;
-        /// 自定义颜色使用单遍居中描边, outline=false 保持旧 DrawString 单遍填充不变。
+        /// outline=true 与旧实现逐位一致。非自适应分支仍用 DrawString 填充, 自动颜色
+        /// 复用相同双色路径描边, 自定义颜色使用单遍居中描边; outline=false 保持旧 DrawString 单遍填充不变。
         /// </summary>
         private static void DrawWatermarkStamp(Graphics target, bool adaptive, bool outline, WmLine[] wl, WmFontCache fonts,
                                                List<WmInkGroup> groups, List<WmCellBg> cellBgs)
@@ -6585,6 +6590,18 @@ namespace NetGuard.Watermark
                         if (grp == null || grp.OutlineStyle.AutomaticTwoTone) continue;
                         if (grp.Gp == null)
                             grp.Gp = AppendWmRuns(new GraphicsPath(), target, fonts, wl, grp.KeyR, grp.KeyG, grp.KeyB);
+                        WatermarkOutlineSemantics.DrawOutline(outlineSink, grp.Gp,
+                            grp.DarkPen, grp.LightPen, grp.CustomPen, grp.OutlineStyle);
+                    }
+                }
+                // 非自适应保留原 DrawString 填充; wmOutline=true 时仅增加同一套双色反差描边。
+                // outline=false 不构建 Gp, 也不进入本循环, 旧非自适应像素与开销保持不变。
+                if (outline && groups != null)
+                {
+                    for (int gi = 0; gi < groups.Count; gi++)
+                    {
+                        WmInkGroup grp = groups[gi];
+                        if (grp == null || grp.Gp == null || !grp.OutlineStyle.AutomaticTwoTone) continue;
                         WatermarkOutlineSemantics.DrawOutline(outlineSink, grp.Gp,
                             grp.DarkPen, grp.LightPen, grp.CustomPen, grp.OutlineStyle);
                     }
@@ -6704,7 +6721,7 @@ namespace NetGuard.Watermark
             {
                 // v3.0.9: 对齐偏移在未旋转/平移的块坐标系测量 (与绘制时 AddString/DrawString 的 x 一致)
                 ComputeAlignOffsets(g, wmFonts, wl);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive, _wmBorders, context);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive || outline, _wmBorders, context);
                 try
                 {
                     int rowIdx = 0;
@@ -6817,7 +6834,7 @@ namespace NetGuard.Watermark
                 // v3.0.10: 墨色分组 (全局组 ComputeAdaptiveInk / 彩色 run MixInk), penWidth 按块内最大字号
                 int safeOpacity2 = Math.Max(1, Math.Min(255, safeOpacity));
                 int outlineAlpha = OutlineAlpha(context, safeOpacity2);
-                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive, _wmBorders, context);
+                List<WmInkGroup> groups = BuildInkGroups(g, wmFonts, wl, safeOpacity2, outlineAlpha, adaptive || outline, _wmBorders, context);
                 try
                 {
                     using (SolidBrush clearBrush = new SolidBrush(Color.Transparent))

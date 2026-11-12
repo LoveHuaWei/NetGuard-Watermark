@@ -17,6 +17,54 @@ internal static class EvidenceServerTests
         return method;
     }
 
+    private static object ReadStaticMember(string name)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        FieldInfo field = ServerType.GetField(name, flags);
+        if (field != null) return field.GetValue(null);
+        PropertyInfo property = ServerType.GetProperty(name, flags);
+        if (property != null) return property.GetValue(null, null);
+        throw new MissingMemberException(ServerType.FullName, name);
+    }
+
+    private static long EvidenceMaxBytesSetting()
+    {
+        return Convert.ToInt64(ReadStaticMember("EvidenceMaxBytes"));
+    }
+
+    private static int EvidenceRetentionDaysSetting()
+    {
+        return Convert.ToInt32(ReadStaticMember("EvidenceRetentionDays"));
+    }
+
+    private static string UiPoliciesJson
+    {
+        get { return (string)ReadStaticMember("_uiPoliciesJson"); }
+        set
+        {
+            FieldInfo field = ServerType.GetField("_uiPoliciesJson", BindingFlags.NonPublic | BindingFlags.Static);
+            if (field == null) throw new MissingFieldException(ServerType.FullName, "_uiPoliciesJson");
+            field.SetValue(null, value);
+        }
+    }
+
+    private static System.Collections.IList UiPolicyObjects(string json)
+    {
+        MethodInfo method = RequiredMethod("SplitTopLevelJsonObjects", new Type[] { typeof(string) });
+        return (System.Collections.IList)method.Invoke(null, new object[] { json });
+    }
+
+    private static string UiPolicyId(string json)
+    {
+        MethodInfo method = RequiredMethod("ExtractJsonString", new Type[] { typeof(string), typeof(string) });
+        return (string)method.Invoke(null, new object[] { json, "id" });
+    }
+
+    private static void SaveUiPolicy(string json)
+    {
+        RequiredMethod("SaveUiPolicies", new Type[] { typeof(string) }).Invoke(null, new object[] { json });
+    }
+
     private static void WriteFixture(string path, int bytes, DateTime lastWriteUtc)
     {
         File.WriteAllBytes(path, new byte[bytes]);
@@ -168,6 +216,206 @@ internal static class EvidenceServerTests
         Assert(saved, "idempotent duplicate upload failed: " + args[2]);
         Assert(File.GetLastWriteTimeUtc(target) > DateTime.UtcNow.AddMinutes(-1), "duplicate upload did not refresh retention timestamp");
         Pass("duplicate upload refreshes retention timestamp");
+    }
+
+    private static void ServerEvidenceDefaultsAre20GiBAnd90Days()
+    {
+        string oldMax = Environment.GetEnvironmentVariable("NG_EVIDENCE_MAX_MB");
+        string oldDays = Environment.GetEnvironmentVariable("NG_EVIDENCE_DAYS");
+        try
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", null);
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", null);
+            Assert(EvidenceMaxBytesSetting() == 20480L * 1024L * 1024L,
+                "default server evidence quota is not 20480 MB");
+            Assert(EvidenceRetentionDaysSetting() == 90,
+                "default server evidence retention is not 90 days");
+            Pass("server evidence defaults are 20480 MB and 90 days");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", oldMax);
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", oldDays);
+        }
+    }
+
+    private static void ServerEvidenceEnvironmentOverridesApply()
+    {
+        string oldMax = Environment.GetEnvironmentVariable("NG_EVIDENCE_MAX_MB");
+        string oldDays = Environment.GetEnvironmentVariable("NG_EVIDENCE_DAYS");
+        try
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", "4096");
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", "45");
+            Assert(EvidenceMaxBytesSetting() == 4096L * 1024L * 1024L,
+                "NG_EVIDENCE_MAX_MB override was not applied");
+            Assert(EvidenceRetentionDaysSetting() == 45,
+                "NG_EVIDENCE_DAYS override was not applied");
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", "0");
+            Assert(EvidenceRetentionDaysSetting() == 0,
+                "NG_EVIDENCE_DAYS=0 was not preserved");
+            Assert(EvidenceMaxBytesSetting() == 4096L * 1024L * 1024L,
+                "zero retention days changed the server quota");
+            Pass("server evidence environment overrides apply dynamically");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", oldMax);
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", oldDays);
+        }
+    }
+
+    private static void InvalidServerEvidenceEnvironmentFallsBack()
+    {
+        string oldMax = Environment.GetEnvironmentVariable("NG_EVIDENCE_MAX_MB");
+        string oldDays = Environment.GetEnvironmentVariable("NG_EVIDENCE_DAYS");
+        try
+        {
+            string[] invalidMax = new string[] { "", "abc", "1.5", "0", "-1", "2147483648" };
+            for (int i = 0; i < invalidMax.Length; i++)
+            {
+                Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", invalidMax[i]);
+                Assert(EvidenceMaxBytesSetting() == 20480L * 1024L * 1024L,
+                    "invalid NG_EVIDENCE_MAX_MB did not fall back: " + invalidMax[i]);
+            }
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", null);
+            string[] invalidDays = new string[] { "", "abc", "1.5", "-1", "2147483648" };
+            for (int i = 0; i < invalidDays.Length; i++)
+            {
+                Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", invalidDays[i]);
+                Assert(EvidenceRetentionDaysSetting() == 90,
+                    "invalid NG_EVIDENCE_DAYS did not fall back: " + invalidDays[i]);
+            }
+            Pass("invalid server evidence environment values fall back safely");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_MAX_MB", oldMax);
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", oldDays);
+        }
+    }
+
+    private static void ZeroServerEvidenceDaysDisablesOnlyAgeCleanup(string root)
+    {
+        string oldDays = Environment.GetEnvironmentVariable("NG_EVIDENCE_DAYS");
+        try
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", "0");
+            int keepDays = EvidenceRetentionDaysSetting();
+            Assert(keepDays == 0, "zero-day environment setting was not read");
+            MethodInfo method = RequiredMethod("TrimEvidenceDir", new Type[] { typeof(string), typeof(long), typeof(int) });
+            string dir = Path.Combine(root, "zero-days");
+            Directory.CreateDirectory(dir);
+            string oldest = Path.Combine(dir, "oldest.png");
+            string newest = Path.Combine(dir, "newest.png");
+            WriteFixture(oldest, 60, DateTime.UtcNow.AddDays(-100));
+            WriteFixture(newest, 60, DateTime.UtcNow.AddDays(-91));
+            method.Invoke(null, new object[] { dir, 100L, keepDays });
+            Assert(!File.Exists(oldest), "quota did not remain active when retention days was zero");
+            Assert(File.Exists(newest), "days=0 allowed age cleanup to delete expired evidence");
+            Assert(File.Exists(newest + ".meta.json"), "days=0 did not preserve the surviving sidecar");
+            Pass("zero server evidence days disables age cleanup but preserves quota");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", oldDays);
+        }
+    }
+
+    private static void OverRangeServerEvidenceDaysFallBackWithoutSkippingQuota(string root)
+    {
+        string oldDays = Environment.GetEnvironmentVariable("NG_EVIDENCE_DAYS");
+        try
+        {
+            MethodInfo method = RequiredMethod("TrimEvidenceDir", new Type[] { typeof(string), typeof(long), typeof(int) });
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", "3650");
+            Assert(EvidenceRetentionDaysSetting() == 3650, "maximum supported retention days was not preserved");
+            string[] overRange = new string[] { "3651", "1000000", int.MaxValue.ToString() };
+            for (int i = 0; i < overRange.Length; i++)
+            {
+                Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", overRange[i]);
+                int keepDays = EvidenceRetentionDaysSetting();
+                Assert(keepDays == 90, "over-range retention days did not fall back to 90: " + overRange[i]);
+                string dir = Path.Combine(root, "over-range-days-" + i);
+                Directory.CreateDirectory(dir);
+                string oldest = Path.Combine(dir, "oldest.png");
+                string newest = Path.Combine(dir, "newest.png");
+                WriteFixture(oldest, 60, DateTime.UtcNow.AddDays(-2));
+                WriteFixture(newest, 60, DateTime.UtcNow.AddDays(-1));
+                method.Invoke(null, new object[] { dir, 100L, keepDays });
+                Assert(!File.Exists(oldest), "over-range days skipped quota cleanup: " + overRange[i]);
+                Assert(!File.Exists(oldest + ".meta.json"), "over-range days left the quota-deleted sidecar: " + overRange[i]);
+                Assert(File.Exists(newest), "over-range days deleted newer evidence incorrectly: " + overRange[i]);
+                Assert(File.Exists(newest + ".meta.json"), "over-range days deleted the surviving sidecar: " + overRange[i]);
+            }
+            Pass("over-range server evidence days fall back to 90 and quota still runs");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_EVIDENCE_DAYS", oldDays);
+        }
+    }
+
+    private static void SaveUiPoliciesRejectsEmptyIdPartialRecord()
+    {
+        string original = UiPoliciesJson;
+        try
+        {
+            UiPoliciesJson = "[{\"id\":\"pol-existing\",\"name\":\"existing\"}]";
+            SaveUiPolicy("{\"name\":\"partial\",\"shot_vault\":\"on\"}");
+            string saved = UiPoliciesJson;
+            System.Collections.IList policies = UiPolicyObjects(saved);
+            Assert(policies.Count == 1, "empty-id partial policy created a record");
+            Assert(UiPolicyId((string)policies[0]) == "pol-existing", "valid policy was lost while rejecting partial policy");
+            Assert(!saved.Contains("\"name\":\"partial\""), "partial policy content was persisted");
+            Pass("SaveUiPolicies never creates an empty-id partial record");
+        }
+        finally { UiPoliciesJson = original; }
+    }
+
+    private static void SaveUiPoliciesRemovesHistoricalEmptyIds()
+    {
+        string original = UiPoliciesJson;
+        try
+        {
+            UiPoliciesJson = "[{\"name\":\"legacy-no-id\"},{\"id\":\"\",\"name\":\"legacy-empty\"},{\"id\":\"pol-existing\",\"name\":\"existing\"}]";
+            SaveUiPolicy("{\"id\":\"\",\"name\":\"partial\"}");
+            System.Collections.IList policies = UiPolicyObjects(UiPoliciesJson);
+            Assert(policies.Count == 1, "historical empty-id policies were not removed");
+            for (int i = 0; i < policies.Count; i++)
+                Assert(!string.IsNullOrEmpty(UiPolicyId((string)policies[i])), "an empty-id policy remains");
+            Assert(UiPolicyId((string)policies[0]) == "pol-existing", "nonempty policy was removed during empty-id cleanup");
+            Pass("SaveUiPolicies removes historical empty-id records");
+        }
+        finally { UiPoliciesJson = original; }
+    }
+
+    private static void SaveUiPoliciesStillUpsertsFullPoliciesById()
+    {
+        string original = UiPoliciesJson;
+        try
+        {
+            UiPoliciesJson = "[{\"id\":\"pol-a\",\"name\":\"old\",\"shot_vault_max_mb\":512},{\"id\":\"pol-b\",\"name\":\"keep\"}]";
+            SaveUiPolicy("{\"id\":\"pol-a\",\"name\":\"updated\",\"shot_vault\":\"on\",\"shot_vault_max_mb\":1024,\"shot_vault_days\":30}");
+            System.Collections.IList policies = UiPolicyObjects(UiPoliciesJson);
+            Assert(policies.Count == 2, "nonempty-id upsert added a duplicate or lost a policy");
+            string updated = null;
+            bool otherPreserved = false;
+            for (int i = 0; i < policies.Count; i++)
+            {
+                string policy = (string)policies[i];
+                if (UiPolicyId(policy) == "pol-a") updated = policy;
+                if (UiPolicyId(policy) == "pol-b" && policy.Contains("\"name\":\"keep\"")) otherPreserved = true;
+            }
+            Assert(updated != null, "nonempty-id policy was not upserted");
+            Assert(updated.Contains("\"name\":\"updated\""), "existing policy content was not replaced");
+            Assert(updated.Contains("\"shot_vault\":\"on\""), "full shot_vault policy was not preserved");
+            Assert(updated.Contains("\"shot_vault_max_mb\":1024"), "full shot_vault_max_mb policy was not preserved");
+            Assert(updated.Contains("\"shot_vault_days\":30"), "full shot_vault_days policy was not preserved");
+            Assert(otherPreserved, "unrelated nonempty-id policy was changed");
+            Pass("SaveUiPolicies still upserts full policies by nonempty id");
+        }
+        finally { UiPoliciesJson = original; }
     }
 
     private static void Run(Action test)
@@ -768,6 +1016,14 @@ internal static class EvidenceServerTests
         Run(delegate { QuotaStillDeletesOldestFirst(root); });
         Run(delegate { ConcurrentTrimsDoNotOverdelete(root); });
         Run(delegate { DuplicateUploadRefreshesRetention(root); });
+        Run(delegate { ServerEvidenceDefaultsAre20GiBAnd90Days(); });
+        Run(delegate { ServerEvidenceEnvironmentOverridesApply(); });
+        Run(delegate { InvalidServerEvidenceEnvironmentFallsBack(); });
+        Run(delegate { ZeroServerEvidenceDaysDisablesOnlyAgeCleanup(root); });
+        Run(delegate { OverRangeServerEvidenceDaysFallBackWithoutSkippingQuota(root); });
+        Run(delegate { SaveUiPoliciesRejectsEmptyIdPartialRecord(); });
+        Run(delegate { SaveUiPoliciesRemovesHistoricalEmptyIds(); });
+        Run(delegate { SaveUiPoliciesStillUpsertsFullPoliciesById(); });
         Console.WriteLine("EVIDENCE_TESTS=" + _passed + " FAILURES=" + _failed);
         Environment.ExitCode = _failed == 0 ? 0 : 1;
     }

@@ -516,7 +516,7 @@ namespace NetGuard.Guard
                                         (owner.Length > 0 ? ", source=" + owner : ""));
                                 }
                             }
-                            else
+                            else if (_screenshotPolicy == "audit" || _screenshotPolicy == "watermark")
                             {
                                 // v2.8 audit/watermark 策略: 图片写入剪贴板即审计上报。
                                 // 兜住"不经过 PrintScreen 键的截图"—— 微信 Alt+A、企业微信、
