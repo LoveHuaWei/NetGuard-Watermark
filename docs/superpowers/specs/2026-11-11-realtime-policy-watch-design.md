@@ -111,7 +111,7 @@
 canonical content 采用第 6.2 节相同的“字段名 + UTF-8 字节长度 + 值”编码：
 
 1. 从完成全局继承后的 flat model 开始，键按 UTF-8 字节序排序；每个键只出现一次。
-2. 字符串先 NFC；布尔为 `true/false`；整数为无正号、无前导零的十进制；空值为 `null`。v1 拒绝 NaN、Infinity、非整数浮点及未声明的嵌套值，发布失败而不是猜测格式。
+2. 字符串先 NFC；布尔为 `true/false`；整数为无正号、无前导零的十进制；空值为 `null`。v1 拒绝 NaN、Infinity、非整数浮点及未声明的嵌套值，发布失败而不是猜测格式。唯一例外是投影器中**显式声明的 decimal 字段**（当前仅 `lineSpacing`）：它以 invariant `"0.##"` 字符串进入 NGPOL1（type s），与 `BuildEffectiveFlat`/`BuildPolicyKvText` 的同一格式化输出一致，`1.45` 与 `1.450` 等格式差异投影为同一字符串与同一 hash；flat/KV 投影仍保留 legacy 数字/文本形态。新增 decimal 字段必须在投影器中显式声明（加入 decimal 字段表），未声明的非整数浮点继续发布失败。理由：默认 `lineSpacing=1.45`，字面拒绝会使默认策略不可发布，取整或排除会破坏有效策略语义。
 3. 以 `NGPOL1\n` 开始；每项依次输出 `key=<键字节长度>:<键>\n`、`type=1:<s/b/i/n>\n`、`value=<值字节长度>:<值>\n`，最后输出 `policyId=<字节长度>:<ID>\n`。类型 n 的值固定为 `null`，revision 不参与 hash。
 4. KV、flat JSON 和 legacy 兼容投影均从该 flat model 生成。仅格式化、进程重启或 KV/JSON 表示差异不能改变 hash。
 

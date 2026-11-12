@@ -189,7 +189,7 @@ Expected: 缺少不可变快照/NGPOL1 投影而失败。
 
 - [ ] **Step 3: 实现 projector 与兼容投影**
 
-从继承后的 flat model 生成 NGPOL1、SHA-256、flat/KV/顶层 tuple 和独立 legacy int32/FNV。排除 revision、命中统计和无关资产字段；非整数浮点、NaN、Infinity、嵌套未知值或超过 4 MiB 的响应发布失败。
+从继承后的 flat model 生成 NGPOL1、SHA-256、flat/KV/顶层 tuple 和独立 legacy int32/FNV。排除 revision、命中统计和无关资产字段；非整数浮点、NaN、Infinity、嵌套未知值或超过 4 MiB 的响应发布失败。显式声明的 decimal 字段（当前仅 `lineSpacing`）以 invariant `"0.##"` 字符串进入 NGPOL1 type s，flat/KV 保留 legacy 数字/文本投影；新增 decimal 字段必须在投影器中显式声明，未声明的非整数浮点继续发布失败——默认 `lineSpacing=1.45`，字面拒绝会使默认策略不可发布，取整或排除会破坏有效策略语义。模型字段对外只读（`Snapshot_ModelFieldsCannotMutateCanonicalBytes`：Add/Remove/索引写/Clear 必须抛异常或无法影响内部模型，CanonicalBytes/EffectiveHash 保持不变），不得向调用方返回可变字典。
 
 - [ ] **Step 4: 运行 GREEN 与旧策略回归**
 
@@ -228,7 +228,7 @@ Expected: 至少删除、部门、同内容 rebind 或 manifest 故障测试失�
 
 - [ ] **Step 3: 接入统一 publisher**
 
-按 device stripe 计算受影响旧新集合并集，分配一个 R，原子持久化定义、绑定、快照、legacy 投影、checksum 和 manifest，再替换内存并发布通知。迁移停止写窗口，legacy visible mutation 单独 checked increment；持久化失败不得发布半代际。
+按 device stripe 计算受影响旧新集合并集，分配一个 R，原子持久化定义、绑定、快照、legacy 投影、checksum 和 manifest，再替换内存并发布通知。迁移停止写窗口，legacy visible mutation 单独 checked increment；持久化失败不得发布半代际。投影/发布失败（严格解析、NGPOL1 投影、4 MiB 上限、持久化各失败点）必须记录低基数可观测日志（失败原因与设备诊断维度），不得静默吞掉；日志不得包含设备 secret、策略明文或敏感正文。
 
 - [ ] **Step 4: 运行 GREEN 与故障矩阵**
 
@@ -293,7 +293,7 @@ Expected: 所有 context 一个终局/一次 close，旧 409 不改变新请求�
 
 - [ ] **Step 1: 写真实 HTTP 失败测试**
 
-加入 `Http_ChangedReturnsSignedComplete200`、`Http_ReadyTimeoutReturnsSigned204`、`Http_IdentityPendingNeverReturns204`、`Http_TimeoutValidationAndUnsignedErrorsAreSafe`、`Http_AdminTokenCannotReplaceDeviceHmac`、`Http_CancelShutdownAndLateMutationHaveOneTerminal`、`Http_LegacyRoutesRemainUnchanged`。使用独立端口和真实 socket，不以直接调用 handler 代替。
+加入 `Http_ChangedReturnsSignedComplete200`、`Http_ReadyTimeoutReturnsSigned204`、`Http_IdentityPendingNeverReturns204`、`Http_TimeoutValidationAndUnsignedErrorsAreSafe`、`Http_AdminTokenCannotReplaceDeviceHmac`、`Http_CancelShutdownAndLateMutationHaveOneTerminal`、`Http_LegacyRoutesRemainUnchanged`、`Http_ResponseBodyOver4MiBIsNotReturned`、`Http_KvFlatAndTopLevelTupleAreEquivalent`。使用独立端口和真实 socket，不以直接调用 handler 代替。`Http_ResponseBodyOver4MiBIsNotReturned` 按线上完整响应 body（KV+flat+envelope 合计）判定：超过 4 MiB 不得返回 200，写出前按错误表返回签名错误；`Http_KvFlatAndTopLevelTupleAreEquivalent` 验证 200 body 中 KV/flat/顶层 effective tuple 任一不等价时不得返回 200。
 
 - [ ] **Step 2: 运行 RED**
 
@@ -302,7 +302,7 @@ Expected: 新端点 404 或 pending 被现有统一 Close 提前截断。
 
 - [ ] **Step 3: 接入异步路由与响应认证**
 
-在管理员鉴权之外独立执行设备 HMAC；严格解析原始 query，GET body 必须为 0。v1 pending 不进入旧 QueueUserWorkItem 同步 Close 路径；200/204/4xx/429/500/503 按 NGRSP1 签名，unknown key 401 只能按不可信网络失败处理。停止时先关 admission，再有界 drain。
+在管理员鉴权之外独立执行设备 HMAC；严格解析原始 query，GET body 必须为 0。v1 pending 不进入旧 QueueUserWorkItem 同步 Close 路径；200/204/4xx/429/500/503 按 NGRSP1 签名，unknown key 401 只能按不可信网络失败处理。停止时先关 admission，再有界 drain。4 MiB 上限必须按线上完整响应 body（KV+flat+envelope 合计 UTF-8 字节）在写出前判定，不得只分别限制 flat 与 KV 两个内容投影；任何 KV/flat/顶层 effective tuple 不等价不得返回 200。
 
 - [ ] **Step 4: 运行 GREEN 与 legacy smoke**
 

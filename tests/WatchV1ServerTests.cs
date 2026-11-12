@@ -29,6 +29,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_IdentityRebindWithSameContentChangesRevision", "WatchV1Snapshot", Snapshot_IdentityRebindWithSameContentChangesRevision));
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_LegacyFnvNeverBecomesSha256", "WatchV1Snapshot", Snapshot_LegacyFnvNeverBecomesSha256));
         tests.Add(new EvidenceServerTests.TestEntry("Snapshot_UnsupportedNumberOrOversizeFailsPublish", "WatchV1Snapshot", Snapshot_UnsupportedNumberOrOversizeFailsPublish));
+        tests.Add(new EvidenceServerTests.TestEntry("Snapshot_ModelFieldsCannotMutateCanonicalBytes", "WatchV1Snapshot", Snapshot_ModelFieldsCannotMutateCanonicalBytes));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -1168,6 +1169,44 @@ internal static class WatchV1ServerTests
         ExpectPublishReject("pol-default-01", 41, overFlat, 7, LegacyFnvOf(overFlat), identity,
             "an over-limit flat was published");
         EvidenceServerTests.Pass("Snapshot_UnsupportedNumberOrOversizeFailsPublish");
+    }
+
+    private static bool TryModelMutation(Action mutation)
+    {
+        try { mutation(); }
+        catch (Exception) { return true; }
+        return false;
+    }
+
+    private static void Snapshot_ModelFieldsCannotMutateCanonicalBytes()
+    {
+        string flat = DefaultWatchEffectiveFlat();
+        string legacyHash = LegacyFnvOf(flat);
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat, 7, legacyHash, identity);
+        byte[] canonicalBefore = snapshot.Model.CanonicalBytes;
+        string hashBefore = snapshot.EffectiveHash;
+        int countBefore = snapshot.Model.Fields.Count;
+
+        // Every mutation attempt must throw or be ignored - either way the
+        // immutable model behind the snapshot must stay untouched.
+        TryModelMutation(delegate { snapshot.Model.Fields["template"] = "MUTATED"; });
+        TryModelMutation(delegate { snapshot.Model.Fields.Add("injected", 1L); });
+        TryModelMutation(delegate { snapshot.Model.Fields.Remove("template"); });
+        TryModelMutation(delegate { snapshot.Model.Fields.Clear(); });
+
+        AssertBytes(canonicalBefore, snapshot.Model.CanonicalBytes, "a Fields mutation changed the canonical bytes");
+        Expect(snapshot.EffectiveHash == hashBefore, "a Fields mutation changed the effective hash");
+        Expect(snapshot.Model.Fields.Count == countBefore, "a Fields mutation changed the field count");
+        Expect(snapshot.Model.Fields.ContainsKey("template") && !snapshot.Model.Fields.ContainsKey("injected"),
+            "a Fields mutation changed the field set");
+        object value;
+        Expect(snapshot.Model.Fields.TryGetValue("fontFamily", out value) && value is string &&
+               (string)value == "Microsoft YaHei", "the read surface lost fontFamily after mutations");
+        Expect(snapshot.Model.Fields["opacity"] is long && (long)snapshot.Model.Fields["opacity"] == 31L,
+            "the read surface lost opacity after mutations");
+        EvidenceServerTests.Pass("Snapshot_ModelFieldsCannotMutateCanonicalBytes");
     }
 
     private static WatchV1Request WatchDefault()

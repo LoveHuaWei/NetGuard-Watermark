@@ -32,6 +32,7 @@
 //     inputs, and never carry or alias the effective tuple.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -85,22 +86,26 @@ public sealed class WatchV1IdentityBinding
 
 /// <summary>
 /// The immutable typed effective policy model. Values are only string, bool,
-/// Int64, or null - exactly what WatchV1Canonical.PolicyBytes supports - and
-/// the dictionary is never mutated after construction.
+/// Int64, or null - exactly what WatchV1Canonical.PolicyBytes supports. The
+/// constructor defensively copies the fields and never exposes the mutable
+/// dictionary: Fields is a read-only projection whose mutation members always
+/// throw, so no caller can drift CanonicalBytes/EffectiveHash after Project.
 /// </summary>
 public sealed class WatchV1PolicyModel
 {
     private readonly string _policyId;
     private readonly IDictionary<string, object> _fields;
+    private readonly ReadOnlyFieldDictionary _readOnlyFields;
 
     internal WatchV1PolicyModel(string policyId, IDictionary<string, object> fields)
     {
         _policyId = policyId;
-        _fields = fields;
+        _fields = new Dictionary<string, object>(fields, StringComparer.Ordinal);
+        _readOnlyFields = new ReadOnlyFieldDictionary(_fields);
     }
 
     public string PolicyId { get { return _policyId; } }
-    public IDictionary<string, object> Fields { get { return _fields; } }
+    public IDictionary<string, object> Fields { get { return _readOnlyFields; } }
 
     public byte[] CanonicalBytes
     {
@@ -113,6 +118,69 @@ public sealed class WatchV1PolicyModel
         policy.PolicyId = _policyId;
         foreach (KeyValuePair<string, object> item in _fields) policy.Fields[item.Key] = item.Value;
         return policy;
+    }
+
+    // C# 3 read-only IDictionary projection: reads delegate to the frozen
+    // dictionary, every mutation member throws NotSupportedException.
+    private sealed class ReadOnlyFieldDictionary : IDictionary<string, object>
+    {
+        private readonly IDictionary<string, object> _inner;
+
+        internal ReadOnlyFieldDictionary(IDictionary<string, object> inner)
+        {
+            _inner = inner;
+        }
+
+        public object this[string key]
+        {
+            get { return _inner[key]; }
+            set { throw new NotSupportedException("WatchV1PolicyModel fields are read-only"); }
+        }
+
+        public int Count { get { return _inner.Count; } }
+        public bool IsReadOnly { get { return true; } }
+        public ICollection<string> Keys { get { return _inner.Keys; } }
+        public ICollection<object> Values { get { return _inner.Values; } }
+
+        public void Add(string key, object value)
+        {
+            throw new NotSupportedException("WatchV1PolicyModel fields are read-only");
+        }
+
+        public void Add(KeyValuePair<string, object> item)
+        {
+            throw new NotSupportedException("WatchV1PolicyModel fields are read-only");
+        }
+
+        public void Clear()
+        {
+            throw new NotSupportedException("WatchV1PolicyModel fields are read-only");
+        }
+
+        public bool Contains(KeyValuePair<string, object> item) { return _inner.Contains(item); }
+        public bool ContainsKey(string key) { return _inner.ContainsKey(key); }
+        public void CopyTo(KeyValuePair<string, object>[] array, int arrayIndex)
+        {
+            _inner.CopyTo(array, arrayIndex);
+        }
+
+        public IEnumerator<KeyValuePair<string, object>> GetEnumerator() { return _inner.GetEnumerator(); }
+        IEnumerator IEnumerable.GetEnumerator() { return ((IEnumerable)_inner).GetEnumerator(); }
+
+        public bool Remove(string key)
+        {
+            throw new NotSupportedException("WatchV1PolicyModel fields are read-only");
+        }
+
+        public bool Remove(KeyValuePair<string, object> item)
+        {
+            throw new NotSupportedException("WatchV1PolicyModel fields are read-only");
+        }
+
+        public bool TryGetValue(string key, out object value)
+        {
+            return _inner.TryGetValue(key, out value);
+        }
     }
 }
 
