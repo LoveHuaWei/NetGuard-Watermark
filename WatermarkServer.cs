@@ -182,6 +182,7 @@ namespace NetGuard.Server
             LoadGroups();             // v2.21: 恢复终端分组定义
             LoadDeptTags();           // v2.29.2: 恢复终端部门标签 (定向策略 dept: 维度)
             WatchV1OpenPublisher();   // Task 4 (Watch v1): 统一策略发布器 / legacy rebaseline 或崩溃恢复
+            WatchV1OpenHttp();         // Task 6 (Watch v1): 认证 watch/version/full-policy 端点 + 异步 registry
 
             // FIX C1: 审计存储改造 —— 启动时预热内存环形缓冲，并拉起唯一一个后台写线程
             //         (请求线程不再直接写审计文件，也不再每批写控制台)
@@ -2565,6 +2566,12 @@ namespace NetGuard.Server
 
                 string path = request.Url.AbsolutePath.ToLowerInvariant(); // v3.0.2: 区域无关小写
                 string clientIp = request.RemoteEndPoint != null ? request.RemoteEndPoint.Address.ToString() : "127.0.0.1";
+
+                // Task 6 (Watch v1): 设备 HMAC 认证的 watch/version/full-policy 端点, 在管理员鉴权之外
+                // 独立执行。命中 v1 路由时响应生命周期完全归 v1 所有 (pending 由 registry 异步写出,
+                // 5 秒写超时 + 35 秒 registry guard), ProcessHttpRequest 必须立即返回, 不进入下方
+                // legacy 的同步 Close 路径; 未命中 v1 时一切 legacy 行为保持不变。
+                if (WatchV1TryHandleHttpRequest(context, path, request.HttpMethod, clientIp)) return;
 
                 // v2.11 管理员认证: 终端心跳/截图上报/版本查询免认证 (无人值守), 其余 /api/* 需会话令牌
                 if (path.StartsWith("/api/") && !IsPublicEndpoint(path, request.HttpMethod))
@@ -6210,13 +6217,142 @@ namespace NetGuard.Server
 
         private static void WatchV1LogPublishFailure(string route, Exception ex)
         {
-            // 低基数可观测日志: 只记录路由与异常类型 (固定受控词表), 不携带设备 secret、
+            // 低基数可观测日志: 只记录路由与异常类型/受控原因码 (WatchV1PublishException 的
+            // message 是固定词表, 如 persist_failed/definitions_invalid), 不携带设备 secret、
             // 策略明文或敏感正文; WatchV1PublishException 本体继续抛给调用方, 不静默吞掉。
             // 60 秒节流避免 fleet 冷启动身份风暴刷爆日志。
             NgWarnThrottled("WATCHV1", "Watch v1 策略发布失败", new string[] {
                 "route=" + route,
-                "error=" + ex.GetType().Name,
+                "error=" + (ex == null ? "<null>" : ex.GetType().Name),
+                "reason=" + (ex is WatchV1PublishException ? ex.Message : ""),
                 "usable=" + (_watchPolicyPublisher != null && _watchPolicyPublisher.IsUsable ? "true" : "false") }, 60);
+        }
+
+        // ── Task 6 (Watch v1): 认证 Watch/version/full-policy HTTP 接线 ────────────
+        // 设计 (spec 6.1/6.3/7): /api/policy/watch、/api/policy/version 与带 watchVersion=1 的
+        // /api/policy 完全绕过管理员鉴权, 独立执行设备 HMAC + durable replay admission +
+        // identityGeneration fencing + 认证 rebind, rebind 必须先于 Watch 注册 (发布器分配 R 并
+        // 持久化绑定后, registry 才能读到 tuple)。v1 命中时响应生命周期完全归 v1 所有: pending 由
+        // registry 通过 5 秒超时的异步 writer 写出, 绝不进入下方 legacy 的 QueueUserWorkItem 同步
+        // Close 路径。管理员 token/Cookie 既不能替代设备 HMAC, 也不参与 v1 判定。
+        // ─────────────────────────────────────────────────────────────────────────
+
+        private static WatchV1HttpService _watchV1HttpService = null;
+
+        /// <summary>测试注入点: 仅测试 harness 使用; 生产实例由 WatchV1OpenHttp 创建。</summary>
+        internal static void WatchV1SetHttpServiceForTests(WatchV1HttpService service)
+        {
+            _watchV1HttpService = service;
+        }
+
+        /// <summary>
+        /// Watch v1 HTTP 服务级的兜底故障记录 (低基数: 仅异常类型与路由无关计数): 请求处理中的
+        /// 任何异常都按连接中止收尾, 绝不击穿 listener; 该日志让兜底可见。
+        /// </summary>
+        internal static void WatchV1NoteHttpFault(Exception ex)
+        {
+            NgWarnThrottled("WATCHV1", "Watch v1 HTTP 请求处理异常, 已中止连接", new string[] {
+                "error=" + (ex == null ? "<null>" : ex.GetType().Name) }, 60);
+        }
+
+        /// <summary>
+        /// v1 路由判定 (与 ProcessHttpRequest 的 lowercase path 一致)。GET 之外一律不进 v1;
+        /// /api/policy 只有在原始 query 携带 watchVersion 时才转 v1, 否则保留 legacy KV 路径。
+        /// </summary>
+        internal static bool WatchV1IsHttpRoute(string path, string method, string rawQuery)
+        {
+            if (method != "GET") return false;
+            if (path == "/api/policy/watch") return true;
+            if (path == "/api/policy/version") return true;
+            if (path == "/api/policy")
+            {
+                return rawQuery != null &&
+                    rawQuery.IndexOf("watchVersion", StringComparison.Ordinal) >= 0;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// v1 统一入口: 返回 true 表示 v1 已接管该请求 (包括 pending 的异步生命周期),
+        /// ProcessHttpRequest 必须立即返回, 不得再触碰响应。
+        /// </summary>
+        internal static bool WatchV1TryHandleHttpRequest(HttpListenerContext context,
+            string path, string method, string clientIp)
+        {
+            string rawQuery = null;
+            try
+            {
+                if (context.Request.Url != null) rawQuery = context.Request.Url.Query;
+            }
+            catch (Exception) { }
+            if (!WatchV1IsHttpRoute(path, method, rawQuery)) return false;
+            WatchV1HttpService service = _watchV1HttpService;
+            if (service == null)
+            {
+                // v1 路由已命中但 v1 服务不可用 (启动期发布器/凭证库失败): 无签名 503。
+                // 绝不把 legacy KV 当作 watchVersion=1 请求的应答返回。
+                WatchV1WritePlainStatus(context, 503,
+                    "{\"watchVersion\":1,\"errorCode\":\"unavailable\",\"retryAfterMs\":1000}");
+                return true;
+            }
+            return service.TryHandle(context);
+        }
+
+        private static void WatchV1WritePlainStatus(HttpListenerContext context, int status, string bodyText)
+        {
+            try
+            {
+                byte[] body = Encoding.UTF8.GetBytes(bodyText);
+                HttpListenerResponse response = context.Response;
+                response.StatusCode = status;
+                response.ContentType = "application/json; charset=utf-8";
+                response.ContentLength64 = body.Length;
+                response.OutputStream.Write(body, 0, body.Length);
+                response.Close();
+            }
+            catch (Exception)
+            {
+                try { context.Response.Abort(); } catch (Exception) { }
+            }
+        }
+
+        private static void WatchV1OpenHttp()
+        {
+            // Task 4 minor deferred item: 观察者故障接入服务端结构化日志 (非阻塞、低基数:
+            // 仅故障计数与异常类型), 不留在 Console.Error。
+            WatchV1Publisher.ObserverFaultSink = delegate(int count, string reason)
+            {
+                NgWarn("WATCHV1", "Watch v1 观察者故障", new string[] {
+                    "count=" + count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "reason=" + reason });
+            };
+            if (_watchPolicyPublisher == null || !_watchPolicyPublisher.IsUsable)
+            {
+                _watchV1HttpService = null;
+                NgWarn("WATCHV1", "Watch v1 HTTP 端点未就绪: 策略发布器不可用", new string[] { "admission=closed" });
+                return;
+            }
+            try
+            {
+                // 无 seed: 真实 provisioning 属 Task 14。当前每个设备都是 unknown key,
+                // v1 只会返回无签名 401 (按不可信网络失败处理), 永不返回 legacy 内容。
+                WatchV1CredentialStore store = new WatchV1CredentialStore(DataPath("watch-credentials"),
+                    new WatchV1SystemClock(), null);
+                WatchV1HttpService service = new WatchV1HttpService(_watchPolicyPublisher, store,
+                    new WatchV1DefinitionsProvider(BuildWatchDefinitions),
+                    new WatchV1SystemClock(), new WatchV1StopwatchClock(),
+                    WatchV1HttpResponseWriter.DefaultWriteTimeoutMs);
+                _watchV1HttpService = service;
+                NgInfo("WATCHV1", "Watch v1 HTTP 端点已就绪", new string[] {
+                    "generation=" + _watchPolicyPublisher.Generation.Value,
+                    "writeTimeoutMs=5000",
+                    "admission=unknown-key-until-provisioning" });
+            }
+            catch (Exception ex)
+            {
+                _watchV1HttpService = null;
+                NgError("WATCHV1", "Watch v1 HTTP 端点初始化失败", ex, new string[] { "admission=closed" });
+            }
         }
 
         private static string JsonQuote(string value)
@@ -7796,5 +7932,1242 @@ namespace NetGuard.Server
         }
 
         #endregion
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Task 6 (Watch v1): 认证 Watch/version/full-policy HTTP 服务
+    //
+    // Shared source contract: 与 WatermarkServer.cs 其余部分一致, 必须同时通过
+    // .NET Framework 3.5 csc (build_all.bat server target) 与 .NET 8 服务端工程。
+    // 无 Task/async/await、无 System.Text.Json、无 3.5 之后的 API; 一切纯 ASCII 注释。
+    //
+    // 设计 (spec 6.1/6.3/6.4/7):
+    //   - WatchV1HttpResponseWriter: 每个 v1 请求一个 writer。BeginWrite 渲染签名
+    //     NGRSP1 线上响应并恰好启动一次异步写 (APM), 固定写超时 (默认 5000 ms);
+    //     Abort/Dispose 幂等; BeginWrite 后被 Abort、Dispose 后迟到回调都不得崩溃、
+    //     double-close 或二次回调 (Interlocked 状态机)。无 secret 时无签名响应不携带
+    //     任何 X-NetGuard-* 头与时间/修订/身份指令 (按不可信网络失败处理)。
+    //   - WatchV1SignedResponseSource: 构建全部终态响应 (200/204/错误)。200 从当前
+    //     tuple 的 policyId 重新投影同一 canonical model, 复算 effectiveHash 与 tuple
+    //     不一致、或线上完整 body (KV+flat+envelope UTF-8 字节) 超 4 MiB 时绝不返回 200,
+    //     而是签名 500 unavailable / 413 too_large。
+    //   - WatchV1IdentityFence: 每设备 (16 stripe) 的已接受绑定 + identityGeneration
+    //     fence。stale (409) / conflict (409) / 合法更高 generation rebind / 首次注册
+    //     在设备 stripe 锁内串行决定; rebind (发布器分配 R 并持久化) 必须先于 Watch
+    //     注册。同 generation 的 endpoint 变化无 CIDR 能力, fail-closed (403
+    //     endpoint_forbidden); fence 冷且 durable binding 不同 (服务重启后) 无法分类
+    //     stale/conflict/合法, fail-closed (403 identity_forbidden), 审批 rebind 属
+    //     Task 11。
+    //   - WatchV1HttpService: 传输校验 (严格原始 query, GET body 为 0, URI <= 4096,
+    //     timeoutMs 显式仅 25000~30000 / 省略物化 28000) -> key 解析 -> 设备 HMAC
+    //     constant-time 验签 -> durable replay admission -> shutdown 检查 ->
+    //     identity fence + rebind -> 端点分发 (version/full-policy 直写, watch 交
+    //     registry 异步生命周期)。
+    // ════════════════════════════════════════════════════════════════════════
+
+    /// <summary>当前策略定义的惰性读取 (production: BuildWatchDefinitions)。</summary>
+    public delegate WatchV1Definitions WatchV1DefinitionsProvider();
+
+    /// <summary>
+    /// The asynchronous HTTP response writer every Watch v1 request owns (spec 6.3/7.4).
+    /// One instance per request: BeginWrite renders the signed NGRSP1 wire response and
+    /// starts exactly one asynchronous write with the fixed write timeout; Abort closes the
+    /// transport without a response; Dispose releases it. Abort after a started BeginWrite
+    /// and a late OS callback after Dispose are both tolerated - never a crash, never a
+    /// double close, never a second callback.
+    /// </summary>
+    public sealed class WatchV1HttpResponseWriter : IWatchV1ResponseWriter
+    {
+        /// <summary>Spec 7.4: the asynchronous response write budget.</summary>
+        public const long DefaultWriteTimeoutMs = 5000L;
+
+        private const int StateOpen = 0;
+        private const int StateWriting = 1;
+        private const int StateClosed = 2;
+
+        private readonly HttpListenerResponse _response;
+        private readonly byte[] _signingSecret; // null: unsigned (untrusted network failure)
+        private readonly long _writeTimeoutMs;
+        private int _state;
+        private Timer _writeTimer;
+        private WatchV1WriteCallback _pendingCallback;
+
+        public WatchV1HttpResponseWriter(HttpListenerResponse response, byte[] signingSecret, long writeTimeoutMs)
+        {
+            if (response == null) throw new ArgumentNullException("response");
+            _response = response;
+            _signingSecret = signingSecret;
+            _writeTimeoutMs = writeTimeoutMs > 0 ? writeTimeoutMs : DefaultWriteTimeoutMs;
+        }
+
+        public void BeginWrite(WatchV1Response response, WatchV1WriteCallback callback)
+        {
+            if (response == null) throw new ArgumentNullException("response");
+            if (callback == null) throw new ArgumentNullException("callback");
+            if (Interlocked.CompareExchange(ref _state, StateWriting, StateOpen) != StateOpen)
+                throw new InvalidOperationException("watch response writer already used");
+            byte[] wire;
+            try
+            {
+                wire = Render(response);
+            }
+            catch (Exception renderError)
+            {
+                FinishWrite(renderError);
+                return;
+            }
+            _pendingCallback = callback;
+            if (_writeTimeoutMs > 0)
+            {
+                _writeTimer = new Timer(
+                    delegate(object state) { FinishWrite(new IOException("watch_v1_write_timeout")); },
+                    null, _writeTimeoutMs, Timeout.Infinite);
+            }
+            try
+            {
+                _response.OutputStream.BeginWrite(wire, 0, wire.Length, delegate(IAsyncResult ar)
+                {
+                    Exception error = null;
+                    try { _response.OutputStream.EndWrite(ar); }
+                    catch (Exception endError) { error = endError; }
+                    FinishWrite(error);
+                }, null);
+            }
+            catch (Exception beginError)
+            {
+                FinishWrite(beginError);
+            }
+        }
+
+        /// <summary>Close the transport without any response (idempotent, never a second callback).</summary>
+        public void Abort()
+        {
+            CloseTerminal();
+        }
+
+        /// <summary>Release the transport context: exactly once per writer (idempotent).</summary>
+        public void Dispose()
+        {
+            CloseTerminal();
+        }
+
+        private void CloseTerminal()
+        {
+            int prior = Interlocked.Exchange(ref _state, StateClosed);
+            DisposeWriteTimer();
+            WatchV1WriteCallback callback = _pendingCallback;
+            _pendingCallback = null;
+            try { _response.Abort(); }
+            catch (Exception) { }
+            if (prior == StateWriting && callback != null)
+            {
+                // The write was in flight when the context was force-closed: report the
+                // outcome once so the owner learns the write never landed.
+                try { callback(new IOException("watch_v1_response_closed")); }
+                catch (Exception) { }
+            }
+        }
+
+        private void FinishWrite(Exception error)
+        {
+            if (Interlocked.CompareExchange(ref _state, StateClosed, StateWriting) != StateWriting) return;
+            DisposeWriteTimer();
+            WatchV1WriteCallback callback = _pendingCallback;
+            _pendingCallback = null;
+            if (error == null)
+            {
+                try { _response.Close(); }
+                catch (Exception closeError) { error = closeError; }
+            }
+            else
+            {
+                try { _response.Abort(); }
+                catch (Exception) { }
+            }
+            if (callback != null)
+            {
+                try { callback(error); }
+                catch (Exception) { }
+            }
+        }
+
+        private void DisposeWriteTimer()
+        {
+            Timer timer = _writeTimer;
+            _writeTimer = null;
+            if (timer != null)
+            {
+                try { timer.Dispose(); }
+                catch (Exception) { }
+            }
+        }
+
+        private byte[] Render(WatchV1Response response)
+        {
+            HttpListenerResponse wire = _response;
+            wire.StatusCode = response.Status;
+            if (response.Body != null && response.Body.Length > 0)
+            {
+                wire.ContentType = "application/json; charset=utf-8";
+            }
+            if (_signingSecret != null)
+            {
+                wire.AddHeader("X-NetGuard-Signature",
+                    WatchV1Crypto.HmacBase64(_signingSecret, WatchV1Canonical.ResponseBytes(response)));
+                wire.AddHeader("X-NetGuard-Request-Id", response.RequestId ?? "");
+                wire.AddHeader("X-NetGuard-Nonce", response.Nonce ?? "");
+                wire.AddHeader("X-NetGuard-Client-Watch-Id", response.ClientWatchId ?? "");
+                wire.AddHeader("X-NetGuard-Identity-Generation",
+                    response.IdentityGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                wire.AddHeader("X-NetGuard-Server-Time", response.ServerTimeUtc ?? "");
+                wire.AddHeader("X-NetGuard-Policy-Id", response.Tuple != null ? response.Tuple.PolicyId : "");
+                wire.AddHeader("X-NetGuard-Effective-Rev",
+                    (response.Tuple != null ? response.Tuple.EffectiveRev : 0L)
+                        .ToString(System.Globalization.CultureInfo.InvariantCulture));
+                wire.AddHeader("X-NetGuard-Effective-Hash",
+                    response.Tuple != null ? response.Tuple.EffectiveHash : "");
+                if (response.RetryAfterMs >= 1000L)
+                {
+                    wire.AddHeader("Retry-After", (response.RetryAfterMs / 1000L)
+                        .ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            }
+            byte[] body = response.Body ?? new byte[0];
+            wire.ContentLength64 = body.Length;
+            return body;
+        }
+    }
+
+    /// <summary>
+    /// The accepted identity binding per device (spec 5.1): the identityGeneration fence
+    /// state and the source of the 200 body identity. Every decision runs under the
+    /// device's stripe lock so the fence decision, the rebind, and the fence update are
+    /// atomic per device; a stale request can never interleave a rebind after a newer one.
+    /// </summary>
+    public sealed class WatchV1IdentityFence
+    {
+        private const int StripeCount = 16;
+
+        private readonly object[] _stripes;
+        private readonly Dictionary<string, WatchV1DeviceIdentity> _accepted =
+            new Dictionary<string, WatchV1DeviceIdentity>(StringComparer.Ordinal);
+
+        public WatchV1IdentityFence()
+        {
+            _stripes = new object[StripeCount];
+            for (int i = 0; i < _stripes.Length; i++) _stripes[i] = new object();
+        }
+
+        /// <summary>The per-device stripe lock: fence decision + rebind + accept run under it.</summary>
+        internal object StripeOf(string deviceId)
+        {
+            return _stripes[WatchV1Fnv.Hash32(deviceId) % StripeCount];
+        }
+
+        /// <summary>The last accepted identity of the device (null when none).</summary>
+        public WatchV1DeviceIdentity Current(string deviceId)
+        {
+            if (deviceId == null) return null;
+            lock (_stripes[WatchV1Fnv.Hash32(deviceId) % StripeCount])
+            {
+                WatchV1DeviceIdentity identity;
+                _accepted.TryGetValue(deviceId, out identity);
+                return identity;
+            }
+        }
+
+        internal void TryGet(string deviceId, out WatchV1DeviceIdentity identity)
+        {
+            identity = null;
+            if (deviceId == null) return;
+            lock (_stripes[WatchV1Fnv.Hash32(deviceId) % StripeCount])
+            {
+                _accepted.TryGetValue(deviceId, out identity);
+            }
+        }
+
+        /// <summary>
+        /// Record the accepted identity. Never lowers the recorded generation: an
+        /// out-of-order concurrent rebind must not move the fence backwards.
+        /// </summary>
+        internal void Accept(WatchV1DeviceIdentity identity)
+        {
+            if (identity == null) throw new ArgumentNullException("identity");
+            lock (_stripes[WatchV1Fnv.Hash32(identity.DeviceId) % StripeCount])
+            {
+                WatchV1DeviceIdentity existing;
+                if (_accepted.TryGetValue(identity.DeviceId, out existing) && existing != null &&
+                    existing.IdentityGeneration > identity.IdentityGeneration) return;
+                _accepted[identity.DeviceId] = identity;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Builds every terminal Watch v1 response (spec 7.1/6.3). Thread-safe, called by the
+    /// registry outside its lock and by the HTTP service; the response is signed on the
+    /// wire by the request's writer. The 200 body is re-projected from the current tuple's
+    /// policyId through the same projector the publisher used: any hash mismatch, any
+    /// projection failure, or a combined wire body (KV + flat + envelope) over 4 MiB
+    /// refuses the 200 and returns the signed 500 unavailable / 413 too_large instead.
+    /// </summary>
+    public sealed class WatchV1SignedResponseSource : IWatchV1ResponseSource
+    {
+        private readonly WatchV1IdentityFence _fence;
+        private readonly WatchV1DefinitionsProvider _definitions;
+        private readonly IWatchV1Clock _wallClock;
+        private long _failedBodies;
+        private long _oversizeBodies;
+
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+        public WatchV1SignedResponseSource(WatchV1IdentityFence fence,
+            WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock)
+        {
+            if (fence == null) throw new ArgumentNullException("fence");
+            if (definitions == null) throw new ArgumentNullException("definitions");
+            if (wallClock == null) throw new ArgumentNullException("wallClock");
+            _fence = fence;
+            _definitions = definitions;
+            _wallClock = wallClock;
+        }
+
+        /// <summary>200 responses refused because the reprojection diverged from the tuple (low-cardinality).</summary>
+        public long FailedBodies { get { return Interlocked.Read(ref _failedBodies); } }
+
+        /// <summary>200 responses refused because the combined wire body exceeded 4 MiB (low-cardinality).</summary>
+        public long OversizeBodies { get { return Interlocked.Read(ref _oversizeBodies); } }
+
+        public WatchV1Response BuildChanged(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            if (request == null) throw new ArgumentNullException("request");
+            if (current == null) return ErrorOf(request, 503, "unavailable", 0L);
+            try
+            {
+                WatchV1DeviceIdentity identity = _fence.Current(request.DeviceId);
+                if (identity == null) return ErrorOf(request, 500, "unavailable", 0L);
+                string effectiveFlat = ResolveEffectiveFlat(current.PolicyId);
+                EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(current.PolicyId,
+                    current.EffectiveRev, effectiveFlat, current.LegacyRev, current.LegacyHash,
+                    new WatchV1IdentityBinding(identity.DeviceId, identity.Hostname, identity.Username,
+                        identity.SessionId, identity.LogonId, identity.IdentityGeneration));
+                if (snapshot.EffectiveHash != current.EffectiveHash)
+                {
+                    // The live definitions no longer reproject to the stored tuple hash: the
+                    // snapshot is not servable, never a 200 with an inequivalent body.
+                    Interlocked.Increment(ref _failedBodies);
+                    return ErrorOf(request, 500, "unavailable", 0L);
+                }
+                byte[] body = ChangedBody(request, current, identity, snapshot, ServerTimeOf());
+                if (body.Length > EffectivePolicyV1Projector.MaxResponseBytes)
+                {
+                    // Spec 6.1/7.1: the combined wire body (KV + flat + envelope), not the two
+                    // content projections separately, is bounded by 4 MiB.
+                    Interlocked.Increment(ref _oversizeBodies);
+                    return ErrorOf(request, 413, "too_large", 0L);
+                }
+                WatchV1Response response = BaseOf(request, 200);
+                response.Tuple = TupleOf(current);
+                response.Body = body;
+                return response;
+            }
+            catch (Exception)
+            {
+                Interlocked.Increment(ref _failedBodies);
+                return ErrorOf(request, 500, "unavailable", 0L);
+            }
+        }
+
+        public WatchV1Response BuildUnchanged(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            if (request == null) throw new ArgumentNullException("request");
+            if (current == null) return ErrorOf(request, 503, "unavailable", 0L);
+            WatchV1Response response = BaseOf(request, 204);
+            response.Tuple = TupleOf(current);
+            response.Body = new byte[0];
+            return response;
+        }
+
+        public WatchV1Response BuildError(WatchV1Request request, int status, string errorCode, long retryAfterMs)
+        {
+            if (request == null) throw new ArgumentNullException("request");
+            return ErrorOf(request, status, errorCode, retryAfterMs);
+        }
+
+        /// <summary>/api/policy/version: the current tuple, the binding identity and the server time only.</summary>
+        public WatchV1Response BuildVersion(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            if (request == null) throw new ArgumentNullException("request");
+            if (current == null) return ErrorOf(request, 503, "unavailable", 0L);
+            WatchV1DeviceIdentity identity = _fence.Current(request.DeviceId);
+            if (identity == null) return ErrorOf(request, 500, "unavailable", 0L);
+            WatchV1Response response = BaseOf(request, 200);
+            response.Tuple = TupleOf(current);
+            response.Body = VersionBody(request, current, identity, response.ServerTimeUtc);
+            return response;
+        }
+
+        /// <summary>
+        /// Resolve the effective flat of a policyId from the current definitions. The
+        /// tuple's policyId names the matched policy, so the targeted definition with that
+        /// id is the content; pol-default-01 without a targeted definition of that id is
+        /// the global flat - exactly the publisher's ComputeTuple semantics.
+        /// </summary>
+        private string ResolveEffectiveFlat(string policyId)
+        {
+            WatchV1Definitions defs = _definitions();
+            if (defs == null || string.IsNullOrEmpty(defs.GlobalFlat))
+                throw new WatchV1PublishException("definitions_unavailable");
+            if (defs.Targeted != null)
+            {
+                for (int i = 0; i < defs.Targeted.Count; i++)
+                {
+                    WatchV1TargetedDefinition definition = defs.Targeted[i];
+                    if (definition != null && definition.Id == policyId)
+                    {
+                        return NetGuard.Server.Program.BuildEffectiveFlat(definition.Flat, defs.GlobalFlat);
+                    }
+                }
+            }
+            if (policyId == "pol-default-01") return defs.GlobalFlat;
+            throw new WatchV1PublishException("policy_not_resolvable");
+        }
+
+        private WatchV1Response BaseOf(WatchV1Request request, int status)
+        {
+            WatchV1Response response = new WatchV1Response();
+            response.Status = status;
+            response.Path = request.Path;
+            response.RequestId = request.RequestId;
+            response.Nonce = request.Nonce;
+            response.ClientWatchId = request.ClientWatchId;
+            response.IdentityGeneration = request.IdentityGeneration;
+            response.ServerTimeUtc = WatchV1Time.FormatTimestampUnixMs(_wallClock.UtcNowUnixMs);
+            response.Tuple = new WatchV1Tuple();
+            response.ErrorCode = "";
+            response.RetryAfterMs = 0L;
+            response.Body = new byte[0];
+            return response;
+        }
+
+        private WatchV1Response ErrorOf(WatchV1Request request, int status, string errorCode, long retryAfterMs)
+        {
+            WatchV1Response response = BaseOf(request, status);
+            response.ErrorCode = errorCode;
+            response.RetryAfterMs = retryAfterMs;
+            response.ServerTimeUtc = WatchV1Time.FormatTimestampUnixMs(_wallClock.UtcNowUnixMs);
+            response.Body = ErrorBody(request.WatchVersion, request.RequestId, errorCode,
+                response.ServerTimeUtc, retryAfterMs);
+            return response;
+        }
+
+        private static WatchV1Tuple TupleOf(WatchV1EffectiveTuple current)
+        {
+            WatchV1Tuple tuple = new WatchV1Tuple();
+            tuple.PolicyId = current.PolicyId;
+            tuple.EffectiveRev = current.EffectiveRev;
+            tuple.EffectiveHash = current.EffectiveHash;
+            return tuple;
+        }
+
+        private static byte[] ErrorBody(int watchVersion, string requestId, string errorCode,
+            string serverTimeUtc, long retryAfterMs)
+        {
+            StringBuilder text = new StringBuilder(192);
+            text.Append("{\"watchVersion\":").Append(watchVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(",\"requestId\":").Append(JsonString(requestId))
+                .Append(",\"errorCode\":").Append(JsonString(errorCode))
+                .Append(",\"serverTimeUtc\":").Append(JsonString(serverTimeUtc))
+                .Append(",\"retryAfterMs\":").Append(retryAfterMs.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append('}');
+            return StrictUtf8.GetBytes(text.ToString());
+        }
+
+        /// <summary>
+        /// The complete 200 body (spec 7.1): the correlation values, the full identity with
+        /// the server-observed remote endpoint IP, the top-level tuple, and the full KV and
+        /// flat projections of the same immutable snapshot.
+        /// </summary>
+        private static byte[] ChangedBody(WatchV1Request request, WatchV1EffectiveTuple current,
+            WatchV1DeviceIdentity identity, EffectivePolicyV1Snapshot snapshot, string serverTimeUtc)
+        {
+            StringBuilder text = new StringBuilder(256 + snapshot.FlatJson.Length + snapshot.Kv.Length);
+            text.Append("{\"watchVersion\":1");
+            text.Append(",\"requestId\":").Append(JsonString(request.RequestId));
+            text.Append(",\"nonce\":").Append(JsonString(request.Nonce));
+            text.Append(",\"clientWatchId\":").Append(JsonString(request.ClientWatchId));
+            text.Append(",\"requestSeq\":").Append(request.RequestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"deviceId\":").Append(JsonString(identity.DeviceId));
+            text.Append(",\"hostname\":").Append(JsonString(identity.Hostname));
+            text.Append(",\"username\":").Append(JsonString(identity.Username));
+            text.Append(",\"sessionId\":").Append(identity.SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"logonId\":").Append(identity.LogonId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"identityGeneration\":").Append(identity.IdentityGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"remoteEndpointIp\":").Append(JsonString(identity.Ip));
+            text.Append(",\"policyId\":").Append(JsonString(current.PolicyId));
+            text.Append(",\"effectiveRev\":").Append(current.EffectiveRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"effectiveHash\":").Append(JsonString(current.EffectiveHash));
+            text.Append(",\"kv\":").Append(JsonString(snapshot.Kv));
+            text.Append(",\"flat\":").Append(JsonString(snapshot.FlatJson));
+            text.Append(",\"serverTimeUtc\":").Append(JsonString(serverTimeUtc));
+            text.Append('}');
+            return StrictUtf8.GetBytes(text.ToString());
+        }
+
+        private string ServerTimeOf()
+        {
+            return WatchV1Time.FormatTimestampUnixMs(_wallClock.UtcNowUnixMs);
+        }
+
+        private static byte[] VersionBody(WatchV1Request request, WatchV1EffectiveTuple current,
+            WatchV1DeviceIdentity identity, string serverTimeUtc)
+        {
+            StringBuilder text = new StringBuilder(320);
+            text.Append("{\"watchVersion\":1");
+            text.Append(",\"requestId\":").Append(JsonString(request.RequestId));
+            text.Append(",\"nonce\":").Append(JsonString(request.Nonce));
+            text.Append(",\"clientWatchId\":").Append(JsonString(request.ClientWatchId));
+            text.Append(",\"requestSeq\":").Append(request.RequestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"deviceId\":").Append(JsonString(identity.DeviceId));
+            text.Append(",\"hostname\":").Append(JsonString(identity.Hostname));
+            text.Append(",\"username\":").Append(JsonString(identity.Username));
+            text.Append(",\"sessionId\":").Append(identity.SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"logonId\":").Append(identity.LogonId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"identityGeneration\":").Append(identity.IdentityGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"remoteEndpointIp\":").Append(JsonString(identity.Ip));
+            text.Append(",\"policyId\":").Append(JsonString(current.PolicyId));
+            text.Append(",\"effectiveRev\":").Append(current.EffectiveRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"effectiveHash\":").Append(JsonString(current.EffectiveHash));
+            text.Append(",\"serverTimeUtc\":").Append(JsonString(serverTimeUtc));
+            text.Append('}');
+            return StrictUtf8.GetBytes(text.ToString());
+        }
+
+        private static string JsonString(string value)
+        {
+            StringBuilder text = new StringBuilder((value ?? "").Length + 2);
+            text.Append('"');
+            if (value != null)
+            {
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == '"' || c == '\\')
+                    {
+                        text.Append('\\').Append(c);
+                        continue;
+                    }
+                    if (c < 0x20)
+                    {
+                        text.Append("\\u").Append(((int)c).ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                        continue;
+                    }
+                    text.Append(c);
+                }
+            }
+            text.Append('"');
+            return text.ToString();
+        }
+    }
+
+    /// <summary>
+    /// The authenticated Watch v1 HTTP service (spec 6/7): /api/policy/watch,
+    /// /api/policy/version and /api/policy?watchVersion=1. Device HMAC is executed
+    /// independently of any admin token or cookie; the strict raw query is parsed without
+    /// the lenient NameValueCollection merge; a GET body must be empty; the URI is bounded
+    /// by 4096 bytes; an explicit timeoutMs accepts 25000..30000 and the omitted value
+    /// materializes as 28000. The authenticated rebind (spec 5.1/5.3) runs before any
+    /// watch registration; the watch endpoint hands the response lifecycle to the Task 5
+    /// registry (never the legacy synchronous close path).
+    /// </summary>
+    public sealed class WatchV1HttpService
+    {
+        /// <summary>Spec 6.1: the fixed ASCII v1 paths.</summary>
+        public const string PathWatch = "/api/policy/watch";
+        public const string PathVersion = "/api/policy/version";
+        public const string PathFullPolicy = "/api/policy";
+
+        /// <summary>Spec 6.1: the Watch URI bound.</summary>
+        public const int MaxUriBytes = 4096;
+
+        /// <summary>Spec 6.1: the transport timeout window (the registry keeps its wider internal range).</summary>
+        public const long MinWatchTimeoutMs = 25000L;
+        public const long MaxWatchTimeoutMs = 30000L;
+        public const long DefaultWatchTimeoutMs = 28000L;
+
+        private static readonly string[] WatchQueryFields = new string[] {
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash", "timeoutMs",
+            "clientWatchId", "requestId", "requestSeq" };
+        private static readonly string[] FixedPolicyQueryFields = new string[] {
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash",
+            "clientWatchId", "requestId", "requestSeq" };
+
+        private readonly WatchV1Publisher _publisher;
+        private readonly WatchV1CredentialStore _store;
+        private readonly WatchV1DefinitionsProvider _definitions;
+        private readonly IWatchV1Clock _wallClock;
+        private readonly long _writeTimeoutMs;
+        private readonly WatchV1IdentityFence _fence = new WatchV1IdentityFence();
+        private readonly WatchV1SignedResponseSource _responses;
+        private readonly WatchV1Registry _registry;
+        private int _shutdown;
+
+        public WatchV1HttpService(WatchV1Publisher publisher, WatchV1CredentialStore store,
+            WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock,
+            IWatchV1MonotonicClock monotonicClock, long writeTimeoutMs)
+        {
+            if (publisher == null) throw new ArgumentNullException("publisher");
+            if (store == null) throw new ArgumentNullException("store");
+            if (definitions == null) throw new ArgumentNullException("definitions");
+            if (wallClock == null) throw new ArgumentNullException("wallClock");
+            if (monotonicClock == null) throw new ArgumentNullException("monotonicClock");
+            _publisher = publisher;
+            _store = store;
+            _definitions = definitions;
+            _wallClock = wallClock;
+            _writeTimeoutMs = writeTimeoutMs > 0 ? writeTimeoutMs : WatchV1HttpResponseWriter.DefaultWriteTimeoutMs;
+            _responses = new WatchV1SignedResponseSource(_fence, definitions, wallClock);
+            _registry = new WatchV1Registry(publisher, _responses, monotonicClock, true);
+        }
+
+        public WatchV1Registry Registry { get { return _registry; } }
+
+        public WatchV1IdentityFence Fence { get { return _fence; } }
+
+        public bool IsShutdown { get { return Thread.VolatileRead(ref _shutdown) != 0; } }
+
+        /// <summary>
+        /// Stop v1 admission immediately, then the bounded drain: every parked pending is
+        /// aborted and released by the registry sweep, and in-flight writes are bounded by
+        /// the writer's own write timeout plus the registry's 35 s guard. Idempotent.
+        /// </summary>
+        public void Shutdown()
+        {
+            Interlocked.Exchange(ref _shutdown, 1);
+            _registry.Shutdown();
+        }
+
+        /// <summary>
+        /// Revoke a device: the durable tombstone is committed first (Task 2), then every
+        /// pending of the device is cancelled with the signed 403 device_revoked through its
+        /// own writer (spec 5.3). Task 11 wires this to the admin route.
+        /// </summary>
+        public bool RevokeDevice(string deviceId, out string error)
+        {
+            if (!_store.Revoke(deviceId, out error)) return false;
+            _registry.CancelDeviceRevoked(deviceId);
+            return true;
+        }
+
+        /// <summary>
+        /// Handle one detected v1 request. Always owns the response lifecycle end to end:
+        /// a parked pending belongs to the registry from TryRegister on, and every other
+        /// outcome is written through the request's own async writer. Never throws.
+        /// </summary>
+        public bool TryHandle(HttpListenerContext context)
+        {
+            try
+            {
+                Handle(context);
+            }
+            catch (Exception ex)
+            {
+                try { context.Response.Abort(); }
+                catch (Exception) { }
+                NetGuard.Server.Program.WatchV1NoteHttpFault(ex);
+            }
+            return true;
+        }
+
+        private void Handle(HttpListenerContext context)
+        {
+            HttpListenerRequest request = context.Request;
+            string path;
+            try { path = request.Url.AbsolutePath.ToLowerInvariant(); }
+            catch (Exception) { path = ""; }
+            string remoteIp = request.RemoteEndPoint != null
+                ? request.RemoteEndPoint.Address.ToString() : "";
+
+            WatchV1Request v1 = new WatchV1Request();
+            v1.Method = "GET";
+            v1.Path = CanonicalPathOf(path);
+
+            string parseError = ParseRequest(request, v1);
+            WatchV1SigningKey key = null;
+            if (WatchV1Ids.ValidIdentifier(v1.DeviceId) && WatchV1Ids.ValidIdentifier(v1.KeyId))
+            {
+                // The signing key is resolved whenever the identifiers are parseable, so a
+                // transport/schema failure for a known device still gets a signed error.
+                key = _store.ReadSigningKey(v1.DeviceId, v1.KeyId);
+            }
+            WatchV1HttpResponseWriter writer = new WatchV1HttpResponseWriter(context.Response,
+                key != null ? key.Secret : null, _writeTimeoutMs);
+
+            if (parseError != null)
+            {
+                // Transport/schema failure. Signed only when the keyId resolves to a
+                // device-reserved key; otherwise the unsigned untrusted-network shape.
+                int parseStatus = parseError == "too_large" ? 413 : 400;
+                WriteTerminal(writer, key != null
+                    ? _responses.BuildError(v1, parseStatus, parseError, 0L)
+                    : UnsignedError(v1, parseStatus, parseError));
+                return;
+            }
+
+            if (key == null)
+            {
+                // Unknown key: unsigned 401, an untrusted network failure - no time, no
+                // revision, no identity instruction, no credential change.
+                WriteTerminal(writer, UnsignedError(v1, 401, "unknown_key"));
+                return;
+            }
+
+            // Device HMAC, executed independently of any admin token/cookie.
+            byte[] signature = DecodeSignatureHeader(request);
+            byte[] computed;
+            using (System.Security.Cryptography.HMACSHA256 hmac =
+                new System.Security.Cryptography.HMACSHA256(key.Secret))
+            {
+                computed = hmac.ComputeHash(WatchV1Canonical.RequestBytes(v1));
+            }
+            if (signature == null || !WatchV1Crypto.FixedTimeEquals(signature, computed))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 401, "signature_invalid", 0L));
+                return;
+            }
+
+            // Durable replay admission (Task 2): nonce/requestId, clock skew, revocation.
+            WatchV1Admission admission = _store.TryAdmit(v1, remoteIp, new byte[0]);
+            if (!admission.Accepted)
+            {
+                WriteTerminal(writer, admission.SignedError != null
+                    ? admission.SignedError.Response
+                    : UnsignedError(v1, admission.Status == 0 ? 503 : admission.Status,
+                        admission.ErrorCode == null ? "unavailable" : admission.ErrorCode));
+                return;
+            }
+
+            if (IsShutdown)
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 503, "maintenance", 1000L));
+                return;
+            }
+
+            // Identity fence + authenticated rebind, strictly before watch registration.
+            WatchV1DeviceIdentity identity = IdentityOf(v1, remoteIp);
+            int fenceStatus;
+            string fenceError;
+            if (!ApplyIdentityFence(identity, out fenceStatus, out fenceError))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, fenceStatus, fenceError, 0L));
+                return;
+            }
+
+            if (v1.Path == PathVersion)
+            {
+                WatchV1EffectiveTuple current = _publisher.LookupEffective(v1.DeviceId);
+                WriteTerminal(writer, current == null
+                    ? _responses.BuildError(v1, 503, "unavailable", 0L)
+                    : _responses.BuildVersion(v1, current));
+                return;
+            }
+            if (v1.Path == PathFullPolicy)
+            {
+                WatchV1EffectiveTuple current = _publisher.LookupEffective(v1.DeviceId);
+                WriteTerminal(writer, current == null
+                    ? _responses.BuildError(v1, 503, "unavailable", 0L)
+                    : _responses.BuildChanged(v1, current));
+                return;
+            }
+
+            // Watch: from here the registry owns the writer (parked pending, immediate 200,
+            // or a written rejection) - never the legacy synchronous close path.
+            _registry.TryRegister(v1, writer);
+        }
+
+        private static void WriteTerminal(WatchV1HttpResponseWriter writer, WatchV1Response response)
+        {
+            try
+            {
+                writer.BeginWrite(response, delegate(Exception error)
+                {
+                    try { writer.Dispose(); }
+                    catch (Exception) { }
+                });
+            }
+            catch (Exception)
+            {
+                try { writer.Dispose(); }
+                catch (Exception) { }
+            }
+        }
+
+        /// <summary>
+        /// The unsigned error shape (spec 6.4): no serverTimeUtc, no tuple, no signed
+        /// headers - the client treats it as an untrusted network failure.
+        /// </summary>
+        private static WatchV1Response UnsignedError(WatchV1Request request, int status, string errorCode)
+        {
+            WatchV1Response response = new WatchV1Response();
+            response.Status = status;
+            response.Path = request.Path;
+            response.RequestId = request.RequestId;
+            response.Nonce = request.Nonce;
+            response.ClientWatchId = request.ClientWatchId;
+            response.IdentityGeneration = request.IdentityGeneration;
+            response.ServerTimeUtc = "";
+            response.Tuple = new WatchV1Tuple();
+            response.ErrorCode = errorCode;
+            response.RetryAfterMs = 0L;
+            StringBuilder text = new StringBuilder(128);
+            text.Append("{\"watchVersion\":").Append(request.WatchVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(",\"requestId\":").Append(WatchJsonString(request.RequestId))
+                .Append(",\"errorCode\":").Append(WatchJsonString(errorCode))
+                .Append(",\"retryAfterMs\":0}");
+            response.Body = new UTF8Encoding(false, true).GetBytes(text.ToString());
+            return response;
+        }
+
+        private static string WatchJsonString(string value)
+        {
+            StringBuilder text = new StringBuilder((value ?? "").Length + 2);
+            text.Append('"');
+            if (value != null)
+            {
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == '"' || c == '\\') { text.Append('\\').Append(c); continue; }
+                    if (c < 0x20)
+                    {
+                        text.Append("\\u").Append(((int)c).ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                        continue;
+                    }
+                    text.Append(c);
+                }
+            }
+            text.Append('"');
+            return text.ToString();
+        }
+
+        private static byte[] DecodeSignatureHeader(HttpListenerRequest request)
+        {
+            string header;
+            try { header = request.Headers["X-NetGuard-Signature"]; }
+            catch (Exception) { return null; }
+            if (header == null || header.Trim().Length == 0) return null;
+            try
+            {
+                byte[] signature = Convert.FromBase64String(header.Trim());
+                return signature.Length == 32 ? signature : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string CanonicalPathOf(string loweredPath)
+        {
+            if (loweredPath == PathWatch) return PathWatch;
+            if (loweredPath == PathVersion) return PathVersion;
+            return PathFullPolicy;
+        }
+
+        /// <summary>
+        /// Strict transport validation: the transport bounds first (GET body empty, URI
+        /// bounded by 4096 bytes), then the raw query (no lenient merge, one percent-decode,
+        /// unknown and duplicate fields rejected), then the required headers. A best-effort
+        /// single-decoded identity is extracted before the strict parse so a rejected request
+        /// still resolves the signing key and echoes its correlation fields (spec 6.3).
+        /// Returns null on success or the error code.
+        /// </summary>
+        private string ParseRequest(HttpListenerRequest request, WatchV1Request v1)
+        {
+            string query;
+            try { query = request.Url != null ? request.Url.Query : null; }
+            catch (Exception) { return "bad_request"; }
+            if (query == null) query = "";
+            bool isWatch = v1.Path == PathWatch;
+            // A query the strict parser rejects can still resolve the signing key so the
+            // 400/413 is signed (spec 6.1: unknown or duplicate fields return a signed 400)
+            // and echo whatever correlation fields a single decode can extract safely.
+            v1.KeyId = Header(request, "X-NetGuard-Key-Id");
+            if (v1.KeyId != null && !WatchV1Ids.ValidIdentifier(v1.KeyId)) v1.KeyId = null;
+            string lenientDevice = LenientQueryValue(query, "deviceId");
+            if (lenientDevice != null && WatchV1Ids.ValidIdentifier(lenientDevice)) v1.DeviceId = lenientDevice;
+            string lenientRequest = LenientQueryValue(query, "requestId");
+            if (lenientRequest != null && WatchV1Ids.ValidHex32(lenientRequest)) v1.RequestId = lenientRequest;
+            string lenientWatch = LenientQueryValue(query, "clientWatchId");
+            if (lenientWatch != null && WatchV1Ids.ValidHex32(lenientWatch)) v1.ClientWatchId = lenientWatch;
+            string lenientNonce = Header(request, "X-NetGuard-Nonce");
+            if (lenientNonce != null && WatchV1Ids.ValidHex32(lenientNonce)) v1.Nonce = lenientNonce;
+            string lenientGeneration = LenientQueryValue(query, "identityGeneration");
+            if (lenientGeneration != null)
+            {
+                try
+                {
+                    long generation = WatchV1StrictJson.Int64(lenientGeneration);
+                    if (generation >= 0L) v1.IdentityGeneration = generation;
+                }
+                catch (Exception) { }
+            }
+            // Transport bounds (spec 6.1), enforced for any request shape before the strict
+            // parse: a GET body must be empty and the URI is bounded by 4096 bytes. The
+            // lenient identity above resolves the signing key so the 400/413 is signed.
+            if (request.HasEntityBody || request.ContentLength64 > 0) return "bad_request";
+            if (UriByteLength(request) > MaxUriBytes) return "too_large";
+            IDictionary<string, string> values;
+            try
+            {
+                values = WatchV1StrictJson.ParseQuery(query, isWatch ? WatchQueryFields : FixedPolicyQueryFields);
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+            string timeoutError = null;
+            try
+            {
+                if (WatchV1StrictJson.Int64(Value(values, "watchVersion")) != 1L) return "bad_request";
+                v1.WatchVersion = 1;
+                v1.DeviceId = Value(values, "deviceId");
+                if (!WatchV1Ids.ValidIdentifier(v1.DeviceId)) return "bad_request";
+                v1.Hostname = Value(values, "hostname");
+                if (!ValidText(v1.Hostname, 256)) return "bad_request";
+                v1.Username = Value(values, "username");
+                if (!ValidText(v1.Username, 256)) return "bad_request";
+                v1.SessionId = WatchV1StrictJson.Int64(Value(values, "sessionId"));
+                if (v1.SessionId < 0L) return "bad_request";
+                v1.LogonId = WatchV1StrictJson.Int64(Value(values, "logonId"));
+                if (v1.LogonId < 0L) return "bad_request";
+                v1.IdentityGeneration = WatchV1StrictJson.Int64(Value(values, "identityGeneration"));
+                if (v1.IdentityGeneration < 1L) return "bad_request";
+                v1.Tuple.PolicyId = Value(values, "policyId");
+                if (!ValidPolicyId(v1.Tuple.PolicyId)) return "bad_request";
+                v1.Tuple.EffectiveRev = WatchV1StrictJson.Int64(Value(values, "effectiveRev"));
+                if (v1.Tuple.EffectiveRev < 0L) return "bad_request";
+                v1.Tuple.EffectiveHash = Value(values, "effectiveHash");
+                if (!ValidEffectiveHash(v1.Tuple.EffectiveHash)) return "bad_request";
+                if (isWatch)
+                {
+                    string timeout;
+                    if (values.TryGetValue("timeoutMs", out timeout))
+                    {
+                        long timeoutMs = WatchV1StrictJson.Int64(timeout);
+                        if (timeoutMs < MinWatchTimeoutMs || timeoutMs > MaxWatchTimeoutMs)
+                        {
+                            // Recorded, not returned: the rest of the request is still parsed so
+                            // the signed 400 can echo a fully materialized identity.
+                            timeoutError = "timeout_out_of_range";
+                        }
+                        else
+                        {
+                            v1.TimeoutMs = (int)timeoutMs;
+                        }
+                    }
+                    else
+                    {
+                        v1.TimeoutMs = (int)DefaultWatchTimeoutMs;
+                    }
+                }
+                else
+                {
+                    v1.TimeoutMs = 0;
+                }
+                v1.ClientWatchId = Value(values, "clientWatchId");
+                if (!WatchV1Ids.ValidHex32(v1.ClientWatchId)) return "bad_request";
+                v1.RequestId = Value(values, "requestId");
+                if (!WatchV1Ids.ValidHex32(v1.RequestId)) return "bad_request";
+                v1.RequestSeq = WatchV1StrictJson.Int64(Value(values, "requestSeq"));
+                if (v1.RequestSeq < 1L) return "bad_request";
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+            // Authentication headers (spec 6.1).
+            string keyId = Header(request, "X-NetGuard-Key-Id");
+            if (keyId == null || !WatchV1Ids.ValidIdentifier(keyId)) return "bad_request";
+            v1.KeyId = keyId;
+            string timestamp = Header(request, "X-NetGuard-Timestamp");
+            if (timestamp == null) return "bad_request";
+            try { WatchV1Time.ParseTimestampUnixMs(timestamp); }
+            catch (Exception) { return "bad_request"; }
+            v1.Timestamp = timestamp;
+            string nonce = Header(request, "X-NetGuard-Nonce");
+            if (nonce == null || !WatchV1Ids.ValidHex32(nonce)) return "bad_request";
+            v1.Nonce = nonce;
+            string signature = Header(request, "X-NetGuard-Signature");
+            if (signature == null || signature.Trim().Length == 0) return "bad_request";
+            v1.Body = new byte[0];
+            return timeoutError;
+        }
+
+        private static string Value(IDictionary<string, string> values, string key)
+        {
+            string value;
+            if (!values.TryGetValue(key, out value)) throw new FormatException("missing query field: " + key);
+            return value;
+        }
+
+        /// <summary>
+        /// Best-effort single percent-decoded query value for signing a rejected query's
+        /// error (spec 6.3): first occurrence only, never used for business processing.
+        /// </summary>
+        private static string LenientQueryValue(string query, string key)
+        {
+            try
+            {
+                if (query == null || query.Length == 0) return null;
+                if (query[0] == '?') query = query.Substring(1);
+                string[] parts = query.Split('&');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    int equals = parts[i].IndexOf('=');
+                    if (equals <= 0) continue;
+                    string name = LenientPercentDecode(parts[i].Substring(0, equals));
+                    if (name != key) continue;
+                    string value = LenientPercentDecode(parts[i].Substring(equals + 1));
+                    return value != null && value.Length <= 128 ? value : null;
+                }
+                return null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string LenientPercentDecode(string value)
+        {
+            if (value == null || value.IndexOf('%') < 0) return value;
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            MemoryStream decoded = new MemoryStream();
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] == '%' && i + 2 < bytes.Length)
+                {
+                    int high = HexDigit(bytes[i + 1]);
+                    int low = HexDigit(bytes[i + 2]);
+                    if (high >= 0 && low >= 0)
+                    {
+                        decoded.WriteByte((byte)((high << 4) | low));
+                        i += 2;
+                        continue;
+                    }
+                }
+                decoded.WriteByte(bytes[i]);
+            }
+            return Encoding.UTF8.GetString(decoded.ToArray());
+        }
+
+        private static int HexDigit(byte value)
+        {
+            if (value >= (byte)'0' && value <= (byte)'9') return value - (byte)'0';
+            if (value >= (byte)'a' && value <= (byte)'f') return value - (byte)'a' + 10;
+            if (value >= (byte)'A' && value <= (byte)'F') return value - (byte)'A' + 10;
+            return -1;
+        }
+
+        private static string Header(HttpListenerRequest request, string name)
+        {
+            try { return request.Headers[name]; }
+            catch (Exception) { return null; }
+        }
+
+        private static int UriByteLength(HttpListenerRequest request)
+        {
+            try
+            {
+                string raw = request.RawUrl;
+                if (raw == null && request.Url != null) raw = request.Url.AbsoluteUri;
+                if (raw == null) return 0;
+                return Encoding.UTF8.GetByteCount(raw);
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        private static bool ValidText(string value, int maxLength)
+        {
+            if (value == null || value.Length > maxLength) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (value[i] < 0x20) return false;
+            }
+            return true;
+        }
+
+        private static bool ValidPolicyId(string value)
+        {
+            if (value == null || value.Length > 128) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c < 0x20 || c == 0x7f || c == '"' || c == '\\' || (c >= 0xD800 && c <= 0xDFFF)) return false;
+            }
+            return true;
+        }
+
+        private static bool ValidEffectiveHash(string value)
+        {
+            if (value == null) return false;
+            if (value.Length == 0) return true;
+            if (value.Length != 71 || !value.StartsWith("sha256:", StringComparison.Ordinal)) return false;
+            for (int i = 7; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The device identity of a request (spec 5.1): hostname/username use the canonical
+        /// case-fold, the endpoint is the socket RemoteEndPoint (never a self-reported or
+        /// forwarded value - the v1 wire carries no IP field at all).
+        /// </summary>
+        private static WatchV1DeviceIdentity IdentityOf(WatchV1Request request, string remoteIp)
+        {
+            return new WatchV1DeviceIdentity(request.DeviceId, CaseFold(request.Hostname),
+                CaseFold(request.Username), remoteIp, request.SessionId, request.LogonId,
+                request.IdentityGeneration);
+        }
+
+        private static string CaseFold(string value)
+        {
+            return (value ?? "").Normalize(System.Text.NormalizationForm.FormC)
+                .ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormC);
+        }
+
+        /// <summary>
+        /// The identityGeneration fence + authenticated rebind (spec 5.1), atomic per device
+        /// stripe. Returns false with a signed error status/code; on success the binding is
+        /// the claimed identity and the tuple is readable, so the caller may register.
+        /// </summary>
+        private bool ApplyIdentityFence(WatchV1DeviceIdentity identity, out int status, out string errorCode)
+        {
+            status = 0;
+            errorCode = "";
+            if (!_publisher.IsUsable)
+            {
+                status = 503;
+                errorCode = "unavailable";
+                return false;
+            }
+            lock (_fence.StripeOf(identity.DeviceId))
+            {
+                bool bound = _publisher.LookupEffective(identity.DeviceId) != null;
+                WatchV1DeviceIdentity accepted;
+                _fence.TryGet(identity.DeviceId, out accepted);
+                if (accepted == null)
+                {
+                    if (!bound)
+                    {
+                        // First registration through an authenticated v1 request (spec 10.1
+                        // ruling: never seeded from the unauthenticated legacy heartbeat).
+                        return RebindLocked(identity, out status, out errorCode);
+                    }
+                    if (!_publisher.RequiresRebind(identity))
+                    {
+                        // The durable binding equals the declared identity exactly (the
+                        // steady state after a server restart): idempotent continue.
+                        _fence.Accept(identity);
+                        return true;
+                    }
+                    // The fence is cold (server restart) and the durable binding differs.
+                    // Classifying stale vs conflict vs a legal rebind needs the stored
+                    // generation, which the publisher does not expose; the approved rebind
+                    // path is Task 11. Fail closed until then.
+                    status = 403;
+                    errorCode = "identity_forbidden";
+                    return false;
+                }
+                if (identity.IdentityGeneration < accepted.IdentityGeneration)
+                {
+                    status = 409;
+                    errorCode = "stale_identity";
+                    return false;
+                }
+                if (identity.IdentityGeneration > accepted.IdentityGeneration)
+                {
+                    // Legal dynamic console identity change: one rebind mutation (R) even
+                    // with identical business content, strictly before watch registration.
+                    return RebindLocked(identity, out status, out errorCode);
+                }
+                if (SameIdentity(accepted, identity))
+                {
+                    if (_publisher.RequiresRebind(identity))
+                    {
+                        // The fence matches the claim but the durable binding moved ahead
+                        // (a newer rebind completed): this request is stale.
+                        status = 409;
+                        errorCode = "stale_identity";
+                        return false;
+                    }
+                    return true;
+                }
+                if (SameIdentityExceptIp(accepted, identity))
+                {
+                    // Same generation, same declared identity, different socket
+                    // RemoteEndPoint: Task 6 has no CIDR capability, so the endpoint change
+                    // cannot be confirmed within any existing rule - fail closed.
+                    status = 403;
+                    errorCode = "endpoint_forbidden";
+                    return false;
+                }
+                status = 409;
+                errorCode = "identity_conflict";
+                return false;
+            }
+        }
+
+        /// <summary>The rebind under the device stripe lock (called by ApplyIdentityFence only).</summary>
+        private bool RebindLocked(WatchV1DeviceIdentity identity, out int status, out string errorCode)
+        {
+            status = 0;
+            errorCode = "";
+            try
+            {
+                // Spec 5.3: the publisher allocates the R, persists the binding and the
+                // tuple, swaps memory, and notifies - before any watch registration reads
+                // the tuple. An identical identity is a no-op (no R).
+                _publisher.Rebind(identity, _definitions());
+            }
+            catch (Exception)
+            {
+                status = 503;
+                errorCode = "unavailable";
+                return false;
+            }
+            if (_publisher.LookupEffective(identity.DeviceId) == null)
+            {
+                status = 503;
+                errorCode = "unavailable";
+                return false;
+            }
+            _fence.Accept(identity);
+            return true;
+        }
+
+        private static bool SameIdentity(WatchV1DeviceIdentity accepted, WatchV1DeviceIdentity identity)
+        {
+            return accepted.Hostname == identity.Hostname && accepted.Username == identity.Username &&
+                accepted.Ip == identity.Ip && accepted.SessionId == identity.SessionId &&
+                accepted.LogonId == identity.LogonId &&
+                accepted.IdentityGeneration == identity.IdentityGeneration;
+        }
+
+        private static bool SameIdentityExceptIp(WatchV1DeviceIdentity accepted, WatchV1DeviceIdentity identity)
+        {
+            return accepted.Hostname == identity.Hostname && accepted.Username == identity.Username &&
+                accepted.SessionId == identity.SessionId && accepted.LogonId == identity.LogonId &&
+                accepted.Ip != identity.Ip;
+        }
     }
 }

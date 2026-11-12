@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using NetGuard.Server;
 
 internal static class WatchV1ServerTests
 {
@@ -47,6 +50,24 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Registry_RevokeWriteIsForceClosedAfter35Seconds", "WatchV1Registry", Registry_RevokeWriteIsForceClosedAfter35Seconds));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_WallClockJumpDoesNotChangeDeadline", "WatchV1Registry", Registry_WallClockJumpDoesNotChangeDeadline));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_ObserverFaultIsLoggedAndNeverReset", "WatchV1Registry", Registry_ObserverFaultIsLoggedAndNeverReset));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_ChangedReturnsSignedComplete200", "WatchV1Http", delegate { HttpNamed("Http_ChangedReturnsSignedComplete200", Http_ChangedReturnsSignedComplete200); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_ReadyTimeoutReturnsSigned204", "WatchV1Http", delegate { HttpNamed("Http_ReadyTimeoutReturnsSigned204", Http_ReadyTimeoutReturnsSigned204); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_IdentityPendingNeverReturns204", "WatchV1Http", delegate { HttpNamed("Http_IdentityPendingNeverReturns204", Http_IdentityPendingNeverReturns204); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_TimeoutValidationAndUnsignedErrorsAreSafe", "WatchV1Http", delegate { HttpNamed("Http_TimeoutValidationAndUnsignedErrorsAreSafe", Http_TimeoutValidationAndUnsignedErrorsAreSafe); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_AdminTokenCannotReplaceDeviceHmac", "WatchV1Http", delegate { HttpNamed("Http_AdminTokenCannotReplaceDeviceHmac", Http_AdminTokenCannotReplaceDeviceHmac); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_RebindPrecedesWatchRegistrationAndUsesSocketIp", "WatchV1Http", delegate { HttpNamed("Http_RebindPrecedesWatchRegistrationAndUsesSocketIp", Http_RebindPrecedesWatchRegistrationAndUsesSocketIp); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_WriterAbortAndLateCallbackAreSafe", "WatchV1Http", delegate { HttpNamed("Http_WriterAbortAndLateCallbackAreSafe", Http_WriterAbortAndLateCallbackAreSafe); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_CancelShutdownAndLateMutationHaveOneTerminal", "WatchV1Http", delegate { HttpNamed("Http_CancelShutdownAndLateMutationHaveOneTerminal", Http_CancelShutdownAndLateMutationHaveOneTerminal); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_LegacyRoutesRemainUnchanged", "WatchV1Http", delegate { HttpNamed("Http_LegacyRoutesRemainUnchanged", Http_LegacyRoutesRemainUnchanged); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_ResponseBodyOver4MiBIsNotReturned", "WatchV1Http", delegate { HttpNamed("Http_ResponseBodyOver4MiBIsNotReturned", Http_ResponseBodyOver4MiBIsNotReturned); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Http_KvFlatAndTopLevelTupleAreEquivalent", "WatchV1Http", delegate { HttpNamed("Http_KvFlatAndTopLevelTupleAreEquivalent", Http_KvFlatAndTopLevelTupleAreEquivalent); }));
+    }
+
+    private static void HttpNamed(string name, Action body)
+    {
+        // Tag failures with the test name: the shared runner prints only the exception.
+        try { body(); }
+        catch (Exception ex) { throw new Exception("[" + name + "] " + ex.Message); }
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -3583,5 +3604,1537 @@ internal static class WatchV1ServerTests
     private static void Expect(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+    }
+
+    // --- Task 6: real-socket Watch v1 HTTP tests (suite WatchV1Http) -------------------------
+    //
+    // Every test drives a real HttpListener bound to dedicated loopback ports
+    // (127.0.0.1 + [::1]) and real sockets as the client transport; no test
+    // calls a handler in place of a real HTTP round trip. The dispatch through
+    // Program.WatchV1TryHandleHttpRequest is the same call ProcessHttpRequest
+    // makes in production.
+
+    private const int WatchHttp4MiB = 4 * 1024 * 1024;
+
+    private static string WatchHttpTimestamp(FakeWatchClock wall)
+    {
+        return WatchV1Time.FormatTimestampUnixMs(wall.UtcNowUnixMs);
+    }
+
+    private sealed class WatchHttpResponse
+    {
+        public bool Aborted;
+        public string StatusLine = "";
+        public int Status;
+        public readonly Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public byte[] Body = new byte[0];
+        public string BodyText { get { return Body == null || Body.Length == 0 ? "" : new UTF8Encoding(false, false).GetString(Body); } }
+    }
+
+    /// <summary>One raw-socket Watch v1 client (real TCP, real HTTP request bytes).</summary>
+    private sealed class WatchSocketClient : IDisposable
+    {
+        private readonly Socket _socket;
+        private readonly NetworkStream _stream;
+
+        public WatchSocketClient(int port, string ip)
+        {
+            AddressFamily family = ip.IndexOf(':') >= 0 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+            _socket = new Socket(family, SocketType.Stream, ProtocolType.Tcp);
+            _socket.ReceiveTimeout = 20000;
+            _socket.SendTimeout = 20000;
+            _socket.Connect(ip, port);
+            _stream = new NetworkStream(_socket, false);
+        }
+
+        public void Send(string head)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(head);
+            _stream.Write(bytes, 0, bytes.Length);
+            _stream.Flush();
+        }
+
+        public void Send(string head, byte[] body)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(head);
+            _stream.Write(bytes, 0, bytes.Length);
+            if (body != null && body.Length > 0) _stream.Write(body, 0, body.Length);
+            _stream.Flush();
+        }
+
+        /// <summary>Read the full response (Connection: close semantics: headers + body to EOF).</summary>
+        public WatchHttpResponse ReadResponse()
+        {
+            WatchHttpResponse response = new WatchHttpResponse();
+            MemoryStream buffer = new MemoryStream();
+            byte[] chunk = new byte[8192];
+            try
+            {
+                int read;
+                while ((read = _stream.Read(chunk, 0, chunk.Length)) > 0) buffer.Write(chunk, 0, read);
+            }
+            catch (IOException)
+            {
+                // A reset after the response bytes still arrived is not an abort; the
+                // header parse below decides whether an HTTP response ever landed.
+            }
+            catch (SocketException)
+            {
+            }
+            byte[] raw = buffer.ToArray();
+            string headerText = Encoding.ASCII.GetString(raw, 0, Math.Min(raw.Length, 65536));
+            int headerEnd = headerText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (headerEnd < 0)
+            {
+                // No HTTP response ever arrived: the transport was reset or closed first.
+                response.Aborted = true;
+                return response;
+            }
+            response.StatusLine = headerText.Substring(0, headerText.IndexOf('\r'));
+            int space = response.StatusLine.IndexOf(' ');
+            if (space > 0)
+            {
+                int next = response.StatusLine.IndexOf(' ', space + 1);
+                int status;
+                if (next > space && int.TryParse(response.StatusLine.Substring(space + 1, next - space - 1), out status)) response.Status = status;
+            }
+            string[] lines = headerText.Substring(0, headerEnd).Split(new string[] { "\r\n" }, StringSplitOptions.None);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int colon = lines[i].IndexOf(':');
+                if (colon <= 0) continue;
+                response.Headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
+            }
+            int bodyStart = Encoding.ASCII.GetByteCount(headerText.Substring(0, headerEnd + 4));
+            int bodyLength = raw.Length - bodyStart;
+            if (bodyLength > 0)
+            {
+                response.Body = new byte[bodyLength];
+                Buffer.BlockCopy(raw, bodyStart, response.Body, 0, bodyLength);
+            }
+            return response;
+        }
+
+        public void Dispose()
+        {
+            try { _stream.Dispose(); } catch { }
+            try { _socket.Close(); } catch { }
+        }
+    }
+
+    /// <summary>A Watch v1 test request: materializes the same canonical bytes the server parses.</summary>
+    private sealed class WatchTestRequest
+    {
+        public string Path = "/api/policy/watch";
+        public string DeviceId = "PC-001";
+        public string Hostname = "pc-001";
+        public string Username = "";
+        public long SessionId = 0;
+        public long LogonId = 0;
+        public long IdentityGeneration = 1;
+        public string PolicyId = "";
+        public long EffectiveRev = 0;
+        public string EffectiveHash = "";
+        public string TimeoutMs = null; // null: omitted (materializes 28000 on watch)
+        public string ClientWatchId = Hex32(0x00030001);
+        public string RequestId = Hex32(0x00040001);
+        public long RequestSeq = 1;
+        public string KeyId = "key-001";
+        public string Nonce = Hex32(0x00050001);
+        public byte[] Secret = null;
+        public bool Sign = true;
+        public bool IncludeSignatureHeader = true;
+
+        public WatchV1Request Materialize(FakeWatchClock wall)
+        {
+            WatchV1Request request = new WatchV1Request();
+            request.Method = "GET";
+            request.Path = Path;
+            request.WatchVersion = 1;
+            request.DeviceId = DeviceId;
+            request.Hostname = Hostname;
+            request.Username = Username;
+            request.SessionId = SessionId;
+            request.LogonId = LogonId;
+            request.IdentityGeneration = IdentityGeneration;
+            request.Tuple = new WatchV1Tuple();
+            request.Tuple.PolicyId = PolicyId;
+            request.Tuple.EffectiveRev = EffectiveRev;
+            request.Tuple.EffectiveHash = EffectiveHash;
+            request.TimeoutMs = TimeoutMs != null
+                ? (int)WatchV1StrictJson.Int64(TimeoutMs)
+                : (Path == "/api/policy/watch" ? 28000 : 0);
+            request.ClientWatchId = ClientWatchId;
+            request.RequestId = RequestId;
+            request.RequestSeq = RequestSeq;
+            request.KeyId = KeyId;
+            request.Timestamp = WatchHttpTimestamp(wall);
+            request.Nonce = Nonce;
+            request.Body = new byte[0];
+            return request;
+        }
+
+        public string BuildQuery()
+        {
+            StringBuilder query = new StringBuilder();
+            AppendQuery(query, "watchVersion", "1");
+            AppendQuery(query, "deviceId", DeviceId);
+            AppendQuery(query, "hostname", Hostname);
+            AppendQuery(query, "username", Username);
+            AppendQuery(query, "sessionId", SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendQuery(query, "logonId", LogonId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendQuery(query, "identityGeneration", IdentityGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendQuery(query, "policyId", PolicyId);
+            AppendQuery(query, "effectiveRev", EffectiveRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendQuery(query, "effectiveHash", EffectiveHash);
+            if (TimeoutMs != null) AppendQuery(query, "timeoutMs", TimeoutMs);
+            AppendQuery(query, "clientWatchId", ClientWatchId);
+            AppendQuery(query, "requestId", RequestId);
+            AppendQuery(query, "requestSeq", RequestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return query.ToString();
+        }
+
+        public string Signature(FakeWatchClock wall)
+        {
+            return WatchV1Crypto.HmacBase64(Secret, WatchV1Canonical.RequestBytes(Materialize(wall)));
+        }
+    }
+
+    private static void AppendQuery(StringBuilder query, string key, string value)
+    {
+        if (query.Length > 0) query.Append('&');
+        query.Append(key).Append('=').Append(PercentEncodeUtf8(value ?? ""));
+    }
+
+    private static string PercentEncodeUtf8(string value)
+    {
+        byte[] bytes = new UTF8Encoding(false, true).GetBytes(value);
+        StringBuilder text = new StringBuilder(bytes.Length);
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            char c = (char)bytes[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '.' || c == '~')
+            {
+                text.Append(c);
+            }
+            else
+            {
+                text.Append('%').Append(((int)c).ToString("X2", System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+        return text.ToString();
+    }
+
+    /// <summary>One Watch v1 HTTP test server: real listener, seeded store, real publisher.</summary>
+    private sealed class WatchHttpHarness : IDisposable
+    {
+        public readonly string Root;
+        public readonly WatchV1CredentialStore Store;
+        public readonly WatchV1Publisher Publisher;
+        public readonly WatchV1HttpService Service;
+        public readonly WatchV1Registry Registry;
+        public readonly FakeWatchClock Wall = new FakeWatchClock();
+        public readonly FakeMonoClock Mono = new FakeMonoClock();
+        public string GlobalFlat;
+        public readonly List<WatchV1TargetedDefinition> Targeted = new List<WatchV1TargetedDefinition>();
+        public readonly int Port;
+        private HttpListener _listener;
+        private volatile bool _stopped;
+
+        public WatchHttpHarness(string name, long writeTimeoutMs, params WatchV1CredentialSeed[] seeds)
+        {
+            Root = StoreRoot("watch-http-" + name);
+            Wall.Ms = BaseWatchTime();
+            Store = new WatchV1CredentialStore(Path.Combine(Root, "creds"), Wall, null, seeds);
+            Publisher = new WatchV1Publisher(Path.Combine(Root, "policy"), null);
+            GlobalFlat = PublisherGlobalFlat("{}");
+            if (Publisher.HasPersistedState) Publisher.Recover(Definitions());
+            else Publisher.MigrateFromLegacy(Definitions(), new WatchV1DeviceIdentity[0], 0, 0);
+            Service = new WatchV1HttpService(Publisher, Store,
+                new WatchV1DefinitionsProvider(Definitions),
+                Wall, Mono, writeTimeoutMs);
+            Registry = Service.Registry;
+            _listener = new HttpListener();
+            Port = BindLoopback(_listener);
+            NetGuard.Server.Program.WatchV1SetHttpServiceForTests(Service);
+            _listener.BeginGetContext(OnContext, _listener);
+        }
+
+        public WatchV1Definitions Definitions()
+        {
+            WatchV1Definitions defs = new WatchV1Definitions();
+            defs.GlobalFlat = GlobalFlat;
+            defs.Targeted = new List<WatchV1TargetedDefinition>(Targeted);
+            defs.DeptTags = new Dictionary<string, string>(StringComparer.Ordinal);
+            return defs;
+        }
+
+        private static int BindLoopback(HttpListener listener)
+        {
+            Random random = new Random();
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                int port = 39300 + random.Next(900);
+                try
+                {
+                    listener.Prefixes.Add("http://127.0.0.1:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/");
+                    listener.Prefixes.Add("http://[::1]:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/");
+                    listener.Start();
+                    return port;
+                }
+                catch (Exception)
+                {
+                    listener.Close();
+                    listener.Prefixes.Clear();
+                    if (listener.IsListening) listener.Close();
+                }
+            }
+            throw new Exception("could not bind a Watch v1 test listener to a loopback port");
+        }
+
+        private void OnContext(IAsyncResult ar)
+        {
+            HttpListener listener = (HttpListener)ar.AsyncState;
+            HttpListenerContext context;
+            try { context = listener.EndGetContext(ar); }
+            catch { return; }
+            if (!_stopped)
+            {
+                try { listener.BeginGetContext(OnContext, listener); } catch { }
+                ThreadPool.QueueUserWorkItem(delegate(object state)
+                {
+                    HttpListenerContext ctx = (HttpListenerContext)state;
+                    try
+                    {
+                        string path = "";
+                        string method = "";
+                        string clientIp = "127.0.0.1";
+                        try
+                        {
+                            path = ctx.Request.Url.AbsolutePath.ToLowerInvariant();
+                            method = ctx.Request.HttpMethod;
+                            clientIp = ctx.Request.RemoteEndPoint != null
+                                ? ctx.Request.RemoteEndPoint.Address.ToString() : "127.0.0.1";
+                        }
+                        catch { }
+                        if (!NetGuard.Server.Program.WatchV1TryHandleHttpRequest(ctx, path, method, clientIp))
+                        {
+                            try { ctx.Response.Abort(); } catch { }
+                        }
+                    }
+                    catch
+                    {
+                        try { ctx.Response.Abort(); } catch { }
+                    }
+                }, context);
+            }
+            else
+            {
+                try { context.Response.Abort(); } catch { }
+            }
+        }
+
+        public WatchTestRequest NextRequest(string deviceId, string keyId, byte[] secret)
+        {
+            WatchTestRequest request = new WatchTestRequest();
+            request.DeviceId = deviceId;
+            request.Hostname = deviceId.ToLowerInvariant();
+            request.KeyId = keyId;
+            request.Secret = secret;
+            return request;
+        }
+
+        public WatchHttpResponse Send(WatchTestRequest request)
+        {
+            return Send(request, "127.0.0.1");
+        }
+
+        public WatchHttpResponse Send(WatchTestRequest request, string ip)
+        {
+            WatchSocketClient client = new WatchSocketClient(Port, ip);
+            try
+            {
+                client.Send(BuildHead(request, ip));
+                return client.ReadResponse();
+            }
+            finally
+            {
+                client.Dispose();
+            }
+        }
+
+        public WatchSocketClient Connect(string ip)
+        {
+            return new WatchSocketClient(Port, ip);
+        }
+
+        public string BuildHead(WatchTestRequest request, string ip)
+        {
+            string query = request.BuildQuery();
+            string uri = request.Path + (query.Length > 0 ? "?" + query : "");
+            string hostValue = ip.IndexOf(':') >= 0 ? "[" + ip + "]" : ip;
+            StringBuilder head = new StringBuilder();
+            head.Append("GET ").Append(uri).Append(" HTTP/1.1\r\n");
+            head.Append("Host: ").Append(hostValue).Append("\r\n");
+            head.Append("X-NetGuard-Key-Id: ").Append(request.KeyId).Append("\r\n");
+            head.Append("X-NetGuard-Timestamp: ").Append(WatchHttpTimestamp(Wall)).Append("\r\n");
+            head.Append("X-NetGuard-Nonce: ").Append(request.Nonce).Append("\r\n");
+            if (request.IncludeSignatureHeader)
+            {
+                head.Append("X-NetGuard-Signature: ")
+                    .Append(request.Sign ? request.Signature(Wall) : "AAAAinvalid-signature==")
+                    .Append("\r\n");
+            }
+            head.Append("Connection: close\r\n\r\n");
+            return head.ToString();
+        }
+
+        public void Dispose()
+        {
+            _stopped = true;
+            try { Service.Shutdown(); } catch { }
+            NetGuard.Server.Program.WatchV1SetHttpServiceForTests(null);
+            try { _listener.Close(); } catch { }
+        }
+    }
+
+    private static long WatchHttpFreshCounter;
+
+    private static void WatchHttpFreshIds(WatchTestRequest request)
+    {
+        WatchHttpFreshCounter++;
+        request.RequestId = Hex32(0x710000 + (int)WatchHttpFreshCounter);
+        request.Nonce = Hex32(0x920000 + (int)WatchHttpFreshCounter);
+        request.RequestSeq = WatchHttpFreshCounter;
+        request.ClientWatchId = Hex32(0x00030000 + (int)(WatchHttpFreshCounter / 100) + 1);
+    }
+
+    private static string WatchHttpKvLine(string kv, string key)
+    {
+        string prefix = key + "=";
+        int index = 0;
+        string value = null;
+        while (index <= kv.Length)
+        {
+            int end = kv.IndexOf('\n', index);
+            string line = (end < 0 ? kv.Substring(index) : kv.Substring(index, end - index)).TrimEnd('\r');
+            if (line.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                if (value != null) throw new Exception("duplicate KV line: " + key);
+                value = line.Substring(prefix.Length);
+            }
+            if (end < 0) break;
+            index = end + 1;
+        }
+        if (value == null) throw new Exception("missing KV line: " + key);
+        return value;
+    }
+
+    // Minimal JSON string/number extractor for response bodies (single-level compact JSON).
+    private static string WatchJsonText(string json, string key)
+    {
+        int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) return null;
+        index += key.Length + 3;
+        if (index >= json.Length || json[index] != '"') return null;
+        index++;
+        StringBuilder value = new StringBuilder();
+        while (index < json.Length)
+        {
+            char c = json[index++];
+            if (c == '"') return value.ToString();
+            if (c == '\\' && index < json.Length)
+            {
+                char escape = json[index++];
+                switch (escape)
+                {
+                    case '"': value.Append('"'); break;
+                    case '\\': value.Append('\\'); break;
+                    case '/': value.Append('/'); break;
+                    case 'b': value.Append('\b'); break;
+                    case 'f': value.Append('\f'); break;
+                    case 'n': value.Append('\n'); break;
+                    case 'r': value.Append('\r'); break;
+                    case 't': value.Append('\t'); break;
+                    case 'u':
+                        if (index + 4 > json.Length) return null;
+                        value.Append((char)Convert.ToInt32(json.Substring(index, 4), 16));
+                        index += 4;
+                        break;
+                    default: return null;
+                }
+                continue;
+            }
+            value.Append(c);
+        }
+        return null;
+    }
+
+    private static long WatchJsonNumber(string json, string key)
+    {
+        int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) throw new Exception("missing JSON number: " + key);
+        index += key.Length + 3;
+        int end = index;
+        while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '-')) end++;
+        return WatchV1StrictJson.Int64(json.Substring(index, end - index));
+    }
+
+    /// <summary>Raw JSON number text (for the decimal-protocol lineSpacing carrier).</summary>
+    private static string WatchJsonRaw(string json, string key)
+    {
+        int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) throw new Exception("missing JSON number: " + key);
+        index += key.Length + 3;
+        int end = index;
+        while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '-' || json[end] == '.')) end++;
+        return json.Substring(index, end - index);
+    }
+
+    private static WatchV1Response WatchRebuildSignedResponse(WatchHttpResponse wire, string path, WatchTestRequest request)
+    {
+        WatchV1Response response = new WatchV1Response();
+        response.Status = wire.Status;
+        response.Path = path;
+        response.RequestId = WatchHeader(wire, "X-NetGuard-Request-Id");
+        response.Nonce = WatchHeader(wire, "X-NetGuard-Nonce");
+        response.ClientWatchId = WatchHeader(wire, "X-NetGuard-Client-Watch-Id");
+        response.IdentityGeneration = WatchV1StrictJson.Int64(WatchHeader(wire, "X-NetGuard-Identity-Generation"));
+        response.ServerTimeUtc = WatchHeader(wire, "X-NetGuard-Server-Time");
+        response.Tuple = new WatchV1Tuple();
+        response.Tuple.PolicyId = WatchHeader(wire, "X-NetGuard-Policy-Id");
+        response.Tuple.EffectiveRev = WatchV1StrictJson.Int64(WatchHeader(wire, "X-NetGuard-Effective-Rev"));
+        response.Tuple.EffectiveHash = WatchHeader(wire, "X-NetGuard-Effective-Hash");
+        response.ErrorCode = "";
+        response.RetryAfterMs = 0;
+        response.Body = wire.Body;
+        if (wire.Status < 200 || wire.Status >= 300)
+        {
+            string body = wire.BodyText;
+            response.ErrorCode = WatchJsonText(body, "errorCode");
+            response.RetryAfterMs = WatchJsonNumber(body, "retryAfterMs");
+        }
+        return response;
+    }
+
+    private static string WatchHeader(WatchHttpResponse wire, string name)
+    {
+        string value;
+        if (!wire.Headers.TryGetValue(name, out value)) throw new Exception("missing response header: " + name);
+        return value;
+    }
+
+    private static void WatchAssertSigned(WatchHttpResponse wire, string path, WatchTestRequest request, byte[] secret, int expectedStatus)
+    {
+        Expect(!wire.Aborted, "response was aborted before any bytes arrived (expected " + expectedStatus + ")");
+        Expect(wire.Status == expectedStatus,
+            "expected HTTP " + expectedStatus + " but got '" + wire.StatusLine + "' body=" + wire.BodyText);
+        string signature;
+        Expect(wire.Headers.TryGetValue("X-NetGuard-Signature", out signature),
+            "HTTP " + expectedStatus + " response is missing X-NetGuard-Signature");
+        WatchV1Response response = WatchRebuildSignedResponse(wire, path, request);
+        string expected = WatchV1Crypto.HmacBase64(secret, WatchV1Canonical.ResponseBytes(response));
+        Expect(signature == expected, "HTTP " + expectedStatus + " signature does not verify with the device secret");
+        Expect(response.RequestId == request.RequestId, "response requestId does not echo the request");
+        Expect(response.Nonce == request.Nonce, "response nonce does not echo the request");
+        Expect(response.ClientWatchId == request.ClientWatchId, "response clientWatchId does not echo the request");
+        Expect(response.IdentityGeneration == request.IdentityGeneration, "response identityGeneration does not echo the request");
+        Expect(response.ServerTimeUtc.Length == 24, "response serverTimeUtc is malformed");
+        WatchV1Time.ParseTimestampUnixMs(response.ServerTimeUtc);
+        if (expectedStatus >= 400)
+        {
+            string body = wire.BodyText;
+            Expect(WatchJsonNumber(body, "watchVersion") == 1, "error body watchVersion is not 1");
+            Expect(WatchJsonText(body, "requestId") == request.RequestId, "error body requestId does not echo the request");
+            Expect(WatchJsonText(body, "serverTimeUtc") == response.ServerTimeUtc, "error body serverTimeUtc differs from the signed header");
+        }
+    }
+
+    private static void WatchAssertUnsignedUntrusted(WatchHttpResponse wire, string errorCode)
+    {
+        Expect(!wire.Aborted, "unsigned response was aborted before any bytes arrived");
+        Expect(wire.Status == 401, "expected unsigned 401 but got '" + wire.StatusLine + "'");
+        string ignore;
+        Expect(!wire.Headers.TryGetValue("X-NetGuard-Signature", out ignore), "unsigned response carries X-NetGuard-Signature");
+        Expect(!wire.Headers.TryGetValue("X-NetGuard-Server-Time", out ignore), "unsigned response carries X-NetGuard-Server-Time (untrusted network failure must not provide time)");
+        Expect(!wire.Headers.TryGetValue("X-NetGuard-Effective-Rev", out ignore), "unsigned response carries X-NetGuard-Effective-Rev (untrusted network failure must not provide revision)");
+        Expect(!wire.Headers.TryGetValue("X-NetGuard-Identity-Generation", out ignore), "unsigned response carries X-NetGuard-Identity-Generation");
+        string body = wire.BodyText;
+        Expect(WatchJsonText(body, "errorCode") == errorCode, "unsigned error code is not " + errorCode);
+        Expect(WatchJsonText(body, "serverTimeUtc") == null, "unsigned body leaks serverTimeUtc");
+        Expect(WatchJsonText(body, "policyId") == null, "unsigned body leaks policy identity");
+    }
+
+    private static bool WatchPollUntil(Func<bool> condition, int timeoutMs)
+    {
+        int waited = 0;
+        while (waited < timeoutMs)
+        {
+            if (condition()) return true;
+            Thread.Sleep(15);
+            waited += 15;
+        }
+        return condition();
+    }
+
+    private static void Http_ChangedReturnsSignedComplete200()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("changed200", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // First watch: identity-pending empty tuple -> rebind-first -> immediate 200 Changed.
+            WatchTestRequest first = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(first);
+            WatchHttpResponse changed = harness.Send(first);
+            WatchAssertSigned(changed, "/api/policy/watch", first, secret, 200);
+            string body = changed.BodyText;
+            Expect(WatchJsonNumber(body, "watchVersion") == 1, "200 watchVersion is not 1");
+            Expect(WatchJsonNumber(body, "requestSeq") == first.RequestSeq, "200 requestSeq does not echo the request");
+            Expect(WatchJsonText(body, "deviceId") == "PC-001", "200 deviceId is wrong");
+            Expect(WatchJsonText(body, "hostname") == "pc-001", "200 hostname is not the normalized binding hostname");
+            Expect(WatchJsonText(body, "username") == "", "200 username is not echoed empty");
+            Expect(WatchJsonNumber(body, "sessionId") == 0 && WatchJsonNumber(body, "logonId") == 0, "200 session/logon ids are wrong");
+            Expect(WatchJsonNumber(body, "identityGeneration") == 1, "200 identityGeneration is wrong");
+            Expect(WatchJsonText(body, "remoteEndpointIp") == "127.0.0.1", "200 remoteEndpointIp is not the socket peer");
+            string policyId = WatchJsonText(body, "policyId");
+            long effectiveRev = WatchJsonNumber(body, "effectiveRev");
+            string effectiveHash = WatchJsonText(body, "effectiveHash");
+            Expect(policyId.Length > 0, "200 policyId is empty");
+            Expect(effectiveRev > 0, "200 effectiveRev is not positive");
+            Expect(effectiveHash.StartsWith("sha256:", StringComparison.Ordinal) && effectiveHash.Length == 71,
+                "200 effectiveHash is not sha256:<64hex>");
+            Expect(WatchHeader(changed, "X-NetGuard-Policy-Id") == policyId, "header policyId differs from the body");
+            Expect(WatchV1StrictJson.Int64(WatchHeader(changed, "X-NetGuard-Effective-Rev")) == effectiveRev,
+                "header effectiveRev differs from the body");
+            Expect(WatchHeader(changed, "X-NetGuard-Effective-Hash") == effectiveHash, "header effectiveHash differs from the body");
+            string kv = WatchJsonText(body, "kv");
+            string flat = WatchJsonText(body, "flat");
+            Expect(kv != null && kv.StartsWith("# NetGuard server policy", StringComparison.Ordinal), "200 kv is missing or malformed");
+            Expect(flat != null && flat.StartsWith("{", StringComparison.Ordinal) && flat.EndsWith("}", StringComparison.Ordinal),
+                "200 flat is missing or malformed");
+            Expect(WatchHttpKvLine(kv, "effective_policy_id") == policyId, "kv effective_policy_id differs from the top-level policyId");
+            Expect(WatchV1StrictJson.Int64(WatchHttpKvLine(kv, "effective_rev")) == effectiveRev, "kv effective_rev differs from the top-level effectiveRev");
+            Expect(WatchHttpKvLine(kv, "effective_hash") == effectiveHash, "kv effective_hash differs from the top-level effectiveHash");
+            Expect(WatchJsonText(flat, "effectivePolicyId") == policyId, "flat effectivePolicyId differs from the top-level policyId");
+            Expect(WatchJsonNumber(flat, "effectiveRev") == effectiveRev, "flat effectiveRev differs from the top-level effectiveRev");
+            Expect(WatchJsonText(flat, "effectiveHash") == effectiveHash, "flat effectiveHash differs from the top-level effectiveHash");
+            Expect(changed.Body.Length <= WatchHttp4MiB, "200 wire body exceeds 4 MiB");
+            // The binding was established before registration: the 200 carries the rebind's generation.
+            Expect(harness.Publisher.LookupEffective("PC-001") != null, "200 was served without a device binding");
+            Expect(harness.Publisher.LookupEffective("PC-001").EffectiveRev == effectiveRev,
+                "200 effectiveRev is not the rebind generation");
+            Expect(harness.Registry.Metrics().ImmediateChanged == 1, "the immediate 200 was not counted");
+
+            // Watch with a stale tuple: the tuple differs -> immediate 200, never parked.
+            WatchTestRequest stale = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(stale);
+            stale.PolicyId = policyId;
+            stale.EffectiveRev = effectiveRev;
+            stale.EffectiveHash = "sha256:" + new string('a', 64);
+            WatchHttpResponse changedAgain = harness.Send(stale);
+            WatchAssertSigned(changedAgain, "/api/policy/watch", stale, secret, 200);
+            Expect(WatchJsonNumber(changedAgain.BodyText, "effectiveRev") == effectiveRev, "stale-tuple 200 lost the effective revision");
+            Expect(harness.Registry.PendingCount == 0, "a changed-tuple request was parked instead of answered");
+
+            // Full-policy endpoint (watchVersion=1 on /api/policy): the same complete body.
+            WatchTestRequest fullPolicy = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(fullPolicy);
+            fullPolicy.Path = "/api/policy";
+            fullPolicy.PolicyId = policyId;
+            fullPolicy.EffectiveRev = effectiveRev;
+            fullPolicy.EffectiveHash = effectiveHash;
+            WatchHttpResponse full = harness.Send(fullPolicy);
+            WatchAssertSigned(full, "/api/policy", fullPolicy, secret, 200);
+            Expect(WatchJsonText(full.BodyText, "policyId") == policyId, "full-policy policyId differs from the watch 200");
+            Expect(WatchJsonText(full.BodyText, "effectiveHash") == effectiveHash, "full-policy hash differs from the watch 200");
+            Expect(full.Body.Length == changed.Body.Length, "full-policy body differs from the watch 200 body");
+            EvidenceServerTests.Pass("Http_ChangedReturnsSignedComplete200");
+        }
+    }
+
+    private static void Http_ReadyTimeoutReturnsSigned204()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("ready204", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            long effectiveRev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string effectiveHash = WatchJsonText(changed.BodyText, "effectiveHash");
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+
+            // Ready request with the current tuple parks as a pending watch.
+            WatchTestRequest ready = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(ready);
+            ready.PolicyId = policyId;
+            ready.EffectiveRev = effectiveRev;
+            ready.EffectiveHash = effectiveHash;
+            WatchSocketClient parked = harness.Connect("127.0.0.1");
+            parked.Send(harness.BuildHead(ready, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the ready request with the current tuple did not park");
+
+            // Deadline fires on the monotonic clock: signed 204 Unchanged, empty body.
+            harness.Mono.Ms += 28001;
+            harness.Registry.AdvanceClock();
+            WatchHttpResponse unchanged = parked.ReadResponse();
+            WatchAssertSigned(unchanged, "/api/policy/watch", ready, secret, 204);
+            Expect(unchanged.Body.Length == 0, "204 carries a body");
+            Expect(WatchHeader(unchanged, "X-NetGuard-Policy-Id") == policyId, "204 policyId differs from the current tuple");
+            Expect(WatchV1StrictJson.Int64(WatchHeader(unchanged, "X-NetGuard-Effective-Rev")) == effectiveRev,
+                "204 effectiveRev differs from the current tuple");
+            Expect(WatchHeader(unchanged, "X-NetGuard-Effective-Hash") == effectiveHash, "204 effectiveHash differs from the current tuple");
+            parked.Dispose();
+            WatchV1RegistryMetrics metrics = harness.Registry.Metrics();
+            Expect(metrics.TimeoutCompletions == 1, "the 204 was not counted as a timeout completion");
+            Expect(metrics.PendingDevices == 0, "a completed pending stayed indexed");
+            EvidenceServerTests.Pass("Http_ReadyTimeoutReturnsSigned204");
+        }
+    }
+
+    private static void Http_IdentityPendingNeverReturns204()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("pending204", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest pending = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(pending);
+            // Identity-pending request: the empty tuple must never see a 204.
+            WatchHttpResponse response = harness.Send(pending);
+            WatchAssertSigned(response, "/api/policy/watch", pending, secret, 200);
+            Expect(WatchJsonNumber(response.BodyText, "effectiveRev") > 0, "identity-pending 200 carries an empty tuple");
+            Expect(WatchJsonText(response.BodyText, "policyId").Length > 0, "identity-pending 200 carries an empty policyId");
+            WatchV1RegistryMetrics metrics = harness.Registry.Metrics();
+            Expect(metrics.TimeoutCompletions == 0, "an identity-pending request was parked until a 204");
+            Expect(metrics.PendingDevices == 0, "an identity-pending request stayed parked");
+            Expect(metrics.ImmediateChanged == 1, "identity-pending request did not complete as an immediate 200");
+
+            // The same device keeps sending the empty tuple: always an immediate 200, never 204.
+            WatchTestRequest stillPending = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(stillPending);
+            WatchHttpResponse again = harness.Send(stillPending);
+            WatchAssertSigned(again, "/api/policy/watch", stillPending, secret, 200);
+            Expect(again.Body.Length > 0, "the second empty-tuple request did not receive a full 200");
+            harness.Mono.Ms += 35000;
+            harness.Registry.AdvanceClock();
+            harness.Registry.AdvanceClock();
+            Expect(harness.Registry.Metrics().TimeoutCompletions == 0, "an empty-tuple request was ever answered with a 204");
+            EvidenceServerTests.Pass("Http_IdentityPendingNeverReturns204");
+        }
+    }
+
+    private static void Http_TimeoutValidationAndUnsignedErrorsAreSafe()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("timeoutvalidation",
+            WatchV1HttpResponseWriter.DefaultWriteTimeoutMs, SeedOf("PC-001", "key-001", secret)))
+        {
+            // Omitted timeoutMs materializes as 28000: park, then the deadline fires at exactly 28000.
+            WatchTestRequest omitted = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(omitted);
+            WatchTestRequest current = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(current);
+            WatchHttpResponse bound = harness.Send(current);
+            WatchAssertSigned(bound, "/api/policy/watch", current, secret, 200);
+            string policyId = WatchJsonText(bound.BodyText, "policyId");
+            long effectiveRev = WatchJsonNumber(bound.BodyText, "effectiveRev");
+            string effectiveHash = WatchJsonText(bound.BodyText, "effectiveHash");
+            omitted.PolicyId = policyId;
+            omitted.EffectiveRev = effectiveRev;
+            omitted.EffectiveHash = effectiveHash;
+            WatchSocketClient parked = harness.Connect("127.0.0.1");
+            parked.Send(harness.BuildHead(omitted, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the omitted-timeout request did not park");
+            harness.Mono.Ms += 27999;
+            harness.Registry.AdvanceClock();
+            Expect(harness.Registry.PendingCount == 1, "the omitted timeout fired before 28000 ms");
+            harness.Mono.Ms += 2;
+            harness.Registry.AdvanceClock();
+            WatchHttpResponse expired = parked.ReadResponse();
+            WatchAssertSigned(expired, "/api/policy/watch", omitted, secret, 204);
+            parked.Dispose();
+
+            // Boundaries: 25000 and 30000 park; out-of-range values get signed 400 timeout_out_of_range.
+            WatchTestRequest min = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(min);
+            min.TimeoutMs = "25000";
+            min.PolicyId = policyId;
+            min.EffectiveRev = effectiveRev;
+            min.EffectiveHash = effectiveHash;
+            WatchSocketClient minClient = harness.Connect("127.0.0.1");
+            minClient.Send(harness.BuildHead(min, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000), "timeoutMs=25000 did not park");
+            harness.Mono.Ms += 25001;
+            harness.Registry.AdvanceClock();
+            WatchResponseCleanup(minClient, harness, min, secret);
+            WatchTestRequest max = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(max);
+            max.TimeoutMs = "30000";
+            max.PolicyId = policyId;
+            max.EffectiveRev = effectiveRev;
+            max.EffectiveHash = effectiveHash;
+            WatchSocketClient maxClient = harness.Connect("127.0.0.1");
+            maxClient.Send(harness.BuildHead(max, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000), "timeoutMs=30000 did not park");
+            harness.Mono.Ms += 30001;
+            harness.Registry.AdvanceClock();
+            WatchResponseCleanup(maxClient, harness, max, secret);
+
+            foreach (string bad in new string[] { "24999", "30001", "0", "-28000" })
+            {
+                WatchTestRequest range = harness.NextRequest("PC-001", "key-001", secret);
+                WatchHttpFreshIds(range);
+                range.TimeoutMs = bad;
+                range.PolicyId = policyId;
+                range.EffectiveRev = effectiveRev;
+                range.EffectiveHash = effectiveHash;
+                WatchHttpResponse rejected = harness.Send(range);
+                WatchAssertSigned(rejected, "/api/policy/watch", range, secret, 400);
+                Expect(rejected.BodyText.Contains("timeout_out_of_range"),
+                    "timeoutMs=" + bad + " did not return timeout_out_of_range");
+            }
+
+            // version and full-policy never carry timeoutMs in the canonical form.
+            WatchTestRequest versionTimeout = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(versionTimeout);
+            versionTimeout.Path = "/api/policy/version";
+            versionTimeout.TimeoutMs = "28000";
+            versionTimeout.PolicyId = policyId;
+            versionTimeout.EffectiveRev = effectiveRev;
+            versionTimeout.EffectiveHash = effectiveHash;
+            WatchHttpResponse versionRejected = harness.Send(versionTimeout);
+            WatchAssertSigned(versionRejected, "/api/policy/version", versionTimeout, secret, 400);
+            Expect(versionRejected.BodyText.Contains("bad_request"), "timeoutMs on version did not return bad_request");
+
+            // Unknown key: unsigned 401, no signed payload, no time, no revision.
+            WatchTestRequest unknown = harness.NextRequest("PC-009", "key-001", new byte[32]);
+            WatchHttpFreshIds(unknown);
+            unknown.Secret = WatchSecret(); // the client signs, but the server cannot resolve the key
+            WatchHttpResponse unsigned401 = harness.Send(unknown);
+            WatchAssertUnsignedUntrusted(unsigned401, "unknown_key");
+
+            // Bad signature: signed 401 signature_invalid (the key resolves).
+            WatchTestRequest badSignature = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(badSignature);
+            badSignature.Sign = false;
+            WatchWebResponse400(badSignature, harness, secret, "signature_invalid");
+
+            // Missing auth header: signed-if-resolvable 400 bad_request.
+            WatchTestRequest noHeader = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(noHeader);
+            noHeader.IncludeSignatureHeader = false;
+            noHeader.Sign = false;
+            WatchHttpResponse missing = harness.Send(noHeader);
+            WatchAssertSigned(missing, "/api/policy/watch", noHeader, secret, 400);
+            Expect(missing.BodyText.Contains("bad_request"), "missing signature header did not return bad_request");
+
+            // Duplicate query field: 400 bad_request.
+            WatchTestRequest duplicate = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(duplicate);
+            string duplicated = "GET " + duplicate.Path + "?" + duplicate.BuildQuery() + "&deviceId=PC-001 HTTP/1.1\r\n";
+            WatchHttpResponse dupResponse = SendRawHead(harness,
+                duplicated + HeadAfterRequestLine(harness.BuildHead(duplicate, "127.0.0.1")));
+            WatchAssertSigned(dupResponse, "/api/policy/watch", duplicate, secret, 400);
+            Expect(dupResponse.BodyText.Contains("bad_request"), "duplicate query field did not return bad_request");
+
+            WatchTestRequest unknownField = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(unknownField);
+            string unknownQuery = "GET " + duplicate.Path + "?" + unknownField.BuildQuery() + "&extraField=1 HTTP/1.1\r\n";
+            WatchHttpResponse unknownResponse = SendRawHead(harness,
+                unknownQuery + HeadAfterRequestLine(harness.BuildHead(unknownField, "127.0.0.1")));
+            WatchAssertSigned(unknownResponse, "/api/policy/watch", unknownField, secret, 400);
+            Expect(unknownResponse.BodyText.Contains("bad_request"), "unknown query field did not return bad_request");
+
+            // Replay: the same nonce/requestId twice -> signed 401 nonce_replay. The first
+            // send carries a stale tuple so it answers with an immediate 200 instead of
+            // parking (the replay rejection happens at admission, before the tuple compare).
+            WatchTestRequest replay = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(replay);
+            replay.PolicyId = policyId;
+            replay.EffectiveRev = effectiveRev;
+            replay.EffectiveHash = "sha256:" + new string('d', 64);
+            WatchHttpResponse firstSend = harness.Send(replay);
+            Expect(firstSend.Status == 200, "the first replay-candidate request failed");
+            WatchHttpResponse replayed = harness.Send(replay);
+            WatchAssertSigned(replayed, "/api/policy/watch", replay, secret, 401);
+            Expect(replayed.BodyText.Contains("nonce_replay"), "replayed nonce did not return nonce_replay");
+
+            // URI over 4096 bytes: signed 413 too_large.
+            WatchTestRequest tooLarge = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(tooLarge);
+            tooLarge.PolicyId = new string('p', 5000);
+            WatchHttpResponse uriResponse = harness.Send(tooLarge);
+            WatchAssertSigned(uriResponse, "/api/policy/watch", tooLarge, secret, 413);
+            Expect(uriResponse.BodyText.Contains("too_large"), "the over-limit URI did not return too_large");
+
+            // GET with a body: 400 bad_request.
+            WatchTestRequest withBody = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(withBody);
+            string bodyHead = "GET " + withBody.Path + "?" + withBody.BuildQuery() + " HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "X-NetGuard-Key-Id: " + withBody.KeyId + "\r\n"
+                + "X-NetGuard-Timestamp: " + WatchHttpTimestamp(harness.Wall) + "\r\n"
+                + "X-NetGuard-Nonce: " + withBody.Nonce + "\r\n"
+                + "X-NetGuard-Signature: " + withBody.Signature(harness.Wall) + "\r\n"
+                + "Content-Length: 3\r\nConnection: close\r\n\r\n";
+            WatchHttpResponse bodyResponse = SendRawHead(harness, bodyHead, new byte[] { 97, 98, 99 });
+            WatchAssertSigned(bodyResponse, "/api/policy/watch", withBody, secret, 400);
+            Expect(bodyResponse.BodyText.Contains("bad_request"), "GET with a body did not return bad_request");
+            EvidenceServerTests.Pass("Http_TimeoutValidationAndUnsignedErrorsAreSafe");
+        }
+    }
+
+    private static string HeadAfterRequestLine(string head)
+    {
+        int end = head.IndexOf("\r\n", StringComparison.Ordinal);
+        return end >= 0 ? head.Substring(end + 2) : head;
+    }
+
+    private static WatchHttpResponse SendRawHead(WatchHttpHarness harness, string head)
+    {
+        return SendRawHead(harness, head, null);
+    }
+
+    private static WatchHttpResponse SendRawHead(WatchHttpHarness harness, string head, byte[] body)
+    {
+        WatchSocketClient client = harness.Connect("127.0.0.1");
+        try
+        {
+            client.Send(head, body);
+            return client.ReadResponse();
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
+    private static void WatchResponseCleanup(WatchSocketClient client, WatchHttpHarness harness, WatchTestRequest request, byte[] secret)
+    {
+        WatchHttpResponse response = client.ReadResponse();
+        Expect(response.Status == 204 || response.Status == 200,
+            "parked boundary request completed with '" + response.StatusLine + "' instead of 204");
+        client.Dispose();
+    }
+
+    private static void WatchWebResponse400(WatchTestRequest request, WatchHttpHarness harness, byte[] secret, string errorCode)
+    {
+        WatchHttpResponse response = harness.Send(request);
+        WatchAssertSigned(response, request.Path, request, secret, 401);
+        Expect(response.BodyText.Contains(errorCode), "expected error code " + errorCode + " in " + response.BodyText);
+    }
+
+    private static void Http_AdminTokenCannotReplaceDeviceHmac()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("admin-token", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long effectiveRev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string effectiveHash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            // A valid device HMAC alone reaches every v1 endpoint without any admin token.
+            WatchTestRequest version = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(version);
+            version.Path = "/api/policy/version";
+            version.PolicyId = policyId;
+            version.EffectiveRev = effectiveRev;
+            version.EffectiveHash = effectiveHash;
+            WatchHttpResponse versionOk = harness.Send(version);
+            WatchAssertSigned(versionOk, "/api/policy/version", version, secret, 200);
+            string versionBody = versionOk.BodyText;
+            Expect(WatchJsonText(versionBody, "policyId") == policyId, "version policyId is wrong");
+            Expect(WatchJsonNumber(versionBody, "effectiveRev") == effectiveRev, "version effectiveRev is wrong");
+            Expect(WatchJsonText(versionBody, "effectiveHash") == effectiveHash, "version effectiveHash is wrong");
+            Expect(WatchJsonText(versionBody, "kv") == null, "version response leaked the full policy body");
+            Expect(WatchJsonText(versionBody, "flat") == null, "version response leaked the flat projection");
+
+            // Admin token headers with an invalid device signature: never 200 on any v1 endpoint.
+            string[] paths = new string[] { "/api/policy/watch", "/api/policy/version", "/api/policy" };
+            for (int i = 0; i < paths.Length; i++)
+            {
+                WatchTestRequest request = harness.NextRequest("PC-001", "key-001", secret);
+                WatchHttpFreshIds(request);
+                request.Path = paths[i];
+                request.PolicyId = policyId;
+                request.EffectiveRev = effectiveRev;
+                request.EffectiveHash = effectiveHash;
+                request.Sign = false;
+                string head = harness.BuildHead(request, "127.0.0.1");
+                head = head.Replace("Connection: close",
+                    "X-Admin-Token: administrator-bearer-token\r\nX-Admin-Session: fake-session-token\r\nConnection: close");
+                WatchHttpResponse rejected = SendRawHead(harness, head);
+                WatchAssertSigned(rejected, paths[i], request, secret, 401);
+                Expect(rejected.BodyText.Contains("signature_invalid"),
+                    "an admin token replaced the device HMAC on " + paths[i]);
+
+                // A valid device HMAC plus the admin token: still 200 (the token changes
+                // nothing). A stale tuple forces the immediate 200 so the watch request
+                // never parks while we hold the socket open for the response.
+                WatchTestRequest withToken = harness.NextRequest("PC-001", "key-001", secret);
+                WatchHttpFreshIds(withToken);
+                withToken.Path = paths[i];
+                withToken.PolicyId = policyId;
+                withToken.EffectiveRev = effectiveRev;
+                withToken.EffectiveHash = "sha256:" + new string('e', 64);
+                string tokenHead = harness.BuildHead(withToken, "127.0.0.1");
+                tokenHead = tokenHead.Replace("Connection: close",
+                    "X-Admin-Token: administrator-bearer-token\r\nX-Admin-Session: fake-session-token\r\nConnection: close");
+                WatchHttpResponse accepted = SendRawHead(harness, tokenHead);
+                WatchAssertSigned(accepted, paths[i], withToken, secret, 200);
+            }
+            EvidenceServerTests.Pass("Http_AdminTokenCannotReplaceDeviceHmac");
+        }
+    }
+
+    private static void Http_RebindPrecedesWatchRegistrationAndUsesSocketIp()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("rebind", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest first = harness.NextRequest("PC-001", "key-001", secret);
+            first.Hostname = "PC-001"; // normalized to pc-001 by the canonical case-fold
+            WatchHttpFreshIds(first);
+            WatchHttpResponse changed = harness.Send(first);
+            WatchAssertSigned(changed, "/api/policy/watch", first, secret, 200);
+            long firstRev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            Expect(WatchJsonText(changed.BodyText, "remoteEndpointIp") == "127.0.0.1",
+                "the first binding did not record the IPv4 socket peer");
+            Expect(harness.Service.Fence.Current("PC-001") != null, "the fence did not record the accepted identity");
+            Expect(harness.Service.Fence.Current("PC-001").Ip == "127.0.0.1", "the fence identity is not the socket peer IP");
+
+            // Same generation, same declared identity, different socket RemoteEndPoint: the
+            // identity comparison uses the socket peer, so [::1] is an endpoint change.
+            // Task 6 has no CIDR capability, so the endpoint change fails closed.
+            WatchTestRequest otherIp = harness.NextRequest("PC-001", "key-001", secret);
+            otherIp.Hostname = "PC-001";
+            WatchHttpFreshIds(otherIp);
+            otherIp.PolicyId = WatchJsonText(changed.BodyText, "policyId");
+            otherIp.EffectiveRev = firstRev;
+            otherIp.EffectiveHash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchHttpResponse endpointChange = harness.Send(otherIp, "::1");
+            WatchAssertSigned(endpointChange, "/api/policy/watch", otherIp, secret, 403);
+            Expect(endpointChange.BodyText.Contains("endpoint_forbidden"),
+                "a same-generation endpoint change did not fail closed with endpoint_forbidden");
+            Expect(harness.Publisher.LookupEffective("PC-001").EffectiveRev == firstRev,
+                "an endpoint_forbidden response changed the device tuple");
+
+            // Higher identityGeneration with a dynamic console identity change: one rebind
+            // mutation allocates the new R BEFORE registration, so the watch answers 200.
+            WatchTestRequest rebind = harness.NextRequest("PC-001", "key-001", secret);
+            rebind.Hostname = "PC-001";
+            WatchHttpFreshIds(rebind);
+            rebind.IdentityGeneration = 2;
+            rebind.Username = "alice";
+            rebind.LogonId = 5;
+            rebind.PolicyId = WatchJsonText(changed.BodyText, "policyId");
+            rebind.EffectiveRev = firstRev;
+            rebind.EffectiveHash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchHttpResponse rebound = harness.Send(rebind);
+            WatchAssertSigned(rebound, "/api/policy/watch", rebind, secret, 200);
+            long reboundRev = WatchJsonNumber(rebound.BodyText, "effectiveRev");
+            Expect(reboundRev > firstRev, "the rebind did not allocate a higher revision before registration");
+            Expect(WatchJsonText(rebound.BodyText, "username") == "alice", "the 200 identity did not carry the new username");
+            Expect(harness.Service.Fence.Current("PC-001").IdentityGeneration == 2,
+                "the fence did not record the rebind generation");
+            Expect(harness.Publisher.LookupEffective("PC-001").EffectiveRev == reboundRev,
+                "the tuple served by the 200 is not the rebind generation");
+
+            // Stale generation: the old in-flight identity may not rebind the device back.
+            WatchTestRequest stale = harness.NextRequest("PC-001", "key-001", secret);
+            stale.Hostname = "PC-001";
+            WatchHttpFreshIds(stale);
+            stale.IdentityGeneration = 1;
+            stale.Username = "";
+            stale.PolicyId = WatchJsonText(changed.BodyText, "policyId");
+            stale.EffectiveRev = firstRev;
+            stale.EffectiveHash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchHttpResponse staleResponse = harness.Send(stale);
+            WatchAssertSigned(staleResponse, "/api/policy/watch", stale, secret, 409);
+            Expect(staleResponse.BodyText.Contains("stale_identity"), "a stale identity did not return stale_identity");
+            Expect(harness.Service.Fence.Current("PC-001").IdentityGeneration == 2, "a stale request changed the fence");
+
+            // Same generation with a different declared identity: identity_conflict, no rebind.
+            WatchTestRequest conflict = harness.NextRequest("PC-001", "key-001", secret);
+            conflict.Hostname = "PC-001";
+            WatchHttpFreshIds(conflict);
+            conflict.IdentityGeneration = 2;
+            conflict.Username = "bob";
+            conflict.PolicyId = WatchJsonText(changed.BodyText, "policyId");
+            conflict.EffectiveRev = reboundRev;
+            conflict.EffectiveHash = WatchJsonText(rebound.BodyText, "effectiveHash");
+            WatchHttpResponse conflictResponse = harness.Send(conflict);
+            WatchAssertSigned(conflictResponse, "/api/policy/watch", conflict, secret, 409);
+            Expect(conflictResponse.BodyText.Contains("identity_conflict"), "a conflicting identity did not return identity_conflict");
+            Expect(harness.Publisher.LookupEffective("PC-001").EffectiveRev == reboundRev,
+                "a conflicting identity changed the device tuple");
+        }
+
+        // Server restart with the durable binding intact: the steady-state identity is
+        // idempotent after the restart; a changed identity cannot be classified while the
+        // fence is cold (no binding read exists yet), so it fails closed.
+        byte[] restartSecret = WatchSecret();
+        string policyId;
+        long boundRev;
+        string boundHash;
+        using (WatchHttpHarness first = new WatchHttpHarness("rebind-restart", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", restartSecret)))
+        {
+            WatchTestRequest bind = first.NextRequest("PC-001", "key-001", restartSecret);
+            bind.Hostname = "PC-001";
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = first.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, restartSecret, 200);
+            policyId = WatchJsonText(changed.BodyText, "policyId");
+            boundRev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            boundHash = WatchJsonText(changed.BodyText, "effectiveHash");
+        }
+        using (WatchHttpHarness restarted = new WatchHttpHarness("rebind-restart", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", restartSecret)))
+        {
+            // A changed identity while the fence is cold (fresh service process) cannot be
+            // classified - stale vs conflict vs a legal rebind needs the stored generation,
+            // which the publisher does not expose - so Task 6 fails closed until the approved
+            // rebind path (Task 11) can classify it.
+            WatchTestRequest changedIdentity = restarted.NextRequest("PC-001", "key-001", restartSecret);
+            changedIdentity.Hostname = "PC-001";
+            WatchHttpFreshIds(changedIdentity);
+            changedIdentity.IdentityGeneration = 2;
+            changedIdentity.Username = "alice";
+            WatchHttpResponse forbidden = restarted.Send(changedIdentity);
+            WatchAssertSigned(forbidden, "/api/policy/watch", changedIdentity, restartSecret, 403);
+            Expect(forbidden.BodyText.Contains("identity_forbidden"),
+                "a fence-cold changed identity did not fail closed with identity_forbidden");
+            Expect(restarted.Publisher.LookupEffective("PC-001").EffectiveRev == boundRev,
+                "a fence-cold changed identity changed the durable binding");
+
+            // Steady state after restart: the identical declared identity is accepted
+            // idempotently (the durable binding matches the request exactly).
+            WatchTestRequest same = restarted.NextRequest("PC-001", "key-001", restartSecret);
+            same.Hostname = "PC-001";
+            WatchHttpFreshIds(same);
+            same.PolicyId = policyId;
+            same.EffectiveRev = boundRev;
+            same.EffectiveHash = boundHash;
+            WatchSocketClient steady = restarted.Connect("127.0.0.1");
+            steady.Send(restarted.BuildHead(same, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return restarted.Registry.PendingCount == 1; }, 10000),
+                "the identical post-restart request was not accepted idempotently");
+            restarted.Mono.Ms += 28001;
+            restarted.Registry.AdvanceClock();
+            WatchHttpResponse steadyResponse = steady.ReadResponse();
+            WatchAssertSigned(steadyResponse, "/api/policy/watch", same, restartSecret, 204);
+            steady.Dispose();
+            EvidenceServerTests.Pass("Http_RebindPrecedesWatchRegistrationAndUsesSocketIp");
+        }
+    }
+
+    private static void Http_WriterAbortAndLateCallbackAreSafe()
+    {
+        byte[] secret = WatchSecret();
+        string bigText = new string('B', 1500 * 1024);
+        using (WatchHttpHarness harness = new WatchHttpHarness("writer-abort", 600000L,
+            SeedOf("PC-001", "key-001", secret), SeedOf("PC-002", "key-002", DeviceSecretOf(0xA2))))
+        {
+            harness.GlobalFlat = PublisherGlobalFlat("{\"template\":\"" + bigText + "\"}");
+            WatchV1PublishResult published = harness.Publisher.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/big-body"), harness.Definitions());
+            Expect(!published.NoOp, "the big-body policy was not published");
+
+            // A full-body 200 (~3 MiB) to a client that never reads: the async write blocks in
+            // the OS; the 35 s registry guard force-closes it (Abort after BeginWrite).
+            WatchTestRequest big = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(big);
+            WatchSocketClient stalled = harness.Connect("127.0.0.1");
+            stalled.Send(harness.BuildHead(big, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.InFlightCount == 1; }, 10000),
+                "the big-body write never started");
+            harness.Mono.Ms += WatchV1Registry.ForceCloseAfterMs + 1;
+            harness.Registry.AdvanceClock();
+            WatchHttpResponse aborted = stalled.ReadResponse();
+            Expect(aborted.Aborted || aborted.Status == 0,
+                "the force-closed client received '" + aborted.StatusLine + "' instead of a reset");
+            stalled.Dispose();
+            WatchV1RegistryMetrics metrics = harness.Registry.Metrics();
+            Expect(metrics.ForceClosedWrites == 1, "the 35 s guard did not force-close the stalled write exactly once");
+
+            // The late OS callback after Abort + Dispose must not crash or double-close:
+            // the service still answers a fresh request on a new socket.
+            Expect(WatchPollUntil(delegate { return harness.Registry.InFlightCount == 0; }, 10000),
+                "the aborted write stayed in flight after the force close");
+            WatchTestRequest followUp = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            followUp.Path = "/api/policy/version";
+            WatchHttpFreshIds(followUp);
+            WatchHttpResponse version = harness.Send(followUp);
+            WatchAssertSigned(version, "/api/policy/version", followUp, DeviceSecretOf(0xA2), 200);
+            Expect(harness.Registry.Metrics().ForceClosedWrites == 1, "a late callback double-closed the forced write");
+
+            // Revocation: the pending device is cancelled with the signed 403 device_revoked
+            // through the real writer, and the revoked writer calls back normally.
+            WatchTestRequest parkFirst = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(parkFirst);
+            WatchHttpResponse bound = harness.Send(parkFirst);
+            WatchAssertSigned(bound, "/api/policy/watch", parkFirst, DeviceSecretOf(0xA2), 200);
+            string policyId = WatchJsonText(bound.BodyText, "policyId");
+            long rev = WatchJsonNumber(bound.BodyText, "effectiveRev");
+            string hash = WatchJsonText(bound.BodyText, "effectiveHash");
+            WatchTestRequest parkedRequest = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(parkedRequest);
+            parkedRequest.PolicyId = policyId;
+            parkedRequest.EffectiveRev = rev;
+            parkedRequest.EffectiveHash = hash;
+            WatchSocketClient revokedClient = harness.Connect("127.0.0.1");
+            revokedClient.Send(harness.BuildHead(parkedRequest, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the to-be-revoked request did not park");
+            string revokeError;
+            Expect(harness.Service.RevokeDevice("PC-002", out revokeError), "revoke failed: " + revokeError);
+            WatchHttpResponse revoked = revokedClient.ReadResponse();
+            WatchAssertSigned(revoked, "/api/policy/watch", parkedRequest, DeviceSecretOf(0xA2), 403);
+            Expect(revoked.BodyText.Contains("device_revoked"), "the revoked pending did not receive device_revoked");
+            revokedClient.Dispose();
+            Expect(harness.Registry.Metrics().RevokeCompletions == 1, "the revocation was not counted exactly once");
+
+            // After revocation, new policy requests are rejected at admission (signed 403).
+            WatchTestRequest afterRevoke = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(afterRevoke);
+            afterRevoke.PolicyId = policyId;
+            afterRevoke.EffectiveRev = rev;
+            afterRevoke.EffectiveHash = hash;
+            WatchHttpResponse rejected = harness.Send(afterRevoke);
+            WatchAssertSigned(rejected, "/api/policy/watch", afterRevoke, DeviceSecretOf(0xA2), 403);
+            Expect(rejected.BodyText.Contains("device_revoked"), "a revoked device was not rejected with device_revoked");
+        }
+
+        // The real write timeout: a stalled write is aborted by the writer's own timeout
+        // (the 35 s guard must never fire under a healthy adapter).
+        using (WatchHttpHarness harness = new WatchHttpHarness("writer-timeout", 1200L,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            harness.GlobalFlat = PublisherGlobalFlat("{\"template\":\"" + bigText + "\"}");
+            harness.Publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/big-body-2"), harness.Definitions());
+            WatchTestRequest big = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(big);
+            WatchSocketClient stalled = harness.Connect("127.0.0.1");
+            stalled.Send(harness.BuildHead(big, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.InFlightCount == 1; }, 10000),
+                "the timed-out write never started");
+            Expect(WatchPollUntil(delegate { return harness.Registry.InFlightCount == 0; }, 15000),
+                "the 5 s write timeout did not release the stalled write");
+            WatchHttpResponse aborted = stalled.ReadResponse();
+            Expect(aborted.Aborted || aborted.Status == 0, "the timed-out client received '" + aborted.StatusLine + "'");
+            stalled.Dispose();
+            WatchV1RegistryMetrics metrics = harness.Registry.Metrics();
+            Expect(metrics.ForceClosedWrites == 0, "the write timeout relied on the 35 s guard");
+            Expect(metrics.WriteFailures == 1, "the timed-out write was not counted as a write failure");
+            Expect(metrics.TerminalContexts == 1, "the timed-out context did not reach exactly one terminal");
+
+            // No crash and no double close: the service still answers.
+            WatchTestRequest followUp = harness.NextRequest("PC-001", "key-001", secret);
+            followUp.Path = "/api/policy/version";
+            WatchHttpFreshIds(followUp);
+            WatchHttpResponse version = harness.Send(followUp);
+            WatchAssertSigned(version, "/api/policy/version", followUp, secret, 200);
+            EvidenceServerTests.Pass("Http_WriterAbortAndLateCallbackAreSafe");
+        }
+    }
+
+    private static void Http_CancelShutdownAndLateMutationHaveOneTerminal()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("cancel-shutdown", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret), SeedOf("PC-002", "key-002", DeviceSecretOf(0xA2))))
+        {
+            // Bind both devices.
+            WatchTestRequest bindA = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bindA);
+            WatchHttpResponse changedA = harness.Send(bindA);
+            WatchAssertSigned(changedA, "/api/policy/watch", bindA, secret, 200);
+            string policyId = WatchJsonText(changedA.BodyText, "policyId");
+            long rev = WatchJsonNumber(changedA.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changedA.BodyText, "effectiveHash");
+            WatchTestRequest bindB = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(bindB);
+            WatchHttpResponse changedB = harness.Send(bindB);
+            WatchAssertSigned(changedB, "/api/policy/watch", bindB, DeviceSecretOf(0xA2), 200);
+            string policyB = WatchJsonText(changedB.BodyText, "policyId");
+            long revB = WatchJsonNumber(changedB.BodyText, "effectiveRev");
+            string hashB = WatchJsonText(changedB.BodyText, "effectiveHash");
+
+            // Park PC-001 seq 1; a same-owner seq 2 request replaces it: exactly one 409
+            // watch_replaced reaches the old socket, the new request owns the slot.
+            WatchTestRequest parkedA = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(parkedA);
+            parkedA.ClientWatchId = Hex32(0x00aa0001);
+            parkedA.RequestSeq = 1;
+            parkedA.PolicyId = policyId;
+            parkedA.EffectiveRev = rev;
+            parkedA.EffectiveHash = hash;
+            WatchSocketClient oldOwner = harness.Connect("127.0.0.1");
+            oldOwner.Send(harness.BuildHead(parkedA, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000), "PC-001 seq 1 did not park");
+            WatchTestRequest newer = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(newer);
+            newer.ClientWatchId = parkedA.ClientWatchId;
+            newer.RequestSeq = 2;
+            newer.PolicyId = policyId;
+            newer.EffectiveRev = rev;
+            newer.EffectiveHash = hash;
+            WatchSocketClient newOwner = harness.Connect("127.0.0.1");
+            newOwner.Send(harness.BuildHead(newer, "127.0.0.1"));
+            WatchHttpResponse replaced = oldOwner.ReadResponse();
+            WatchAssertSigned(replaced, "/api/policy/watch", parkedA, secret, 409);
+            Expect(replaced.BodyText.Contains("watch_replaced"), "the replaced owner did not receive watch_replaced");
+            oldOwner.Dispose();
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the replacing request did not own the slot");
+
+            // The deadline completes the new pending with a 204; a mutation arriving AFTER the
+            // terminal is a stale write and must not produce a second response.
+            harness.Mono.Ms += 30001;
+            harness.Registry.AdvanceClock();
+            WatchHttpResponse completed = newOwner.ReadResponse();
+            WatchAssertSigned(completed, "/api/policy/watch", newer, secret, 204);
+            newOwner.Dispose();
+            harness.GlobalFlat = PublisherGlobalFlat("{\"opacity\":123}");
+            harness.Publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/late-mutation"), harness.Definitions());
+            harness.Mono.Ms += 40000;
+            harness.Registry.AdvanceClock();
+            // Exactly one terminal per context: bindA + bindB (immediate 200s), parkedA
+            // (watch_replaced), newer (204 timeout) - the late mutation writes nothing.
+            Expect(harness.Registry.Metrics().TerminalContexts == 4,
+                "cancel/replacement/late mutation produced " + harness.Registry.Metrics().TerminalContexts +
+                " terminals instead of one per context (4)");
+
+            // Shutdown: admission closes first, then the bounded drain aborts every pending.
+            // PC-002's tuple moved with the late mutation, so the current tuple is re-read.
+            WatchV1EffectiveTuple currentB = harness.Publisher.LookupEffective("PC-002");
+            WatchTestRequest parkedB = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(parkedB);
+            parkedB.PolicyId = currentB.PolicyId;
+            parkedB.EffectiveRev = currentB.EffectiveRev;
+            parkedB.EffectiveHash = currentB.EffectiveHash;
+            WatchSocketClient ownerB = harness.Connect("127.0.0.1");
+            ownerB.Send(harness.BuildHead(parkedB, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000), "PC-002 did not park");
+            harness.Service.Shutdown();
+            WatchHttpResponse shutdownResponse = ownerB.ReadResponse();
+            Expect(shutdownResponse.Aborted || shutdownResponse.Status == 0,
+                "shutdown wrote a response instead of aborting: " + shutdownResponse.StatusLine);
+            ownerB.Dispose();
+            Expect(harness.Service.IsShutdown, "shutdown did not close admission");
+            Expect(harness.Registry.PendingCount == 0, "shutdown left a pending watch");
+
+            // Post-shutdown requests get the signed 503 maintenance error, never a new pending.
+            WatchTestRequest afterShutdown = harness.NextRequest("PC-002", "key-002", DeviceSecretOf(0xA2));
+            WatchHttpFreshIds(afterShutdown);
+            afterShutdown.PolicyId = policyB;
+            afterShutdown.EffectiveRev = revB;
+            afterShutdown.EffectiveHash = hashB;
+            WatchHttpResponse maintenance = harness.Send(afterShutdown);
+            WatchAssertSigned(maintenance, "/api/policy/watch", afterShutdown, DeviceSecretOf(0xA2), 503);
+            Expect(maintenance.BodyText.Contains("maintenance"), "post-shutdown request did not return maintenance");
+            harness.GlobalFlat = PublisherGlobalFlat("{\"opacity\":177}");
+            harness.Publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/post-shutdown"), harness.Definitions());
+            harness.Mono.Ms += 40000;
+            harness.Registry.AdvanceClock();
+            WatchV1RegistryMetrics metrics = harness.Registry.Metrics();
+            Expect(metrics.PendingDevices == 0, "a pending was created after shutdown");
+            Expect(metrics.ShutdownCompletions == 1, "shutdown completed contexts other than the parked PC-002");
+            EvidenceServerTests.Pass("Http_CancelShutdownAndLateMutationHaveOneTerminal");
+        }
+    }
+
+    private static void Http_LegacyRoutesRemainUnchanged()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("legacy", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Detection boundaries: only the three v1 routes divert from the legacy dispatch.
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", null),
+                "/api/policy without a query must stay on the legacy route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", ""),
+                "/api/policy with an empty query must stay on the legacy route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", "?deviceId=PC-001&username=alice"),
+                "a legacy /api/policy query must stay on the legacy route");
+            Expect(NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", "?watchVersion=1&deviceId=PC-001"),
+                "/api/policy?watchVersion=1 must divert to the v1 route");
+            Expect(NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy/watch", "GET", null),
+                "/api/policy/watch must divert to the v1 route");
+            Expect(NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy/version", "GET", null),
+                "/api/policy/version must divert to the v1 route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy/watch", "POST", "?watchVersion=1"),
+                "a non-GET request to /api/policy/watch must stay on the legacy 404 path");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/version", "GET", null),
+                "the legacy /api/version route must not divert to the v1 route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy/history", "GET", null),
+                "the legacy /api/policy/history route must not divert to the v1 route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy/rollback", "POST", null),
+                "the legacy rollback route must not divert to the v1 route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/clients/heartbeat", "POST", null),
+                "the legacy heartbeat route must not divert to the v1 route");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policies", "GET", null),
+                "the console policies route must not divert to the v1 route");
+
+            // Over the real socket: a legacy /api/policy query is NOT a v1 route, so the
+            // harness dispatcher (which aborts non-v1 contexts) closes the connection without
+            // any v1 response; in production ProcessHttpRequest continues into the untouched
+            // legacy branch (proved end-to-end by the isolated legacy smoke).
+            WatchTestRequest legacy = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(legacy);
+            legacy.Path = "/api/policy";
+            string legacyQuery = "deviceId=PC-001&hostname=pc-001&username=";
+            string legacyHead = "GET /api/policy?" + legacyQuery + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            WatchHttpResponse legacyResponse = SendRawHead(harness, legacyHead);
+            Expect(legacyResponse.Aborted || legacyResponse.Status == 0 || legacyResponse.Status == 404,
+                "a legacy /api/policy request produced a v1 response: " + legacyResponse.StatusLine);
+
+            // v1 detection is not fooled by a legacy query that merely contains the substring.
+            Expect(NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", "?mywatchVersion=2"),
+                "detection failed on the exact watchVersion key");
+            EvidenceServerTests.Pass("Http_LegacyRoutesRemainUnchanged");
+        }
+    }
+
+    private static void Http_ResponseBodyOver4MiBIsNotReturned()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("oversize", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            string huge = new string('C', 2200 * 1024); // flat/kv each ~2.2 MiB: publishable
+            harness.GlobalFlat = PublisherGlobalFlat("{\"template\":\"" + huge + "\"}");
+            WatchV1PublishResult published = harness.Publisher.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/oversize"), harness.Definitions());
+            Expect(!published.NoOp, "the oversize policy was not published");
+
+            WatchTestRequest request = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(request);
+            WatchHttpResponse response = harness.Send(request);
+            WatchAssertSigned(response, "/api/policy/watch", request, secret, 413);
+            Expect(response.BodyText.Contains("too_large"),
+                "the combined over-4MiB body did not return the signed too_large error");
+            Expect(response.Body.Length <= WatchHttp4MiB, "the 413 error body itself exceeds 4 MiB");
+            Expect(WatchJsonText(response.BodyText, "kv") == null, "the 413 body leaked the oversize policy KV");
+            Expect(WatchJsonText(response.BodyText, "flat") == null, "the 413 body leaked the oversize flat projection");
+
+            // The full-policy endpoint enforces the same combined-body limit.
+            WatchTestRequest fullPolicy = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(fullPolicy);
+            fullPolicy.Path = "/api/policy";
+            WatchHttpResponse full = harness.Send(fullPolicy);
+            WatchAssertSigned(full, "/api/policy", fullPolicy, secret, 413);
+            Expect(full.BodyText.Contains("too_large"), "the full-policy endpoint leaked an oversize body");
+            EvidenceServerTests.Pass("Http_ResponseBodyOver4MiBIsNotReturned");
+        }
+    }
+
+    private static void Http_KvFlatAndTopLevelTupleAreEquivalent()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("equivalence", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string body = changed.BodyText;
+            string policyId = WatchJsonText(body, "policyId");
+            long effectiveRev = WatchJsonNumber(body, "effectiveRev");
+            string effectiveHash = WatchJsonText(body, "effectiveHash");
+            string kv = WatchJsonText(body, "kv");
+            string flat = WatchJsonText(body, "flat");
+
+            // All three projections of the tuple must agree byte-for-byte.
+            Expect(WatchHttpKvLine(kv, "effective_policy_id") == policyId, "kv policyId is not equivalent");
+            Expect(WatchV1StrictJson.Int64(WatchHttpKvLine(kv, "effective_rev")) == effectiveRev, "kv effectiveRev is not equivalent");
+            Expect(WatchHttpKvLine(kv, "effective_hash") == effectiveHash, "kv effectiveHash is not equivalent");
+            Expect(WatchJsonText(flat, "effectivePolicyId") == policyId, "flat policyId is not equivalent");
+            Expect(WatchJsonNumber(flat, "effectiveRev") == effectiveRev, "flat effectiveRev is not equivalent");
+            Expect(WatchJsonText(flat, "effectiveHash") == effectiveHash, "flat effectiveHash is not equivalent");
+            // The legacy int32/FNV pair stays in its own namespace but must also agree.
+            string flatLegacyRev = WatchJsonNumber(flat, "policyRev").ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Expect(WatchHttpKvLine(kv, "policy_rev") == flatLegacyRev, "kv policy_rev differs from the flat legacy pair");
+            Expect(WatchHttpKvLine(kv, "policy_hash") == WatchJsonText(flat, "policyHash"),
+                "kv policy_hash differs from the flat legacy pair");
+
+            // The effectiveHash is the NGPOL1 canonical hash of the flat business model.
+            WatchV1Policy model = new WatchV1Policy();
+            model.PolicyId = policyId;
+            foreach (string field in NetGuard.Server.Program.FlatStringFields)
+            {
+                string value = WatchJsonText(flat, field);
+                if (value == null) continue;
+                model.Fields[field] = value.Length == 0 ? null : value;
+            }
+            foreach (string field in NetGuard.Server.Program.FlatNumberFields)
+            {
+                int numberIndex = flat.IndexOf("\"" + field + "\":", StringComparison.Ordinal);
+                if (numberIndex < 0) continue;
+                if (field == "lineSpacing")
+                {
+                    // The only decimal-protocol field: carried as its invariant "0.##" string.
+                    model.Fields[field] = WatchJsonRaw(flat, field);
+                }
+                else
+                {
+                    model.Fields[field] = WatchJsonNumber(flat, field);
+                }
+            }
+            foreach (string field in NetGuard.Server.Program.FlatBoolFields)
+            {
+                int boolIndex = flat.IndexOf("\"" + field + "\":", StringComparison.Ordinal);
+                if (boolIndex < 0) continue;
+                model.Fields[field] = flat.IndexOf("\"" + field + "\":true", StringComparison.Ordinal) == boolIndex;
+            }
+            string recomputed = "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(model));
+            Expect(recomputed == effectiveHash,
+                "the NGPOL1 hash of the 200 flat body does not reproduce the effectiveHash");
+
+            // Divergence: definitions that no longer reproject to the stored tuple hash must
+            // never produce a 200 - the full-policy endpoint fails closed with a signed 500
+            // instead (the request tuple equals the current tuple, so a watch would park).
+            harness.GlobalFlat = PublisherGlobalFlat("{\"opacity\":222}");
+            WatchTestRequest diverged = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(diverged);
+            diverged.Path = "/api/policy";
+            diverged.PolicyId = policyId;
+            diverged.EffectiveRev = effectiveRev;
+            diverged.EffectiveHash = effectiveHash;
+            WatchHttpResponse failed = harness.Send(diverged);
+            WatchAssertSigned(failed, "/api/policy", diverged, secret, 500);
+            Expect(failed.BodyText.Contains("unavailable"),
+                "an inequivalent projection did not fail closed with the signed unavailable error");
+            Expect(WatchJsonText(failed.BodyText, "kv") == null, "an inequivalent response leaked a policy body");
+
+            // Restoring the definitions heals the endpoint: the tuple reprojections agree again.
+            harness.GlobalFlat = PublisherGlobalFlat("{}");
+            WatchTestRequest healed = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(healed);
+            healed.Path = "/api/policy";
+            healed.PolicyId = policyId;
+            healed.EffectiveRev = effectiveRev;
+            healed.EffectiveHash = effectiveHash;
+            WatchHttpResponse healedResponse = harness.Send(healed);
+            WatchAssertSigned(healedResponse, "/api/policy", healed, secret, 200);
+            Expect(WatchJsonText(healedResponse.BodyText, "effectiveHash") == effectiveHash,
+                "the healed full-policy response lost the effective hash");
+            EvidenceServerTests.Pass("Http_KvFlatAndTopLevelTupleAreEquivalent");
+        }
     }
 }

@@ -782,6 +782,35 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
     }
 
     /// <summary>
+    /// Task 6 revocation helper: cancel the device's pending with the signed 403
+    /// device_revoked built from the pending's own request (spec 5.3), so the response
+    /// echoes the parked request's correlation values and is signed by that writer.
+    /// </summary>
+    public int CancelDeviceRevoked(string deviceId)
+    {
+        if (deviceId == null) throw new ArgumentNullException("deviceId");
+        long now = _clock.MonotonicMs;
+        WatchV1PendingContext pending;
+        lock (_sync)
+        {
+            DeviceState device;
+            if (!_devices.TryGetValue(deviceId, out device) || device == null || device.Pending == null)
+                return 0;
+            pending = device.Pending;
+            if (!pending.TryBeginCompleting())
+                return 0; // lost to update/timeout/replacement/shutdown: nothing to do
+            pending.SetTerminal(WatchV1WatchTerminal.Revoke);
+            RemoveFromIndexLocked(pending);
+            _revokeCompletions++;
+            pending.SetWriteGuardDeadline(now + ForceCloseAfterMs);
+            _completing.Add(pending);
+        }
+        WatchV1Response response = _responses.BuildError(pending.Request, 403, "device_revoked", 0L);
+        StartWrite(pending, response);
+        return 1;
+    }
+
+    /// <summary>
     /// Stop admission immediately and close every pending context with a
     /// bounded sweep (abort + release, no responses). Idempotent.
     /// </summary>
