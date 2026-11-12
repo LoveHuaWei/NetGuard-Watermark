@@ -1934,8 +1934,48 @@ public sealed class WatchV1Publisher
         for (int i = 0; i < _observers.Count; i++)
         {
             try { _observers[i].OnWatchV1Published(result); }
-            catch (Exception) { _observerFaults++; }
+            catch (Exception ex)
+            {
+                // Task 5 (Task 4 review ruling): every ObserverFaults change
+                // produces a low-cardinality observable log (the reason type
+                // only - no secret, no policy plaintext, no device identity).
+                // The counter is never silently reset; there is no reset API.
+                _observerFaults++;
+                LogObserverFault(_observerFaults, ex == null ? "<null>" : ex.GetType().Name);
+            }
         }
+    }
+
+    /// <summary>
+    /// Observable observer-fault sink. Every ObserverFaults change logs
+    /// through here with the fault count and the low-cardinality reason
+    /// (the exception type name only). The default sink writes to
+    /// Console.Error; the host (Task 6 wiring) may replace it once at startup
+    /// with the server's structured log. The sink runs INSIDE the publisher
+    /// lock, so it must not block and must not take any server lock.
+    /// </summary>
+    public static Action<int, string> ObserverFaultSink = null;
+
+    private static readonly object ObserverFaultLogLock = new object();
+
+    private static void LogObserverFault(int count, string reason)
+    {
+        Action<int, string> sink = ObserverFaultSink;
+        if (sink != null)
+        {
+            try { sink(count, reason); }
+            catch (Exception) { }
+            return;
+        }
+        try
+        {
+            lock (ObserverFaultLogLock)
+            {
+                Console.Error.WriteLine("WATCHV1 observer_fault count=" +
+                    count.ToString(CultureInfo.InvariantCulture) + " reason=" + reason);
+            }
+        }
+        catch (Exception) { }
     }
 
     private static string Lower(string value)

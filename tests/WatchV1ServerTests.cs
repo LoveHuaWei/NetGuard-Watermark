@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -37,6 +38,14 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_MigrationStartsAboveEveryLegacyRevision", "WatchV1Publisher", Publisher_MigrationStartsAboveEveryLegacyRevision));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_CrashRestoresOnlyCompleteGeneration", "WatchV1Publisher", Publisher_CrashRestoresOnlyCompleteGeneration));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration", "WatchV1Publisher", Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce", "WatchV1Registry", Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_StaleRequestAndForeignOwnerCannotReplace", "WatchV1Registry", Registry_StaleRequestAndForeignOwnerCannotReplace));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_SameOwnerNewerSequenceReplacesOnce", "WatchV1Registry", Registry_SameOwnerNewerSequenceReplacesOnce));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_13thAbnormalReplacementWithinMinuteGets429", "WatchV1Registry", Registry_13thAbnormalReplacementWithinMinuteGets429));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_6001stDeviceGets429", "WatchV1Registry", Registry_6001stDeviceGets429));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_RevocationCannotStartNew200Write", "WatchV1Registry", Registry_RevocationCannotStartNew200Write));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_WallClockJumpDoesNotChangeDeadline", "WatchV1Registry", Registry_WallClockJumpDoesNotChangeDeadline));
+        tests.Add(new EvidenceServerTests.TestEntry("Registry_ObserverFaultIsLoggedAndNeverReset", "WatchV1Registry", Registry_ObserverFaultIsLoggedAndNeverReset));
     }
 
     private static void Runner_UnknownSuiteFails()
@@ -2129,6 +2138,1222 @@ internal static class WatchV1ServerTests
             "a forged legacy heartbeat registered an unknown device");
         AssertSamePersistedSnapshot(persistedBefore, root, "a forged legacy heartbeat persisted publisher state");
         EvidenceServerTests.Pass("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration");
+    }
+
+    // --- Task 5: bounded async watch registry and owner fencing ---
+
+    // In-memory durability so the race tests can afford 10000 real publisher
+    // generations; the durable flush paths are already covered by the Task 2
+    // and Task 4 fault suites.
+    private sealed class WatchMemoryDurability : IWatchV1Durability
+    {
+        private readonly Dictionary<string, byte[]> _files =
+            new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _sync = new object();
+
+        public void EnsureDirectory(string path) { }
+        public void DeleteFile(string path) { lock (_sync) { _files.Remove(path); } }
+        public IWatchV1DurableFile OpenAppend(string path) { return new WatchMemoryFile(this, path); }
+        public void AtomicReplace(string sourcePath, string destinationPath)
+        {
+            lock (_sync)
+            {
+                byte[] bytes;
+                if (!_files.TryGetValue(sourcePath, out bytes)) bytes = new byte[0];
+                _files[destinationPath] = bytes;
+                _files.Remove(sourcePath);
+            }
+        }
+        public void SyncDirectory(string path) { }
+
+        private sealed class WatchMemoryFile : IWatchV1DurableFile
+        {
+            private readonly WatchMemoryDurability _owner;
+            private readonly string _path;
+            private List<byte> _bytes = new List<byte>(1024);
+
+            public WatchMemoryFile(WatchMemoryDurability owner, string path)
+            {
+                _owner = owner;
+                _path = path;
+            }
+
+            public void Append(byte[] buffer, int offset, int count)
+            {
+                lock (_owner._sync)
+                {
+                    for (int i = 0; i < count; i++) _bytes.Add(buffer[offset + i]);
+                }
+            }
+
+            public void FlushToDisk() { }
+            public long Length { get { lock (_owner._sync) { return _bytes.Count; } } }
+
+            public void Truncate(long length)
+            {
+                lock (_owner._sync)
+                {
+                    int keep = (int)Math.Min(length, _bytes.Count);
+                    if (keep < _bytes.Count) _bytes.RemoveRange(keep, _bytes.Count - keep);
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (_owner._sync) { _owner._files[_path] = _bytes.ToArray(); }
+            }
+        }
+    }
+
+    private sealed class FakeMonoClock : IWatchV1MonotonicClock
+    {
+        public long Ms;
+        public long MonotonicMs { get { return Ms; } }
+    }
+
+    private sealed class FakeWatchWriter : IWatchV1ResponseWriter
+    {
+        public readonly List<WatchV1Response> Written = new List<WatchV1Response>();
+        public readonly ManualResetEvent WriteEntered = new ManualResetEvent(false);
+        public int WriteCount;
+        public int AbortCount;
+        public int DisposeCount;
+        public bool HoldCallback;
+        public WatchV1WriteCallback Callback;
+
+        public void BeginWrite(WatchV1Response response, WatchV1WriteCallback callback)
+        {
+            WriteCount++;
+            lock (Written) { Written.Add(response); }
+            if (HoldCallback)
+            {
+                Callback = callback; // assigned before the gate opens
+                WriteEntered.Set();
+                return;
+            }
+            WriteEntered.Set();
+            callback(null);
+        }
+
+        public void FireCallback(Exception error)
+        {
+            WatchV1WriteCallback callback = Callback;
+            Callback = null;
+            if (callback != null) callback(error);
+        }
+
+        public void Abort() { AbortCount++; }
+        public void Dispose() { DisposeCount++; }
+    }
+
+    private sealed class CountingWatchSource : IWatchV1ResponseSource
+    {
+        public long ChangedBuilt;
+        public long UnchangedBuilt;
+        public long ErrorsBuilt;
+        public readonly List<string> ChangedRequestIds = new List<string>();
+        public IWatchV1Clock WallClock;
+
+        public WatchV1Response BuildChanged(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            Interlocked.Increment(ref ChangedBuilt);
+            lock (ChangedRequestIds) { ChangedRequestIds.Add(request.RequestId); }
+            WatchV1Response response = new WatchV1Response();
+            response.Status = 200;
+            response.Path = request.Path;
+            response.RequestId = request.RequestId;
+            response.Nonce = request.Nonce;
+            response.ClientWatchId = request.ClientWatchId;
+            response.IdentityGeneration = request.IdentityGeneration;
+            response.ServerTimeUtc = WatchTimeUtc();
+            response.Tuple = WatchTupleOf(current);
+            response.ErrorCode = "";
+            response.RetryAfterMs = 0L;
+            response.Body = WatchBytes("{\"changed\":\"" + request.RequestId + "\"}");
+            return response;
+        }
+
+        public WatchV1Response BuildUnchanged(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            Interlocked.Increment(ref UnchangedBuilt);
+            WatchV1Response response = new WatchV1Response();
+            response.Status = 204;
+            response.Path = request.Path;
+            response.RequestId = request.RequestId;
+            response.Nonce = request.Nonce;
+            response.ClientWatchId = request.ClientWatchId;
+            response.IdentityGeneration = request.IdentityGeneration;
+            response.ServerTimeUtc = WatchTimeUtc();
+            response.Tuple = WatchTupleOf(current);
+            response.ErrorCode = "";
+            response.RetryAfterMs = 0L;
+            response.Body = new byte[0];
+            return response;
+        }
+
+        public WatchV1Response BuildError(WatchV1Request request, int status, string errorCode, long retryAfterMs)
+        {
+            Interlocked.Increment(ref ErrorsBuilt);
+            WatchV1Response response = new WatchV1Response();
+            response.Status = status;
+            response.Path = request.Path;
+            response.RequestId = request.RequestId;
+            response.Nonce = request.Nonce;
+            response.ClientWatchId = request.ClientWatchId;
+            response.IdentityGeneration = request.IdentityGeneration;
+            response.ServerTimeUtc = WatchTimeUtc();
+            response.Tuple = new WatchV1Tuple();
+            response.ErrorCode = errorCode;
+            response.RetryAfterMs = retryAfterMs;
+            response.Body = WatchBytes("{\"errorCode\":\"" + errorCode + "\",\"retryAfterMs\":" +
+                retryAfterMs.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}");
+            return response;
+        }
+
+        private string WatchTimeUtc()
+        {
+            IWatchV1Clock wall = WallClock;
+            return wall == null
+                ? WatchV1Time.FormatTimestampUnixMs(BaseWatchTime())
+                : WatchV1Time.FormatTimestampUnixMs(wall.UtcNowUnixMs);
+        }
+    }
+
+    private sealed class ThrowingWatchObserver : IWatchV1PublishObserver
+    {
+        public int Count;
+
+        public void OnWatchV1Published(WatchV1PublishResult result)
+        {
+            Interlocked.Increment(ref Count);
+            throw new InvalidOperationException("injected observer fault");
+        }
+    }
+
+    private static byte[] WatchBytes(string text)
+    {
+        return new UTF8Encoding(false, true).GetBytes(text);
+    }
+
+    private static WatchV1Tuple WatchTupleOf(WatchV1EffectiveTuple tuple)
+    {
+        WatchV1Tuple copy = new WatchV1Tuple();
+        copy.PolicyId = tuple.PolicyId;
+        copy.EffectiveRev = tuple.EffectiveRev;
+        copy.EffectiveHash = tuple.EffectiveHash;
+        return copy;
+    }
+
+    private static WatchV1DeviceIdentity WatchIdentityOf(string deviceId, string username, long generation)
+    {
+        return new WatchV1DeviceIdentity(deviceId, deviceId.ToLowerInvariant(), username, "10.66.0.1", 0, 0, generation);
+    }
+
+    private static WatchV1Publisher WatchRegistryPublisher(string name, params WatchV1DeviceIdentity[] devices)
+    {
+        string root = StoreRoot("watch-registry-" + name);
+        WatchV1Publisher publisher = new WatchV1Publisher(root, new WatchMemoryDurability());
+        publisher.MigrateFromLegacy(PublisherDefs(PublisherGlobalFlat("{}")),
+            devices == null ? new WatchV1DeviceIdentity[0] : devices, 0, 0);
+        return publisher;
+    }
+
+    private static WatchV1Request WatchRequestOf(string deviceId, string clientWatchId, long requestSeq,
+        WatchV1Tuple tuple, long timeoutMs, long identityGeneration)
+    {
+        WatchV1Request request = new WatchV1Request();
+        request.Method = "GET";
+        request.Path = "/api/policy/watch";
+        request.WatchVersion = 1;
+        request.DeviceId = deviceId;
+        request.Hostname = deviceId.ToLowerInvariant();
+        request.Username = "";
+        request.SessionId = 0L;
+        request.LogonId = 0L;
+        request.IdentityGeneration = identityGeneration;
+        request.Tuple = tuple;
+        request.TimeoutMs = (int)timeoutMs;
+        request.ClientWatchId = clientWatchId;
+        request.RequestId = Hex32(0x510000 + (int)requestSeq);
+        request.RequestSeq = requestSeq;
+        request.KeyId = "key-001";
+        request.Timestamp = "2026-11-12T00:00:00.000Z";
+        request.Nonce = Hex32(0x620000 + (int)requestSeq);
+        request.Body = new byte[0];
+        return request;
+    }
+
+    private static WatchV1RegisterResult WatchRegisterPending(WatchV1Registry registry, WatchV1Publisher publisher,
+        string deviceId, string clientWatchId, long requestSeq, long timeoutMs, long identityGeneration,
+        FakeWatchWriter writer)
+    {
+        WatchV1Tuple tuple = WatchTupleOf(publisher.LookupEffective(deviceId));
+        return registry.TryRegister(WatchRequestOf(deviceId, clientWatchId, requestSeq, tuple, timeoutMs,
+            identityGeneration), writer);
+    }
+
+    private static void WatchExpectWriterOnce(FakeWatchWriter writer, string label)
+    {
+        Expect(writer.WriteCount + writer.AbortCount == 1,
+            label + ": writer saw " + writer.WriteCount + " writes and " + writer.AbortCount + " aborts (expected exactly one terminal)");
+        Expect(writer.DisposeCount == 1,
+            label + ": writer was disposed " + writer.DisposeCount + " times (expected exactly one release)");
+    }
+
+    private static void WatchExpectContextOnce(WatchV1PendingContext context, string label)
+    {
+        Expect(context.TerminalCount == 1,
+            label + ": context reached " + context.TerminalCount + " terminals (expected exactly one terminal)");
+        Expect(context.State == WatchV1WatchState.Completed,
+            label + ": context state is " + context.State + " after the terminal (expected Completed)");
+    }
+
+    private sealed class WatchRaceErrors
+    {
+        public readonly Exception[] Errors;
+        public readonly ManualResetEvent Start;
+
+        public WatchRaceErrors(int lanes)
+        {
+            Errors = new Exception[lanes];
+            Start = new ManualResetEvent(false);
+        }
+
+        public void Guarded(int lane, Action body)
+        {
+            try
+            {
+                Start.WaitOne();
+                body();
+            }
+            catch (Exception ex) { Errors[lane] = ex; }
+        }
+
+        public void Check(string label)
+        {
+            for (int i = 0; i < Errors.Length; i++)
+            {
+                if (Errors[i] != null)
+                    throw new Exception(label + " racer " + i + " crashed: " + Errors[i].Message);
+            }
+        }
+    }
+
+    // Spec 7.3: update, timeout, replacement, shutdown, and write failure each
+    // compete 10000 times; every context gets exactly one terminal, one close,
+    // and one completion reason.
+    private static void Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce()
+    {
+        CountingWatchSource source = new CountingWatchSource();
+
+        // Part A: 10000 rounds of a 4-way race (update / timeout /
+        // replacement / write failure) over a 100-device world where each
+        // round races one fresh pending.
+        const int Rounds = 10000;
+        const int RaceDevices = 100;
+        string[] deviceIds = new string[RaceDevices];
+        WatchV1DeviceIdentity[] identities = new WatchV1DeviceIdentity[RaceDevices];
+        for (int i = 0; i < RaceDevices; i++)
+        {
+            deviceIds[i] = "RC-" + i.ToString("000");
+            identities[i] = WatchIdentityOf(deviceIds[i], "u" + i.ToString("000"), 1);
+        }
+        WatchV1Publisher publisher = WatchRegistryPublisher("race-a", identities);
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 0L;
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        List<WatchV1PendingContext> contexts = new List<WatchV1PendingContext>(Rounds * 2);
+        List<FakeWatchWriter> writers = new List<FakeWatchWriter>(Rounds * 2);
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            int device = round % RaceDevices;
+            string deviceId = deviceIds[device];
+            string clientWatchId = Hex32(0x8000 + device);
+            long now = 61000L * (round + 1);
+            mono.Ms = now;
+            WatchV1Tuple tuple = WatchTupleOf(publisher.LookupEffective(deviceId));
+
+            FakeWatchWriter pendingWriter = new FakeWatchWriter();
+            pendingWriter.HoldCallback = true;
+            WatchV1Request request = WatchRequestOf(deviceId, clientWatchId, round + 1, tuple, 28000, 1);
+            WatchV1RegisterResult parked = registry.TryRegister(request, pendingWriter);
+            Expect(parked.Accepted && parked.Context != null && parked.Context.State == WatchV1WatchState.Pending,
+                "round " + round + " did not park");
+            WatchV1PendingContext context = parked.Context;
+
+            FakeWatchWriter replaceWriter = new FakeWatchWriter();
+            WatchV1RegisterResult[] replaceResult = new WatchV1RegisterResult[1];
+            WatchRaceErrors race = new WatchRaceErrors(4);
+            Thread update = new Thread(delegate()
+            {
+                race.Guarded(0, delegate()
+                {
+                    publisher.Rebind(WatchIdentityOf(deviceId, "u" + device + "-" + round, 1),
+                        PublisherDefs(PublisherGlobalFlat("{}")));
+                    registry.AdvanceClock();
+                });
+            });
+            Thread timeout = new Thread(delegate()
+            {
+                race.Guarded(1, delegate()
+                {
+                    mono.Ms = now + 31000L;
+                    registry.AdvanceClock();
+                });
+            });
+            Thread replace = new Thread(delegate()
+            {
+                race.Guarded(2, delegate()
+                {
+                    replaceResult[0] = registry.TryRegister(
+                        WatchRequestOf(deviceId, clientWatchId, round + 2, tuple, 28000, 1), replaceWriter);
+                });
+            });
+            Thread writeFailure = new Thread(delegate()
+            {
+                race.Guarded(3, delegate()
+                {
+                    Expect(pendingWriter.WriteEntered.WaitOne(10000),
+                        "round " + round + ": no terminal write started on the pending writer");
+                    pendingWriter.FireCallback(new IOException("injected write failure"));
+                });
+            });
+            update.Start();
+            timeout.Start();
+            replace.Start();
+            writeFailure.Start();
+            race.Start.Set();
+            update.Join();
+            timeout.Join();
+            replace.Join();
+            writeFailure.Join();
+            race.Check("part A round " + round);
+
+            WatchExpectContextOnce(context, "part A round " + round);
+            WatchExpectWriterOnce(pendingWriter, "part A round " + round);
+            contexts.Add(context);
+            writers.Add(pendingWriter);
+            if (replaceResult[0] != null)
+            {
+                if (replaceResult[0].Context != null) contexts.Add(replaceResult[0].Context);
+                writers.Add(replaceWriter);
+                if (!replaceResult[0].Accepted)
+                {
+                    Expect(replaceResult[0].Status == 409 || replaceResult[0].Status == 429,
+                        "part A round " + round + ": unexpected replacement rejection " +
+                        replaceResult[0].Status + " " + replaceResult[0].ErrorCode);
+                }
+            }
+            else
+            {
+                writers.Add(replaceWriter);
+            }
+        }
+
+        // Final sweep: every remaining deadline and every stuck write closes.
+        mono.Ms = 61000L * (Rounds + 1) + 70000L;
+        registry.AdvanceClock();
+        for (int i = 0; i < contexts.Count; i++)
+        {
+            WatchExpectContextOnce(contexts[i], "part A final context " + i);
+        }
+        for (int i = 0; i < writers.Count; i++)
+        {
+            WatchExpectWriterOnce(writers[i], "part A final writer " + i);
+        }
+        Expect(registry.PendingCount == 0, "part A left " + registry.PendingCount + " pendings");
+
+        // Part B: shutdown joins the update/timeout/replacement/write-failure
+        // race. Two rounds of 5000 pendings (the global bound is 6000 pending
+        // devices) give every kind 10000 competition instances, shutdown
+        // included: it competes once per context.
+        RegistryShutdownRaceRound(0, 5000, source);
+        RegistryShutdownRaceRound(1, 5000, source);
+        EvidenceServerTests.Pass("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce");
+    }
+
+    // One Part B round: shutdown joins the update/timeout/replacement/
+    // write-failure race over the given number of pendings at once - each kind
+    // competes once per context, shutdown included.
+    private static void RegistryShutdownRaceRound(int round, int devices, CountingWatchSource source)
+    {
+        string[] shutdownIds = new string[devices];
+        WatchV1DeviceIdentity[] shutdownIdentities = new WatchV1DeviceIdentity[devices];
+        for (int i = 0; i < devices; i++)
+        {
+            shutdownIds[i] = "RS" + round + "-" + i.ToString("00000");
+            shutdownIdentities[i] = WatchIdentityOf(shutdownIds[i], "", 1);
+        }
+        WatchV1Publisher shutdownPublisher = WatchRegistryPublisher("race-b-" + round, shutdownIdentities);
+        FakeMonoClock shutdownMono = new FakeMonoClock();
+        shutdownMono.Ms = 0L;
+        WatchV1Registry shutdownRegistry = new WatchV1Registry(shutdownPublisher, source, shutdownMono, false);
+        List<WatchV1PendingContext> shutdownContexts = new List<WatchV1PendingContext>(devices * 2);
+        List<FakeWatchWriter> shutdownWriters = new List<FakeWatchWriter>(devices * 2);
+        for (int i = 0; i < devices; i++)
+        {
+            FakeWatchWriter writer = new FakeWatchWriter();
+            writer.HoldCallback = true;
+            WatchV1RegisterResult result = shutdownRegistry.TryRegister(
+                WatchRequestOf(shutdownIds[i], Hex32(0x9000 + i), 1,
+                WatchTupleOf(shutdownPublisher.LookupEffective(shutdownIds[i])), 28000, 1), writer);
+            Expect(result.Accepted && result.Context != null, "part B r" + round + " registration " + i + " was rejected");
+            shutdownContexts.Add(result.Context);
+            shutdownWriters.Add(writer);
+        }
+        Expect(shutdownRegistry.PendingCount == devices, "part B r" + round + " did not park every device");
+
+        WatchV1Tuple[] partBTuples = new WatchV1Tuple[devices];
+        for (int i = 0; i < devices; i++)
+        {
+            partBTuples[i] = WatchTupleOf(shutdownPublisher.LookupEffective(shutdownIds[i]));
+        }
+        const int ReplaceLanes = 4;
+        const int FailLanes = 2;
+        WatchRaceErrors partB = new WatchRaceErrors(3 + ReplaceLanes + FailLanes);
+        Thread updateAll = new Thread(delegate()
+        {
+            partB.Guarded(0, delegate()
+            {
+                shutdownPublisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                    PublisherDefs(PublisherGlobalFlat("{\"opacity\":200}")));
+                shutdownRegistry.AdvanceClock();
+            });
+        });
+        Thread timeoutAll = new Thread(delegate()
+        {
+            partB.Guarded(1, delegate()
+            {
+                shutdownMono.Ms = 31000L;
+                shutdownRegistry.AdvanceClock();
+            });
+        });
+        Thread shutdownThread = new Thread(delegate()
+        {
+            partB.Guarded(2, delegate() { shutdownRegistry.Shutdown(); });
+        });
+        Thread[] replaceLanes = new Thread[ReplaceLanes];
+        for (int lane = 0; lane < ReplaceLanes; lane++)
+        {
+            int lo = lane * (devices / ReplaceLanes);
+            int hi = (lane + 1) * (devices / ReplaceLanes);
+            replaceLanes[lane] = new Thread(delegate()
+            {
+                partB.Guarded(3 + lane, delegate()
+                {
+                    for (int i = lo; i < hi; i++)
+                    {
+                        FakeWatchWriter writer = new FakeWatchWriter();
+                        WatchV1RegisterResult result = shutdownRegistry.TryRegister(
+                            WatchRequestOf(shutdownIds[i], Hex32(0x9000 + i), 2, partBTuples[i], 28000, 1), writer);
+                        lock (shutdownContexts)
+                        {
+                            if (result.Context != null) shutdownContexts.Add(result.Context);
+                            shutdownWriters.Add(writer);
+                        }
+                    }
+                });
+            });
+        }
+        Thread[] failLanes = new Thread[FailLanes];
+        for (int lane = 0; lane < FailLanes; lane++)
+        {
+            int lo = lane * (devices / FailLanes);
+            int hi = (lane + 1) * (devices / FailLanes);
+            failLanes[lane] = new Thread(delegate()
+            {
+                partB.Guarded(3 + ReplaceLanes + lane, delegate()
+                {
+                    // Fire the write outcome of every original writer whose
+                    // write started, racing the other completion kinds; stop
+                    // once shutdown has closed everything or the window ends.
+                    Stopwatch raceWatch = Stopwatch.StartNew();
+                    while (raceWatch.ElapsedMilliseconds < 2000L && !shutdownRegistry.IsShutdown)
+                    {
+                        bool firedAny = false;
+                        for (int i = lo; i < hi; i++)
+                        {
+                            FakeWatchWriter writer = shutdownWriters[i];
+                            if (writer.WriteEntered.WaitOne(0) && writer.Callback != null)
+                            {
+                                writer.FireCallback(new IOException("injected write failure"));
+                                firedAny = true;
+                            }
+                        }
+                        if (!firedAny) Thread.Sleep(2);
+                    }
+                });
+            });
+        }
+        updateAll.Start();
+        timeoutAll.Start();
+        shutdownThread.Start();
+        for (int lane = 0; lane < ReplaceLanes; lane++) replaceLanes[lane].Start();
+        for (int lane = 0; lane < FailLanes; lane++) failLanes[lane].Start();
+        partB.Start.Set();
+        updateAll.Join();
+        timeoutAll.Join();
+        shutdownThread.Join();
+        for (int lane = 0; lane < ReplaceLanes; lane++) replaceLanes[lane].Join();
+        for (int lane = 0; lane < FailLanes; lane++) failLanes[lane].Join();
+        partB.Check("part B r" + round);
+        Expect(shutdownRegistry.IsShutdown, "part B r" + round + " shutdown did not stop admission");
+
+        // Final pass: fire any write outcome that started but was not fired
+        // by the racing lanes, then sweep every remaining deadline.
+        for (int i = 0; i < shutdownWriters.Count; i++)
+        {
+            FakeWatchWriter writer = shutdownWriters[i];
+            if (writer.WriteEntered.WaitOne(0)) writer.FireCallback(new IOException("injected write failure"));
+        }
+        shutdownMono.Ms = 70000L;
+        shutdownRegistry.AdvanceClock();
+        for (int i = 0; i < shutdownContexts.Count; i++)
+        {
+            WatchExpectContextOnce(shutdownContexts[i], "part B r" + round + " context " + i);
+        }
+        for (int i = 0; i < shutdownWriters.Count; i++)
+        {
+            WatchExpectWriterOnce(shutdownWriters[i], "part B r" + round + " writer " + i);
+        }
+        Expect(shutdownRegistry.PendingCount == 0, "part B r" + round + " left pendings behind");
+        WatchV1RegistryMetrics metrics = shutdownRegistry.Metrics();
+        Expect(metrics.TerminalContexts == shutdownContexts.Count,
+            "part B r" + round + " terminal contexts " + metrics.TerminalContexts + " != " + shutdownContexts.Count);
+    }
+
+    private static void Registry_6001stDeviceGets429()
+    {
+        // Fake 500/5000 pending resource pre-check around the real bound: the
+        // publisher projects all 6000 devices (real ComputeTuple/manifest work,
+        // in-memory durability), the registry parks 6000 real pendings, and
+        // the thread count must not grow with the waiters. This is a fake
+        // resource pre-check, NOT a real capacity proof (no sockets, no
+        // concurrent HTTP admission, no fsync): real capacity evidence belongs
+        // to the load tasks.
+        const int Capacity = 6000;
+        string[] deviceIds = new string[Capacity + 1];
+        WatchV1DeviceIdentity[] identities = new WatchV1DeviceIdentity[Capacity + 1];
+        for (int i = 0; i <= Capacity; i++)
+        {
+            deviceIds[i] = "RC-" + i.ToString("00000", System.Globalization.CultureInfo.InvariantCulture);
+            identities[i] = WatchIdentityOf(deviceIds[i], "", 1);
+        }
+        WatchV1Publisher publisher = WatchRegistryPublisher("capacity", identities);
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+
+        int threadsBefore = Process.GetCurrentProcess().Threads.Count;
+        long changedBefore = source.ChangedBuilt;
+        List<WatchV1PendingContext> contexts = new List<WatchV1PendingContext>(Capacity);
+        List<FakeWatchWriter> writers = new List<FakeWatchWriter>(Capacity);
+        for (int i = 0; i < Capacity; i++)
+        {
+            FakeWatchWriter writer = new FakeWatchWriter();
+            WatchV1RegisterResult result = registry.TryRegister(
+                WatchRequestOf(deviceIds[i], Hex32(0x6000 + i), 1, WatchTupleOf(publisher.LookupEffective(deviceIds[i])),
+                    28000, 1), writer);
+            Expect(result.Accepted && result.Context != null, "capacity registration " + i + " was rejected");
+            contexts.Add(result.Context);
+            writers.Add(writer);
+            if (i == 499)
+            {
+                Expect(registry.PendingCount == 500, "pending count at 500 is " + registry.PendingCount);
+            }
+            if (i == 4999)
+            {
+                Expect(registry.PendingCount == 5000, "pending count at 5000 is " + registry.PendingCount);
+                Expect(source.ChangedBuilt == changedBefore, "an unchanged tuple parked a pending produced a 200");
+                Expect(Process.GetCurrentProcess().Threads.Count - threadsBefore < 32,
+                    "5000 waiters grew the thread count by " +
+                    (Process.GetCurrentProcess().Threads.Count - threadsBefore));
+            }
+        }
+        Expect(registry.PendingCount == Capacity, "pending count at capacity is " + registry.PendingCount);
+        Expect(registry.PendingCount <= WatchV1Registry.MaxPendingDevices, "the pending bound was exceeded");
+
+        // The 6001st distinct device: 429 overloaded, nobody evicted.
+        string extraDevice = deviceIds[Capacity];
+        FakeWatchWriter extraWriter = new FakeWatchWriter();
+        WatchV1RegisterResult extra = registry.TryRegister(
+            WatchRequestOf(extraDevice, Hex32(0x7900), 1,
+                WatchTupleOf(publisher.LookupEffective(extraDevice)), 28000, 1), extraWriter);
+        Expect(!extra.Accepted && extra.Status == 429 && extra.ErrorCode == "overloaded",
+            "the 6001st distinct device got " + extra.Status + " " + extra.ErrorCode);
+        Expect(extra.RetryAfterMs > 0, "the 429 overloaded carried no retry");
+        Expect(extra.ChangedNewerRequestState == false, "a 429 changed a pending owner");
+        WatchExpectWriterOnce(extraWriter, "overloaded rejection");
+        Expect(registry.PendingCount == Capacity, "the 429 changed the pending count");
+        for (int i = 0; i < Capacity; i += 1000)
+        {
+            Expect(contexts[i].State == WatchV1WatchState.Pending,
+                "the 429 evicted pending " + deviceIds[i]);
+        }
+
+        // Slot reuse is not a new device: a replacement at full capacity works.
+        FakeWatchWriter replaceWriter = new FakeWatchWriter();
+        string fullSlotId = Hex32(0x6000);
+        WatchV1RegisterResult slotReuse = registry.TryRegister(
+            WatchRequestOf(deviceIds[0], fullSlotId, 2, WatchTupleOf(publisher.LookupEffective(deviceIds[0])),
+                28000, 1), replaceWriter);
+        Expect(slotReuse.Accepted && slotReuse.Replaced == contexts[0],
+            "a slot-reusing replacement at full capacity was rejected: " + slotReuse.ErrorCode);
+        Expect(registry.PendingCount == Capacity, "a slot reuse changed the pending count");
+
+        // Completing one pending frees capacity for one new device.
+        publisher.Rebind(WatchIdentityOf(deviceIds[1], "u2", 1), PublisherDefs(PublisherGlobalFlat("{}")));
+        registry.AdvanceClock();
+        WatchExpectContextOnce(contexts[1], "capacity-freed pending");
+        Expect(registry.PendingCount == Capacity - 1, "the completed pending did not free capacity");
+        FakeWatchWriter freedWriter = new FakeWatchWriter();
+        WatchV1RegisterResult freed = registry.TryRegister(
+            WatchRequestOf(extraDevice, Hex32(0x7901), 1,
+                WatchTupleOf(publisher.LookupEffective(extraDevice)), 28000, 1), freedWriter);
+        Expect(freed.Accepted, "the freed slot was not given to the new device: " + freed.ErrorCode);
+        Expect(registry.PendingCount == Capacity, "the freed slot changed the bound");
+        Expect(Process.GetCurrentProcess().Threads.Count - threadsBefore < 32,
+            "6000 waiters grew the thread count by " +
+            (Process.GetCurrentProcess().Threads.Count - threadsBefore));
+
+        // Bounded shutdown closes every remaining pending with one abort + release each
+        // (6000 parked minus the two completed earlier, plus the slot-reuse and
+        // freed-slot pendings = 6000 again).
+        registry.Shutdown();
+        Expect(registry.IsShutdown && registry.PendingCount == 0, "shutdown left pendings behind");
+        Expect(registry.Metrics().ShutdownCompletions == Capacity,
+            "shutdown closed " + registry.Metrics().ShutdownCompletions + " instead of " + Capacity);
+        for (int i = 0; i < Capacity; i += 1000)
+        {
+            WatchExpectContextOnce(contexts[i], "shutdown pending " + deviceIds[i]);
+            WatchExpectWriterOnce(writers[i], "shutdown writer " + deviceIds[i]);
+        }
+        WatchExpectContextOnce(freed.Context, "shutdown freed pending");
+        EvidenceServerTests.Pass("Registry_6001stDeviceGets429");
+    }
+
+    private static void Registry_StaleRequestAndForeignOwnerCannotReplace()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("stale-owned", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        WatchV1EffectiveTuple current = publisher.LookupEffective("PC-001");
+
+        string ownerWatchId = Hex32(0x1001);
+        FakeWatchWriter ownerWriter = new FakeWatchWriter();
+        ownerWriter.HoldCallback = true;
+        WatchV1RegisterResult owner = registry.TryRegister(
+            WatchRequestOf("PC-001", ownerWatchId, 10, WatchTupleOf(current), 28000, 7), ownerWriter);
+        Expect(owner.Accepted && owner.Context != null && owner.Context.State == WatchV1WatchState.Pending,
+            "the owner watch did not park");
+        WatchV1PendingContext pending = owner.Context;
+        long pendingDeadline = pending.DeadlineMonotonicMs;
+
+        // Equal sequence from the same owner: stale_request, newer request untouched.
+        FakeWatchWriter equalWriter = new FakeWatchWriter();
+        WatchV1RegisterResult equal = registry.TryRegister(
+            WatchRequestOf("PC-001", ownerWatchId, 10, WatchTupleOf(current), 28000, 7), equalWriter);
+        Expect(!equal.Accepted && equal.Status == 409 && equal.ErrorCode == "stale_request",
+            "an equal-sequence request got status " + equal.Status + " " + equal.ErrorCode);
+        Expect(equal.ChangedNewerRequestState == false, "an equal-sequence 409 changed the newer request state");
+        Expect(equal.Replaced == null, "an equal-sequence request replaced the pending");
+        Expect(pending.State == WatchV1WatchState.Pending && pending.DeadlineMonotonicMs == pendingDeadline,
+            "a stale equal-sequence 409 changed the newer pending");
+        WatchExpectWriterOnce(equalWriter, "stale equal-sequence rejection");
+
+        // Smaller sequence from the same owner: stale_request, newer request untouched.
+        FakeWatchWriter olderWriter = new FakeWatchWriter();
+        WatchV1RegisterResult older = registry.TryRegister(
+            WatchRequestOf("PC-001", ownerWatchId, 9, WatchTupleOf(current), 28000, 7), olderWriter);
+        Expect(!older.Accepted && older.Status == 409 && older.ErrorCode == "stale_request",
+            "an older-sequence request got status " + older.Status + " " + older.ErrorCode);
+        Expect(older.ChangedNewerRequestState == false, "an old-sequence 409 changed the newer request state");
+        Expect(pending.State == WatchV1WatchState.Pending && pending.DeadlineMonotonicMs == pendingDeadline,
+            "a stale 409 changed the newer pending");
+        WatchExpectWriterOnce(olderWriter, "stale older-sequence rejection");
+
+        // A different owner with the same or lower identityGeneration: watch_owned.
+        string foreignWatchId = Hex32(0x1002);
+        FakeWatchWriter foreignWriter = new FakeWatchWriter();
+        WatchV1RegisterResult foreign = registry.TryRegister(
+            WatchRequestOf("PC-001", foreignWatchId, 99, WatchTupleOf(current), 28000, 7), foreignWriter);
+        Expect(!foreign.Accepted && foreign.Status == 409 && foreign.ErrorCode == "watch_owned",
+            "a foreign same-generation owner got status " + foreign.Status + " " + foreign.ErrorCode);
+        Expect(foreign.ChangedNewerRequestState == false, "a watch_owned 409 changed the newer request state");
+        WatchExpectWriterOnce(foreignWriter, "watch_owned rejection");
+        FakeWatchWriter lowerWriter = new FakeWatchWriter();
+        WatchV1RegisterResult lower = registry.TryRegister(
+            WatchRequestOf("PC-001", foreignWatchId, 99, WatchTupleOf(current), 28000, 6), lowerWriter);
+        Expect(!lower.Accepted && lower.Status == 409 && lower.ErrorCode == "watch_owned",
+            "a foreign lower-generation owner got status " + lower.Status + " " + lower.ErrorCode);
+        Expect(pending.State == WatchV1WatchState.Pending && pending.DeadlineMonotonicMs == pendingDeadline,
+            "a watch_owned 409 changed the pending owner");
+        WatchExpectWriterOnce(lowerWriter, "lower-generation rejection");
+
+        // Only a legal higher identityGeneration rebind may cancel the old identity.
+        FakeWatchWriter reboundWriter = new FakeWatchWriter();
+        WatchV1RegisterResult rebound = registry.TryRegister(
+            WatchRequestOf("PC-001", foreignWatchId, 99, WatchTupleOf(current), 28000, 8), reboundWriter);
+        Expect(rebound.Accepted, "a legal higher-generation rebind was rejected: " + rebound.ErrorCode);
+        Expect(rebound.Replaced == pending, "the rebind did not cancel the old identity's pending");
+        Expect(rebound.ChangedNewerRequestState == true, "an accepted rebind did not change the old owner");
+        Expect(pending.Terminal == WatchV1WatchTerminal.IdentityReplaced,
+            "the old identity's terminal is " + pending.Terminal);
+        Expect(ownerWriter.Written.Count == 1 && ownerWriter.Written[0].Status == 409 &&
+            ownerWriter.Written[0].ErrorCode == "stale_identity",
+            "the replaced identity response is " +
+            (ownerWriter.Written.Count == 0 ? "<none>" : ownerWriter.Written[0].Status + " " + ownerWriter.Written[0].ErrorCode));
+        ownerWriter.FireCallback(null); // release the held 409 write
+        WatchExpectContextOnce(pending, "identity-replaced pending");
+        WatchExpectWriterOnce(ownerWriter, "identity-replaced writer");
+        Expect(rebound.Context != null && rebound.Context.State == WatchV1WatchState.Pending,
+            "the rebound watch did not park");
+        WatchV1PendingContext newPending = rebound.Context;
+        long newPendingDeadline = newPending.DeadlineMonotonicMs;
+
+        // A stale request from the NEW owner cannot touch the new pending either.
+        FakeWatchWriter newStaleWriter = new FakeWatchWriter();
+        WatchV1RegisterResult newStale = registry.TryRegister(
+            WatchRequestOf("PC-001", foreignWatchId, 99, WatchTupleOf(current), 28000, 8), newStaleWriter);
+        Expect(!newStale.Accepted && newStale.Status == 409 && newStale.ErrorCode == "stale_request",
+            "a stale request against the new owner got " + newStale.Status + " " + newStale.ErrorCode);
+        Expect(newStale.ChangedNewerRequestState == false, "a stale 409 changed the new owner's pending");
+        Expect(newPending.State == WatchV1WatchState.Pending && newPending.DeadlineMonotonicMs == newPendingDeadline,
+            "a stale 409 changed the new pending");
+        WatchExpectWriterOnce(newStaleWriter, "new-owner stale rejection");
+
+        WatchV1RegistryMetrics metrics = registry.Metrics();
+        Expect(metrics.RejectedStale == 3, "stale_request rejections counted " + metrics.RejectedStale);
+        Expect(metrics.RejectedOwner == 2, "watch_owned rejections counted " + metrics.RejectedOwner);
+        Expect(metrics.IdentityReplacedCompletions == 1, "identity rebinds counted " + metrics.IdentityReplacedCompletions);
+        Expect(registry.PendingCount == 1, "pending count is " + registry.PendingCount);
+        EvidenceServerTests.Pass("Registry_StaleRequestAndForeignOwnerCannotReplace");
+    }
+
+    private static void Registry_SameOwnerNewerSequenceReplacesOnce()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("replace-once", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        WatchV1EffectiveTuple current = publisher.LookupEffective("PC-001");
+        string watchId = Hex32(0x1101);
+
+        FakeWatchWriter ownerWriter = new FakeWatchWriter();
+        ownerWriter.HoldCallback = true;
+        WatchV1RegisterResult owner = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 5, WatchTupleOf(current), 28000, 7), ownerWriter);
+        Expect(owner.Accepted && owner.Context != null && owner.Context.State == WatchV1WatchState.Pending,
+            "the owner watch did not park");
+        WatchV1PendingContext pending = owner.Context;
+
+        // Two concurrent same-sequence replacements: exactly one wins the slot.
+        WatchV1RegisterResult[] results = new WatchV1RegisterResult[2];
+        FakeWatchWriter[] racerWriters = new FakeWatchWriter[2];
+        racerWriters[0] = new FakeWatchWriter();
+        racerWriters[1] = new FakeWatchWriter();
+        using (ManualResetEvent start = new ManualResetEvent(false))
+        {
+            Thread[] threads = new Thread[2];
+            for (int lane = 0; lane < 2; lane++)
+            {
+                int racer = lane;
+                threads[lane] = new Thread(delegate()
+                {
+                    start.WaitOne();
+                    results[racer] = registry.TryRegister(
+                        WatchRequestOf("PC-001", watchId, 6, WatchTupleOf(current), 28000, 7), racerWriters[racer]);
+                });
+                threads[lane].Start();
+            }
+            start.Set();
+            for (int lane = 0; lane < 2; lane++) threads[lane].Join();
+        }
+        int replaced = 0;
+        int stale = 0;
+        for (int lane = 0; lane < 2; lane++)
+        {
+            if (results[lane].Accepted && results[lane].Replaced == pending) replaced++;
+            else if (!results[lane].Accepted && results[lane].Status == 409 &&
+                results[lane].ErrorCode == "stale_request") stale++;
+        }
+        Expect(replaced == 1, "the same-sequence replacement race had " + replaced + " winners (expected exactly 1)");
+        Expect(stale == 1, "the same-sequence replacement race had " + stale + " stale losers (expected exactly 1)");
+        Expect(pending.Terminal == WatchV1WatchTerminal.Replaced, "the replaced terminal is " + pending.Terminal);
+        Expect(ownerWriter.Written.Count == 1 && ownerWriter.Written[0].Status == 409 &&
+            ownerWriter.Written[0].ErrorCode == "watch_replaced",
+            "the replaced owner response is not the signed 409 watch_replaced");
+        ownerWriter.FireCallback(null); // release the held 409 write
+        WatchExpectContextOnce(pending, "replaced pending");
+        WatchExpectWriterOnce(ownerWriter, "replaced owner writer");
+        WatchV1PendingContext newPending = results[0].Accepted ? results[0].Context : results[1].Context;
+        Expect(newPending != null && newPending.State == WatchV1WatchState.Pending && newPending.RequestSeq == 6,
+            "the winning replacement did not park its new pending");
+
+        // A newer sequence replaces once more (well within the replacement quota).
+        FakeWatchWriter newerWriter = new FakeWatchWriter();
+        WatchV1RegisterResult newer = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 7, WatchTupleOf(current), 28000, 7), newerWriter);
+        Expect(newer.Accepted && newer.Replaced == newPending, "the sequence-7 replacement failed");
+        Expect(newPending.Terminal == WatchV1WatchTerminal.Replaced, "the second replaced terminal is wrong");
+        WatchExpectContextOnce(newPending, "second replaced pending");
+
+        // Rejected stale/owned attempts consume no replacement quota: a third
+        // replacement right after 20 rejections still succeeds.
+        for (int i = 0; i < 20; i++)
+        {
+            FakeWatchWriter staleWriter = new FakeWatchWriter();
+            WatchV1RegisterResult staleResult = registry.TryRegister(
+                WatchRequestOf("PC-001", watchId, 1, WatchTupleOf(current), 28000, 7), staleWriter);
+            Expect(!staleResult.Accepted && staleResult.ErrorCode == "stale_request",
+                "a quota probe was accepted: " + staleResult.ErrorCode);
+            WatchExpectWriterOnce(staleWriter, "quota probe rejection");
+        }
+        FakeWatchWriter thirdWriter = new FakeWatchWriter();
+        WatchV1RegisterResult third = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 8, WatchTupleOf(current), 28000, 7), thirdWriter);
+        Expect(third.Accepted, "a replacement after 20 stale rejections failed: " + third.ErrorCode);
+
+        WatchV1RegistryMetrics metrics = registry.Metrics();
+        Expect(metrics.ReplacedCompletions == 3, "replacements counted " + metrics.ReplacedCompletions);
+        Expect(metrics.AbnormalReplacements == 3, "abnormal replacements counted " + metrics.AbnormalReplacements);
+        Expect(metrics.RejectedStale == 21, "stale rejections counted " + metrics.RejectedStale);
+        Expect(metrics.RejectedReplacementRate == 0, "the quota was hit too early");
+        EvidenceServerTests.Pass("Registry_SameOwnerNewerSequenceReplacesOnce");
+    }
+
+    private static void Registry_13thAbnormalReplacementWithinMinuteGets429()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("quota", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        WatchV1EffectiveTuple current = publisher.LookupEffective("PC-001");
+        string watchId = Hex32(0x1201);
+
+        FakeWatchWriter firstWriter = new FakeWatchWriter();
+        Expect(registry.TryRegister(WatchRequestOf("PC-001", watchId, 1, WatchTupleOf(current), 28000, 7),
+            firstWriter).Accepted, "the first watch did not park");
+
+        // 12 abnormal replacements within the rolling minute succeed.
+        WatchV1PendingContext currentPending = null;
+        for (int seq = 2; seq <= 13; seq++)
+        {
+            FakeWatchWriter writer = new FakeWatchWriter();
+            WatchV1RegisterResult result = registry.TryRegister(
+                WatchRequestOf("PC-001", watchId, seq, WatchTupleOf(current), 28000, 7), writer);
+            Expect(result.Accepted && result.Replaced != null,
+                "abnormal replacement " + (seq - 1) + " was rejected: " + result.ErrorCode);
+            Expect(result.ChangedNewerRequestState == true, "an accepted replacement did not change the old owner");
+            Expect(result.Replaced.Terminal == WatchV1WatchTerminal.Replaced,
+                "abnormal replacement " + (seq - 1) + " terminal is " + result.Replaced.Terminal);
+            WatchExpectContextOnce(result.Replaced, "abnormal replacement " + (seq - 1));
+            if (seq == 13) currentPending = result.Context;
+        }
+        WatchV1RegistryMetrics metrics = registry.Metrics();
+        Expect(metrics.AbnormalReplacements == 12, "abnormal replacements counted " + metrics.AbnormalReplacements);
+
+        // The 13th abnormal replacement within the same minute: 429 replacement_rate.
+        FakeWatchWriter rateWriter = new FakeWatchWriter();
+        WatchV1RegisterResult rate = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 14, WatchTupleOf(current), 28000, 7), rateWriter);
+        Expect(!rate.Accepted && rate.Status == 429 && rate.ErrorCode == "replacement_rate",
+            "the 13th abnormal replacement got " + rate.Status + " " + rate.ErrorCode);
+        Expect(rate.RetryAfterMs > 0, "the 429 replacement_rate carried no retry");
+        Expect(rate.ChangedNewerRequestState == false, "a 429 changed the pending owner");
+        WatchExpectWriterOnce(rateWriter, "replacement_rate rejection");
+        Expect(currentPending != null && currentPending.State == WatchV1WatchState.Pending,
+            "the 429 evicted or completed the pending owner");
+
+        // One rolling minute later the window is clear again.
+        mono.Ms += 61000L;
+        FakeWatchWriter laterWriter = new FakeWatchWriter();
+        WatchV1RegisterResult later = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 15, WatchTupleOf(current), 28000, 7), laterWriter);
+        Expect(later.Accepted && later.Replaced == currentPending, "the replacement after the window was rejected");
+
+        // Normal rebuilds after a 200/204 completion never consume quota: 20
+        // complete-then-rebuild cycles with no 429 at all. First the current
+        // pending completes normally (a timeout 204), so the slot is empty.
+        mono.Ms += 30001L;
+        registry.AdvanceClock();
+        WatchExpectContextOnce(later.Context, "pre-rebuild timeout");
+        long rebuilt = 0;
+        long rebuildSeq = 16;
+        for (int i = 0; i < 20; i++)
+        {
+            FakeWatchWriter writer = new FakeWatchWriter();
+            WatchV1RegisterResult result = registry.TryRegister(
+                WatchRequestOf("PC-001", watchId, rebuildSeq, WatchTupleOf(current), 28000, 7), writer);
+            Expect(result.Accepted, "normal rebuild " + i + " was rejected: " + result.ErrorCode);
+            Expect(result.Replaced == null,
+                "normal rebuild " + i + " replaced a pending instead of rebuilding on completion");
+            WatchV1PendingContext context = result.Context;
+            mono.Ms += 30001L;
+            registry.AdvanceClock();
+            WatchExpectContextOnce(context, "normal rebuild " + i);
+            Expect(context.Terminal == WatchV1WatchTerminal.Timeout,
+                "normal rebuild " + i + " terminal is " + context.Terminal);
+            WatchExpectWriterOnce(writer, "normal rebuild " + i);
+            Expect(writer.Written.Count == 1 && writer.Written[0].Status == 204,
+                "normal rebuild " + i + " response status is not 204");
+            rebuilt++;
+            rebuildSeq++;
+        }
+        Expect(rebuilt == 20, "rebuild count is " + rebuilt);
+        metrics = registry.Metrics();
+        Expect(metrics.RejectedReplacementRate == 1, "normal rebuilds hit the quota");
+        Expect(metrics.AbnormalReplacements == 13, "normal rebuilds consumed replacement quota");
+        EvidenceServerTests.Pass("Registry_13thAbnormalReplacementWithinMinuteGets429");
+    }
+
+    private static void Registry_RevocationCannotStartNew200Write()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("revoke", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        CountingWatchSource source = new CountingWatchSource();
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        string watchId = Hex32(0x1301);
+
+        // Deterministic: the revocation wins before the update's 200 write starts.
+        FakeWatchWriter writer = new FakeWatchWriter();
+        writer.HoldCallback = true;
+        WatchV1Request request = WatchRequestOf("PC-001", watchId, 1,
+            WatchTupleOf(publisher.LookupEffective("PC-001")), 28000, 7);
+        WatchV1PendingContext context = registry.TryRegister(request, writer).Context;
+        Expect(context != null && context.State == WatchV1WatchState.Pending, "the watch did not park");
+
+        // A real tuple mutation commits but is NOT drained yet.
+        publisher.Rebind(WatchIdentityOf("PC-001", "alice", 7), PublisherDefs(PublisherGlobalFlat("{}")));
+
+        long changedBefore = source.ChangedBuilt;
+        WatchV1Response revoked = source.BuildError(request, 403, "device_revoked", 0L);
+        Expect(registry.CancelDevice("PC-001", revoked) == 1, "the revocation did not cancel the pending");
+        Expect(context.Terminal == WatchV1WatchTerminal.Revoke, "the revocation terminal is " + context.Terminal);
+        Expect(writer.Written.Count == 1 && writer.Written[0].Status == 403,
+            "the revoked response was not written through the pending writer");
+        writer.FireCallback(null); // release the held 403 write
+        WatchExpectContextOnce(context, "revoked pending");
+        WatchExpectWriterOnce(writer, "revoked writer");
+        // The drain after the revocation must not start a new 200 write.
+        registry.AdvanceClock();
+        Expect(source.ChangedBuilt == changedBefore,
+            "a 200 write was built although the revocation had already won the context");
+
+        // Racy: revocation vs update, one terminal each.
+        for (int round = 0; round < 30; round++)
+        {
+            WatchV1Tuple tuple = WatchTupleOf(publisher.LookupEffective("PC-001"));
+            FakeWatchWriter roundWriter = new FakeWatchWriter();
+            roundWriter.HoldCallback = true;
+            WatchV1Request roundRequest = WatchRequestOf("PC-001", watchId, round + 100, tuple, 28000, 7);
+            WatchV1RegisterResult roundResult = registry.TryRegister(roundRequest, roundWriter);
+            Expect(roundResult.Accepted && roundResult.Context != null, "round " + round + " did not park");
+            WatchV1PendingContext roundContext = roundResult.Context;
+
+            WatchV1Response roundRevoked = source.BuildError(roundRequest, 403, "device_revoked", 0L);
+            using (ManualResetEvent start = new ManualResetEvent(false))
+            {
+                Thread update = new Thread(delegate()
+                {
+                    start.WaitOne();
+                    publisher.Rebind(WatchIdentityOf("PC-001", "user-" + round, 7),
+                        PublisherDefs(PublisherGlobalFlat("{}")));
+                    registry.AdvanceClock();
+                });
+                Thread revoke = new Thread(delegate()
+                {
+                    start.WaitOne();
+                    registry.CancelDevice("PC-001", roundRevoked);
+                });
+                update.Start();
+                revoke.Start();
+                start.Set();
+                update.Join();
+                revoke.Join();
+            }
+            roundWriter.FireCallback(null); // release the held terminal write
+            WatchExpectContextOnce(roundContext, "revoke race round " + round);
+            WatchExpectWriterOnce(roundWriter, "revoke race round " + round);
+            bool changedForRequest = false;
+            lock (source.ChangedRequestIds)
+            {
+                changedForRequest = source.ChangedRequestIds.Contains(roundRequest.RequestId);
+            }
+            if (roundContext.Terminal == WatchV1WatchTerminal.Revoke)
+            {
+                Expect(!changedForRequest,
+                    "round " + round + ": a 200 write was built although the revocation won");
+                Expect(roundWriter.Written.Count == 1 && roundWriter.Written[0].Status == 403,
+                    "round " + round + ": the revoked writer did not receive the 403");
+            }
+            else
+            {
+                Expect(roundContext.Terminal == WatchV1WatchTerminal.Update,
+                    "round " + round + ": unexpected terminal " + roundContext.Terminal);
+                Expect(changedForRequest, "round " + round + ": the update won without a 200");
+            }
+        }
+        EvidenceServerTests.Pass("Registry_RevocationCannotStartNew200Write");
+    }
+
+    private static void Registry_WallClockJumpDoesNotChangeDeadline()
+    {
+        WatchV1Publisher publisher = WatchRegistryPublisher("wall-jump", WatchIdentityOf("PC-001", "", 7));
+        FakeMonoClock mono = new FakeMonoClock();
+        mono.Ms = 1000000L;
+        FakeWatchClock wall = new FakeWatchClock();
+        wall.Ms = BaseWatchTime();
+        CountingWatchSource source = new CountingWatchSource();
+        source.WallClock = wall;
+        WatchV1Registry registry = new WatchV1Registry(publisher, source, mono, false);
+        WatchV1EffectiveTuple current = publisher.LookupEffective("PC-001");
+        string watchId = Hex32(0x1401);
+
+        FakeWatchWriter writer = new FakeWatchWriter();
+        WatchV1PendingContext context = registry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 1, WatchTupleOf(current), 30000, 7), writer).Context;
+        Expect(context != null && context.State == WatchV1WatchState.Pending, "the watch did not park");
+        long deadline = context.DeadlineMonotonicMs;
+        Expect(deadline == mono.Ms + 30000L, "the deadline is not registeredAt + timeoutMs");
+
+        // A wall clock jump forward never fires a monotonic deadline.
+        wall.Ms += 3600000L;
+        registry.AdvanceClock();
+        Expect(context.State == WatchV1WatchState.Pending && context.DeadlineMonotonicMs == deadline,
+            "a forward wall clock jump fired or moved the monotonic deadline");
+        Expect(registry.PendingCount == 1, "a forward wall clock jump evicted the pending");
+
+        // A wall clock jump backward neither extends nor shortens it.
+        wall.Ms -= 7200000L;
+        registry.AdvanceClock();
+        Expect(context.State == WatchV1WatchState.Pending && context.DeadlineMonotonicMs == deadline,
+            "a backward wall clock jump changed the monotonic deadline");
+
+        // One monotonic millisecond before the deadline: still pending.
+        mono.Ms = deadline - 1;
+        registry.AdvanceClock();
+        Expect(context.State == WatchV1WatchState.Pending, "the deadline fired one millisecond early");
+
+        // The monotonic deadline fires with the jumped wall clock in the signature.
+        mono.Ms = deadline;
+        registry.AdvanceClock();
+        Expect(context.Terminal == WatchV1WatchTerminal.Timeout, "the terminal is " + context.Terminal);
+        WatchExpectContextOnce(context, "wall-jump timeout");
+        WatchExpectWriterOnce(writer, "wall-jump writer");
+        Expect(writer.Written.Count == 1 && writer.Written[0].Status == 204,
+            "the unchanged deadline response is not 204");
+        Expect(writer.Written[0].ServerTimeUtc == WatchV1Time.FormatTimestampUnixMs(wall.UtcNowUnixMs),
+            "the deadline response did not sign the (jumped) wall clock");
+        WatchV1RegistryMetrics metrics = registry.Metrics();
+        Expect(metrics.SchedulerCycles > 0, "scheduler cycles were not counted");
+        Expect(metrics.SchedulerLagMaxMs >= 0L && metrics.SchedulerLagLastMs >= 0L, "scheduler lag was not recorded");
+
+        // The production scheduler wiring: a timer-driven registry drains with
+        // no caller at all (fixed small-set scheduler, no per-waiter thread).
+        FakeMonoClock timerMono = new FakeMonoClock();
+        timerMono.Ms = 5000000L;
+        WatchV1Registry timerRegistry = new WatchV1Registry(publisher, source, timerMono, true);
+        FakeWatchWriter timerWriter = new FakeWatchWriter();
+        WatchV1PendingContext timerContext = timerRegistry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 2, WatchTupleOf(publisher.LookupEffective("PC-001")), 25000, 7),
+            timerWriter).Context;
+        Expect(timerContext != null && timerContext.State == WatchV1WatchState.Pending, "the timer watch did not park");
+        timerMono.Ms += 26000L;
+        Stopwatch drain = Stopwatch.StartNew();
+        while (timerContext.State != WatchV1WatchState.Completed && drain.ElapsedMilliseconds < 5000L)
+        {
+            Thread.Sleep(20);
+        }
+        Expect(timerContext.State == WatchV1WatchState.Completed,
+            "the fixed scheduler did not fire the deadline without a caller");
+        Expect(timerContext.Terminal == WatchV1WatchTerminal.Timeout, "the timer terminal is " + timerContext.Terminal);
+        WatchExpectWriterOnce(timerWriter, "timer writer");
+        timerRegistry.Shutdown();
+        Expect(timerRegistry.IsShutdown, "shutdown did not stop admission");
+        FakeWatchWriter afterShutdown = new FakeWatchWriter();
+        WatchV1RegisterResult closed = timerRegistry.TryRegister(
+            WatchRequestOf("PC-001", watchId, 3, WatchTupleOf(publisher.LookupEffective("PC-001")), 28000, 7),
+            afterShutdown);
+        Expect(!closed.Accepted && closed.Status == 503 && closed.ErrorCode == "maintenance",
+            "post-shutdown admission got " + closed.Status + " " + closed.ErrorCode);
+        WatchExpectWriterOnce(afterShutdown, "post-shutdown rejection");
+        EvidenceServerTests.Pass("Registry_WallClockJumpDoesNotChangeDeadline");
+    }
+
+    private static void Registry_ObserverFaultIsLoggedAndNeverReset()
+    {
+        List<string> logged = new List<string>();
+        Action<int, string> sink = delegate(int count, string reason)
+        {
+            lock (logged) { logged.Add(count + ":" + reason); }
+        };
+        WatchV1Publisher.ObserverFaultSink = sink;
+        try
+        {
+            // A throwing observer next to the registry on the same publisher.
+            WatchV1Publisher publisher = WatchRegistryPublisher("observer-fault", WatchIdentityOf("PC-001", "", 7));
+            ThrowingWatchObserver throwing = new ThrowingWatchObserver();
+            publisher.RegisterObserver(throwing);
+            Expect(publisher.ObserverFaults == 0, "a fresh publisher already counts observer faults");
+            WatchV1Registry registry = new WatchV1Registry(publisher,
+                new CountingWatchSource(), new FakeMonoClock(), false);
+            Expect(publisher.ObserverFaults == 0, "registering the registry faulted");
+
+            WatchV1Definitions defs = PublisherDefs(PublisherGlobalFlat("{}"));
+            publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":200}")));
+            Expect(publisher.ObserverFaults == 1, "the first throwing observer fault count is " + publisher.ObserverFaults);
+            Expect(logged.Count == 1, "the first observer fault was not logged");
+            Expect(logged[0] == "1:InvalidOperationException",
+                "the first observer fault log line is " + (logged.Count == 0 ? "<none>" : logged[0]));
+            Expect(throwing.Count == 1, "the throwing observer was not invoked");
+
+            publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":201}")));
+            Expect(publisher.ObserverFaults == 2, "the second throwing observer fault count is " + publisher.ObserverFaults);
+            Expect(logged.Count == 2 && logged[1] == "2:InvalidOperationException",
+                "the second observer fault log line is " + (logged.Count < 2 ? "<none>" : logged[1]));
+
+            // A clean mutation on another publisher: the count stays untouched and
+            // the registry notification still works.
+            publisher.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"), defs);
+            Expect(publisher.ObserverFaults == 3, "the third fault was not counted");
+            Expect(logged.Count == 3, "the third fault was not logged");
+            Expect(logged[2] == "3:InvalidOperationException", "the third log line is wrong");
+
+            // A completely clean publisher never logs and never counts.
+            WatchV1Publisher clean = WatchRegistryPublisher("observer-clean", WatchIdentityOf("PC-001", "", 7));
+            FakeMonoClock mono = new FakeMonoClock();
+            mono.Ms = 1000000L;
+            CountingWatchSource source = new CountingWatchSource();
+            WatchV1Registry cleanRegistry = new WatchV1Registry(clean, source, mono, false);
+            FakeWatchWriter writer = new FakeWatchWriter();
+            WatchV1PendingContext context = cleanRegistry.TryRegister(
+                WatchRequestOf("PC-001", Hex32(0x1501), 1,
+                WatchTupleOf(clean.LookupEffective("PC-001")), 28000, 7), writer).Context;
+            Expect(context != null && context.State == WatchV1WatchState.Pending, "the clean watch did not park");
+            clean.Publish(new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "policy/global"),
+                PublisherDefs(PublisherGlobalFlat("{\"opacity\":202}")));
+            cleanRegistry.AdvanceClock();
+            Expect(context.Terminal == WatchV1WatchTerminal.Update, "the clean registry did not complete the pending");
+            WatchExpectContextOnce(context, "clean publisher pending");
+            WatchExpectWriterOnce(writer, "clean publisher writer");
+            Expect(clean.ObserverFaults == 0, "a clean publisher counted observer faults");
+            Expect(logged.Count == 3, "a clean publisher logged observer faults");
+        }
+        finally
+        {
+            WatchV1Publisher.ObserverFaultSink = null;
+        }
+        EvidenceServerTests.Pass("Registry_ObserverFaultIsLoggedAndNeverReset");
     }
 
     private static WatchV1Request WatchDefault()
