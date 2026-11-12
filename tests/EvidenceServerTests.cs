@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -433,7 +434,7 @@ internal static class EvidenceServerTests
         if (!condition) throw new Exception(message);
     }
 
-    private static void Pass(string name)
+    internal static void Pass(string name)
     {
         _passed++;
         Console.WriteLine("PASS " + name);
@@ -995,36 +996,109 @@ internal static class EvidenceServerTests
         finally { state.Restore(); }
     }
 
-    public static void Main(string[] args)
+    internal sealed class TestEntry
     {
-        string root = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "netguard-evidence-tests-" + Guid.NewGuid().ToString("N"));
+        internal readonly string Name;
+        internal readonly string Suite;
+        internal readonly Action Body;
+
+        internal TestEntry(string name, string suite, Action body)
+        {
+            Name = name;
+            Suite = suite;
+            Body = body;
+        }
+    }
+
+    internal static int SelectTests(IList<TestEntry> entries, string suite, List<TestEntry> selected)
+    {
+        bool all = suite == null || string.Equals(suite, "All", StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (all || string.Equals(entries[i].Suite, suite, StringComparison.OrdinalIgnoreCase))
+                selected.Add(entries[i]);
+        }
+        return selected.Count == 0 ? 2 : 0;
+    }
+
+    private static List<TestEntry> CreateTests(string root)
+    {
+        List<TestEntry> tests = new List<TestEntry>();
+        tests.Add(new TestEntry("Schema_LegacyPolicyReceivesOnlyApprovedDefaults", "Schema", delegate { Schema_LegacyPolicyReceivesOnlyApprovedDefaults(); }));
+        tests.Add(new TestEntry("Schema_GlobalRangesAndWhitespaceAreCanonical", "Schema", delegate { Schema_GlobalRangesAndWhitespaceAreCanonical(); }));
+        tests.Add(new TestEntry("Schema_MalformedGlobalNewFieldsDefaultIndependently", "Schema", delegate { Schema_MalformedGlobalNewFieldsDefaultIndependently(); }));
+        tests.Add(new TestEntry("Schema_NestedFieldPrecedesFlatField", "Schema", delegate { Schema_NestedFieldPrecedesFlatField(); }));
+        tests.Add(new TestEntry("Schema_CustomUnicodeFontRoundTripsVerbatim", "Schema", delegate { Schema_CustomUnicodeFontRoundTripsVerbatim(); }));
+        tests.Add(new TestEntry("Schema_ForbiddenAliasesAreIgnored", "Schema", delegate { Schema_ForbiddenAliasesAreIgnored(); }));
+        tests.Add(new TestEntry("Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset", "Schema", delegate { Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset(); }));
+        tests.Add(new TestEntry("Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent", "Targeted", delegate { Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent(); }));
+        tests.Add(new TestEntry("Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField", "Targeted", delegate { Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField(); }));
+        tests.Add(new TestEntry("Schema_EndToEndFlatTargetedHeartbeatKvRestart", "Schema", delegate { Schema_EndToEndFlatTargetedHeartbeatKvRestart(); }));
+        tests.Add(new TestEntry("MetadataWriterProducesCompleteSidecar", "Evidence", delegate { MetadataWriterProducesCompleteSidecar(root); }));
+        tests.Add(new TestEntry("UploadMetadataUsesHeartbeatAndCiphertext", "Evidence", delegate { UploadMetadataUsesHeartbeatAndCiphertext(root); }));
+        tests.Add(new TestEntry("RetentionDeletesOnlyExpiredEvidence", "Evidence", delegate { RetentionDeletesOnlyExpiredEvidence(root); }));
+        tests.Add(new TestEntry("QuotaStillDeletesOldestFirst", "Evidence", delegate { QuotaStillDeletesOldestFirst(root); }));
+        tests.Add(new TestEntry("ConcurrentTrimsDoNotOverdelete", "Evidence", delegate { ConcurrentTrimsDoNotOverdelete(root); }));
+        tests.Add(new TestEntry("DuplicateUploadRefreshesRetention", "Evidence", delegate { DuplicateUploadRefreshesRetention(root); }));
+        tests.Add(new TestEntry("ServerEvidenceDefaultsAre20GiBAnd90Days", "Evidence", delegate { ServerEvidenceDefaultsAre20GiBAnd90Days(); }));
+        tests.Add(new TestEntry("ServerEvidenceEnvironmentOverridesApply", "Evidence", delegate { ServerEvidenceEnvironmentOverridesApply(); }));
+        tests.Add(new TestEntry("InvalidServerEvidenceEnvironmentFallsBack", "Evidence", delegate { InvalidServerEvidenceEnvironmentFallsBack(); }));
+        tests.Add(new TestEntry("ZeroServerEvidenceDaysDisablesOnlyAgeCleanup", "Evidence", delegate { ZeroServerEvidenceDaysDisablesOnlyAgeCleanup(root); }));
+        tests.Add(new TestEntry("OverRangeServerEvidenceDaysFallBackWithoutSkippingQuota", "Evidence", delegate { OverRangeServerEvidenceDaysFallBackWithoutSkippingQuota(root); }));
+        tests.Add(new TestEntry("SaveUiPoliciesRejectsEmptyIdPartialRecord", "Policy", delegate { SaveUiPoliciesRejectsEmptyIdPartialRecord(); }));
+        tests.Add(new TestEntry("SaveUiPoliciesRemovesHistoricalEmptyIds", "Policy", delegate { SaveUiPoliciesRemovesHistoricalEmptyIds(); }));
+        tests.Add(new TestEntry("SaveUiPoliciesStillUpsertsFullPoliciesById", "Policy", delegate { SaveUiPoliciesStillUpsertsFullPoliciesById(); }));
+        WatchV1ServerTests.Register(tests);
+        return tests;
+    }
+
+    public static int Main(string[] args)
+    {
+        string root = null;
+        string suite = "All";
+        bool suiteSeen = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--suite")
+            {
+                if (suiteSeen || i + 1 >= args.Length)
+                {
+                    Console.WriteLine("Usage: EvidenceServerTests.exe [data-root] [--suite <name>]");
+                    return 2;
+                }
+                suiteSeen = true;
+                suite = args[++i];
+            }
+            else if (args[i].StartsWith("-", StringComparison.Ordinal))
+            {
+                Console.WriteLine("Unknown option: " + args[i]);
+                return 2;
+            }
+            else if (root == null)
+            {
+                root = args[i];
+            }
+            else
+            {
+                Console.WriteLine("Unexpected argument: " + args[i]);
+                return 2;
+            }
+        }
+        if (root == null)
+            root = Path.Combine(Path.GetTempPath(), "netguard-evidence-tests-" + Guid.NewGuid().ToString("N"));
+
+        List<TestEntry> tests = CreateTests(root);
+        List<TestEntry> selected = new List<TestEntry>();
+        if (SelectTests(tests, suite, selected) != 0)
+        {
+            Console.WriteLine("Unknown suite or zero matching tests: " + suite);
+            return 2;
+        }
+
         Directory.CreateDirectory(root);
         Environment.SetEnvironmentVariable("NG_DATA_ROOT", root);
-        Run(delegate { Schema_LegacyPolicyReceivesOnlyApprovedDefaults(); });
-        Run(delegate { Schema_GlobalRangesAndWhitespaceAreCanonical(); });
-        Run(delegate { Schema_MalformedGlobalNewFieldsDefaultIndependently(); });
-        Run(delegate { Schema_NestedFieldPrecedesFlatField(); });
-        Run(delegate { Schema_CustomUnicodeFontRoundTripsVerbatim(); });
-        Run(delegate { Schema_ForbiddenAliasesAreIgnored(); });
-        Run(delegate { Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset(); });
-        Run(delegate { Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent(); });
-        Run(delegate { Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField(); });
-        Run(delegate { Schema_EndToEndFlatTargetedHeartbeatKvRestart(); });
-        Run(delegate { MetadataWriterProducesCompleteSidecar(root); });
-        Run(delegate { UploadMetadataUsesHeartbeatAndCiphertext(root); });
-        Run(delegate { RetentionDeletesOnlyExpiredEvidence(root); });
-        Run(delegate { QuotaStillDeletesOldestFirst(root); });
-        Run(delegate { ConcurrentTrimsDoNotOverdelete(root); });
-        Run(delegate { DuplicateUploadRefreshesRetention(root); });
-        Run(delegate { ServerEvidenceDefaultsAre20GiBAnd90Days(); });
-        Run(delegate { ServerEvidenceEnvironmentOverridesApply(); });
-        Run(delegate { InvalidServerEvidenceEnvironmentFallsBack(); });
-        Run(delegate { ZeroServerEvidenceDaysDisablesOnlyAgeCleanup(root); });
-        Run(delegate { OverRangeServerEvidenceDaysFallBackWithoutSkippingQuota(root); });
-        Run(delegate { SaveUiPoliciesRejectsEmptyIdPartialRecord(); });
-        Run(delegate { SaveUiPoliciesRemovesHistoricalEmptyIds(); });
-        Run(delegate { SaveUiPoliciesStillUpsertsFullPoliciesById(); });
+        for (int i = 0; i < selected.Count; i++) Run(selected[i].Body);
         Console.WriteLine("EVIDENCE_TESTS=" + _passed + " FAILURES=" + _failed);
-        Environment.ExitCode = _failed == 0 ? 0 : 1;
+        return _failed == 0 ? 0 : 1;
     }
 }
