@@ -4,8 +4,8 @@
 //
 //   WatchV1ConsoleIdentitySource   resolves the REAL active console identity:
 //                                  the active session comes from the existing
-//                                  WTS helper (WTSEnumerateSessions; the
-//                                  deterministic selection prefers the active
+//                                  WTS helper semantics (WTSEnumerateSessions;
+//                                  the deterministic selection prefers the active
 //                                  console session, otherwise the SMALLEST
 //                                  active sessionId - see WatchV1SessionSelection).
 //                                  The username comes from
@@ -24,7 +24,11 @@
 //                                  negative logon LUID) is UNRESOLVED (null)
 //                                  so the tracker keeps the persisted identity
 //                                  and a transient WTS failure never fabricates
-//                                  a logout.
+//                                  a logout. The WTS/token P/Invokes are
+//                                  declared PRIVATELY here (byte-identical to
+//                                  WatermarkService.cs SessionHelper) so this
+//                                  file also compiles into the Watch v1 client
+//                                  test exe without WatermarkService.cs.
 //   WatchV1RegistryIdentityStore   persists the 64-bit identityGeneration and
 //                                  the last seen identity as ONE REG_SZ under
 //                                  HKLM\SOFTWARE\NetGuard - machine state the
@@ -54,9 +58,12 @@
 //                                  it. The APM transport/correlation/validator
 //                                  components it feeds live in the shared
 //                                  WatchV1Protocol.cs (compiled into the server
-//                                  and the client test exe as well).
+//                                  and the client test exe as well); the Task 10
+//                                  WatchV1Supervisor state machine lives at the
+//                                  end of this file.
 //
-// Compiled only into WatermarkService.exe together with WatermarkService.cs
+// Compiled into WatermarkService.exe together with WatermarkService.cs AND into
+// the Watch v1 client test exe together with StoragePaths.cs (NgStorage)
 // (.NET 3.5 / C# 3: no Task/async/await, no System.Text.Json, no HttpClient,
 // no RegistryView, no post-3.5 APIs). The real WTS token path and the HKLM ACL
 // behaviour are verified live on the target machines in Task 15; the Task 7
@@ -64,7 +71,10 @@
 // ============================================================================
 
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace NetGuard.Service
@@ -126,7 +136,7 @@ namespace NetGuard.Service
 
         private static int ConsoleSessionId()
         {
-            uint console = SessionHelper.WTSGetActiveConsoleSessionId();
+            uint console = WTSGetActiveConsoleSessionId();
             return console == 0xFFFFFFFF ? -1 : (int)console;
         }
 
@@ -145,18 +155,18 @@ namespace NetGuard.Service
             try
             {
                 int count = 0;
-                if (!SessionHelper.WTSEnumerateSessions(IntPtr.Zero, 0, 1, out buffer, out count))
+                if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out buffer, out count))
                     return false;
                 if (count < 0) count = 0;
                 sessionIds = new int[count];
                 sessionStates = new int[count];
                 if (count == 0 || buffer == IntPtr.Zero) return true;
-                int size = Marshal.SizeOf(typeof(SessionHelper.WTS_SESSION_INFO));
+                int size = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
                 for (int i = 0; i < count; i++)
                 {
                     IntPtr item = (IntPtr)((long)buffer + ((long)i * size));
-                    SessionHelper.WTS_SESSION_INFO session =
-                        (SessionHelper.WTS_SESSION_INFO)Marshal.PtrToStructure(item, typeof(SessionHelper.WTS_SESSION_INFO));
+                    WTS_SESSION_INFO session =
+                        (WTS_SESSION_INFO)Marshal.PtrToStructure(item, typeof(WTS_SESSION_INFO));
                     sessionIds[i] = session.SessionID;
                     sessionStates[i] = session.State;
                 }
@@ -166,7 +176,7 @@ namespace NetGuard.Service
             {
                 if (buffer != IntPtr.Zero)
                 {
-                    try { SessionHelper.WTSFreeMemory(buffer); } catch { }
+                    try { WTSFreeMemory(buffer); } catch { }
                 }
             }
         }
@@ -177,7 +187,7 @@ namespace NetGuard.Service
             try
             {
                 int bytes = 0;
-                if (!SessionHelper.WTSQuerySessionInformation(IntPtr.Zero, (uint)sessionId, WTSUserName, out buffer, out bytes))
+                if (!WTSQuerySessionInformation(IntPtr.Zero, (uint)sessionId, WTSUserName, out buffer, out bytes))
                     return "";
                 if (buffer == IntPtr.Zero || bytes <= 1) return "";
                 string name = Marshal.PtrToStringUni(buffer);
@@ -191,7 +201,7 @@ namespace NetGuard.Service
             {
                 if (buffer != IntPtr.Zero)
                 {
-                    try { SessionHelper.WTSFreeMemory(buffer); } catch { }
+                    try { WTSFreeMemory(buffer); } catch { }
                 }
             }
         }
@@ -210,7 +220,7 @@ namespace NetGuard.Service
             IntPtr info = IntPtr.Zero;
             try
             {
-                if (!SessionHelper.WTSQueryUserToken((uint)sessionId, out token))
+                if (!WTSQueryUserToken((uint)sessionId, out token))
                     return false;   // no logged-on user in this session
                 uint length = 0;
                 if (!GetTokenInformation(token, TokenStatisticsClass, IntPtr.Zero, 0, out length))
@@ -234,7 +244,7 @@ namespace NetGuard.Service
                 if (info != IntPtr.Zero) Marshal.FreeHGlobal(info);
                 if (token != IntPtr.Zero)
                 {
-                    try { SessionHelper.CloseHandle(token); } catch { }
+                    try { CloseHandle(token); } catch { }
                 }
             }
         }
@@ -246,6 +256,40 @@ namespace NetGuard.Service
 
         private const int WTSUserName = 5;
         private const int TokenStatisticsClass = 10;
+
+        // WTS/token P/Invoke declared PRIVATELY here (byte-identical to the
+        // service's SessionHelper in WatermarkService.cs) so this file also
+        // compiles into the Watch v1 client test exe without WatermarkService.cs.
+        // The service keeps using its own SessionHelper for the worker loop.
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool WTSEnumerateSessions(IntPtr hServer, int Reserved, int Version,
+            out IntPtr ppSessionInfo, out int pCount);
+
+        [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool WTSQuerySessionInformation(IntPtr hServer, uint sessionId,
+            int wtsInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr pMemory);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WTS_SESSION_INFO
+        {
+            public int SessionID;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string pWinStationName;
+            public int State; // WTS_CONNECTSTATE_CLASS: 0=Active 1=Connected 4=Disconnected
+        }
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool GetTokenInformation(
@@ -438,6 +482,1583 @@ namespace NetGuard.Service
                     throw new InvalidOperationException("cannot open HKLM\\" + NgStorage.RegistryKeyPath + " for writing");
                 key.SetValue(ValueName, WatchV1TimeRecord.Encode(record), RegistryValueKind.String);
             }
+        }
+    }
+
+    // ========================================================================
+    // Task 10: the Service Watch supervisor (spec 8.1/8.2 network state machine)
+    //
+    //   WatchV1SupervisorState  Starting / Watching / IdentityPending /
+    //                          VersionFallback / Legacy / Revoked / Stopped.
+    //                          IdentityPending and the degraded (version
+    //                          fallback) mode coexist: while pending the state
+    //                          reports IdentityPending and the requests run the
+    //                          degraded version-poll/probe cycle.
+    //   IWatchV1RandomSource /  the injectable uniform [0,1) source behind every
+    //   WatchV1SystemRandomSource  jittered delay (shared backoff +-20% clamped
+    //                          to 30 s, healthy version polls 2000..5000 ms,
+    //                          204 reconnect stagger 200..1000 ms, watch probes
+    //                          60000..90000 ms, 429 Retry-After +0..20% clamped
+    //                          to 60 s). The tests script it; production uses
+    //                          RNGCryptoServiceProvider.
+    //   IWatchV1Scheduler /    the injectable one-shot scheduler: the supervisor
+    //   IWatchV1SchedulerFactory  keeps an internal due-action list and arms the
+    //                          scheduler for the EARLIEST due action only.
+    //   WatchV1TimerSchedulerFactory wraps System.Threading.Timer for production.
+    //   IWatchV1TransportFactory  builds the transport for a credential; the
+    //                          supervisor re-reads the credentials on every
+    //                          credential failure and rebuilds the transport only
+    //                          when they actually changed (a key rotation).
+    //   IWatchV1SupervisorLog  low-cardinality log/alarm hooks (fixed message
+    //                          strings, never identity values or secrets).
+    //   WatchV1Supervisor      Start/Stop/OnIdentityChanged/OnCompletion. At most
+    //                          one policy network operation is ever in flight;
+    //                          completions for superseded attempts are stale drops
+    //                          (metric only); Timeout and Aborted completions of
+    //                          the TRACKED attempt are handled terminals even
+    //                          though they carry IsCurrent == false (Task 9
+    //                          contract: the total-timeout timer and the explicit
+    //                          Abort mark the attempt aborted BEFORE the
+    //                          completion is delivered).
+    //
+    // Task 7 handoff: the supervisor owns the identity tracker (built over a
+    // counting wrapper of the source so ONE Read feeds both the fence and the
+    // unresolved health metrics). An UNRESOLVED source never advances or
+    // persists, never churns the SafeBaseline, and alerts EXACTLY ONCE after
+    // 5 continuous minutes. A forced Advance (a signed
+    // endpoint_rebind_required) retries with the shared backoff until the
+    // generation ACTUALLY increases - never treated as success while
+    // unresolved.
+    //
+    // Compiled into WatermarkService.exe and the Watch v1 client test exe
+    // (.NET 3.5 / C# 3: no Task/async/await, no System.Text.Json, no HttpClient,
+    // no post-3.5 APIs). The wiring that STARTS it in production is DORMANT in
+    // WatermarkService.cs until Task 13's full-bundle gate.
+    // ========================================================================
+
+    /// <summary>The supervisor network states (spec 8.1).</summary>
+    public enum WatchV1SupervisorState
+    {
+        Starting = 0,
+        Watching = 1,
+        IdentityPending = 2,
+        VersionFallback = 3,
+        Legacy = 4,
+        Revoked = 5,
+        Stopped = 6
+    }
+
+    /// <summary>
+    /// Low-cardinality log/alarm hooks. Implementations must never log identity
+    /// values, secrets or response bodies - only the fixed message strings the
+    /// supervisor passes (reason codes come from the protocol's closed set).
+    /// </summary>
+    public interface IWatchV1SupervisorLog
+    {
+        void Info(string message);
+        void Alarm(string message);
+    }
+
+    /// <summary>The injectable uniform [0,1) random source behind every jittered delay.</summary>
+    public interface IWatchV1RandomSource
+    {
+        double NextUnit();
+    }
+
+    /// <summary>Production random source over RNGCryptoServiceProvider.</summary>
+    public sealed class WatchV1SystemRandomSource : IWatchV1RandomSource
+    {
+        // No using/Dispose: the .NET 3.5 RNGCryptoServiceProvider does not
+        // implement IDisposable (see WatchV1RandomIds); a shared instance matches
+        // the existing WatermarkServer.cs pattern.
+        private static readonly RNGCryptoServiceProvider Rng = new RNGCryptoServiceProvider();
+
+        public double NextUnit()
+        {
+            byte[] bytes = new byte[8];
+            Rng.GetBytes(bytes);
+            ulong value = 0;
+            for (int i = 0; i < bytes.Length; i++) value = (value << 8) | bytes[i];
+            return (double)value / (double)ulong.MaxValue;
+        }
+    }
+
+    /// <summary>The scheduler callback: fired once after the armed delay.</summary>
+    public delegate void WatchV1SchedulerFire();
+
+    /// <summary>
+    /// The injectable one-shot scheduler. Arm fires the callback ONCE after the
+    /// given delay, replacing any prior arm; Disarm cancels it. The supervisor
+    /// calls Arm/Disarm under its own lock; implementations must invoke the
+    /// callback on a thread that may take that lock (never inline from Arm).
+    /// </summary>
+    public interface IWatchV1Scheduler
+    {
+        void Arm(long delayMs);
+        void Disarm();
+    }
+
+    /// <summary>Creates the scheduler bound to one supervisor fire callback.</summary>
+    public interface IWatchV1SchedulerFactory
+    {
+        IWatchV1Scheduler Create(WatchV1SchedulerFire onFire);
+    }
+
+    /// <summary>Production scheduler over a one-shot System.Threading.Timer.</summary>
+    public sealed class WatchV1TimerSchedulerFactory : IWatchV1SchedulerFactory
+    {
+        public IWatchV1Scheduler Create(WatchV1SchedulerFire onFire)
+        {
+            return new WatchV1TimerScheduler(onFire);
+        }
+
+        private sealed class WatchV1TimerScheduler : IWatchV1Scheduler
+        {
+            private readonly WatchV1SchedulerFire _onFire;
+            private Timer _timer;
+
+            internal WatchV1TimerScheduler(WatchV1SchedulerFire onFire)
+            {
+                _onFire = onFire;
+            }
+
+            public void Arm(long delayMs)
+            {
+                if (delayMs < 1) delayMs = 1;
+                Timer created = new Timer(FireOnce, null, delayMs, Timeout.Infinite);
+                Timer old = _timer;
+                _timer = created;
+                if (old != null)
+                {
+                    try { old.Dispose(); } catch (Exception) { }
+                }
+            }
+
+            public void Disarm()
+            {
+                Timer old = _timer;
+                _timer = null;
+                if (old != null)
+                {
+                    try { old.Dispose(); } catch (Exception) { }
+                }
+            }
+
+            private void FireOnce(object state)
+            {
+                WatchV1SchedulerFire fire = _onFire;
+                if (fire != null) fire();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Builds the transport for a credential (the keyId/secret sign every
+    /// request). The supervisor re-reads the credentials on every credential
+    /// failure and rebuilds the transport only when they actually changed.
+    /// </summary>
+    public interface IWatchV1TransportFactory
+    {
+        IWatchV1Transport Create(WatchV1Credential credential);
+    }
+
+    /// <summary>The supervisor configuration (C# 3 object-initializer friendly).</summary>
+    public sealed class WatchV1SupervisorConfig
+    {
+        public WatchV1SupervisorConfig()
+        {
+            UrlBase = "";
+            WatchTimeoutMs = 28000;
+            AllowLegacyInitial = false;
+            ExplicitLegacy = false;
+        }
+
+        /// <summary>The absolute server origin, e.g. "http://20.8.254.1:8888" (no trailing '/').</summary>
+        public string UrlBase { get; set; }
+        /// <summary>The watch long-poll timeout, 25000..30000 (default 28000).</summary>
+        public int WatchTimeoutMs { get; set; }
+        /// <summary>Only a FIRST unsigned 404 before any v1 trust may enter Legacy (spec 6.3/10.2).</summary>
+        public bool AllowLegacyInitial { get; set; }
+        /// <summary>Explicit old mode: start directly in Legacy and never issue a v1 request.</summary>
+        public bool ExplicitLegacy { get; set; }
+    }
+
+    /// <summary>
+    /// The Service Watch supervisor (spec 8.1/8.2). One policy network operation
+    /// in flight at any time, driven purely by transport completions and one
+    /// one-shot scheduler - no blocking waits, no per-attempt threads. Thread-safe:
+    /// every entry point takes the same gate (transport completions arrive on wire
+    /// and timer threads).
+    /// </summary>
+    public sealed class WatchV1Supervisor
+    {
+        // ---- spec constants (public for the tests) ----
+
+        /// <summary>Spec 8.1: the shared failure backoff bases 1, 2, 4, 8, 16, 30, 30... s.</summary>
+        public static readonly long[] SharedBackoffMs = new long[] { 1000, 2000, 4000, 8000, 16000, 30000 };
+
+        /// <summary>Shared backoff jitter: +-20%, clamped to this maximum.</summary>
+        public const long BackoffMaxMs = 30000;
+        public const double BackoffJitter = 0.2;
+
+        /// <summary>Spec 8.2: healthy version polls wait uniformly 2000..5000 ms.</summary>
+        public const long HealthyVersionMinMs = 2000;
+        public const long HealthyVersionMaxMs = 5000;
+
+        /// <summary>Spec 8.1: a valid 204 staggers the reconnect uniformly 200..1000 ms.</summary>
+        public const long StaggerMinMs = 200;
+        public const long StaggerMaxMs = 1000;
+
+        /// <summary>Spec 8.2: degraded watch probes fire uniformly every 60..90 s.</summary>
+        public const long ProbeMinMs = 60000;
+        public const long ProbeMaxMs = 90000;
+
+        /// <summary>Spec 8.2: three consecutive valid 200/204 watch responses exit the fallback.</summary>
+        public const int WatchRecoveryValidResponses = 3;
+
+        /// <summary>Spec 8.1: three consecutive network/5xx/auth failures enter the fallback.</summary>
+        public const int FallbackFailureThreshold = 3;
+
+        /// <summary>Spec 8.1: two consecutive invalid responses enter the fallback.</summary>
+        public const int FallbackInvalidThreshold = 2;
+
+        /// <summary>Spec 8.2: a 429 honors the signed Retry-After +0..20% jitter, clamped to 60 s.</summary>
+        public const long RetryAfterMaxMs = 60000;
+        public const double RetryAfterJitter = 0.2;
+
+        /// <summary>Spec 8.2.5: auto requests never exceed one per 30 s while NeedsProvisioning.</summary>
+        public const long ProvisioningPollMs = 30000;
+
+        /// <summary>Spec 8.2.5: the tenth consecutive credential failure marks NeedsProvisioning.</summary>
+        public const int CredentialFailureThreshold = 10;
+
+        /// <summary>Task 7 handoff: alert once after 5 continuous unresolved-source minutes.</summary>
+        public const long UnresolvedAlertMs = 300000;
+
+        /// <summary>The 401 clock_skew retry spacing (the trusted-time series needs >= 1 s apart samples).</summary>
+        public const long ClockSkewRetryMs = 1000;
+
+        public const string WatchPath = "/api/policy/watch";
+        public const string VersionPath = "/api/policy/version";
+        public const string FullPolicyPath = "/api/policy";
+
+        // ---- policy operation kinds ----
+        private const int OpWatch = 0;
+        private const int OpWatchProbe = 1;
+        private const int OpVersion = 2;
+        private const int OpFullPolicy = 3;
+
+        // ---- failure classes ----
+        private const int FailureNetwork = 0;
+        private const int FailureAuth = 1;
+        private const int FailureInvalid = 2;
+
+        // ---- due action kinds (one instance per kind) ----
+        private const int DueNextOperation = 0;
+        private const int DuePollCredentials = 1;
+        private const int DueUnresolvedAlertCheck = 2;
+        private const int DueRetryAdvance = 3;
+
+        private sealed class DueAction
+        {
+            internal readonly int Kind;
+            internal long DueAtMs;
+
+            internal DueAction(int kind, long dueAtMs)
+            {
+                Kind = kind;
+                DueAtMs = dueAtMs;
+            }
+        }
+
+        /// <summary>One in-flight policy operation: the attempt, its call, the op kind and the fence it was built with.</summary>
+        private sealed class InFlightOp
+        {
+            internal readonly WatchV1Attempt Attempt;
+            internal readonly WatchV1TransportCall Call;
+            internal readonly int OpKind;
+            internal readonly WatchV1Identity Identity;
+
+            internal InFlightOp(WatchV1Attempt attempt, WatchV1TransportCall call, int opKind, WatchV1Identity identity)
+            {
+                Attempt = attempt;
+                Call = call;
+                OpKind = opKind;
+                Identity = identity;
+            }
+        }
+
+        /// <summary>
+        /// The counting wrapper around the identity source: ONE source Read feeds
+        /// both the tracker's fence and the supervisor's unresolved health metrics.
+        /// </summary>
+        private sealed class CountingIdentitySource : IWatchV1IdentitySource
+        {
+            private readonly IWatchV1IdentitySource _inner;
+            private long _unresolved;
+
+            internal CountingIdentitySource(IWatchV1IdentitySource inner)
+            {
+                _inner = inner;
+            }
+
+            internal long UnresolvedCount { get { return _unresolved; } }
+
+            public WatchV1Identity Read()
+            {
+                WatchV1Identity identity = _inner.Read();
+                if (identity == null) _unresolved++;
+                return identity;
+            }
+        }
+
+        private readonly WatchV1SupervisorConfig _config;
+        private readonly CountingIdentitySource _sourceProbe;
+        private readonly WatchV1IdentityTracker _tracker;
+        private readonly IWatchV1CredentialProvider _credentials;
+        private readonly IWatchV1TransportFactory _transportFactory;
+        private readonly WatchV1CacheWriter _cacheWriter;
+        private readonly WatchV1CacheReader _cacheReader;
+        private readonly IWatchV1UptimeClock _uptime;
+        private readonly IWatchV1RandomSource _random;
+        private readonly IWatchV1Scheduler _scheduler;
+        private readonly IWatchV1SupervisorLog _log;
+        private readonly object _gate = new object();
+        private readonly List<DueAction> _due = new List<DueAction>(4);
+
+        private WatchV1SupervisorState _state = WatchV1SupervisorState.Starting;
+        private bool _degraded;                       // the version-fallback mode
+        private bool _needsProvisioning;
+        private bool _configErrorAlarmRaised;
+        private WatchV1Credential _credential;
+        private IWatchV1Transport _transport;
+        private InFlightOp _inFlight;
+        private WatchV1Identity _fence;                // the normalized identity + generation every request carries
+        private WatchV1Tuple _applied = new WatchV1Tuple();
+        private bool _v1TrustEstablished;
+        private string _lastEndpointIp = "";
+        private int _consecFailures;                  // shared backoff step + the umbrella failure count
+        private int _consecInvalid;
+        private int _consecCredentialFailures;
+        private int _probeValid;                       // consecutive valid watch responses in the recovery hold
+        private long _nextProbeDueMs = -1;
+        private long _unresolvedStartMs = -1;
+        private bool _unresolvedAlerted;
+        private long _staleDrops;
+        private long _abortedAtStop;
+
+        public WatchV1Supervisor(WatchV1SupervisorConfig config,
+            IWatchV1IdentitySource identitySource, IWatchV1IdentityStore identityStore,
+            IWatchV1CredentialProvider credentialProvider, IWatchV1TransportFactory transportFactory,
+            WatchV1CacheWriter cacheWriter, WatchV1CacheReader cacheReader,
+            IWatchV1UptimeClock uptime, IWatchV1RandomSource random,
+            IWatchV1SchedulerFactory schedulerFactory, IWatchV1SupervisorLog log)
+        {
+            if (config == null) throw new ArgumentNullException("config");
+            if (string.IsNullOrEmpty(config.UrlBase))
+                throw new ArgumentException("config.UrlBase is required", "config");
+            if (!config.UrlBase.StartsWith("http://", StringComparison.Ordinal)
+                && !config.UrlBase.StartsWith("https://", StringComparison.Ordinal))
+                throw new ArgumentException("config.UrlBase must be an absolute http(s) URL", "config");
+            if (config.UrlBase[config.UrlBase.Length - 1] == '/')
+                throw new ArgumentException("config.UrlBase must not end with '/'", "config");
+            if (config.WatchTimeoutMs < 25000 || config.WatchTimeoutMs > 30000)
+                throw new ArgumentException("config.WatchTimeoutMs must be 25000..30000", "config");
+            if (identitySource == null) throw new ArgumentNullException("identitySource");
+            if (identityStore == null) throw new ArgumentNullException("identityStore");
+            if (credentialProvider == null) throw new ArgumentNullException("credentialProvider");
+            if (transportFactory == null) throw new ArgumentNullException("transportFactory");
+            if (cacheWriter == null) throw new ArgumentNullException("cacheWriter");
+            if (cacheReader == null) throw new ArgumentNullException("cacheReader");
+            if (uptime == null) throw new ArgumentNullException("uptime");
+            if (random == null) throw new ArgumentNullException("random");
+            if (schedulerFactory == null) throw new ArgumentNullException("schedulerFactory");
+            if (log == null) throw new ArgumentNullException("log");
+            _config = config;
+            _sourceProbe = new CountingIdentitySource(identitySource);
+            _tracker = new WatchV1IdentityTracker(_sourceProbe, identityStore);
+            _credentials = credentialProvider;
+            _transportFactory = transportFactory;
+            _cacheWriter = cacheWriter;
+            _cacheReader = cacheReader;
+            _uptime = uptime;
+            _random = random;
+            _log = log;
+            _scheduler = schedulerFactory.Create(OnScheduledFired);
+        }
+
+        // ---- diagnostics (tests and later tasks) ----
+
+        public WatchV1SupervisorState State
+        {
+            get { lock (_gate) { return _state; } }
+        }
+
+        /// <summary>True while the supervisor runs the degraded version-poll/probe cycle.</summary>
+        public bool Degraded
+        {
+            get { lock (_gate) { return _degraded; } }
+        }
+
+        /// <summary>True when the device is marked NeedsProvisioning (no provisioned baseline, or the tenth credential failure).</summary>
+        public bool NeedsProvisioning
+        {
+            get { lock (_gate) { return _needsProvisioning; } }
+        }
+
+        /// <summary>Consecutive valid watch responses in the current recovery hold (0..3).</summary>
+        public int ProbeValidCount
+        {
+            get { lock (_gate) { return _probeValid; } }
+        }
+
+        /// <summary>The shared backoff step: consecutive failures since the last valid response.</summary>
+        public int ConsecutiveFailures
+        {
+            get { lock (_gate) { return _consecFailures; } }
+        }
+
+        /// <summary>Consecutive credential failures since the last valid response or credential change.</summary>
+        public int ConsecutiveCredentialFailures
+        {
+            get { lock (_gate) { return _consecCredentialFailures; } }
+        }
+
+        /// <summary>Total unresolved identity-source reads (the low-cardinality health metric).</summary>
+        public long UnresolvedReadCount
+        {
+            get { lock (_gate) { return _sourceProbe.UnresolvedCount; } }
+        }
+
+        /// <summary>The current continuous unresolved interval duration, 0 when the source is resolved.</summary>
+        public long CurrentUnresolvedDurationMs
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _unresolvedStartMs < 0 ? 0 : _uptime.UptimeMs - _unresolvedStartMs;
+                }
+            }
+        }
+
+        /// <summary>Late/superseded completions that could never change any state.</summary>
+        public long StaleDropCount
+        {
+            get { lock (_gate) { return _staleDrops; } }
+        }
+
+        /// <summary>Completions of the tracked attempt that arrived after Stop (shutdown bookkeeping).</summary>
+        public long AbortedAtStopCount
+        {
+            get { lock (_gate) { return _abortedAtStop; } }
+        }
+
+        /// <summary>The current fence identity (a private clone), or null before the first resolution.</summary>
+        public WatchV1Identity CurrentIdentity
+        {
+            get { lock (_gate) { return _fence == null ? null : _fence.Clone(); } }
+        }
+
+        /// <summary>The identity tracker (built over the counting source); Task 11+ heartbeat wiring reuses it.</summary>
+        public WatchV1IdentityTracker Tracker
+        {
+            get { return _tracker; }
+        }
+
+        // ---- lifecycle ----
+
+        /// <summary>
+        /// Reads the trusted cache/high-water, resolves the identity and the
+        /// credentials, then either immediately Watches with the trusted ready tuple,
+        /// writes the identity-pending SafeBaseline and Watches with the empty tuple,
+        /// enters Legacy (explicit mode only here), or waits for secure provisioning
+        /// (no v1 request is EVER fabricated while the identity baseline or the
+        /// credentials are missing - generation 0/1 is never used as fencing
+        /// authority). Idempotent; a Stopped supervisor never restarts.
+        /// </summary>
+        public void Start()
+        {
+            lock (_gate)
+            {
+                if (_state != WatchV1SupervisorState.Starting) return;
+                if (_config.ExplicitLegacy)
+                {
+                    _state = WatchV1SupervisorState.Legacy;
+                    _log.Info("watch supervisor: explicit legacy mode; the 30 s pull path owns the policy");
+                    return;
+                }
+                _log.Info("watch supervisor starting");
+                ObserveIdentityForEngage();
+            }
+        }
+
+        /// <summary>
+        /// Stops: aborts the in-flight request (its local completion callbacks are
+        /// invalidated), disarms every scheduled action and never reconnects. The
+        /// tracked attempt's Aborted completion is shutdown bookkeeping only.
+        /// </summary>
+        public void Stop()
+        {
+            lock (_gate)
+            {
+                if (_state == WatchV1SupervisorState.Stopped) return;
+                _state = WatchV1SupervisorState.Stopped;
+                _due.Clear();
+                Rearm();
+                if (_transport != null)
+                {
+                    try { _transport.AbortCurrent(); } catch (Exception) { }
+                }
+                _log.Info("watch supervisor stopped");
+            }
+        }
+
+        /// <summary>
+        /// The session-change entry (logon/logoff/unlock/RDP connect/disconnect
+        /// all land here): re-resolves the identity and enters the pending flow ONLY
+        /// when the normalized identity actually changed - a same-identity unlock
+        /// or reconnect never manufactures a revision. An unresolved source never
+        /// advances/persists and never churns the SafeBaseline.
+        /// </summary>
+        public void OnIdentityChanged()
+        {
+            lock (_gate) { ObserveIdentity(); }
+        }
+
+        // ---- identity resolution ----
+
+        private void ObserveIdentityForEngage()
+        {
+            long before = _sourceProbe.UnresolvedCount;
+            WatchV1Identity observed = _tracker.ReadCurrent();
+            if (_sourceProbe.UnresolvedCount > before)
+            {
+                NoteUnresolvedRead();
+                EngageNeedsProvisioning("identity-unresolved");
+                return;
+            }
+            NoteResolvedRead();
+            Engage(observed);
+        }
+
+        private void ObserveIdentity()
+        {
+            if (_state == WatchV1SupervisorState.Stopped
+                || _state == WatchV1SupervisorState.Legacy
+                || _state == WatchV1SupervisorState.Revoked)
+            {
+                return;   // Legacy/Revoked make no identity-pending guarantees
+            }
+            long before = _sourceProbe.UnresolvedCount;
+            WatchV1Identity observed = _tracker.ReadCurrent();
+            if (_sourceProbe.UnresolvedCount > before)
+            {
+                NoteUnresolvedRead();   // metric + the one-shot 5-minute alarm
+                return;
+            }
+            NoteResolvedRead();
+            if (!Engaged)
+            {
+                ObserveIdentityForEngage();   // a resolved read while waiting: try to engage now
+                return;
+            }
+            if (observed == null || !observed.Provisioned || observed.IdentityGeneration < 1) return;
+            if (SameFenceGeneration(_fence, observed)) return;   // same-identity unlock: no revision
+            BeginPending(observed);
+        }
+
+        private void NoteUnresolvedRead()
+        {
+            if (_unresolvedStartMs < 0)
+            {
+                _unresolvedStartMs = _uptime.UptimeMs;
+                _unresolvedAlerted = false;
+                AddDue(DueUnresolvedAlertCheck, _unresolvedStartMs + UnresolvedAlertMs);
+                _log.Info("watch identity source unresolved; the session fence is paused");
+            }
+        }
+
+        private void NoteResolvedRead()
+        {
+            _unresolvedStartMs = -1;
+            _unresolvedAlerted = false;
+        }
+
+        private void RunUnresolvedAlertCheck()
+        {
+            if (_unresolvedStartMs >= 0 && !_unresolvedAlerted)
+            {
+                _unresolvedAlerted = true;
+                _log.Alarm("watch identity source unresolved for over 5 continuous minutes; sessions fence is paused");
+            }
+        }
+
+        // ---- engagement ----
+
+        private bool Engaged
+        {
+            get
+            {
+                return _transport != null
+                    && (_state == WatchV1SupervisorState.Watching
+                        || _state == WatchV1SupervisorState.IdentityPending
+                        || _state == WatchV1SupervisorState.VersionFallback);
+            }
+        }
+
+        private void EngageNeedsProvisioning(string reason)
+        {
+            if (!_needsProvisioning)
+            {
+                _needsProvisioning = true;
+                _log.Info("watch supervisor waiting for secure provisioning: " + reason);
+            }
+            AddDue(DuePollCredentials, _uptime.UptimeMs + ProvisioningPollMs);
+        }
+
+        private void PollCredentials()
+        {
+            if (Engaged || _state == WatchV1SupervisorState.Stopped
+                || _state == WatchV1SupervisorState.Legacy
+                || _state == WatchV1SupervisorState.Revoked)
+            {
+                return;
+            }
+            ObserveIdentityForEngage();   // at most one poll per 30 s (the due action is single-instance)
+        }
+
+        private void Engage(WatchV1Identity observed)
+        {
+            if (Engaged) return;
+            if (observed == null || !observed.Provisioned || observed.IdentityGeneration < 1)
+            {
+                EngageNeedsProvisioning("identity-baseline");
+                return;
+            }
+            WatchV1Credential credential = TryReadCredentials();
+            if (credential == null)
+            {
+                EngageNeedsProvisioning("credentials");
+                return;
+            }
+            IWatchV1Transport transport;
+            try
+            {
+                transport = _transportFactory.Create(credential);
+            }
+            catch (Exception ex)
+            {
+                _log.Info("watch transport creation failed: " + ex.GetType().Name);
+                EngageNeedsProvisioning("transport");
+                return;
+            }
+            _transport = transport;
+            _credential = credential;
+            _needsProvisioning = false;
+            WatchV1CacheSnapshot cache = ReadVerifiedCache();
+            if (cache != null && IsV1ReadySource(cache.Source)) _v1TrustEstablished = true;
+            if (cache != null && cache.State == WatchV1CacheState.Revoked
+                && cache.IdentityGeneration == observed.IdentityGeneration)
+            {
+                // still revoked for the CURRENT identity: only secure reprovisioning
+                // (Task 14) can change the identity/generation and leave this state
+                _fence = observed.Clone();
+                _state = WatchV1SupervisorState.Revoked;
+                _log.Info("watch supervisor: local cache revoked for the current identity; waiting for reprovisioning");
+                return;
+            }
+            bool readyForFence = cache != null
+                && cache.State == WatchV1CacheState.Ready
+                && IsV1ReadySource(cache.Source)
+                && cache.IdentityGeneration == observed.IdentityGeneration;
+            if (readyForFence)
+            {
+                // usable Watch trust: watch immediately with the full tuple
+                _fence = observed.Clone();
+                _applied = TupleFromSnapshot(cache);
+                _state = WatchV1SupervisorState.Watching;
+                _log.Info("watch supervisor engaged: watching with the trusted ready tuple");
+                BeginOp(OpWatch);
+                return;
+            }
+            // no usable v1 tuple for the current fence: identity-pending (the fixed
+            // order is baseline write BEFORE the first request, then the empty-tuple
+            // watch - spec 8.4 / 10.1)
+            BeginPending(observed);
+        }
+
+        /// <summary>
+        /// Enters identity-pending: abort the local old request, advance the fence,
+        /// write the SafeBaseline (BEFORE any new-identity request), then request with
+        /// the EMPTY applied tuple until a signed 200 for the new identity with an
+        /// independently verified hash arrives. A 204 can never clear pending.
+        /// </summary>
+        private void BeginPending(WatchV1Identity newIdentity)
+        {
+            // cancel the local old request first: its late completion is a stale drop
+            if (_inFlight != null)
+            {
+                _inFlight = null;
+                if (_transport != null)
+                {
+                    try { _transport.AbortCurrent(); } catch (Exception) { }
+                }
+            }
+            _fence = newIdentity.Clone();
+            _applied = EmptyTuple();
+            _probeValid = 0;
+            try
+            {
+                _cacheWriter.WriteIdentityPending(_fence, _lastEndpointIp);
+            }
+            catch (Exception ex)
+            {
+                // the HKLM baseline write failed: alarm (the consumers keep the old
+                // wire) and still converge through the network - the ready write is a
+                // separate, later write
+                _log.Alarm("watch identity-pending SafeBaseline write failed: " + ex.GetType().Name);
+            }
+            _state = WatchV1SupervisorState.IdentityPending;
+            _log.Info("watch supervisor: identity changed; identity-pending SafeBaseline written");
+            RunNextPolicyOperation();
+        }
+
+        /// <summary>
+        /// A signed endpoint_rebind_required (spec 6.4): the endpoint change is real
+        /// but invisible to the local source, so a FORCED Advance. While the source is
+        /// unresolved the advance retries with the shared backoff until the generation
+        /// ACTUALLY increases - an unresolved advance is never treated as success.
+        /// </summary>
+        private void EnterPendingViaAdvance()
+        {
+            long fenceGeneration = _fence == null ? 0 : _fence.IdentityGeneration;
+            long before = _sourceProbe.UnresolvedCount;
+            WatchV1Identity advanced = _tracker.Advance();
+            bool unresolved = _sourceProbe.UnresolvedCount > before;
+            if (unresolved)
+            {
+                NoteUnresolvedRead();
+            }
+            else
+            {
+                NoteResolvedRead();
+            }
+            if (!unresolved && advanced != null && advanced.Provisioned
+                && advanced.IdentityGeneration > fenceGeneration)
+            {
+                BeginPending(advanced);
+                return;
+            }
+            if (!unresolved && advanced != null && !advanced.Provisioned)
+            {
+                if (!Engaged) EngageNeedsProvisioning("identity-baseline");
+                return;
+            }
+            _consecFailures++;
+            long delay = ApplyProvisioningFloor(BackoffDelay(_consecFailures));
+            AddDue(DueRetryAdvance, _uptime.UptimeMs + delay);
+        }
+
+        // ---- the policy operation cycle ----
+
+        private void RunNextPolicyOperation()
+        {
+            if (_inFlight != null) return;   // at most one policy network operation in flight
+            if (_state == WatchV1SupervisorState.Stopped
+                || _state == WatchV1SupervisorState.Legacy
+                || _state == WatchV1SupervisorState.Revoked)
+            {
+                return;
+            }
+            if (_transport == null || _fence == null) return;
+            if (_degraded)
+            {
+                if (_probeValid > 0)
+                {
+                    BeginOp(OpWatchProbe);   // recovery hold: stay in Watch until three valid responses
+                    return;
+                }
+                if (_nextProbeDueMs >= 0 && _uptime.UptimeMs >= _nextProbeDueMs)
+                {
+                    _nextProbeDueMs = -1;
+                    BeginOp(OpWatchProbe);
+                    return;
+                }
+                BeginOp(OpVersion);
+                return;
+            }
+            BeginOp(OpWatch);   // Watching (full tuple) or IdentityPending (empty tuple)
+        }
+
+        private WatchV1TransportCall BuildCall(int opKind)
+        {
+            WatchV1TransportCall call = new WatchV1TransportCall();
+            call.Method = "GET";
+            call.UrlBase = _config.UrlBase;
+            call.DeviceId = _fence.DeviceId;
+            call.Hostname = _fence.Hostname;
+            call.Username = _fence.Username;
+            call.SessionId = _fence.SessionId;
+            call.LogonId = _fence.LogonId;
+            call.IdentityGeneration = _fence.IdentityGeneration;
+            call.AppliedTuple = CloneTuple(_applied);
+            if (opKind == OpWatch || opKind == OpWatchProbe)
+            {
+                call.Path = WatchPath;
+                call.TimeoutMs = _config.WatchTimeoutMs;
+            }
+            else if (opKind == OpVersion)
+            {
+                call.Path = VersionPath;
+                call.TimeoutMs = 0;
+            }
+            else
+            {
+                call.Path = FullPolicyPath;
+                call.TimeoutMs = 0;
+            }
+            call.Body = new byte[0];
+            return call;
+        }
+
+        private void BeginOp(int opKind)
+        {
+            if (_inFlight != null || _transport == null || _fence == null) return;
+            WatchV1TransportCall call = BuildCall(opKind);
+            WatchV1Attempt attempt;
+            try
+            {
+                attempt = _transport.Begin(call, OnTransportCompleted);
+            }
+            catch (Exception ex)
+            {
+                // a synchronous Begin failure (argument validation, wire creation):
+                // shared backoff, never a crash and never a concurrent Begin
+                RecordLocalFailure("begin-failed:" + ex.GetType().Name);
+                return;
+            }
+            _inFlight = new InFlightOp(attempt, call, opKind, _fence.Clone());
+        }
+
+        /// <summary>The single transport completion entry point.</summary>
+        private void OnTransportCompleted(WatchV1AttemptCompletion completion)
+        {
+            lock (_gate)
+            {
+                if (_state == WatchV1SupervisorState.Stopped)
+                {
+                    // shutdown bookkeeping: local completion callbacks are invalidated
+                    if (_inFlight != null && object.ReferenceEquals(_inFlight.Attempt, completion.Attempt))
+                    {
+                        _inFlight = null;
+                        _abortedAtStop++;
+                    }
+                    else
+                    {
+                        _staleDrops++;
+                    }
+                    return;
+                }
+                InFlightOp op = _inFlight;
+                if (op == null || !object.ReferenceEquals(op.Attempt, completion.Attempt))
+                {
+                    // a late/superseded callback: metric only, never any state change
+                    _staleDrops++;
+                    return;
+                }
+                _inFlight = null;
+                if (!completion.IsCurrent
+                    && completion.Kind != WatchV1CompletionKind.Timeout
+                    && completion.Kind != WatchV1CompletionKind.Aborted)
+                {
+                    // Task 9 contract: Timeout/Aborted of the tracked attempt are
+                    // handled terminals even with IsCurrent == false; every content
+                    // kind with IsCurrent == false is a stale drop. A tracked content
+                    // kind can never legitimately arrive not current; treat the
+                    // impossible case as a bounded failure so the machine never stalls.
+                    _staleDrops++;
+                    RecordLocalFailure("tracked-not-current");
+                    return;
+                }
+                HandleTerminal(op, completion);
+            }
+        }
+
+        private void HandleTerminal(InFlightOp op, WatchV1AttemptCompletion completion)
+        {
+            switch (completion.Kind)
+            {
+                case WatchV1CompletionKind.Timeout:
+                    // the transport's total-timeout timer terminal: shared backoff,
+                    // next attempt - handled regardless of IsCurrent
+                    RecordFailure(op, FailureNetwork, "timeout");
+                    return;
+                case WatchV1CompletionKind.Aborted:
+                    // an explicit abort of the TRACKED attempt can only be ours (the
+                    // pending flow untracks before aborting; Stop handled above)
+                    RecordFailure(op, FailureNetwork, "aborted");
+                    return;
+                case WatchV1CompletionKind.NetworkFailure:
+                    RecordFailure(op, FailureNetwork, "network");
+                    return;
+                case WatchV1CompletionKind.Unsigned:
+                    HandleUnsigned(op, completion);
+                    return;
+                case WatchV1CompletionKind.InvalidResponse:
+                    RecordFailure(op, FailureInvalid, "invalid:" + completion.InvalidReason);
+                    return;
+                case WatchV1CompletionKind.ValidResponse:
+                    HandleValid(op, completion);
+                    return;
+            }
+        }
+
+        private void HandleValid(InFlightOp op, WatchV1AttemptCompletion completion)
+        {
+            WatchV1ValidatedResponse response = completion.Response;
+            if (response == null)
+            {
+                RecordFailure(op, FailureNetwork, "valid-null");
+                return;
+            }
+            // any signed, schema-valid response proves the server speaks v1: from
+            // here on an unsigned 404/401 can never enter Legacy (spec 6.3/10.2)
+            _v1TrustEstablished = true;
+            if (response.Status == 200)
+            {
+                Handle200(op, response);
+                return;
+            }
+            if (response.Status == 204)
+            {
+                Handle204(op, response);
+                return;
+            }
+            HandleSignedError(op, response);
+        }
+
+        private void Handle200(InFlightOp op, WatchV1ValidatedResponse response)
+        {
+            if (op.OpKind == OpVersion)
+            {
+                if (SameTuple(response.Tuple, op.Call.AppliedTuple))
+                {
+                    // healthy version poll: same tuple - health metrics only, the next
+                    // poll waits uniform 2000..5000 ms
+                    ResetFailureChains();
+                    ScheduleNextOperation(HealthyVersionDelay());
+                }
+                else
+                {
+                    // a different tuple: immediately fetch the full snapshot through the
+                    // SAME authenticated v1 full-policy endpoint (never traded for a
+                    // Watch); re-entrant Begin from the completion callback is legal
+                    ResetFailureChains();
+                    BeginOp(OpFullPolicy);
+                }
+                return;
+            }
+            if (op.OpKind == OpFullPolicy)
+            {
+                if (WriteReadyFromResponse(op, response, "version-poll"))
+                {
+                    ResetFailureChains();
+                    _lastEndpointIp = response.RemoteEndpointIp == null ? "" : response.RemoteEndpointIp;
+                    _applied = CloneTuple(response.Tuple);
+                    if (_state == WatchV1SupervisorState.IdentityPending)
+                        _state = _degraded ? WatchV1SupervisorState.VersionFallback : WatchV1SupervisorState.Watching;
+                    ScheduleNextOperation(HealthyVersionDelay());
+                }
+                else
+                {
+                    RecordFailure(op, FailureInvalid, "ready-rejected");
+                }
+                return;
+            }
+            HandleWatch200(op, response);
+        }
+
+        private void HandleWatch200(InFlightOp op, WatchV1ValidatedResponse response)
+        {
+            // independent NGPOL1/SHA-256 verification: the validator recomputed the
+            // hash from the flat; a 200 whose recomputed hash disagrees with the
+            // signed tuple is never accepted (spec 7.1)
+            if (!string.Equals(response.RecomputedEffectiveHash, response.Tuple.EffectiveHash, StringComparison.Ordinal))
+            {
+                RecordFailure(op, FailureInvalid, "hash-mismatch");
+                return;
+            }
+            if (!WriteReadyFromResponse(op, response, "watch"))
+            {
+                RecordFailure(op, FailureInvalid, "ready-rejected");
+                return;
+            }
+            ResetFailureChains();
+            _lastEndpointIp = response.RemoteEndpointIp == null ? "" : response.RemoteEndpointIp;
+            bool wasPending = _state == WatchV1SupervisorState.IdentityPending;
+            if (op.OpKind == OpWatchProbe)
+            {
+                _probeValid++;
+                if (_probeValid >= WatchRecoveryValidResponses)
+                {
+                    // three consecutive valid 200/204 watch responses exit the fallback
+                    ExitFallback();
+                }
+            }
+            _applied = CloneTuple(response.Tuple);
+            if (_state != WatchV1SupervisorState.Revoked && _state != WatchV1SupervisorState.Legacy)
+                _state = _degraded ? WatchV1SupervisorState.VersionFallback : WatchV1SupervisorState.Watching;
+            if (wasPending)
+                _log.Info("watch supervisor: identity converged ready");
+            // a valid 200 writes the cache and immediately builds the next watch
+            // (spec 8.1); in the recovery hold the next watch stays a probe
+            BeginOp(_degraded ? OpWatchProbe : OpWatch);
+        }
+
+        private void Handle204(InFlightOp op, WatchV1ValidatedResponse response)
+        {
+            if (_state == WatchV1SupervisorState.IdentityPending)
+            {
+                // a 204 can never clear identity-pending (spec 7.2): protocol error
+                RecordFailure(op, FailureInvalid, "pending-204");
+                return;
+            }
+            ResetFailureChains();
+            if (op.OpKind == OpWatch || op.OpKind == OpWatchProbe)
+            {
+                if (op.OpKind == OpWatchProbe)
+                {
+                    _probeValid++;
+                    if (_probeValid >= WatchRecoveryValidResponses) ExitFallback();
+                }
+                // a valid 204 staggers the reconnect uniformly 200..1000 ms
+                ScheduleNextOperation(StaggerDelay());
+                return;
+            }
+            // a 204 on version/full: treat as the same-tuple healthy poll
+            ScheduleNextOperation(HealthyVersionDelay());
+        }
+
+        private void HandleSignedError(InFlightOp op, WatchV1ValidatedResponse response)
+        {
+            string code = response.ErrorCode == null ? "" : response.ErrorCode;
+            if (response.Status == 401 && string.Equals(code, "clock_skew", StringComparison.Ordinal))
+            {
+                // the transport already fed the signed time sample; retry with a fresh
+                // nonce/requestId after the 1 s sample spacing, bounded by the failure
+                // chain so a hostile clock_skew loop cannot spin
+                RecordFailure(op, FailureAuth, "clock_skew", ClockSkewRetryMs);
+                return;
+            }
+            if (string.Equals(code, "signature_invalid", StringComparison.Ordinal)
+                || string.Equals(code, "nonce_replay", StringComparison.Ordinal)
+                || string.Equals(code, "unknown_key", StringComparison.Ordinal))
+            {
+                OnCredentialFailure(code);
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "device_revoked", StringComparison.Ordinal))
+            {
+                EnterRevoked(op, response);
+                return;
+            }
+            if (string.Equals(code, "identity_forbidden", StringComparison.Ordinal)
+                || string.Equals(code, "endpoint_forbidden", StringComparison.Ordinal)
+                || string.Equals(code, "stale_identity", StringComparison.Ordinal)
+                || string.Equals(code, "identity_conflict", StringComparison.Ordinal))
+            {
+                // cancel this identity's request semantics and re-read the local state;
+                // a REAL identity change enters the pending flow inside ObserveIdentity
+                ObserveIdentity();
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "endpoint_rebind_required", StringComparison.Ordinal))
+            {
+                EnterPendingViaAdvance();
+                return;
+            }
+            if (string.Equals(code, "watch_replaced", StringComparison.Ordinal)
+                || string.Equals(code, "watch_owned", StringComparison.Ordinal)
+                || string.Equals(code, "stale_request", StringComparison.Ordinal))
+            {
+                // single-instance arbitration is an operations issue: shared backoff,
+                // never alternate 409s (spec 6.4)
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "too_large", StringComparison.Ordinal))
+            {
+                _log.Alarm("watch request rejected as too large; no automatic enlargement");
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "overloaded", StringComparison.Ordinal)
+                || string.Equals(code, "replacement_rate", StringComparison.Ordinal))
+            {
+                // one 429 enters version fallback; honor the signed Retry-After with
+                // 0..20% jitter, clamped to 60 s
+                _consecFailures++;
+                if (op.OpKind == OpWatchProbe) ResetProbeAfterFailure();
+                EnterFallback();
+                long delay = ApplyProvisioningFloor(RetryAfterDelay(response.RetryAfterMs));
+                ScheduleNextOperation(delay);
+                _log.Info("watch 429 " + code + "; honoring the signed Retry-After");
+                return;
+            }
+            if (string.Equals(code, "unavailable", StringComparison.Ordinal)
+                || string.Equals(code, "maintenance", StringComparison.Ordinal))
+            {
+                // maintenance/unavailable: enter the fallback and keep the trusted policy
+                EnterFallback();
+                RecordFailure(op, FailureNetwork, code);
+                return;
+            }
+            if (string.Equals(code, "bad_request", StringComparison.Ordinal)
+                || string.Equals(code, "timeout_out_of_range", StringComparison.Ordinal))
+            {
+                // a schema rejection needs a configuration repair: no tight retry; alarm once per episode
+                if (_consecFailures >= 2 && !_configErrorAlarmRaised)
+                {
+                    _configErrorAlarmRaised = true;
+                    _log.Alarm("watch rejected the request schema repeatedly; the configuration needs repair");
+                }
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "route_unavailable", StringComparison.Ordinal))
+            {
+                // a SIGNED 404 is a v1 server that cannot route: bounded failure, never Legacy
+                RecordFailure(op, FailureNetwork, code);
+                return;
+            }
+            RecordFailure(op, FailureAuth, "signed-" + response.Status);
+        }
+
+        private void HandleUnsigned(InFlightOp op, WatchV1AttemptCompletion completion)
+        {
+            // an unsigned response is an UNTRUSTED network failure (spec 6.3): it can
+            // never supply time, revision, identity or credential instructions and it
+            // never writes the cache state
+            if (completion.Status == 401)
+            {
+                // an unsigned unknown-key 401: still a credential failure - bounded
+                // retry and a request for secure reprovisioning (spec 6.4)
+                OnCredentialFailure("unknown_key_unsigned");
+                RecordFailure(op, FailureNetwork, "unsigned-401");
+                return;
+            }
+            if (completion.Status == 404 && !_v1TrustEstablished && _config.AllowLegacyInitial)
+            {
+                // only the FIRST migration with allowLegacy may treat an unsigned 404
+                // as an old server (spec 6.3/10.2); once v1 is verified, never again
+                EnterLegacy();
+                return;
+            }
+            RecordFailure(op, FailureNetwork, "unsigned-" + completion.Status);
+        }
+
+        private void OnCredentialFailure(string reason)
+        {
+            _consecCredentialFailures++;
+            WatchV1Credential fresh = TryReadCredentials();
+            if (fresh != null && !SameCredential(fresh, _credential))
+            {
+                // rotated credentials: rebuild the transport over the new key; a fresh
+                // clientWatchId rebinds through the server's owner rules
+                try
+                {
+                    _transport = _transportFactory.Create(fresh);
+                    _credential = fresh;
+                    _consecCredentialFailures = 0;
+                    if (_needsProvisioning)
+                    {
+                        _needsProvisioning = false;
+                        _log.Info("watch credentials rotated; provisioning state cleared");
+                    }
+                    _log.Info("watch credential rotated after " + reason);
+                }
+                catch (Exception ex)
+                {
+                    _log.Info("watch transport rebuild failed: " + ex.GetType().Name);
+                }
+            }
+            if (_consecCredentialFailures == CredentialFailureThreshold && !_needsProvisioning)
+            {
+                // spec 8.2.5: the tenth persistent credential failure marks
+                // NeedsProvisioning and alarms ONCE; the ready cache keeps the last
+                // trusted same-identity policy and pending keeps the SafeBaseline
+                _needsProvisioning = true;
+                _log.Alarm("watch credential failures persist; device marked needs-provisioning");
+            }
+        }
+
+        private void EnterFallback()
+        {
+            if (_degraded) return;
+            _degraded = true;
+            _probeValid = 0;
+            _nextProbeDueMs = _uptime.UptimeMs + Uniform(ProbeMinMs, ProbeMaxMs);
+            if (_state == WatchV1SupervisorState.Watching) _state = WatchV1SupervisorState.VersionFallback;
+            _log.Info("watch entered the bounded version fallback");
+        }
+
+        private void ExitFallback()
+        {
+            if (!_degraded) return;
+            _degraded = false;
+            _probeValid = 0;
+            _nextProbeDueMs = -1;
+            if (_state == WatchV1SupervisorState.VersionFallback) _state = WatchV1SupervisorState.Watching;
+            _log.Info("watch recovered: three consecutive valid watch responses");
+        }
+
+        private void ResetProbeAfterFailure()
+        {
+            _probeValid = 0;
+            _nextProbeDueMs = _uptime.UptimeMs + Uniform(ProbeMinMs, ProbeMaxMs);
+        }
+
+        private void EnterRevoked(InFlightOp op, WatchV1ValidatedResponse response)
+        {
+            string endpointIp = response.RemoteEndpointIp == null ? _lastEndpointIp : response.RemoteEndpointIp;
+            try
+            {
+                WatchV1CacheWriteResult result = _cacheWriter.WriteRevoked(op.Identity, endpointIp);
+                if (result == WatchV1CacheWriteResult.Rejected)
+                    _log.Alarm("watch revoked SafeBaseline write rejected by anti-rollback");
+            }
+            catch (Exception ex)
+            {
+                _log.Alarm("watch revoked SafeBaseline write failed: " + ex.GetType().Name);
+            }
+            _lastEndpointIp = endpointIp;
+            _degraded = false;
+            _probeValid = 0;
+            _nextProbeDueMs = -1;
+            _due.Clear();
+            Rearm();
+            _inFlight = null;
+            _state = WatchV1SupervisorState.Revoked;
+            _log.Alarm("watch device revoked: policy requests stopped until secure reprovisioning");
+        }
+
+        private void EnterLegacy()
+        {
+            if (_inFlight != null)
+            {
+                _inFlight = null;
+                if (_transport != null)
+                {
+                    try { _transport.AbortCurrent(); } catch (Exception) { }
+                }
+            }
+            _degraded = false;
+            _probeValid = 0;
+            _nextProbeDueMs = -1;
+            _due.Clear();
+            Rearm();
+            _state = WatchV1SupervisorState.Legacy;
+            _log.Info("watch v1 unavailable on an old server; supervisor entered legacy mode");
+        }
+
+        private bool WriteReadyFromResponse(InFlightOp op, WatchV1ValidatedResponse response, string source)
+        {
+            try
+            {
+                WatchV1CacheWriteResult result = _cacheWriter.WriteReady(
+                    response.Tuple.PolicyId, response.Tuple.EffectiveRev, response.Tuple.EffectiveHash,
+                    response.Kv, op.Identity, response.RemoteEndpointIp, source);
+                if (result == WatchV1CacheWriteResult.Rejected)
+                {
+                    _log.Alarm("watch ready cache write rejected by the anti-rollback fence");
+                    return false;
+                }
+                return true;   // Written, or Unchanged for a true duplicate (same tuple+identity)
+            }
+            catch (Exception ex)
+            {
+                _log.Alarm("watch ready cache write failed: " + ex.GetType().Name);
+                return false;
+            }
+        }
+
+        // ---- failure bookkeeping and delays ----
+
+        private void RecordFailure(InFlightOp op, int failureClass, string reason)
+        {
+            RecordFailure(op, failureClass, reason, -1);
+        }
+
+        private void RecordFailure(InFlightOp op, int failureClass, string reason, long delayOverride)
+        {
+            _consecFailures++;
+            if (failureClass == FailureInvalid) _consecInvalid++;
+            if (op != null && op.OpKind == OpWatchProbe) ResetProbeAfterFailure();
+            if (!_degraded
+                && (_consecFailures >= FallbackFailureThreshold || _consecInvalid >= FallbackInvalidThreshold))
+            {
+                EnterFallback();
+            }
+            long delay = delayOverride >= 0 ? delayOverride : BackoffDelay(_consecFailures);
+            ScheduleNextOperation(delay);
+            _log.Info("watch attempt failed: " + reason + " (consecutive " + _consecFailures + ")");
+        }
+
+        /// <summary>A failure with no completed operation (a synchronous Begin failure).</summary>
+        private void RecordLocalFailure(string reason)
+        {
+            _consecFailures++;
+            if (!_degraded
+                && (_consecFailures >= FallbackFailureThreshold || _consecInvalid >= FallbackInvalidThreshold))
+            {
+                EnterFallback();
+            }
+            ScheduleNextOperation(ApplyProvisioningFloor(BackoffDelay(_consecFailures)));
+            _log.Info("watch attempt failed: " + reason);
+        }
+
+        private void ResetFailureChains()
+        {
+            _consecFailures = 0;
+            _consecInvalid = 0;
+            _consecCredentialFailures = 0;
+            _configErrorAlarmRaised = false;
+            if (_needsProvisioning && Engaged)
+            {
+                _needsProvisioning = false;
+                _log.Info("watch recovered by a valid response; provisioning state cleared");
+            }
+        }
+
+        private long ApplyProvisioningFloor(long delayMs)
+        {
+            // while NeedsProvisioning the automatic requests never exceed one per 30 s
+            return _needsProvisioning && delayMs < ProvisioningPollMs ? ProvisioningPollMs : delayMs;
+        }
+
+        private long BackoffDelay(int step)
+        {
+            long basis = step <= 0 ? SharedBackoffMs[0]
+                : step <= SharedBackoffMs.Length ? SharedBackoffMs[step - 1]
+                : SharedBackoffMs[SharedBackoffMs.Length - 1];
+            long delay = (long)Math.Round(basis * JitterFactor());
+            if (delay > BackoffMaxMs) delay = BackoffMaxMs;
+            if (delay < 1) delay = 1;
+            return delay;
+        }
+
+        private double JitterFactor()
+        {
+            return 0.8 + (2.0 * BackoffJitter) * NextUnit();
+        }
+
+        private long RetryAfterDelay(long retryAfterMs)
+        {
+            if (retryAfterMs < 1000) return BackoffDelay(_consecFailures);   // malformed: the shared backoff
+            long delay = (long)Math.Round(retryAfterMs * (1.0 + RetryAfterJitter * NextUnit()));
+            if (delay > RetryAfterMaxMs) delay = RetryAfterMaxMs;
+            if (delay < 1) delay = 1;
+            return delay;
+        }
+
+        private long HealthyVersionDelay()
+        {
+            return Uniform(HealthyVersionMinMs, HealthyVersionMaxMs);
+        }
+
+        private long StaggerDelay()
+        {
+            return Uniform(StaggerMinMs, StaggerMaxMs);
+        }
+
+        private long Uniform(long minInclusive, long maxInclusive)
+        {
+            if (maxInclusive < minInclusive) maxInclusive = minInclusive;
+            double unit = NextUnit();
+            long value = minInclusive + (long)Math.Floor(unit * (double)(maxInclusive - minInclusive + 1));
+            if (value > maxInclusive) value = maxInclusive;
+            return value;
+        }
+
+        private double NextUnit()
+        {
+            try { return _random.NextUnit(); }
+            catch (Exception) { return 0.5; }
+        }
+
+        private void ScheduleNextOperation(long delayMs)
+        {
+            if (delayMs < 1) delayMs = 1;
+            delayMs = ApplyProvisioningFloor(delayMs);
+            long due = _uptime.UptimeMs + delayMs;
+            // never schedule the next poll past a DUE watch probe: the probe must be
+            // able to preempt the version cycle without concurrent requests. While
+            // NeedsProvisioning the 30 s floor owns every automatic request instead.
+            if (!_needsProvisioning && _degraded && _probeValid == 0 && _nextProbeDueMs >= 0 && _nextProbeDueMs < due)
+                due = _nextProbeDueMs;
+            AddDue(DueNextOperation, due);
+        }
+
+        // ---- the due-action engine (one instance per action kind) ----
+
+        private void AddDue(int kind, long dueAtMs)
+        {
+            for (int i = 0; i < _due.Count; i++)
+            {
+                if (_due[i].Kind == kind)
+                {
+                    _due[i].DueAtMs = dueAtMs;
+                    Rearm();
+                    return;
+                }
+            }
+            _due.Add(new DueAction(kind, dueAtMs));
+            Rearm();
+        }
+
+        private void Rearm()
+        {
+            if (_state == WatchV1SupervisorState.Stopped
+                || _state == WatchV1SupervisorState.Legacy
+                || _state == WatchV1SupervisorState.Revoked)
+            {
+                _scheduler.Disarm();
+                return;
+            }
+            long earliest = -1;
+            for (int i = 0; i < _due.Count; i++)
+            {
+                if (earliest < 0 || _due[i].DueAtMs < earliest) earliest = _due[i].DueAtMs;
+            }
+            if (earliest < 0)
+            {
+                _scheduler.Disarm();
+                return;
+            }
+            long delay = earliest - _uptime.UptimeMs;
+            if (delay < 1) delay = 1;
+            _scheduler.Arm(delay);
+        }
+
+        private void OnScheduledFired()
+        {
+            lock (_gate) { RunDue(); }
+        }
+
+        private void RunDue()
+        {
+            // run every due action in due-time order; a RunAction only ever adds
+            // FUTURE work, so this loop always terminates (no tight loop)
+            while (true)
+            {
+                int index = -1;
+                long earliest = long.MaxValue;
+                for (int i = 0; i < _due.Count; i++)
+                {
+                    if (_due[i].DueAtMs <= _uptime.UptimeMs && _due[i].DueAtMs < earliest)
+                    {
+                        earliest = _due[i].DueAtMs;
+                        index = i;
+                    }
+                }
+                if (index < 0) break;
+                int kind = _due[index].Kind;
+                _due.RemoveAt(index);
+                RunAction(kind);
+            }
+            Rearm();
+        }
+
+        private void RunAction(int kind)
+        {
+            switch (kind)
+            {
+                case DueNextOperation: RunNextPolicyOperation(); return;
+                case DuePollCredentials: PollCredentials(); return;
+                case DueUnresolvedAlertCheck: RunUnresolvedAlertCheck(); return;
+                case DueRetryAdvance: EnterPendingViaAdvance(); return;
+            }
+        }
+
+        // ---- small helpers ----
+
+        private WatchV1CacheSnapshot ReadVerifiedCache()
+        {
+            try { return _cacheReader.ReadVerified(); }
+            catch (Exception) { return null; }
+        }
+
+        private WatchV1Credential TryReadCredentials()
+        {
+            try { return _credentials.TryRead(); }
+            catch (Exception) { return null; }
+        }
+
+        private static bool IsV1ReadySource(string source)
+        {
+            return string.Equals(source, "watch", StringComparison.Ordinal)
+                || string.Equals(source, "version-poll", StringComparison.Ordinal)
+                || string.Equals(source, "rebind", StringComparison.Ordinal);
+        }
+
+        private static bool SameFenceGeneration(WatchV1Identity a, WatchV1Identity b)
+        {
+            if (a == null || b == null) return a == b;
+            return a.IdentityGeneration == b.IdentityGeneration && a.SameFenceIdentity(b);
+        }
+
+        private static bool SameTuple(WatchV1Tuple a, WatchV1Tuple b)
+        {
+            if (a == null || b == null) return a == b;
+            return a.EffectiveRev == b.EffectiveRev
+                && string.Equals(a.PolicyId, b.PolicyId, StringComparison.Ordinal)
+                && string.Equals(a.EffectiveHash, b.EffectiveHash, StringComparison.Ordinal);
+        }
+
+        private static bool SameCredential(WatchV1Credential a, WatchV1Credential b)
+        {
+            if (a == null || b == null) return a == b;
+            if (!string.Equals(a.DeviceId, b.DeviceId, StringComparison.Ordinal)) return false;
+            if (!string.Equals(a.KeyId, b.KeyId, StringComparison.Ordinal)) return false;
+            if (a.Secret.Length != b.Secret.Length) return false;
+            for (int i = 0; i < a.Secret.Length; i++)
+            {
+                if (a.Secret[i] != b.Secret[i]) return false;
+            }
+            return true;
+        }
+
+        private static WatchV1Tuple EmptyTuple()
+        {
+            WatchV1Tuple tuple = new WatchV1Tuple();
+            tuple.PolicyId = "";
+            tuple.EffectiveRev = 0;
+            tuple.EffectiveHash = "";
+            return tuple;
+        }
+
+        private static WatchV1Tuple CloneTuple(WatchV1Tuple tuple)
+        {
+            WatchV1Tuple copy = new WatchV1Tuple();
+            if (tuple != null)
+            {
+                copy.PolicyId = tuple.PolicyId;
+                copy.EffectiveRev = tuple.EffectiveRev;
+                copy.EffectiveHash = tuple.EffectiveHash;
+            }
+            return copy;
+        }
+
+        private static WatchV1Tuple TupleFromSnapshot(WatchV1CacheSnapshot snapshot)
+        {
+            WatchV1Tuple tuple = new WatchV1Tuple();
+            tuple.PolicyId = snapshot.PolicyId;
+            tuple.EffectiveRev = snapshot.EffectiveRev;
+            tuple.EffectiveHash = snapshot.EffectiveHash;
+            return tuple;
         }
     }
 }

@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using NetGuard.Service;
 
 internal static class WatchV1ClientTests
 {
@@ -59,6 +60,19 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Transport_AbortInvalidatesCallbacks", "Transport", Transport_AbortInvalidatesCallbacks));
         tests.Add(new TestEntry("Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime", "Transport", Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime));
         tests.Add(new TestEntry("Transport_TenThousandOutOfOrderCompletionStorm", "Transport", Transport_TenThousandOutOfOrderCompletionStorm));
+        tests.Add(new TestEntry("Supervisor_SinglePolicyOperationInFlight", "Supervisor", Supervisor_SinglePolicyOperationInFlight));
+        tests.Add(new TestEntry("Supervisor_IdentityPendingWritesBaselineBeforeRequest", "Supervisor", Supervisor_IdentityPendingWritesBaselineBeforeRequest));
+        tests.Add(new TestEntry("Supervisor_204ReconnectJitterIs200To1000Ms", "Supervisor", Supervisor_204ReconnectJitterIs200To1000Ms));
+        tests.Add(new TestEntry("Supervisor_HealthyVersionPollsWithin2To5Seconds", "Supervisor", Supervisor_HealthyVersionPollsWithin2To5Seconds));
+        tests.Add(new TestEntry("Supervisor_FailuresShareBoundedBackoff", "Supervisor", Supervisor_FailuresShareBoundedBackoff));
+        tests.Add(new TestEntry("Supervisor_429HonorsSignedRetryAfter", "Supervisor", Supervisor_429HonorsSignedRetryAfter));
+        tests.Add(new TestEntry("Supervisor_TenthCredentialFailureMarksNeedsProvisioning", "Supervisor", Supervisor_TenthCredentialFailureMarksNeedsProvisioning));
+        tests.Add(new TestEntry("Supervisor_WatchRecoveryRequiresThreeValidResponses", "Supervisor", Supervisor_WatchRecoveryRequiresThreeValidResponses));
+        tests.Add(new TestEntry("Supervisor_Unsigned404CannotDowngradeEstablishedV1", "Supervisor", Supervisor_Unsigned404CannotDowngradeEstablishedV1));
+        tests.Add(new TestEntry("Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests", "Supervisor", Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests));
+        tests.Add(new TestEntry("Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts", "Supervisor", Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts));
+        tests.Add(new TestEntry("Supervisor_AdvanceRetriesUntilGenerationIncreases", "Supervisor", Supervisor_AdvanceRetriesUntilGenerationIncreases));
+        tests.Add(new TestEntry("Supervisor_TwentyFourHourSimulationHoldsInvariants", "Supervisor", Supervisor_TwentyFourHourSimulationHoldsInvariants));
         return tests;
     }
 
@@ -2403,6 +2417,17 @@ internal static class WatchV1ClientTests
             body, "application/json; charset=utf-8", false);
     }
 
+    /// <summary>A signed /api/policy/version 200 carrying an explicit tuple (the sim's
+    /// answer for a pending/empty-tuple poll: a different tuple triggers the immediate
+    /// authenticated full-policy fetch).</summary>
+    private static ScriptedWebResponse Version200Tuple(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev, string hash)
+    {
+        byte[] body = BuildVersionBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash);
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
     private static void Transport_Version200UsesVersionSchemaWithoutKvFlat()
     {
         TransportFixture fixture = new TransportFixture(new MemoryTimeStore());
@@ -2644,6 +2669,1258 @@ internal static class WatchV1ClientTests
         Expect(fixture.Transport.Correlation.RequestId == last.Id,
             "the correlation did not track the post-storm current attempt");
         Console.WriteLine("PASS Transport_TenThousandOutOfOrderCompletionStorm");
+    }
+
+    // ============== Task 10: Service Watch supervisor and bounded version fallback ==============
+
+    /// <summary>A settable identity source: the tests script identity switches and unresolved reads.</summary>
+    private sealed class SettableIdentitySource : IWatchV1IdentitySource
+    {
+        internal WatchV1Identity Current;
+        internal bool Unresolved;
+
+        public WatchV1Identity Read()
+        {
+            return Unresolved ? null : (Current == null ? null : Current.Clone());
+        }
+    }
+
+    private sealed class MemoryIdentityStore : IWatchV1IdentityStore
+    {
+        internal WatchV1Identity Record;
+        internal int Saves;
+
+        public WatchV1Identity Load() { return Record == null ? null : Record.Clone(); }
+        public void Save(WatchV1Identity identity) { Saves++; Record = identity.Clone(); }
+    }
+
+    private sealed class FixedCredentialProvider : IWatchV1CredentialProvider
+    {
+        internal WatchV1Credential Current;
+
+        public WatchV1Credential TryRead()
+        {
+            if (Current == null) return null;
+            WatchV1Credential copy = new WatchV1Credential();
+            copy.DeviceId = Current.DeviceId;
+            copy.KeyId = Current.KeyId;
+            copy.Secret = (byte[])Current.Secret.Clone();
+            return copy;
+        }
+    }
+
+    /// <summary>In-memory policy cache store that records every save into the shared event log.</summary>
+    private sealed class MemoryPolicyCacheStore : IWatchV1PolicyCacheStore
+    {
+        internal string Wire;
+        internal int Saves;
+        internal List<string> Events;
+
+        public string Load() { return Wire; }
+        public void Save(string wire)
+        {
+            Saves++;
+            Wire = wire;
+            if (Events != null) Events.Add("cache-save:" + Saves.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    /// <summary>Wraps the scripted wire and records every request creation into the shared event log.</summary>
+    private sealed class RecordingWire : IWatchV1HttpWire
+    {
+        internal readonly ScriptedWire Inner = new ScriptedWire();
+        internal readonly List<string> Events;
+
+        internal RecordingWire(List<string> events) { Events = events; }
+
+        public IWatchV1HttpRequest Create(string method, string url, long totalTimeoutMs)
+        {
+            Events.Add("request:" + url);
+            return Inner.Create(method, url, totalTimeoutMs);
+        }
+    }
+
+    private sealed class ScriptRandom : IWatchV1RandomSource
+    {
+        internal readonly Queue<double> Script = new Queue<double>();
+
+        public double NextUnit() { return Script.Count > 0 ? Script.Dequeue() : 0.5; }
+    }
+
+    private sealed class ScriptScheduler : IWatchV1Scheduler
+    {
+        internal WatchV1SchedulerFire OnFire;
+        internal readonly List<long> ArmedDelays = new List<long>();
+        internal long CurrentDelay = -1;
+        internal long DueAtMs = long.MaxValue;
+        private readonly IWatchV1UptimeClock _uptime;
+
+        internal ScriptScheduler(IWatchV1UptimeClock uptime) { _uptime = uptime; }
+
+        public void Arm(long delayMs)
+        {
+            ArmedDelays.Add(delayMs);
+            CurrentDelay = delayMs;
+            DueAtMs = _uptime.UptimeMs + delayMs;
+        }
+
+        public void Disarm() { CurrentDelay = -1; DueAtMs = long.MaxValue; }
+
+        internal bool Armed { get { return CurrentDelay >= 0; } }
+
+        internal void Fire()
+        {
+            long delay = CurrentDelay;
+            CurrentDelay = -1;
+            DueAtMs = long.MaxValue;
+            if (delay >= 0 && OnFire != null) OnFire();
+        }
+    }
+
+    private sealed class ScriptSchedulerFactory : IWatchV1SchedulerFactory
+    {
+        private readonly IWatchV1UptimeClock _uptime;
+        internal ScriptScheduler Scheduler;
+
+        internal ScriptSchedulerFactory(IWatchV1UptimeClock uptime) { _uptime = uptime; }
+
+        public IWatchV1Scheduler Create(WatchV1SchedulerFire onFire)
+        {
+            Scheduler = new ScriptScheduler(_uptime);
+            Scheduler.OnFire = onFire;
+            return Scheduler;
+        }
+    }
+
+    private sealed class RecordingLog : IWatchV1SupervisorLog
+    {
+        internal readonly List<string> Infos = new List<string>();
+        internal readonly List<string> Alarms = new List<string>();
+
+        public void Info(string message) { lock (Infos) { Infos.Add(message); } }
+        public void Alarm(string message) { lock (Alarms) { Alarms.Add(message); } }
+    }
+
+    /// <summary>
+    /// The transport the supervisor factory builds: records every Begin's attempt
+    /// and call (index-aligned with the scripted wire requests) so the tests can
+    /// build signed responses for CURRENT and for LATE superseded requests alike.
+    /// </summary>
+    private sealed class RecordingTransport : IWatchV1Transport
+    {
+        internal readonly IWatchV1Transport Inner;
+        internal readonly List<WatchV1Attempt> Attempts = new List<WatchV1Attempt>();
+        internal readonly List<WatchV1TransportCall> Calls = new List<WatchV1TransportCall>();
+
+        internal RecordingTransport(IWatchV1Transport inner) { Inner = inner; }
+
+        public WatchV1Correlation Correlation { get { return Inner.Correlation; } }
+        public WatchV1TimeRecovery Time { get { return Inner.Time; } }
+
+        public WatchV1Attempt Begin(WatchV1TransportCall call, WatchV1TransportCallback onCompleted)
+        {
+            WatchV1Attempt attempt = Inner.Begin(call, onCompleted);
+            Attempts.Add(attempt);
+            Calls.Add(call);
+            return attempt;
+        }
+
+        public void AbortCurrent() { Inner.AbortCurrent(); }
+    }
+
+    private sealed class SupervisorTransportFactory : IWatchV1TransportFactory
+    {
+        private readonly RecordingWire _wire;
+        private readonly ScriptWall _wall;
+        private readonly WatchV1TimeRecovery _time;
+        internal readonly List<RecordingTransport> Transports = new List<RecordingTransport>();
+
+        internal SupervisorTransportFactory(RecordingWire wire, ScriptWall wall, WatchV1TimeRecovery time)
+        {
+            _wire = wire;
+            _wall = wall;
+            _time = time;
+        }
+
+        internal RecordingTransport LastTransport { get { return Transports[Transports.Count - 1]; } }
+
+        public IWatchV1Transport Create(WatchV1Credential credential)
+        {
+            RecordingTransport transport = new RecordingTransport(
+                new WatchV1ApmTransport(_wire, credential.KeyId, credential.Secret, _wall, _time));
+            Transports.Add(transport);
+            return transport;
+        }
+    }
+
+    /// <summary>
+    /// One supervisor over fully scripted clocks, a scripted wire, memory stores and
+    /// a scriptable random source. Every scheduling decision is observed through the
+    /// ScriptScheduler's recorded Arm delays; every cache write and wire request is
+    /// observed in ORDER through the shared Events log.
+    /// </summary>
+    private sealed class SupervisorFixture
+    {
+        internal readonly List<string> Events = new List<string>();
+        internal readonly ScriptWall Wall = new ScriptWall();
+        internal readonly ScriptUptime Uptime = new ScriptUptime();
+        internal readonly ScriptedWire Wire;
+        internal readonly WatchV1TimeRecovery Time;
+        internal readonly SettableIdentitySource IdentitySource = new SettableIdentitySource();
+        internal readonly MemoryIdentityStore IdentityStore = new MemoryIdentityStore();
+        internal readonly MemoryPolicyCacheStore CacheStore = new MemoryPolicyCacheStore();
+        internal readonly WatchV1CacheWriter CacheWriter;
+        internal readonly WatchV1CacheReader CacheReader;
+        internal readonly FixedCredentialProvider Credentials = new FixedCredentialProvider();
+        internal readonly ScriptRandom Random = new ScriptRandom();
+        internal readonly ScriptSchedulerFactory SchedulerFactory;
+        internal readonly RecordingLog Log = new RecordingLog();
+        internal readonly WatchV1Supervisor Supervisor;
+        internal readonly SupervisorTransportFactory TransportFactory;
+
+        internal ScriptScheduler Scheduler { get { return SchedulerFactory.Scheduler; } }
+        internal RecordingTransport Transport { get { return TransportFactory.LastTransport; } }
+
+        internal SupervisorFixture(bool allowLegacyInitial, bool explicitLegacy)
+        {
+            Wall.Ms = TransportWallBase;
+            CacheStore.Events = Events;
+            RecordingWire wire = new RecordingWire(Events);
+            Wire = wire.Inner;
+            Time = new WatchV1TimeRecovery(Uptime, new MemoryTimeStore());
+            CacheWriter = new WatchV1CacheWriter(CacheStore, LocalPolicyKey(), null);
+            CacheReader = new WatchV1CacheReader(CacheStore, LocalPolicyKey());
+            WatchV1Credential credential = new WatchV1Credential();
+            credential.DeviceId = "PC-001";
+            credential.KeyId = "key-001";
+            credential.Secret = Secret();
+            Credentials.Current = credential;
+            TransportFactory = new SupervisorTransportFactory(wire, Wall, Time);
+            SchedulerFactory = new ScriptSchedulerFactory(Uptime);
+            WatchV1SupervisorConfig config = new WatchV1SupervisorConfig();
+            config.UrlBase = "http://127.254.1.7:8788";
+            config.WatchTimeoutMs = 28000;
+            config.AllowLegacyInitial = allowLegacyInitial;
+            config.ExplicitLegacy = explicitLegacy;
+            Supervisor = new WatchV1Supervisor(config, IdentitySource, IdentityStore, Credentials,
+                TransportFactory, CacheWriter, CacheReader, Uptime, Random, SchedulerFactory, Log);
+        }
+    }
+
+    private static SupervisorFixture NewSupervisorFixture()
+    {
+        return new SupervisorFixture(false, false);
+    }
+
+    private static WatchV1Identity SupIdentity(string username, long sessionId, long logonId, long generation)
+    {
+        WatchV1Identity identity = Id(username, sessionId, logonId);
+        identity.IdentityGeneration = generation;
+        identity.Provisioned = true;
+        return identity;
+    }
+
+    private static void SeedIdentity(SupervisorFixture fx, WatchV1Identity identity)
+    {
+        fx.IdentitySource.Current = identity.Clone();
+        fx.IdentityStore.Record = identity.Clone();
+    }
+
+    private static WatchV1Attempt AttemptOf(SupervisorFixture fx, int index)
+    {
+        return fx.Transport.Attempts[index];
+    }
+
+    private static WatchV1TransportCall CallOf(SupervisorFixture fx, int index)
+    {
+        return fx.Transport.Calls[index];
+    }
+
+    /// <summary>Advances the scripted clock to the armed due time and fires the scheduler.</summary>
+    private static void FireScheduler(SupervisorFixture fx)
+    {
+        if (!fx.Scheduler.Armed) return;
+        if (fx.Uptime.Ms < fx.Scheduler.DueAtMs) fx.Uptime.Ms = fx.Scheduler.DueAtMs;
+        fx.Scheduler.Fire();
+    }
+
+    private static WatchV1CacheSnapshot VerifiedCache(SupervisorFixture fx)
+    {
+        return fx.CacheReader.ReadVerified();
+    }
+
+    private static bool IsWatchRequest(ScriptedRequest request)
+    {
+        return request.Url.IndexOf("/api/policy/watch?", StringComparison.Ordinal) >= 0;
+    }
+
+    private static bool IsVersionRequest(ScriptedRequest request)
+    {
+        return request.Url.IndexOf("/api/policy/version?", StringComparison.Ordinal) >= 0;
+    }
+
+    private static void Supervisor_SinglePolicyOperationInFlight()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        // a fresh device with no trusted cache: identity-pending baseline first, then the empty-tuple watch
+        Expect(fx.Wire.Requests.Count == 1, "Start did not begin exactly one policy request");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "a fresh unprovisioned-cache device did not start identity-pending");
+        WatchV1CacheSnapshot pending = VerifiedCache(fx);
+        Expect(pending != null && pending.State == WatchV1CacheState.IdentityPending,
+            "Start did not write the identity-pending baseline before the request");
+        Expect(string.Equals(pending.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "Start did not write the exact fixed SafeBaseline");
+
+        // scheduled actions firing while one request is in flight must never start a
+        // SECOND policy operation (spec 8.1: at most one policy network operation)
+        fx.Uptime.Ms += 60000;
+        FireScheduler(fx);
+        FireScheduler(fx);
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == 1,
+            "a scheduled action started a second policy operation while one was in flight");
+
+        // a session change to a NEW identity: abort the old request, write the new
+        // baseline, begin the new-identity request - still exactly one ACTIVE operation
+        fx.IdentitySource.Current = SupIdentity("user-b", 1, 200, 5);
+        fx.Uptime.Ms += 1000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Wire.Requests.Count == 2, "the identity change did not begin the new-identity request");
+        Expect(fx.Wire.Requests[0].Aborts == 1, "the pending flow did not abort the old-identity request");
+        Expect(fx.Wire.Requests[1].Aborts == 0, "the new-identity request was aborted at birth");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "the identity change did not enter identity-pending");
+        WatchV1CacheSnapshot newPending = VerifiedCache(fx);
+        Expect(newPending.IdentityGeneration == 6, "the pending baseline did not carry the advanced generation");
+        Expect(string.Equals(newPending.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the new pending baseline was not the exact fixed SafeBaseline");
+
+        // the OLD request's late signed 200 arrives: a stale drop, never a state change
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase + 60000, "pol-stale-01", 41));
+        Expect(fx.Wire.Requests.Count == 2, "a stale old-identity completion built a new request");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "a stale old-identity completion changed the supervisor state");
+        Expect(fx.Supervisor.StaleDropCount == 1,
+            "the stale old-identity completion was not counted as a stale drop: " + fx.Supervisor.StaleDropCount);
+        WatchV1CacheSnapshot afterStale = VerifiedCache(fx);
+        Expect(afterStale.State == WatchV1CacheState.IdentityPending && afterStale.IdentityGeneration == 6,
+            "a stale old-identity completion changed the cache");
+
+        // the pending request completes ready: a valid 200 immediately begins the next watch
+        fx.Wire.Requests[1].Complete(Signed200(AttemptOf(fx, 1), CallOf(fx, 1), TransportWallBase + 90000, "pol-fresh-02", 42));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
+            "a signed new-identity 200 did not clear identity-pending");
+        Expect(fx.Wire.Requests.Count == 3, "a valid 200 did not immediately begin the next watch");
+        Expect(fx.Wire.Requests[2].Url.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
+            "the next watch did not carry the new identity generation");
+        Expect(fx.Wire.Requests[2].Url.IndexOf("effectiveRev=42&", StringComparison.Ordinal) >= 0,
+            "the next watch did not carry the newly applied tuple");
+        WatchV1CacheSnapshot ready = VerifiedCache(fx);
+        Expect(ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 42,
+            "the new-identity ready cache was not written");
+
+        // stopping aborts the in-flight watch; its Aborted completion is shutdown
+        // bookkeeping and nothing reconnects
+        fx.Supervisor.Stop();
+        Expect(fx.Wire.Requests[2].Aborts == 1, "Stop did not abort the in-flight policy request");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Stopped, "Stop did not enter Stopped");
+        fx.Wire.Requests[2].Fail(new WebException("stopped", null, WebExceptionStatus.RequestCanceled, null));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Stopped,
+            "the stop-time completion reconnected the supervisor");
+        fx.Uptime.Ms += 120000;
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == 3, "the stopped supervisor built a new policy request");
+        Console.WriteLine("PASS Supervisor_SinglePolicyOperationInFlight");
+    }
+
+    private static void Supervisor_IdentityPendingWritesBaselineBeforeRequest()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        // converge to ready first so a REAL previous-user KV exists to be replaced
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the first 200 did not reach Watching");
+        WatchV1CacheSnapshot ready = VerifiedCache(fx);
+        Expect(ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 41, "the ready cache was not written");
+        Expect(fx.Wire.Requests.Count == 2, "the 200 did not immediately begin the next watch");
+        int eventsBefore = fx.Events.Count;
+
+        // the session change to a NEW user: generation+1 persisted, SafeBaseline written,
+        // THEN the first new-identity request - in exactly that order (spec 8.4)
+        fx.IdentitySource.Current = SupIdentity("user-b", 1, 200, 5);
+        fx.Uptime.Ms += 2000;
+        fx.Supervisor.OnIdentityChanged();
+
+        Expect(fx.Events.Count == eventsBefore + 2,
+            "the identity change produced " + (fx.Events.Count - eventsBefore) + " events instead of baseline+request");
+        string baselineEvent = fx.Events[eventsBefore];
+        string requestEvent = fx.Events[eventsBefore + 1];
+        Expect(baselineEvent.StartsWith("cache-save:", StringComparison.Ordinal),
+            "the first identity-change event was not the SafeBaseline write: " + baselineEvent);
+        Expect(requestEvent.StartsWith("request:", StringComparison.Ordinal),
+            "the second identity-change event was not the new-identity request: " + requestEvent);
+        Expect(requestEvent.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
+            "the new request did not carry the advanced identity generation");
+        Expect(requestEvent.IndexOf("&effectiveRev=0&", StringComparison.Ordinal) >= 0,
+            "the new request did not carry the EMPTY applied tuple");
+
+        WatchV1CacheSnapshot pending = VerifiedCache(fx);
+        Expect(pending.State == WatchV1CacheState.IdentityPending, "the cache was not identity-pending");
+        Expect(pending.IdentityGeneration == 6, "the pending wire did not carry generation 6");
+        Expect(pending.HighWaterRev == 41, "identity-pending did not preserve the watch high-water");
+        Expect(string.Equals(pending.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "identity-pending did not write the exact fixed SafeBaseline (previous user KV survived)");
+        Expect(pending.Kv.IndexOf("pol-ready-01", StringComparison.Ordinal) < 0,
+            "the previous user's policy id leaked into the pending SafeBaseline");
+
+        // the new identity converges: only a signed 200 for the new generation clears pending
+        fx.Wire.Requests[2].Complete(Signed200(AttemptOf(fx, 2), CallOf(fx, 2), TransportWallBase + 30000, "pol-user-b", 42));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the new-identity 200 did not clear pending");
+        WatchV1CacheSnapshot newReady = VerifiedCache(fx);
+        Expect(newReady.State == WatchV1CacheState.Ready && newReady.EffectiveRev == 42
+            && newReady.IdentityGeneration == 6,
+            "the new identity's ready cache was not written");
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_IdentityPendingWritesBaselineBeforeRequest");
+    }
+
+    private static void Supervisor_204ReconnectJitterIs200To1000Ms()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        int armsBefore = fx.Scheduler.ArmedDelays.Count;
+
+        // three healthy 204 cycles: the reconnect stagger must be uniform 200..1000 ms
+        fx.Random.Script.Enqueue(0.0);
+        fx.Random.Script.Enqueue(0.5);
+        fx.Random.Script.Enqueue(1.0);
+        for (int i = 0; i < 3; i++)
+        {
+            int index = fx.Wire.Requests.Count - 1;
+            fx.Uptime.Ms += 28000;
+            fx.Wire.Requests[index].Complete(Signed204(AttemptOf(fx, index), CallOf(fx, index), TransportWallBase + 28000 + i));
+            FireScheduler(fx);   // the armed stagger fires the next watch
+        }
+        Expect(fx.Scheduler.ArmedDelays.Count == armsBefore + 3,
+            "the 204 cycles armed " + (fx.Scheduler.ArmedDelays.Count - armsBefore) + " staggers instead of 3");
+        long d0 = fx.Scheduler.ArmedDelays[armsBefore];
+        long d1 = fx.Scheduler.ArmedDelays[armsBefore + 1];
+        long d2 = fx.Scheduler.ArmedDelays[armsBefore + 2];
+        Expect(d0 == 200, "the 204 stagger at unit 0.0 was " + d0 + " instead of 200 ms");
+        Expect(d1 == 600, "the 204 stagger at unit 0.5 was " + d1 + " instead of 600 ms");
+        Expect(d2 == 1000, "the 204 stagger at unit 1.0 was " + d2 + " instead of 1000 ms");
+        Expect(fx.Wire.Requests.Count == 5, "the staggered reconnects did not rebuild the watch");
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_204ReconnectJitterIs200To1000Ms");
+    }
+
+    /// <summary>Enters version fallback through three consecutive network failures on the watch.</summary>
+    private static void EnterFallbackThroughFailures(SupervisorFixture fx)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            FireScheduler(fx);   // the armed backoff starts the next attempt (a no-op on the first pass)
+            int index = fx.Wire.Requests.Count - 1;
+            fx.Wire.Requests[index].Fail(
+                new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+        }
+    }
+
+    private static void Supervisor_HealthyVersionPollsWithin2To5Seconds()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the seed 200 did not reach Watching");
+        int armsBefore = fx.Scheduler.ArmedDelays.Count;
+
+        // three network failures enter the bounded version fallback (u=0.5: exact 1000/2000/4000)
+        EnterFallbackThroughFailures(fx);
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "three consecutive network failures did not enter VersionFallback");
+        long b0 = fx.Scheduler.ArmedDelays[armsBefore];
+        long b1 = fx.Scheduler.ArmedDelays[armsBefore + 1];
+        long b2 = fx.Scheduler.ArmedDelays[armsBefore + 2];
+        Expect(b0 == 1000 && b1 == 2000 && b2 == 4000,
+            "the failure backoff was not the shared 1/2/4 s sequence: " + b0 + "/" + b1 + "/" + b2);
+
+        // the armed backoff fires the first VERSION poll (not a watch probe before 60 s)
+        fx.Uptime.Ms += b2;
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == 5, "the backoff did not start the next policy operation");
+        Expect(IsVersionRequest(fx.Wire.Requests[4]),
+            "the degraded poll was not a /api/policy/version request: " + fx.Wire.Requests[4].Url);
+
+        // a healthy version 200 with the SAME tuple: wait uniform 2000..5000 ms before the next poll
+        fx.Random.Script.Enqueue(0.0);
+        fx.Uptime.Ms += 700;
+        fx.Wire.Requests[4].Complete(Version200(AttemptOf(fx, 4), CallOf(fx, 4), TransportWallBase + 50000));
+        long h0 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(h0 == 2000, "the healthy version wait at unit 0.0 was " + h0 + " instead of 2000 ms");
+
+        fx.Random.Script.Enqueue(0.5);
+        fx.Uptime.Ms += h0;
+        FireScheduler(fx);
+        Expect(IsVersionRequest(fx.Wire.Requests[5]), "the healthy poll did not rebuild the version request");
+        fx.Wire.Requests[5].Complete(Version200(AttemptOf(fx, 5), CallOf(fx, 5), TransportWallBase + 60000));
+        long h1 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(h1 == 3500, "the healthy version wait at unit 0.5 was " + h1 + " instead of 3500 ms");
+
+        fx.Random.Script.Enqueue(1.0);
+        fx.Uptime.Ms += h1;
+        FireScheduler(fx);
+        fx.Wire.Requests[6].Complete(Version200(AttemptOf(fx, 6), CallOf(fx, 6), TransportWallBase + 70000));
+        long h2 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(h2 == 5000, "the healthy version wait at unit 1.0 was " + h2 + " instead of 5000 ms");
+
+        // no WATCH PROBE may be issued before the 60..90 s probe due
+        for (int i = 4; i < fx.Wire.Requests.Count; i++)
+            Expect(IsVersionRequest(fx.Wire.Requests[i]),
+                "a watch probe was issued before the 60..90 s probe due: request " + i);
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_HealthyVersionPollsWithin2To5Seconds");
+    }
+
+    private static void Supervisor_FailuresShareBoundedBackoff()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        int armsBefore = fx.Scheduler.ArmedDelays.Count;
+        // the PROBE draw at fallback entry comes BEFORE the third backoff draw
+        // (EnterFallback runs inside RecordFailure before the delay): scripted to
+        // 1.0 (90 s) so the first six backoff arms stay the pure shared sequence
+        fx.Random.Script.Enqueue(0.5);
+        fx.Random.Script.Enqueue(0.5);
+        fx.Random.Script.Enqueue(1.0);
+
+        // failures 1..3 on the watch: shared 1, 2, 4 s backoff + fallback entry
+        EnterFallbackThroughFailures(fx);
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "three consecutive network failures did not enter VersionFallback");
+
+        // the backoff fires the first version poll; its REAL 7 s total-timeout timer
+        // fires and the wire raises RequestCanceled: a TIMEOUT terminal the
+        // supervisor MUST handle with the shared backoff (IsCurrent is false)
+        fx.Uptime.Ms += fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        FireScheduler(fx);
+        Expect(IsVersionRequest(fx.Wire.Requests[4]), "the degraded poll was not a version request");
+        Thread.Sleep(7600);
+        Expect(fx.Wire.Requests[4].Aborts == 1,
+            "the real total-timeout timer did not abort the version request");
+        fx.Wire.Requests[4].Fail(new WebException("timeout", null, WebExceptionStatus.RequestCanceled, null));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "the timeout terminal did not keep the version fallback state");
+
+        // failures 5..7 keep advancing the SAME shared sequence: 16, 30, 30 s (clamped)
+        for (int i = 0; i < 3; i++)
+        {
+            long arm = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+            fx.Uptime.Ms += arm;
+            FireScheduler(fx);
+            int index = fx.Wire.Requests.Count - 1;
+            fx.Wire.Requests[index].Fail(
+                new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+        }
+
+        long[] delays = new long[7];
+        for (int i = 0; i < 7; i++) delays[i] = fx.Scheduler.ArmedDelays[armsBefore + i];
+        Expect(delays[0] == 1000 && delays[1] == 2000 && delays[2] == 4000,
+            "the first three backoff arms were not 1/2/4 s: " + delays[0] + "/" + delays[1] + "/" + delays[2]);
+        Expect(delays[3] == 8000, "the TIMEOUT terminal did not share the 8 s backoff: " + delays[3]);
+        Expect(delays[4] == 16000, "the fifth failure did not share the 16 s backoff: " + delays[4]);
+        Expect(delays[5] == 30000, "the sixth failure did not reach the 30 s backoff: " + delays[5]);
+        Expect(delays[6] == 30000, "the seventh failure did not clamp at 30 s: " + delays[6]);
+
+        // a valid response resets the shared sequence: the next failure starts at 1 s again
+        long arm7 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        fx.Uptime.Ms += arm7;
+        FireScheduler(fx);
+        int lastIndex = fx.Wire.Requests.Count - 1;
+        fx.Wire.Requests[lastIndex].Complete(Version200(AttemptOf(fx, lastIndex), CallOf(fx, lastIndex), TransportWallBase + 300000));
+        long healthy = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(healthy >= 2000 && healthy <= 5000,
+            "the valid version 200 did not reset the failure sequence to the healthy wait: " + healthy);
+        fx.Uptime.Ms += healthy;
+        FireScheduler(fx);
+        int failIndex = fx.Wire.Requests.Count - 1;
+        fx.Wire.Requests[failIndex].Fail(
+            new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+        long afterReset = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(afterReset == 1000, "the shared backoff did not restart at 1 s after a valid response: " + afterReset);
+        fx.Supervisor.Stop();
+
+        // the jitter bounds at unit 1.0: 20% up, clamped at 30 s from step 6
+        SupervisorFixture fx2 = NewSupervisorFixture();
+        SeedIdentity(fx2, SupIdentity("user-a", 1, 100, 5));
+        fx2.Supervisor.Start();
+        fx2.Wire.Requests[0].Complete(Signed200(AttemptOf(fx2, 0), CallOf(fx2, 0), TransportWallBase, "pol-ready-01", 41));
+        for (int i = 0; i < 8; i++) fx2.Random.Script.Enqueue(1.0);
+        for (int i = 0; i < 6; i++)
+        {
+            FireScheduler(fx2);
+            int index = fx2.Wire.Requests.Count - 1;
+            fx2.Wire.Requests[index].Fail(
+                new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+        }
+        long[] jittered = new long[6];
+        for (int i = 0; i < 6; i++) jittered[i] = fx2.Scheduler.ArmedDelays[fx2.Scheduler.ArmedDelays.Count - 6 + i];
+        Expect(jittered[0] == 1200, "the +20% jitter at unit 1.0 was " + jittered[0] + " instead of 1200 ms");
+        Expect(jittered[1] == 2400 && jittered[2] == 4800 && jittered[3] == 9600 && jittered[4] == 19200,
+            "the +20% jitter sequence was not 1200/2400/4800/9600/19200");
+        Expect(jittered[5] == 30000,
+            "the +20% jitter at step 6 (" + (30000L * 6 / 5) + ") was not clamped to 30 s: " + jittered[5]);
+        fx2.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_FailuresShareBoundedBackoff");
+    }
+
+    private static void Supervisor_429HonorsSignedRetryAfter()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        int armsBefore = fx.Scheduler.ArmedDelays.Count;
+        // fallback entry draws the probe due (unit 0.5 -> 75 s), then the Retry-After jitter
+        fx.Random.Script.Enqueue(0.5);
+        fx.Random.Script.Enqueue(0.1);
+        fx.Wire.Requests[1].Complete(SignedError(AttemptOf(fx, 1), CallOf(fx, 1), 429, "overloaded", TransportWallBase, 10000));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "one 429 did not immediately enter VersionFallback");
+        long d = fx.Scheduler.ArmedDelays[armsBefore];
+        Expect(d == 10200, "the 429 retry did not honor signed Retry-After 10000 ms + 20%*0.1 jitter: " + d);
+
+        // a Retry-After of 60 s with +20% jitter must clamp back to 60 s
+        SupervisorFixture fx2 = NewSupervisorFixture();
+        SeedIdentity(fx2, SupIdentity("user-a", 1, 100, 5));
+        fx2.Supervisor.Start();
+        fx2.Wire.Requests[0].Complete(Signed200(AttemptOf(fx2, 0), CallOf(fx2, 0), TransportWallBase, "pol-ready-01", 41));
+        int armsBefore2 = fx2.Scheduler.ArmedDelays.Count;
+        fx2.Random.Script.Enqueue(0.5);
+        fx2.Random.Script.Enqueue(0.5);
+        fx2.Wire.Requests[1].Complete(SignedError(AttemptOf(fx2, 1), CallOf(fx2, 1), 429, "overloaded", TransportWallBase, 60000));
+        long d2 = fx2.Scheduler.ArmedDelays[armsBefore2];
+        Expect(d2 == 60000, "the 429 retry was not clamped to 60 s: " + d2);
+
+        // a signed Retry-After below 1 s falls back to the shared backoff
+        SupervisorFixture fx3 = NewSupervisorFixture();
+        SeedIdentity(fx3, SupIdentity("user-a", 1, 100, 5));
+        fx3.Supervisor.Start();
+        fx3.Wire.Requests[0].Complete(Signed200(AttemptOf(fx3, 0), CallOf(fx3, 0), TransportWallBase, "pol-ready-01", 41));
+        int armsBefore3 = fx3.Scheduler.ArmedDelays.Count;
+        fx3.Random.Script.Enqueue(0.5);
+        fx3.Random.Script.Enqueue(0.5);
+        fx3.Wire.Requests[1].Complete(SignedError(AttemptOf(fx3, 1), CallOf(fx3, 1), 429, "overloaded", TransportWallBase, 0));
+        long d3 = fx3.Scheduler.ArmedDelays[armsBefore3];
+        Expect(d3 == 1000, "a malformed Retry-After did not fall back to the shared 1 s backoff: " + d3);
+        fx.Supervisor.Stop();
+        fx2.Supervisor.Stop();
+        fx3.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_429HonorsSignedRetryAfter");
+    }
+
+    private static void Supervisor_TenthCredentialFailureMarksNeedsProvisioning()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the seed 200 did not reach Watching");
+        int savesBefore = fx.CacheStore.Saves;
+
+        // ten consecutive signed unknown_key 401s: credential failures
+        for (int i = 0; i < 10; i++)
+        {
+            FireScheduler(fx);   // the armed backoff/poll starts the next attempt (a no-op on the first pass)
+            int index = fx.Wire.Requests.Count - 1;
+            fx.Wire.Requests[index].Complete(
+                SignedError(AttemptOf(fx, index), CallOf(fx, index), 401, "unknown_key", TransportWallBase + i * 40000, 0));
+            if (i < 9)
+            {
+                Expect(!fx.Supervisor.NeedsProvisioning,
+                    "NeedsProvisioning was marked before the tenth credential failure (at " + (i + 1) + ")");
+                Expect(fx.Log.Alarms.Count == 0, "a credential-failure alarm fired before the tenth failure");
+            }
+        }
+        Expect(fx.Supervisor.NeedsProvisioning,
+            "the tenth consecutive credential failure did not mark NeedsProvisioning");
+        Expect(fx.Log.Alarms.Count == 1,
+            "the tenth credential failure did not raise exactly one alarm: " + fx.Log.Alarms.Count);
+        Expect(fx.Supervisor.ConsecutiveCredentialFailures == 10,
+            "the credential failure counter did not reach 10: " + fx.Supervisor.ConsecutiveCredentialFailures);
+        long arm10 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(arm10 >= 30000, "the NeedsProvisioning auto-request was not floored to 30 s: " + arm10);
+
+        // the READY cache keeps the last trusted same-identity policy (no SafeBaseline churn)
+        WatchV1CacheSnapshot ready = VerifiedCache(fx);
+        Expect(ready != null && ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 41,
+            "the credential failures overwrote the ready cache");
+        Expect(fx.CacheStore.Saves == savesBefore, "the credential failures wrote the policy cache");
+
+        // further failures keep the mark but never re-alarm
+        FireScheduler(fx);
+        int index11 = fx.Wire.Requests.Count - 1;
+        fx.Wire.Requests[index11].Complete(
+            SignedError(AttemptOf(fx, index11), CallOf(fx, index11), 401, "unknown_key", TransportWallBase + 500000, 0));
+        Expect(fx.Supervisor.NeedsProvisioning, "the eleventh credential failure cleared NeedsProvisioning");
+        Expect(fx.Log.Alarms.Count == 1, "the eleventh credential failure re-alarmed");
+
+        // a valid response recovers: the mark clears and the failure sequence resets
+        FireScheduler(fx);
+        int index12 = fx.Wire.Requests.Count - 1;
+        if (IsVersionRequest(fx.Wire.Requests[index12]))
+            fx.Wire.Requests[index12].Complete(Version200(AttemptOf(fx, index12), CallOf(fx, index12), TransportWallBase + 600000));
+        else
+            fx.Wire.Requests[index12].Complete(Signed204(AttemptOf(fx, index12), CallOf(fx, index12), TransportWallBase + 600000));
+        Expect(!fx.Supervisor.NeedsProvisioning, "a valid response did not clear NeedsProvisioning");
+        Expect(fx.Supervisor.ConsecutiveCredentialFailures == 0,
+            "a valid response did not reset the credential failure counter");
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_TenthCredentialFailureMarksNeedsProvisioning");
+    }
+
+    private static void Supervisor_WatchRecoveryRequiresThreeValidResponses()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        EnterFallbackThroughFailures(fx);
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "three network failures did not enter VersionFallback");
+        long fallbackEntryClock = fx.Uptime.Ms;
+
+        // advance past the 60..90 s probe due (unit 0.5 -> 75 s) and fire the next poll:
+        // the chooser must send the WATCH PROBE
+        fx.Uptime.Ms = fallbackEntryClock + 75000;
+        FireScheduler(fx);
+        int probeIndex = fx.Wire.Requests.Count - 1;
+        Expect(IsWatchRequest(fx.Wire.Requests[probeIndex]),
+            "the due probe was not a watch request: " + fx.Wire.Requests[probeIndex].Url);
+
+        // three consecutive VALID 200/204 watch responses exit the degradation
+        for (int i = 0; i < 3; i++)
+        {
+            fx.Wire.Requests[probeIndex + i].Complete(
+                Signed204(AttemptOf(fx, probeIndex + i), CallOf(fx, probeIndex + i), TransportWallBase + 100000 + i));
+            if (i < 2)
+            {
+                Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+                    "the " + (i + 1) + "th valid probe response left the fallback early");
+                Expect(fx.Supervisor.ProbeValidCount == i + 1,
+                    "the probe valid counter did not advance: " + fx.Supervisor.ProbeValidCount);
+                long stagger = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+                fx.Uptime.Ms += stagger;
+                FireScheduler(fx);
+                Expect(IsWatchRequest(fx.Wire.Requests[fx.Wire.Requests.Count - 1]),
+                    "the recovery hold did not keep probing the watch");
+            }
+        }
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
+            "three consecutive valid watch responses did not exit VersionFallback");
+        Expect(!fx.Supervisor.Degraded, "the supervisor still reported degraded after recovery");
+        long lastStagger = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        fx.Uptime.Ms += lastStagger;
+        FireScheduler(fx);
+        Expect(IsWatchRequest(fx.Wire.Requests[fx.Wire.Requests.Count - 1]),
+            "the recovered supervisor did not return to the normal watch cycle");
+
+        // a probe FAILURE mid-recovery: back to shared backoff AND the version state
+        SupervisorFixture fx2 = NewSupervisorFixture();
+        SeedIdentity(fx2, SupIdentity("user-a", 1, 100, 5));
+        fx2.Supervisor.Start();
+        fx2.Wire.Requests[0].Complete(Signed200(AttemptOf(fx2, 0), CallOf(fx2, 0), TransportWallBase, "pol-ready-01", 41));
+        EnterFallbackThroughFailures(fx2);
+        long entry2 = fx2.Uptime.Ms;
+        fx2.Uptime.Ms = entry2 + 90000;
+        FireScheduler(fx2);
+        int probe1 = fx2.Wire.Requests.Count - 1;
+        Expect(IsWatchRequest(fx2.Wire.Requests[probe1]), "the due probe was not a watch request");
+        fx2.Wire.Requests[probe1].Complete(Signed204(AttemptOf(fx2, probe1), CallOf(fx2, probe1), TransportWallBase + 200000));
+        Expect(fx2.Supervisor.ProbeValidCount == 1, "the valid probe did not enter the recovery hold");
+        long stagger1 = fx2.Scheduler.ArmedDelays[fx2.Scheduler.ArmedDelays.Count - 1];
+        fx2.Uptime.Ms += stagger1;
+        FireScheduler(fx2);
+        int probe2 = fx2.Wire.Requests.Count - 1;
+        fx2.Wire.Requests[probe2].Fail(
+            new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+        Expect(fx2.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "the failed probe did not return to the version state");
+        Expect(fx2.Supervisor.ProbeValidCount == 0, "the failed probe did not reset the recovery counter");
+        long backoff = fx2.Scheduler.ArmedDelays[fx2.Scheduler.ArmedDelays.Count - 1];
+        fx2.Uptime.Ms += backoff;
+        FireScheduler(fx2);
+        Expect(IsVersionRequest(fx2.Wire.Requests[fx2.Wire.Requests.Count - 1]),
+            "the failed probe did not return to shared backoff and version polling");
+        fx.Supervisor.Stop();
+        fx2.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_WatchRecoveryRequiresThreeValidResponses");
+    }
+
+    private static void Supervisor_Unsigned404CannotDowngradeEstablishedV1()
+    {
+        // ESTABLISHED v1 trust: unsigned 404/401 are bounded network failures,
+        // never a Legacy downgrade
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        for (int i = 0; i < 3; i++)
+        {
+            FireScheduler(fx);
+            int index = fx.Wire.Requests.Count - 1;
+            fx.Wire.Requests[index].Complete(UnsignedError(AttemptOf(fx, index), 404, "route_unavailable"));
+            Expect(fx.Supervisor.State != WatchV1SupervisorState.Legacy,
+                "an unsigned 404 downgraded ESTABLISHED v1 to Legacy");
+        }
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "three unsigned 404s did not enter the bounded version fallback");
+        fx.Supervisor.Stop();
+
+        // FRESH device with allowLegacyInitial: the first unsigned 404 may enter Legacy
+        SupervisorFixture fx2 = new SupervisorFixture(true, false);
+        SeedIdentity(fx2, SupIdentity("user-a", 1, 100, 5));
+        fx2.Supervisor.Start();
+        Expect(fx2.Wire.Requests.Count == 1, "the fresh device did not begin its first v1 watch");
+        fx2.Wire.Requests[0].Complete(UnsignedError(AttemptOf(fx2, 0), 404, "route_unavailable"));
+        Expect(fx2.Supervisor.State == WatchV1SupervisorState.Legacy,
+            "the first unsigned 404 with allowLegacyInitial did not enter Legacy");
+        fx2.Uptime.Ms += 120000;
+        FireScheduler(fx2);
+        fx2.Supervisor.OnIdentityChanged();
+        Expect(fx2.Wire.Requests.Count == 1, "the Legacy supervisor kept issuing v1 policy requests");
+
+        // EXPLICIT legacy mode: no v1 request at all
+        SupervisorFixture fx3 = new SupervisorFixture(false, true);
+        SeedIdentity(fx3, SupIdentity("user-a", 1, 100, 5));
+        fx3.Supervisor.Start();
+        Expect(fx3.Supervisor.State == WatchV1SupervisorState.Legacy,
+            "explicit legacy mode did not start in Legacy");
+        Expect(fx3.Wire.Requests.Count == 0, "explicit legacy mode issued a v1 policy request");
+        fx3.Uptime.Ms += 120000;
+        FireScheduler(fx3);
+        fx3.Supervisor.OnIdentityChanged();
+        Expect(fx3.Wire.Requests.Count == 0, "explicit legacy mode issued a v1 policy request after a session change");
+        Console.WriteLine("PASS Supervisor_Unsigned404CannotDowngradeEstablishedV1");
+    }
+
+    private static void Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the seed 200 did not reach Watching");
+        int savesBefore = fx.CacheStore.Saves;
+        int requestsBefore = fx.Wire.Requests.Count;
+
+        // a VALID signed device_revoked writes the revoked SafeBaseline and stops all requests
+        fx.Wire.Requests[1].Complete(
+            SignedError(AttemptOf(fx, 1), CallOf(fx, 1), 403, "device_revoked", TransportWallBase, 0));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Revoked,
+            "a valid device_revoked did not enter Revoked");
+        WatchV1CacheSnapshot revoked = VerifiedCache(fx);
+        Expect(revoked != null && revoked.State == WatchV1CacheState.Revoked,
+            "device_revoked did not write the revoked cache state");
+        Expect(string.Equals(revoked.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the revoked cache was not the exact fixed SafeBaseline");
+        Expect(revoked.HighWaterRev == 41, "revocation did not preserve the watch high-water");
+        Expect(fx.CacheStore.Saves == savesBefore + 1, "revocation did not bump the cache write count");
+
+        fx.Uptime.Ms += 300000;
+        FireScheduler(fx);
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Wire.Requests.Count == requestsBefore,
+            "the revoked supervisor issued another policy request");
+        fx.Supervisor.Stop();
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Stopped, "Stop after revoke did not enter Stopped");
+
+        // an UNSIGNED device_revoked is an untrusted network failure: never Revoked
+        SupervisorFixture fx2 = NewSupervisorFixture();
+        SeedIdentity(fx2, SupIdentity("user-a", 1, 100, 5));
+        fx2.Supervisor.Start();
+        fx2.Wire.Requests[0].Complete(Signed200(AttemptOf(fx2, 0), CallOf(fx2, 0), TransportWallBase, "pol-ready-01", 41));
+        for (int i = 0; i < 3; i++)
+        {
+            FireScheduler(fx2);
+            int index = fx2.Wire.Requests.Count - 1;
+            fx2.Wire.Requests[index].Complete(UnsignedError(AttemptOf(fx2, index), 403, "device_revoked"));
+            Expect(fx2.Supervisor.State != WatchV1SupervisorState.Revoked,
+                "an unsigned device_revoked entered Revoked");
+        }
+        Expect(fx2.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "three unsigned device_revoked responses did not take the bounded failure path");
+        fx2.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests");
+    }
+
+    private static void Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the seed 200 did not reach Watching");
+        Expect(fx.IdentityStore.Saves == 0, "a same-identity restart persisted an identity record");
+        int savesBefore = fx.CacheStore.Saves;
+
+        // the source goes UNRESOLVED: no advance, no persist, no pending churn
+        fx.IdentitySource.Unresolved = true;
+        fx.Uptime.Ms += 1000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Supervisor.UnresolvedReadCount == 1,
+            "the unresolved read was not counted: " + fx.Supervisor.UnresolvedReadCount);
+        Expect(fx.IdentityStore.Saves == 0, "an unresolved read advanced/persisted the identity");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
+            "an unresolved read changed the supervisor state");
+        Expect(fx.Supervisor.CurrentIdentity.IdentityGeneration == 5,
+            "an unresolved read changed the identity fence");
+        fx.Uptime.Ms += 1000;
+        Expect(fx.Supervisor.CurrentUnresolvedDurationMs >= 1000,
+            "the continuous unresolved duration was not tracked");
+        long unresolvedStart = fx.Uptime.Ms;
+
+        // more unresolved session changes: counted, still no churn, still no alarm
+        for (int i = 0; i < 2; i++)
+        {
+            fx.Uptime.Ms += 60000;
+            fx.Supervisor.OnIdentityChanged();
+        }
+        Expect(fx.Supervisor.UnresolvedReadCount == 3, "the unresolved counter did not advance");
+        Expect(fx.IdentityStore.Saves == 0, "unresolved reads advanced/persisted the identity");
+        Expect(fx.Log.Alarms.Count == 0, "the unresolved alarm fired before 5 minutes");
+
+        // crossing 5 minutes of CONTINUOUS unresolved: exactly ONE alarm
+        fx.Uptime.Ms = unresolvedStart + 300000;
+        FireScheduler(fx);
+        Expect(fx.Log.Alarms.Count == 1,
+            "crossing 5 continuous unresolved minutes did not raise exactly one alarm: " + fx.Log.Alarms.Count);
+        fx.Uptime.Ms += 600000;
+        fx.Supervisor.OnIdentityChanged();
+        fx.Uptime.Ms += 600000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Log.Alarms.Count == 1, "a continuous unresolved interval re-alarmed");
+        Expect(fx.CacheStore.Saves == savesBefore, "unresolved reads churned the SafeBaseline");
+
+        // resolving ends the interval; a SECOND continuous interval may alert once more
+        fx.IdentitySource.Unresolved = false;
+        fx.Uptime.Ms += 1000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Supervisor.CurrentUnresolvedDurationMs == 0,
+            "a resolved read did not end the unresolved interval");
+        fx.IdentitySource.Unresolved = true;
+        fx.Uptime.Ms += 1000;
+        fx.Supervisor.OnIdentityChanged();
+        long secondStart = fx.Uptime.Ms;
+        fx.Uptime.Ms = secondStart + 300000;
+        FireScheduler(fx);
+        Expect(fx.Log.Alarms.Count == 2,
+            "a second continuous unresolved interval did not raise its own alarm: " + fx.Log.Alarms.Count);
+        fx.IdentitySource.Unresolved = false;
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts");
+    }
+
+    private static void Supervisor_AdvanceRetriesUntilGenerationIncreases()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        int savesBefore = fx.CacheStore.Saves;
+        int requestsBefore = fx.Wire.Requests.Count;
+
+        // a signed endpoint_rebind_required confirms an endpoint change the local source
+        // cannot observe: the forced Advance must retry until the generation increases.
+        // The source is UNRESOLVED at the completion: the advance retries with backoff.
+        fx.IdentitySource.Unresolved = true;
+        fx.Wire.Requests[0].Complete(
+            SignedError(AttemptOf(fx, 0), CallOf(fx, 0), 409, "endpoint_rebind_required", TransportWallBase, 0));
+        Expect(fx.Wire.Requests.Count == requestsBefore,
+            "an unresolved forced advance built a new request");
+        long arm1 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(arm1 == 1000, "the first advance retry did not use the shared 1 s backoff: " + arm1);
+        fx.Uptime.Ms += arm1;
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == requestsBefore, "an unresolved advance retry built a new request");
+        Expect(fx.CacheStore.Saves == savesBefore, "an unresolved advance wrote the SafeBaseline");
+        long arm2 = fx.Scheduler.ArmedDelays[fx.Scheduler.ArmedDelays.Count - 1];
+        Expect(arm2 == 2000, "the second advance retry did not use the shared 2 s backoff: " + arm2);
+        Expect(fx.IdentityStore.Saves == 0, "an unresolved forced advance persisted the identity");
+
+        // the source resolves with a NEW identity: the generation ACTUALLY increases,
+        // the SafeBaseline is written BEFORE the new-identity request
+        fx.IdentitySource.Unresolved = false;
+        fx.IdentitySource.Current = SupIdentity("user-b", 1, 200, 5);
+        fx.Uptime.Ms += arm2;
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == requestsBefore + 1,
+            "the resolved forced advance did not begin the new-identity request");
+        string baselineEvent = fx.Events[fx.Events.Count - 2];
+        string requestEvent = fx.Events[fx.Events.Count - 1];
+        Expect(baselineEvent.StartsWith("cache-save:", StringComparison.Ordinal),
+            "the forced advance did not write the baseline before the request: " + baselineEvent);
+        Expect(requestEvent.StartsWith("request:", StringComparison.Ordinal)
+            && requestEvent.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
+            "the forced advance request did not carry the increased generation: " + requestEvent);
+        WatchV1CacheSnapshot pending = VerifiedCache(fx);
+        Expect(pending.State == WatchV1CacheState.IdentityPending && pending.IdentityGeneration == 6,
+            "the forced advance did not write the generation-6 pending baseline");
+
+        // the new identity converges ready
+        fx.Wire.Requests[requestsBefore].Complete(
+            Signed200(AttemptOf(fx, requestsBefore), CallOf(fx, requestsBefore), TransportWallBase + 90000, "pol-rebind-01", 43));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
+            "the rebind 200 did not clear identity-pending");
+        fx.Supervisor.Stop();
+        Console.WriteLine("PASS Supervisor_AdvanceRetriesUntilGenerationIncreases");
+    }
+
+    /// <summary>
+    /// The 24-hour deterministic simulation: a scripted clock over one day, ~1000+
+    /// identity/network events (15 identity switches, maintenance/credential/invalid
+    /// bursts, a 429, a signed rebind, watch-owned conflicts, network failures, late
+    /// superseded completions), asserting all along: at most one ACTIVE policy
+    /// operation, every armed delay positive (no tight loop), the fence generation and
+    /// the watch high-water never regress, identity-pending ALWAYS holds the exact
+    /// fixed SafeBaseline, and stale callbacks never rewrite anything.
+    /// </summary>
+    private static void Supervisor_TwentyFourHourSimulationHoldsInvariants()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        string[] users = new string[] { "user-a", "user-b", "user-c" };
+        long[] logons = new long[] { 100, 200, 300 };
+        SeedIdentity(fx, SupIdentity(users[0], 1, logons[0], 1));
+        fx.Supervisor.Start();
+
+        uint prng = 20261113U;
+        long dayMs = 86400000L;
+        long clock = 0;
+        fx.Uptime.Ms = 0;
+        long rev = 100;
+        long networkEvents = 0;
+        long identityEvents = 0;
+        long lastHighWater = 0;
+        long lastGeneration = 0;
+        long minArm = long.MaxValue;
+        long maxArms = 0;
+        List<long> completionAt = new List<long>(8192);
+        List<bool> delivered = new List<bool>(8192);
+
+        // identity switches every 90 minutes (15 switches cycle a -> b -> c -> a)
+        long switchEvery = 5400000L;
+        int switchIndex = 0;
+        int userIndex = 0;
+        // forced completion bursts: (time, kind, count)
+        long[] burstTime = new long[] { 3600000L, 25200000L, 39600000L, 46800000L, 61200000L, 68400000L, 79200000L };
+        int[] burstKind = new int[] { 1, 2, 3, 4, 5, 6, 7 };
+        int[] burstCount = new int[] { 3, 10, 2, 1, 3, 1, 1 };
+        int burstIndex = 0;
+        int burstRemaining = 0;
+        int currentBurst = 0;
+
+        while (clock < dayMs)
+        {
+            // bookkeeping: every NEW wire request gets a scripted completion time
+            while (completionAt.Count < fx.Wire.Requests.Count)
+            {
+                ScriptedRequest request = fx.Wire.Requests[completionAt.Count];
+                prng = prng * 1664525U + 1013904223U;
+                long latency = IsWatchRequest(request)
+                    ? 25000 + (long)(prng % 5000U)
+                    : 400 + (long)(prng % 900U);
+                completionAt.Add(clock + latency);
+                delivered.Add(false);
+            }
+            for (int i = 0; i < fx.Scheduler.ArmedDelays.Count; i++)
+            {
+                if (fx.Scheduler.ArmedDelays[i] < minArm) minArm = fx.Scheduler.ArmedDelays[i];
+            }
+            maxArms = Math.Max(maxArms, fx.Scheduler.ArmedDelays.Count);
+
+            // invariants (checked after every driving action)
+            int active = 0;
+            for (int i = 0; i < fx.Wire.Requests.Count; i++)
+                if (!delivered[i] && fx.Wire.Requests[i].Aborts == 0) active++;
+            Expect(active <= 1, "CONCURRENT policy operations in flight: " + active);
+            WatchV1CacheSnapshot snap = VerifiedCache(fx);
+            if (fx.Supervisor.State == WatchV1SupervisorState.IdentityPending)
+            {
+                Expect(snap != null && snap.State == WatchV1CacheState.IdentityPending,
+                    "identity-pending without a pending cache wire");
+                Expect(string.Equals(snap.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+                    "identity-pending did not hold the exact fixed SafeBaseline");
+            }
+            if (snap != null)
+            {
+                Expect(snap.HighWaterRev >= lastHighWater, "the watch high-water regressed");
+                lastHighWater = Math.Max(lastHighWater, snap.HighWaterRev);
+            }
+            long generation = fx.Supervisor.CurrentIdentity == null ? 0 : fx.Supervisor.CurrentIdentity.IdentityGeneration;
+            Expect(generation >= lastGeneration, "the identity fence generation regressed");
+            lastGeneration = generation;
+
+            // the next event: earliest of a scripted completion, a due action, an episode
+            long nextCompletion = long.MaxValue;
+            int nextCompletionIndex = -1;
+            for (int i = 0; i < completionAt.Count; i++)
+            {
+                if (!delivered[i] && completionAt[i] < nextCompletion) { nextCompletion = completionAt[i]; nextCompletionIndex = i; }
+            }
+            long nextDue = fx.Scheduler.Armed ? fx.Scheduler.DueAtMs : long.MaxValue;
+            long nextSwitch = switchIndex < 15 ? (switchIndex + 1) * switchEvery : long.MaxValue;
+            long nextBurst = burstIndex < burstTime.Length ? burstTime[burstIndex] : long.MaxValue;
+            long nextEvent = Math.Min(nextCompletion, Math.Min(nextDue, Math.Min(nextSwitch, nextBurst)));
+            if (nextEvent >= dayMs) { clock = dayMs; fx.Uptime.Ms = clock; break; }
+            clock = nextEvent;
+            fx.Uptime.Ms = clock;
+
+            if (nextEvent == nextSwitch)
+            {
+                switchIndex++;
+                userIndex = (userIndex + 1) % 3;
+                fx.IdentitySource.Current = SupIdentity(users[userIndex], 1, logons[userIndex], 1);
+                fx.Supervisor.OnIdentityChanged();
+                identityEvents++;
+            }
+            else if (nextEvent == nextBurst)
+            {
+                burstRemaining = burstCount[burstIndex];
+                currentBurst = burstKind[burstIndex] + 100;
+                burstIndex++;
+            }
+            else if (nextEvent == nextDue)
+            {
+                FireScheduler(fx);
+            }
+            else
+            {
+                // deliver the scripted completion for request nextCompletionIndex
+                int index = nextCompletionIndex;
+                delivered[index] = true;
+                networkEvents++;
+                ScriptedRequest request = fx.Wire.Requests[index];
+                WatchV1Attempt attempt = AttemptOf(fx, index);
+                WatchV1TransportCall call = CallOf(fx, index);
+                // forced completion bursts use kinds 101..107; the prng mix uses 0..99
+                int kind = 0;
+                if (burstRemaining > 0)
+                {
+                    kind = currentBurst;
+                    burstRemaining--;
+                    if (burstRemaining == 0) currentBurst = 0;
+                }
+                else
+                {
+                    prng = prng * 1664525U + 1013904223U;
+                    kind = (int)((prng >> 8) % 100U);
+                }
+                bool pendingTuple = call.AppliedTuple.EffectiveRev == 0;
+                if (kind >= 101 && kind <= 107)
+                {
+                    switch (kind)
+                    {
+                        case 101:
+                            request.Complete(SignedError(attempt, call, 503, "maintenance", TransportWallBase + clock, 0));
+                            break;
+                        case 102:
+                            request.Complete(UnsignedError(attempt, 401, "unknown_key"));
+                            break;
+                        case 103:
+                            request.Complete(Signed200TamperedBody(attempt, call, TransportWallBase + clock, "pol-sim-tamper", rev));
+                            break;
+                        case 104:
+                            request.Complete(SignedError(attempt, call, 429, "overloaded", TransportWallBase + clock, 7000));
+                            break;
+                        case 105:
+                            request.Fail(new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+                            break;
+                        case 106:
+                            request.Complete(SignedError(attempt, call, 409, "endpoint_rebind_required", TransportWallBase + clock, 0));
+                            break;
+                        default:
+                            request.Complete(SignedError(attempt, call, 409, "watch_owned", TransportWallBase + clock, 0));
+                            break;
+                    }
+                }
+                else if (kind >= 90 && !pendingTuple)
+                {
+                    request.Fail(new WebException("unreachable", null, WebExceptionStatus.ConnectFailure, null));
+                }
+                else if (IsVersionRequest(request))
+                {
+                    // /api/policy/version: mostly same-tuple health; a pending (empty) tuple
+                    // always answers with the real tuple so the full-policy fetch converges
+                    if (pendingTuple || kind < 10)
+                    {
+                        rev++;
+                        string newPolicyId = "pol-sim-" + rev.ToString(CultureInfo.InvariantCulture);
+                        request.Complete(Version200Tuple(attempt, call, TransportWallBase + clock,
+                            newPolicyId, rev, ModelHashFor(newPolicyId)));
+                    }
+                    else
+                    {
+                        request.Complete(Version200(attempt, call, TransportWallBase + clock));
+                    }
+                }
+                else if (pendingTuple || kind < 15)
+                {
+                    // watch / full-policy: a 200 with a new revision for pending (empty-tuple)
+                    // requests and 15% of ready watches; healthy 204 otherwise
+                    rev++;
+                    string newPolicyId = "pol-sim-" + rev.ToString(CultureInfo.InvariantCulture);
+                    request.Complete(Signed200(attempt, call, TransportWallBase + clock, newPolicyId, rev));
+                }
+                else
+                {
+                    request.Complete(Signed204(attempt, call, TransportWallBase + clock));
+                }
+            }
+        }
+
+        Expect(fx.Uptime.Ms >= dayMs, "the simulation did not cover 24 hours: " + fx.Uptime.Ms);
+        Expect(networkEvents + identityEvents >= 1000,
+            "the simulation exercised only " + (networkEvents + identityEvents) + " identity/network events");
+        Expect(identityEvents >= 15, "the simulation exercised only " + identityEvents + " identity events");
+        Expect(minArm >= 1, "a scheduled action armed a non-positive delay (tight loop): min=" + minArm);
+        Expect(fx.Wire.Requests.Count >= 100 && fx.Wire.Requests.Count <= 60000,
+            "the request volume over 24 h was not in a sane envelope: " + fx.Wire.Requests.Count);
+        int abortedLate = 0;
+        for (int i = 0; i < fx.Wire.Requests.Count; i++)
+            if (fx.Wire.Requests[i].Aborts > 0) abortedLate++;
+        Expect(fx.Supervisor.StaleDropCount >= 10,
+            "late superseded completions were never delivered: stale drops=" + fx.Supervisor.StaleDropCount
+            + " abortedRequests=" + abortedLate + " requests=" + fx.Wire.Requests.Count);
+        Expect(lastHighWater >= 1, "the 24 h simulation never converged a ready policy");
+
+        // stopping the supervisor: the in-flight request is aborted, its completion is
+        // shutdown bookkeeping, and nothing ever reconnects
+        int requestsAtStop = fx.Wire.Requests.Count;
+        fx.Supervisor.Stop();
+        for (int i = 0; i < fx.Wire.Requests.Count; i++)
+        {
+            if (fx.Wire.Requests[i].Aborts > 0 && !delivered[i])
+            {
+                delivered[i] = true;
+                fx.Wire.Requests[i].Fail(new WebException("stopped", null, WebExceptionStatus.RequestCanceled, null));
+            }
+        }
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Stopped, "Stop did not enter Stopped after the simulation");
+        fx.Uptime.Ms += 3600000;
+        FireScheduler(fx);
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Wire.Requests.Count == requestsAtStop,
+            "the stopped supervisor reconnected after the simulation");
+        Console.WriteLine("PASS Supervisor_TwentyFourHourSimulationHoldsInvariants"
+            + " (requests=" + fx.Wire.Requests.Count + ", events=" + (networkEvents + identityEvents)
+            + ", stale-drops=" + fx.Supervisor.StaleDropCount + ")");
     }
 
     private static WatchV1Request WatchDefault()

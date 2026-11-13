@@ -134,6 +134,9 @@ namespace NetGuard.Service
                 _forceRetry = true;   // FIX SVC-02: 会话状态变化后强制重试 (不受退避限制)
                 WakeWorker();
             }
+            // v3.5 Task 10 (Watch v1): 每个会话变化都通知 Watch supervisor 重新解析身份。
+            // 默认休眠: supervisor 未 Start 时这里是空调用, legacy 30 秒拉取行为不变。
+            WatchV1ServiceWatch.NotifySessionChange();
         }
 
         // 睡眠唤醒 (S3/S4): Win7 唤醒后 overlay 图层大概率失效, 立即巡检复活
@@ -168,6 +171,9 @@ namespace NetGuard.Service
         {
             ServiceLog.Write("=== NetGuardWatermarkService stopping (CLEAN stop) ===");
             _isRunning = false;
+            // v3.5 Task 10 (Watch v1): 默认休眠的 Stop 入口 (supervisor 未 Start 时为空调用);
+            // Task 13 的 bundle 门控开启后, 服务停止必须一并停止 Watch supervisor。
+            WatchV1ServiceWatch.StopSupervisor();
             // v2.18: 用信号 + Join 优雅停机, 不再 Thread.Abort() —— Abort 会把
             // 工作线程从 WaitOne/内核调用中硬撕裂, 注册表句柄/令牌可能停在
             // 不一致状态; 且 .NET 2.0+ 已弃用。工作线程每轮都检查 _isRunning
@@ -2069,6 +2075,15 @@ namespace NetGuard.Service
             return new WatchV1CacheWriter(new WatchV1RegistryPolicyCacheStore(), LocalPolicyHmacKey(), null);
         }
 
+        /// <summary>
+        /// 休眠接线点 (Task 10): 带 Global\NetGuardPolicyCacheChanged 提示事件的签名缓存写入器
+        /// (真实写入 set/reset 一次, 消费者只等待并重读验签)。
+        /// </summary>
+        internal static WatchV1CacheWriter CreateWriter(WatchV1PolicyEvent signalEvent)
+        {
+            return new WatchV1CacheWriter(new WatchV1RegistryPolicyCacheStore(), LocalPolicyHmacKey(), signalEvent);
+        }
+
         /// <summary>休眠接线点 (Task 10): 签名缓存验签读取器。</summary>
         internal static WatchV1CacheReader CreateReader()
         {
@@ -2084,6 +2099,154 @@ namespace NetGuard.Service
         {
             return WatchV1PolicyEvent.CreateServiceEvent(
                 WatchV1PolicyEvent.ProductionName, WatchV1PolicyEvent.ServiceEventSddl);
+        }
+    }
+
+    /// <summary>
+    /// v3.5 Task 10 (Watch v1): the DORMANT supervisor wiring. NOTHING in
+    /// OnStart/MaintenanceLoop/OnSessionChange starts the supervisor: the legacy
+    /// 30-second PolicyPullTick keeps exclusively owning HKLM\SOFTWARE\NetGuard
+    /// \PolicyCache until Task 13's full-bundle gate calls
+    /// StartWatchV1Supervisor()/StopWatchV1Supervisor(). Real provisioning
+    /// (Task 14) must exist before that gate can ever turn on.
+    /// </summary>
+    internal static class WatchV1ServiceWatch
+    {
+        private static volatile WatchV1Supervisor _supervisor;
+        private static readonly object _startGate = new object();
+
+        /// <summary>
+        /// The dormant session-change hook (called from OnSessionChange for every
+        /// reason): a null-guarded no-op until the bundle gate starts the supervisor.
+        /// </summary>
+        internal static void NotifySessionChange()
+        {
+            WatchV1Supervisor supervisor = _supervisor;
+            if (supervisor != null)
+            {
+                try { supervisor.OnIdentityChanged(); } catch (Exception) { }
+            }
+        }
+
+        /// <summary>
+        /// Builds the supervisor over the production identity source/store, the
+        /// provisioned-credential provider, the signed local cache (with the hint
+        /// event), the real APM transport and the trusted-time recovery. The identity
+        /// source's deviceId comes from the CURRENT provisioned credential ("" while
+        /// unprovisioned - the supervisor never fabricates a v1 request then);
+        /// reprovisioning that changes the deviceId is Task 14's flow.
+        /// </summary>
+        internal static WatchV1Supervisor CreateSupervisor()
+        {
+            string deviceId = "";
+            try
+            {
+                WatchV1Credential credential = new WatchV1CredentialProvider().TryRead();
+                if (credential != null) deviceId = credential.DeviceId;
+            }
+            catch (Exception) { }
+            string ip = "127.0.0.1";
+            try
+            {
+                if (!string.IsNullOrEmpty(BakedConfig.ServerIp)) ip = BakedConfig.ServerIp.Trim();
+            }
+            catch (Exception) { }
+            WatchV1SupervisorConfig config = new WatchV1SupervisorConfig();
+            config.UrlBase = "http://" + ip + ":" + BakedConfig.ServerPort;
+            config.WatchTimeoutMs = 28000;   // spec 6.1: the watch long-poll timeout, default 28000
+            config.AllowLegacyInitial = false;   // Task 13/14 own the allowLegacy migration decision
+            config.ExplicitLegacy = false;      // Task 13's bundle gate owns the explicit legacy mode
+            WatchV1PolicyEvent policyEvent = WatchV1ServicePolicyCache.CreateServicePolicyEvent();
+            WatchV1CacheWriter writer = policyEvent != null
+                ? WatchV1ServicePolicyCache.CreateWriter(policyEvent)
+                : WatchV1ServicePolicyCache.CreateWriter();   // no event: consumers poll every 2 s
+            WatchV1UptimeClock uptime = new WatchV1UptimeClock();
+            WatchV1TimeRecovery time = new WatchV1TimeRecovery(uptime, new WatchV1RegistryTimeStore());
+            return new WatchV1Supervisor(
+                config,
+                new WatchV1ConsoleIdentitySource(deviceId),
+                new WatchV1RegistryIdentityStore(),
+                new WatchV1CredentialProvider(),
+                new WatchV1ServiceTransportFactory(new WatchV1UtcWallClock(), time),
+                writer,
+                WatchV1ServicePolicyCache.CreateReader(),
+                uptime,
+                new WatchV1SystemRandomSource(),
+                new WatchV1TimerSchedulerFactory(),
+                new WatchV1ServiceSupervisorLog());
+        }
+
+        /// <summary>The Task 13 full-bundle gate entry: starts the supervisor (idempotent).</summary>
+        internal static void StartSupervisor()
+        {
+            lock (_startGate)
+            {
+                if (_supervisor != null) return;
+                try
+                {
+                    WatchV1Supervisor supervisor = CreateSupervisor();
+                    supervisor.Start();
+                    _supervisor = supervisor;
+                    ServiceLog.Write("[WatchV1] supervisor started (full-bundle gate)");
+                }
+                catch (Exception ex)
+                {
+                    ServiceLog.Write("[WatchV1] supervisor start failed: " + ex.Message);
+                }
+            }
+        }
+
+        /// <summary>The Task 13 full-bundle gate entry: stops the supervisor (idempotent).</summary>
+        internal static void StopSupervisor()
+        {
+            lock (_startGate)
+            {
+                WatchV1Supervisor supervisor = _supervisor;
+                if (supervisor == null) return;
+                _supervisor = null;
+                try { supervisor.Stop(); } catch (Exception) { }
+                ServiceLog.Write("[WatchV1] supervisor stopped (full-bundle gate)");
+            }
+        }
+    }
+
+    /// <summary>
+    /// v3.5 Task 10 (Watch v1): builds the real .NET 3.5 APM transport for a
+    /// credential. All transports share ONE wall clock and ONE trusted-time
+    /// recovery (identity/key rotation never resets the trusted-time high-water).
+    /// </summary>
+    internal sealed class WatchV1ServiceTransportFactory : IWatchV1TransportFactory
+    {
+        private readonly IWatchV1WallClock _wall;
+        private readonly WatchV1TimeRecovery _time;
+
+        internal WatchV1ServiceTransportFactory(IWatchV1WallClock wall, WatchV1TimeRecovery time)
+        {
+            _wall = wall;
+            _time = time;
+        }
+
+        public IWatchV1Transport Create(WatchV1Credential credential)
+        {
+            return new WatchV1ApmTransport(
+                new WatchV1HttpWebRequestWire(), credential.KeyId, credential.Secret, _wall, _time);
+        }
+    }
+
+    /// <summary>
+    /// v3.5 Task 10 (Watch v1): the supervisor log adapter over ServiceLog.
+    /// Low-cardinality fixed messages only (never identity values or secrets).
+    /// </summary>
+    internal sealed class WatchV1ServiceSupervisorLog : IWatchV1SupervisorLog
+    {
+        public void Info(string message)
+        {
+            try { ServiceLog.Write("[WatchV1] " + message); } catch (Exception) { }
+        }
+
+        public void Alarm(string message)
+        {
+            try { ServiceLog.Write("[WatchV1][ALARM] " + message); } catch (Exception) { }
         }
     }
 }
