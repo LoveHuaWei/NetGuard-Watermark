@@ -981,6 +981,16 @@ public delegate void WatchV1TransportCallback(WatchV1AttemptCompletion completio
 /// Unsigned is a response without a signature header: per spec 6.4 it can only
 /// be treated as an untrusted network failure and can never supply time,
 /// revision, identity or credential instructions.
+///
+/// COMPLETION CONTRACT (Task 10 supervisor): Timeout and Aborted are terminals
+/// the supervisor MUST handle (shared backoff, next attempt, shutdown
+/// bookkeeping) REGARDLESS of IsCurrent - the total-timeout timer and an
+/// explicit Abort mark the attempt aborted before its completion is delivered,
+/// so a Timeout/Aborted completion legitimately carries IsCurrent == false
+/// without being a stale drop. Only ValidResponse/InvalidResponse/Unsigned/
+/// NetworkFailure completions with IsCurrent == false are stale drops (record
+/// a metric, change nothing); a supervisor that drops every non-current
+/// completion would stall on its own timeouts.
 /// </summary>
 public enum WatchV1CompletionKind
 {
@@ -1030,7 +1040,12 @@ public sealed class WatchV1ValidatedResponse
 /// delivery time: true only when the attempt was never aborted and is still
 /// the correlation's current attempt. A completion with IsCurrent == false is a
 /// stale drop: it can never change timers, owners, identity, fallback or time
-/// state - the consumer records it and drops it.
+/// state - the consumer records it and drops it. EXCEPTION: a Timeout or
+/// Aborted completion is delivered with IsCurrent == false BECAUSE the
+/// total-timeout timer / the explicit Abort marked the attempt aborted - the
+/// supervisor must still handle those two kinds (see WatchV1CompletionKind);
+/// only ValidResponse/InvalidResponse/Unsigned/NetworkFailure completions with
+/// IsCurrent == false are stale drops.
 /// </summary>
 public sealed class WatchV1AttemptCompletion
 {
@@ -1302,7 +1317,10 @@ public sealed class WatchV1TimeRecovery
             long o3 = _series[2].ServerTimeMs - _series[2].WallMs;
             long median = Math.Max(Math.Min(o1, o2), Math.Min(o3, Math.Max(o1, o2)));
             _offsetMs = median;
-            _lastAuthenticatedMs = _series[2].ServerTimeMs;
+            // The high-water only ever moves forward: an in-tolerance series
+            // (all samples within the rollback tolerance of the current
+            // high-water) can never LOWER the persisted authenticated time.
+            _lastAuthenticatedMs = Math.Max(_lastAuthenticatedMs, _series[2].ServerTimeMs);
             _series.Clear();
             _sampling = false;
             Persist();
@@ -1507,6 +1525,16 @@ public sealed class WatchV1ResponseValidator
         "remoteEndpointIp", "policyId", "effectiveRev", "effectiveHash",
         "kv", "flat", "serverTimeUtc"
     };
+    // Spec 6.1: /api/policy/version returns the VersionBody - the ChangedBody
+    // field set WITHOUT the kv/flat projections (no snapshot content, so no
+    // hash recomputation either); the signature, correlation, identity, tuple
+    // and serverTime validation are unchanged.
+    private static readonly string[] VersionBodyFields = new string[]
+    {
+        "watchVersion", "requestId", "nonce", "clientWatchId", "requestSeq", "deviceId",
+        "hostname", "username", "sessionId", "logonId", "identityGeneration",
+        "remoteEndpointIp", "policyId", "effectiveRev", "effectiveHash", "serverTimeUtc"
+    };
     private static readonly string[] ErrorBodyFields = new string[]
     {
         "watchVersion", "requestId", "errorCode", "serverTimeUtc", "retryAfterMs"
@@ -1531,6 +1559,8 @@ public sealed class WatchV1ResponseValidator
     private const string EffectiveRevHeader = "X-NetGuard-Effective-Rev";
     private const string EffectiveHashHeader = "X-NetGuard-Effective-Hash";
     private const string RetryAfterHeader = "Retry-After";
+    /// <summary>The fixed ASCII version path: its 200 is the VersionBody schema (no kv/flat).</summary>
+    private const string VersionPath = "/api/policy/version";
 
     private static readonly HashSet<string> ModelStrings = BuildSet(ModelStringFields);
     private static readonly HashSet<string> ModelIntegers = BuildSet(ModelIntegerFields);
@@ -1683,58 +1713,83 @@ public sealed class WatchV1ResponseValidator
                 invalidReason = "tuple_200";
                 return null;
             }
-            IDictionary<string, object> values;
-            if (!TryParseBody(body, ChangedBodyFields, out values, ref invalidReason)) return null;
-            string kv;
-            string flat;
             string remoteEndpointIp;
-            if (!CheckChangedBody(values, attempt, call, policyId, effectiveRev, hashText,
-                    serverTimeUtc, ref invalidReason, out kv, out flat, out remoteEndpointIp))
-                return null;
+            if (string.Equals(call.Path, VersionPath, StringComparison.Ordinal))
+            {
+                // Spec 6.1: /api/policy/version returns the VersionBody (no
+                // kv/flat projections) - every check above (signature, echo
+                // headers, schema, correlation, identity, tuple, serverTime)
+                // applies unchanged, but there is no snapshot content and so
+                // no hash recomputation.
+                IDictionary<string, object> values;
+                if (!TryParseBody(body, VersionBodyFields, out values, ref invalidReason)) return null;
+                if (!CheckTupleBody(values, attempt, call, policyId, effectiveRev, hashText,
+                        serverTimeUtc, ref invalidReason, out remoteEndpointIp))
+                    return null;
+                validated.RemoteEndpointIp = remoteEndpointIp;
+            }
+            else
+            {
+                // The full-snapshot endpoints (watch / full-policy / rebind)
+                // return the complete kv + flat projections of one canonical
+                // model; the client recomputes NGPOL1/SHA-256 from the flat
+                // independently and proves the KV/flat/top-level equivalence.
+                IDictionary<string, object> values;
+                if (!TryParseBody(body, ChangedBodyFields, out values, ref invalidReason)) return null;
+                string kv;
+                string flat;
+                if (!CheckTupleBody(values, attempt, call, policyId, effectiveRev, hashText,
+                        serverTimeUtc, ref invalidReason, out remoteEndpointIp))
+                    return null;
+                kv = RequireString(values, "kv", ref invalidReason);
+                if (kv == null || kv.Length == 0) { invalidReason = "kv_body"; return null; }
+                flat = RequireString(values, "flat", ref invalidReason);
+                if (flat == null || flat.Length == 0) { invalidReason = "flat_body"; return null; }
 
-            // Independent NGPOL1/SHA-256 recomputation from the flat model
-            // (never trust the server hash): the explicit decimal field
-            // lineSpacing enters the model as an invariant "0.##" string.
-            WatchV1Policy model;
-            string flatPolicyId;
-            long flatRev;
-            string flatHash;
-            if (!TryBuildModelFromFlat(flat, policyId, out model,
-                    out flatPolicyId, out flatRev, out flatHash, ref invalidReason))
-                return null;
-            string recomputed = "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(model));
-            if (!string.Equals(recomputed, hashText, StringComparison.Ordinal))
-            {
-                invalidReason = "effective_hash";
-                return null;
+                // Independent NGPOL1/SHA-256 recomputation from the flat model
+                // (never trust the server hash): the explicit decimal field
+                // lineSpacing enters the model as an invariant "0.##" string.
+                WatchV1Policy model;
+                string flatPolicyId;
+                long flatRev;
+                string flatHash;
+                if (!TryBuildModelFromFlat(flat, policyId, out model,
+                        out flatPolicyId, out flatRev, out flatHash, ref invalidReason))
+                    return null;
+                string recomputed = "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(model));
+                if (!string.Equals(recomputed, hashText, StringComparison.Ordinal))
+                {
+                    invalidReason = "effective_hash";
+                    return null;
+                }
+                // The flat projection must carry the same tuple (top-level == flat == KV).
+                if (!string.Equals(flatPolicyId, policyId, StringComparison.Ordinal)
+                    || flatRev != effectiveRev
+                    || !string.Equals(flatHash, hashText, StringComparison.Ordinal))
+                {
+                    invalidReason = "flat_tuple";
+                    return null;
+                }
+                string kvPolicyId;
+                long kvRev;
+                string kvHash;
+                if (!TryKvTuple(kv, out kvPolicyId, out kvRev, out kvHash))
+                {
+                    invalidReason = "kv_tuple";
+                    return null;
+                }
+                if (!string.Equals(kvPolicyId, policyId, StringComparison.Ordinal)
+                    || kvRev != effectiveRev
+                    || !string.Equals(kvHash, hashText, StringComparison.Ordinal))
+                {
+                    invalidReason = "kv_tuple";
+                    return null;
+                }
+                validated.Kv = kv;
+                validated.FlatJson = flat;
+                validated.RemoteEndpointIp = remoteEndpointIp;
+                validated.RecomputedEffectiveHash = recomputed;
             }
-            // The flat projection must carry the same tuple (top-level == flat == KV).
-            if (!string.Equals(flatPolicyId, policyId, StringComparison.Ordinal)
-                || flatRev != effectiveRev
-                || !string.Equals(flatHash, hashText, StringComparison.Ordinal))
-            {
-                invalidReason = "flat_tuple";
-                return null;
-            }
-            string kvPolicyId;
-            long kvRev;
-            string kvHash;
-            if (!TryKvTuple(kv, out kvPolicyId, out kvRev, out kvHash))
-            {
-                invalidReason = "kv_tuple";
-                return null;
-            }
-            if (!string.Equals(kvPolicyId, policyId, StringComparison.Ordinal)
-                || kvRev != effectiveRev
-                || !string.Equals(kvHash, hashText, StringComparison.Ordinal))
-            {
-                invalidReason = "kv_tuple";
-                return null;
-            }
-            validated.Kv = kv;
-            validated.FlatJson = flat;
-            validated.RemoteEndpointIp = remoteEndpointIp;
-            validated.RecomputedEffectiveHash = recomputed;
         }
         else if (unchanged)
         {
@@ -1799,13 +1854,16 @@ public sealed class WatchV1ResponseValidator
         return true;
     }
 
-    private static bool CheckChangedBody(IDictionary<string, object> values, WatchV1Attempt attempt,
+    /// <summary>
+    /// The 200 body checks shared by the version and full-snapshot schemas:
+    /// watchVersion, the echoed correlation, the identity, the top-level tuple
+    /// (== the signed header tuple) and serverTimeUtc. The full-snapshot
+    /// endpoints additionally read kv/flat at the call site.
+    /// </summary>
+    private static bool CheckTupleBody(IDictionary<string, object> values, WatchV1Attempt attempt,
         WatchV1TransportCall call, string policyId, long effectiveRev, string hashText,
-        string serverTimeUtc, ref string invalidReason,
-        out string kv, out string flat, out string remoteEndpointIp)
+        string serverTimeUtc, ref string invalidReason, out string remoteEndpointIp)
     {
-        kv = "";
-        flat = "";
         remoteEndpointIp = "";
         if (!RequireInteger(values, "watchVersion", 1L, ref invalidReason)) return false;
         if (!MatchString(values, "requestId", attempt.Id, ref invalidReason)) return false;
@@ -1863,10 +1921,6 @@ public sealed class WatchV1ResponseValidator
         }
         if (!MatchString(values, "effectiveHash", hashText, ref invalidReason)) return false;
         if (!MatchString(values, "serverTimeUtc", serverTimeUtc, ref invalidReason)) return false;
-        kv = RequireString(values, "kv", ref invalidReason);
-        if (kv == null || kv.Length == 0) { invalidReason = "kv_body"; return false; }
-        flat = RequireString(values, "flat", ref invalidReason);
-        if (flat == null || flat.Length == 0) { invalidReason = "flat_body"; return false; }
         return true;
     }
 
@@ -2450,6 +2504,12 @@ public interface IWatchV1Transport
     /// requestId/nonce/requestSeq, signs the request and drives the APM chain.
     /// The callback is invoked at most once for the attempt's terminal state,
     /// never on the Begin caller's thread for a synchronous wire start failure.
+    ///
+    /// Begin must NOT be called concurrently with itself on one transport: the
+    /// supervisor serializes its policy attempts (spec 8.1 single-in-flight)
+    /// and the transport only enforces the previous-attempt abort, not Begin
+    /// serialization. Re-entrant Begin from inside a completion callback is
+    /// fine (the callback is invoked with no transport lock held).
     /// </summary>
     WatchV1Attempt Begin(WatchV1TransportCall call, WatchV1TransportCallback onCompleted);
 

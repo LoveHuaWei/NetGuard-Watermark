@@ -474,6 +474,8 @@ Expected: 当前 30 秒同步拉取无法满足 Watch/降级/身份顺序。
 
 从 MaintenanceLoop 移出 v1 策略等待，任意时刻最多一个策略操作。实现三次失败进降级、健康 version→认证 full-policy、429/共享退避、60～90 秒 Watch 探测和连续三次有效响应恢复；legacy 只在首次 allowLegacy 或明确旧模式进入，有效 revoked 后停止请求。
 
+Task 9 transport 完成契约（fix round 1 明确，supervisor 不得按 IsCurrent 字面丢弃）：Kind==Timeout 与 Kind==Aborted 是 supervisor 必须处理的终局（共享退避、下一 attempt、停机记账），与 IsCurrent 无关——总超时 timer 与显式 Abort 都会先把 attempt 标记为 aborted，其完成天然携带 IsCurrent==false 但不是 stale-drop；只有 ValidResponse/InvalidResponse/Unsigned/NetworkFailure 且 IsCurrent==false 才是 stale-drop（记录指标、不改变任何状态）。字面丢弃一切非当前完成会让 supervisor 在自己的超时上停摆。Begin 不得在同一 transport 上并发调用自身，supervisor 负责策略尝试串行；完成回调内重入 Begin 合法（回调不持 transport 锁）。
+
 - [ ] **Step 4: 运行 GREEN 与长时间 deterministic 测试**
 
 Run: `CLIENT_TEST Supervisor` 与 `CLIENT_TEST All`；supervisor suite 模拟 24 小时时钟及 1000 次身份/网络事件。

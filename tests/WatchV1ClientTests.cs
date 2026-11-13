@@ -53,9 +53,11 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Cache_ReadyRejectsStaleIdentityEvenWithHigherRev", "PolicyCache", Cache_ReadyRejectsStaleIdentityEvenWithHigherRev));
         tests.Add(new TestEntry("Transport_Late200204409CannotChangeCurrentRequest", "Transport", Transport_Late200204409CannotChangeCurrentRequest));
         tests.Add(new TestEntry("Transport_NonceAndRequestIdAreFreshPerAttempt", "Transport", Transport_NonceAndRequestIdAreFreshPerAttempt));
+        tests.Add(new TestEntry("Transport_Version200UsesVersionSchemaWithoutKvFlat", "Transport", Transport_Version200UsesVersionSchemaWithoutKvFlat));
         tests.Add(new TestEntry("Transport_OnlyCurrentSignedClockSkewCanSupplyTime", "Transport", Transport_OnlyCurrentSignedClockSkewCanSupplyTime));
         tests.Add(new TestEntry("Transport_ThreeSamplesUseMedianAndRejectRollback", "Transport", Transport_ThreeSamplesUseMedianAndRejectRollback));
         tests.Add(new TestEntry("Transport_AbortInvalidatesCallbacks", "Transport", Transport_AbortInvalidatesCallbacks));
+        tests.Add(new TestEntry("Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime", "Transport", Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime));
         tests.Add(new TestEntry("Transport_TenThousandOutOfOrderCompletionStorm", "Transport", Transport_TenThousandOutOfOrderCompletionStorm));
         return tests;
     }
@@ -2257,6 +2259,22 @@ internal static class WatchV1ClientTests
         Expect(!time.TimeUpdatesStopped && !time.AlarmRaised,
             "the ops remediation did not resume time updates or clear the alarm");
 
+        // minor hardening: an in-tolerance adoption can never LOWER the persisted
+        // high-water (its third sample stays below the current high-water, but only
+        // by 2 s - inside the 5 s rollback tolerance, so it is not a rejection)
+        time.BeginSampling();
+        uptime.Ms = 40000;
+        Expect(time.ObserveSample(TransportWallBase + 8600, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the first in-tolerance sample did not join the series");
+        uptime.Ms = 41200;
+        Expect(time.ObserveSample(TransportWallBase + 8700, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the second in-tolerance sample did not join the series");
+        uptime.Ms = 42400;
+        Expect(time.ObserveSample(TransportWallBase + 8800, wall.Ms) == WatchV1SampleOutcome.Adopted,
+            "an in-tolerance series did not adopt its median offset");
+        Expect(time.LastAuthenticatedServerTimeMs == TransportWallBase + 9000,
+            "an in-tolerance adoption lowered the persisted trusted-time high-water");
+
         // sampling hygiene on a fresh store: too soon is skipped, drift fails the series, a late third sample misses the window
         WatchV1TimeRecovery fresh =
             new WatchV1TimeRecovery(uptime, new FileTimeStore(FixtureDir("transport-time-window")));
@@ -2344,6 +2362,180 @@ internal static class WatchV1ClientTests
         Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase,
             "an aborted attempt's late response changed the trusted-time high-water");
         Console.WriteLine("PASS Transport_AbortInvalidatesCallbacks");
+    }
+
+    /// <summary>
+    /// The /api/policy/version 200 body exactly in the server VersionBody shape
+    /// (Task 6): the full ChangedBody field set MINUS kv/flat.
+    /// </summary>
+    private static byte[] BuildVersionBody(WatchV1Attempt attempt, WatchV1TransportCall call,
+        string serverTimeUtc, string policyId, long rev, string hash)
+    {
+        StringBuilder b = new StringBuilder(320);
+        b.Append("{\"watchVersion\":1");
+        b.Append(",\"requestId\":").Append(JsonText(attempt.Id));
+        b.Append(",\"nonce\":").Append(JsonText(attempt.Nonce));
+        b.Append(",\"clientWatchId\":").Append(JsonText(attempt.ClientWatchId));
+        b.Append(",\"requestSeq\":").Append(attempt.RequestSeq.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"deviceId\":").Append(JsonText(call.DeviceId));
+        b.Append(",\"hostname\":").Append(JsonText(call.Hostname));
+        b.Append(",\"username\":").Append(JsonText(call.Username));
+        b.Append(",\"sessionId\":").Append(call.SessionId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"logonId\":").Append(call.LogonId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"identityGeneration\":").Append(call.IdentityGeneration.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"remoteEndpointIp\":").Append(JsonText("10.1.2.3"));
+        b.Append(",\"policyId\":").Append(JsonText(policyId));
+        b.Append(",\"effectiveRev\":").Append(rev.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"effectiveHash\":").Append(JsonText(hash));
+        b.Append(",\"serverTimeUtc\":").Append(JsonText(serverTimeUtc));
+        b.Append('}');
+        return Bytes(b.ToString());
+    }
+
+    /// <summary>A signed /api/policy/version 200 in the real Task 6 VersionBody shape (no kv/flat).</summary>
+    private static ScriptedWebResponse Version200(WatchV1Attempt attempt, WatchV1TransportCall call, long serverTimeMs)
+    {
+        WatchV1Tuple tuple = call.AppliedTuple;
+        byte[] body = BuildVersionBody(attempt, call, Ts(serverTimeMs),
+            tuple.PolicyId, tuple.EffectiveRev, tuple.EffectiveHash);
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs),
+            tuple.PolicyId, tuple.EffectiveRev, tuple.EffectiveHash, "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
+    private static void Transport_Version200UsesVersionSchemaWithoutKvFlat()
+    {
+        TransportFixture fixture = new TransportFixture(new MemoryTimeStore());
+        WatchV1TransportCall call = VersionCall();
+
+        // a healthy /api/policy/version 200 in the REAL Task 6 VersionBody shape
+        // (16 fields, NO kv/flat) must validate - and feed the trusted time
+        WatchV1Attempt a = fixture.Begin(call);
+        fixture.Wire.Requests[0].Complete(Version200(a, call, TransportWallBase + 5000));
+        WatchV1AttemptCompletion version = CompletionOf(fixture, a);
+        Expect(version != null, "the version request did not deliver its completion");
+        Expect(version.Kind == WatchV1CompletionKind.ValidResponse,
+            "a healthy version 200 in the VersionBody shape was rejected");
+        Expect(version.IsCurrent, "the current version 200 was not delivered as current");
+        Expect(version.Response.Status == 200
+            && version.Response.Tuple.PolicyId == "pol-default-01"
+            && version.Response.Tuple.EffectiveRev == 41,
+            "the version tuple did not round trip");
+        Expect(version.Response.RemoteEndpointIp == "10.1.2.3",
+            "the version identity echo did not round trip");
+        Expect(version.Response.Kv.Length == 0 && version.Response.FlatJson.Length == 0
+            && version.Response.RecomputedEffectiveHash.Length == 0,
+            "a version response carried KV/flat content or a recomputed hash");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase + 5000,
+            "the version 200 did not feed the trusted time");
+
+        // strictness is unchanged: a version 200 with an UNKNOWN field is rejected
+        WatchV1Attempt b = fixture.Begin(call);
+        byte[] withExtra = BuildVersionBody(b, call, Ts(TransportWallBase + 5100),
+            "pol-default-01", 41, CommonTuple().EffectiveHash);
+        string withExtraJson = Encoding.UTF8.GetString(withExtra);
+        withExtraJson = withExtraJson.Substring(0, withExtraJson.Length - 1) + ",\"extra\":true}";
+        ScriptedWebResponse unknownField = BuildSignedResponse(b, call, 200, Ts(TransportWallBase + 5100),
+            "pol-default-01", 41, CommonTuple().EffectiveHash, "", 0,
+            Bytes(withExtraJson), "application/json; charset=utf-8", false);
+        fixture.Wire.Requests[1].Complete(unknownField);
+        WatchV1AttemptCompletion rejected = CompletionOf(fixture, b);
+        Expect(rejected != null && rejected.Kind == WatchV1CompletionKind.InvalidResponse,
+            "a version 200 with an unknown field was not rejected");
+        Expect(rejected.InvalidReason == "body_schema", "the unknown field was not rejected by the schema");
+
+        // strictness is unchanged: a tampered version 200 body fails the signature
+        WatchV1Attempt c = fixture.Begin(call);
+        ScriptedWebResponse tampered = Version200(c, call, TransportWallBase + 5200);
+        tampered.WireBytes = Bytes("{\"watchVersion\":1,\"tampered\":true}");
+        fixture.Wire.Requests[2].Complete(tampered);
+        WatchV1AttemptCompletion tamperedCompletion = CompletionOf(fixture, c);
+        Expect(tamperedCompletion != null && tamperedCompletion.Kind == WatchV1CompletionKind.InvalidResponse,
+            "a tampered version 200 was not rejected");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase + 5000,
+            "an invalid version response fed the trusted time");
+
+        // a full snapshot (kv/flat) sent to a VERSION call is an unknown-field rejection
+        WatchV1Attempt d = fixture.Begin(call);
+        fixture.Wire.Requests[3].Complete(Signed200(d, call, TransportWallBase + 5300, "pol-target-42", 4242));
+        WatchV1AttemptCompletion wrongShape = CompletionOf(fixture, d);
+        Expect(wrongShape != null && wrongShape.Kind == WatchV1CompletionKind.InvalidResponse,
+            "a full-snapshot body on a version call was not rejected by the version schema");
+
+        // the watch and full-policy full-snapshot validation does not regress
+        WatchV1TransportCall watchCall = WatchCall();
+        WatchV1Attempt e = fixture.Begin(watchCall);
+        fixture.Wire.Requests[4].Complete(Signed200(e, watchCall, TransportWallBase + 5400, "pol-target-42", 4242));
+        WatchV1AttemptCompletion watched = CompletionOf(fixture, e);
+        Expect(watched != null && watched.Kind == WatchV1CompletionKind.ValidResponse
+            && watched.Response.Tuple.EffectiveRev == 4242,
+            "the watch full-snapshot 200 stopped validating");
+        Expect(watched.Response.RecomputedEffectiveHash == watched.Response.Tuple.EffectiveHash,
+            "the watch full-snapshot 200 lost its recomputed effective hash");
+        Expect(watched.Response.Kv.Length > 0 && watched.Response.FlatJson.Length > 0,
+            "the watch full-snapshot 200 lost its KV/flat projections");
+        WatchV1TransportCall fullPolicy = WatchCall();
+        fullPolicy.Path = "/api/policy";
+        fullPolicy.TimeoutMs = 0;
+        WatchV1Attempt f = fixture.Begin(fullPolicy);
+        fixture.Wire.Requests[5].Complete(Signed200(f, fullPolicy, TransportWallBase + 5500, "pol-target-42", 4242));
+        WatchV1AttemptCompletion full = CompletionOf(fixture, f);
+        Expect(full != null && full.Kind == WatchV1CompletionKind.ValidResponse,
+            "the full-policy full-snapshot 200 stopped validating");
+        Console.WriteLine("PASS Transport_Version200UsesVersionSchemaWithoutKvFlat");
+    }
+
+    private static void Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime()
+    {
+        TransportFixture fixture = new TransportFixture(new MemoryTimeStore());
+        WatchV1TransportCall call = VersionCall();
+        WatchV1Attempt a = fixture.Begin(call);
+        Expect(fixture.Wire.Requests[0].TotalTimeoutMs == 7000,
+            "the version total timeout was not 0 + 7000 ms");
+        Expect(fixture.Wire.Requests[0].Aborts == 0, "the request was aborted before the timer fired");
+        long waterBefore = fixture.Transport.Time.LastAuthenticatedServerTimeMs;
+
+        // REAL waiting: the one-shot timer fires at 7000 ms and Aborts the wire request once
+        Thread.Sleep(7600);
+        Expect(fixture.Wire.Requests[0].Aborts == 1,
+            "the total-timeout timer did not abort the in-flight wire request");
+        Expect(fixture.Completions.Count == 0,
+            "the timer abort delivered a completion on its own");
+
+        // the stack then raises the pending callback with RequestCanceled:
+        // exactly ONE Timeout terminal, not current, no trusted content, no time feed
+        fixture.Wire.Requests[0].Fail(
+            new WebException("timeout", null, WebExceptionStatus.RequestCanceled, null));
+        Expect(fixture.Completions.Count == 1, "the timeout did not produce exactly one completion");
+        WatchV1AttemptCompletion timedOut = fixture.Completions[0];
+        Expect(timedOut.Attempt == a, "the timeout completion belonged to another attempt");
+        Expect(timedOut.Kind == WatchV1CompletionKind.Timeout,
+            "the timer cancellation was not classified as a timeout");
+        Expect(!timedOut.IsCurrent, "the timed-out attempt completed as current");
+        Expect(timedOut.Response == null && timedOut.Status == -1,
+            "the timeout delivered trusted response content");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == waterBefore,
+            "the timeout fed the trusted time");
+
+        // a duplicated late RequestCanceled is swallowed by the terminal CAS
+        fixture.Wire.Requests[0].Fail(
+            new WebException("timeout", null, WebExceptionStatus.RequestCanceled, null));
+        Expect(fixture.Completions.Count == 1,
+            "a duplicated late cancellation delivered a second completion");
+
+        // the next attempt is healthy: a fresh current version 200 validates and feeds time
+        WatchV1Attempt b = fixture.Begin(call);
+        Expect(fixture.Wire.Requests[1].Aborts == 0, "the fresh attempt inherited an abort");
+        fixture.Wall.Ms = TransportWallBase + 30000;
+        fixture.Wire.Requests[1].Complete(Version200(b, call, TransportWallBase + 30000));
+        WatchV1AttemptCompletion healthy = CompletionOf(fixture, b);
+        Expect(healthy != null && healthy.IsCurrent && healthy.Kind == WatchV1CompletionKind.ValidResponse,
+            "the transport did not return to a healthy current state after the timeout");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase + 30000,
+            "the healthy post-timeout response did not feed the trusted time");
+        Expect(fixture.Transport.Correlation.RequestId == b.Id,
+            "the correlation did not track the post-timeout current attempt");
+        Console.WriteLine("PASS Transport_RealTimerTimeoutCompletesOnceAndDoesNotFeedTime");
     }
 
     private static void Transport_TenThousandOutOfOrderCompletionStorm()
