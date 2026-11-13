@@ -2573,6 +2573,16 @@ namespace NetGuard.Server
                 // legacy 的同步 Close 路径; 未命中 v1 时一切 legacy 行为保持不变。
                 if (WatchV1TryHandleHttpRequest(context, path, request.HttpMethod, clientIp)) return;
 
+                // Task 11 (Watch v1): POST /api/devices/rebind 声明 watchVersion=1 时由设备 HMAC
+                // 认证端点独占 (在管理员鉴权之前, 管理员 token 不能替代设备 HMAC); 未声明者落入
+                // 下方 /api/* 管理员 401。body 一次性读出: v1 声明判定与管理员路径共用这一次读取。
+                if (request.HttpMethod == "POST" && path == "/api/devices/rebind")
+                {
+                    byte[] rebindBody = request.HasEntityBody ? ReadBytesLimited(request.InputStream, 256 * 1024) : new byte[0];
+                    if (rebindBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (WatchV1TryHandlePostBody(context, path, request.HttpMethod, clientIp, rebindBody)) return;
+                }
+
                 // v2.11 管理员认证: 终端心跳/截图上报/版本查询免认证 (无人值守), 其余 /api/* 需会话令牌
                 if (path.StartsWith("/api/") && !IsPublicEndpoint(path, request.HttpMethod))
                 {
@@ -2631,8 +2641,17 @@ namespace NetGuard.Server
                 if (path == "/api/clients/heartbeat" && (request.HttpMethod == "POST" || request.HttpMethod == "GET"))
                 {
                     // FIX C7: 心跳 body 限 256KB（正常终端 JSON < 4KB）
-                    string body = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 256 * 1024) : "";
-                    if (body == null) { ReplyError(context, 413, "body too large"); return; }
+                    // Task 11 (Watch v1): POST body 一次性按字节读出 (v1 声明判定与 legacy 心跳共用
+                    // 这次读取, HttpListener body 流不可回卷); 声明 watchVersion=1 时认证心跳端点
+                    // 独占响应, 未声明者走下方原样 legacy 心跳 (解码与 ReadBodyLimited 逐字节一致)。
+                    byte[] heartbeatBody = new byte[0];
+                    if (request.HttpMethod == "POST")
+                    {
+                        heartbeatBody = request.HasEntityBody ? ReadBytesLimited(request.InputStream, 256 * 1024) : new byte[0];
+                        if (heartbeatBody == null) { ReplyError(context, 413, "body too large"); return; }
+                        if (WatchV1TryHandlePostBody(context, path, request.HttpMethod, clientIp, heartbeatBody)) return;
+                    }
+                    string body = heartbeatBody.Length > 0 ? Encoding.UTF8.GetString(heartbeatBody) : "";
                     if (string.IsNullOrEmpty(body) && request.QueryString != null && request.QueryString.Count > 0)
                     {
                         // Convert query string into a flat JSON string for ExtractJsonVal
@@ -6279,6 +6298,34 @@ namespace NetGuard.Server
         }
 
         /// <summary>
+        /// Task 11 (Watch v1): POST v1 候选路由 (/api/clients/heartbeat、/api/devices/rebind)。
+        /// POST 的公共字段走 query, 报告字段走 JSON body, 因此 v1 声明只能从 body 判定:
+        /// body 声明 watchVersion=1 时 v1 独占该请求 (含 v1 服务不可用的无签名 503), 未声明者
+        /// 保持 legacy 心跳 / 管理员 401 路径完全不变。body 必须由调用方一次性读出传入
+        /// (HttpListener 的 body 流不可回卷, legacy 分支复用同一次读取)。返回 true 表示 v1
+        /// 已接管, ProcessHttpRequest 必须立即返回。
+        /// </summary>
+        internal static bool WatchV1TryHandlePostBody(HttpListenerContext context, string path, string method,
+            string clientIp, byte[] body)
+        {
+            if (method != "POST") return false;
+            if (path != "/api/clients/heartbeat" && path != "/api/devices/rebind") return false;
+            byte[] actual = body == null ? new byte[0] : body;
+            string claim = ExtractJsonVal(Encoding.UTF8.GetString(actual), "watchVersion");
+            if (!string.Equals(claim == null ? "" : claim.Trim(), "1", StringComparison.Ordinal)) return false;
+            WatchV1HttpService service = _watchV1HttpService;
+            if (service == null)
+            {
+                // v1 已声明但 v1 服务不可用 (启动期发布器/凭证库失败): 无签名 503。
+                WatchV1WritePlainStatus(context, 503,
+                    "{\"watchVersion\":1,\"errorCode\":\"unavailable\",\"retryAfterMs\":1000}");
+                return true;
+            }
+            service.TryHandlePost(context, path, clientIp, actual);
+            return true;
+        }
+
+        /// <summary>
         /// v1 统一入口: 返回 true 表示 v1 已接管该请求 (包括 pending 的异步生命周期),
         /// ProcessHttpRequest 必须立即返回, 不得再触碰响应。
         /// </summary>
@@ -8491,9 +8538,16 @@ namespace NetGuard.Server
         public const string PathWatch = "/api/policy/watch";
         public const string PathVersion = "/api/policy/version";
         public const string PathFullPolicy = "/api/policy";
+        /// <summary>Spec 6.1/9.1: the authenticated heartbeat path (Task 11).</summary>
+        public const string PathHeartbeat = "/api/clients/heartbeat";
+        /// <summary>Spec 6.1/11.1: the approval-gated re-registration path (Task 11).</summary>
+        public const string PathRebind = "/api/devices/rebind";
 
         /// <summary>Spec 6.1: the Watch URI bound.</summary>
         public const int MaxUriBytes = 4096;
+
+        /// <summary>Spec 6.1: the POST body bound (the POST common fields travel in the query).</summary>
+        public const int MaxPostBodyBytes = 64 * 1024;
 
         /// <summary>Spec 6.1: the transport timeout window (the registry keeps its wider internal range).</summary>
         public const long MinWatchTimeoutMs = 25000L;
@@ -8508,6 +8562,24 @@ namespace NetGuard.Server
             "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
             "identityGeneration", "policyId", "effectiveRev", "effectiveHash",
             "clientWatchId", "requestId", "requestSeq" };
+        // Task 11 (spec 6.1/9.1): the heartbeat POST body carries the report fields - the common
+        // correlation fields travel in the query (the transport's uniform URL), the heartbeat
+        // materializes policyId/effectiveRev/effectiveHash from policyId/appliedRev/appliedHash.
+        private static readonly string[] HeartbeatBodyFields = new string[] {
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "appliedRev", "appliedHash", "policyProtocol",
+            "cacheSeq", "identityState", "identityHash", "agentCapabilities", "heartbeatIntervalMs" };
+        // Task 11 (spec 6.1/11.1): the rebind POST body carries the common fields under their own
+        // names (no applied* materialization) - the correlation triple stays in the query.
+        private static readonly string[] RebindBodyFields = new string[] {
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash" };
+        private const string ProtocolWatchV1 = "watch-v1";
+        private const string ProtocolLegacy = "legacy";
+        private const string StateReady = "ready";
+        private const string StateIdentityPending = "identity-pending";
+        private const string StateRevoked = "revoked";
+        private const string CapabilityPolicyWatchV1 = "policyWatchV1";
 
         private readonly WatchV1Publisher _publisher;
         private readonly WatchV1CredentialStore _store;
@@ -8517,6 +8589,8 @@ namespace NetGuard.Server
         private readonly WatchV1IdentityFence _fence = new WatchV1IdentityFence();
         private readonly WatchV1SignedResponseSource _responses;
         private readonly WatchV1Registry _registry;
+        private readonly WatchV1HeartbeatReports _reports = new WatchV1HeartbeatReports();
+        private readonly WatchV1RebindApprovals _approvals = new WatchV1RebindApprovals();
         private int _shutdown;
 
         public WatchV1HttpService(WatchV1Publisher publisher, WatchV1CredentialStore store,
@@ -8564,6 +8638,535 @@ namespace NetGuard.Server
             if (!_store.Revoke(deviceId, out error)) return false;
             _registry.CancelDeviceRevoked(deviceId);
             return true;
+        }
+
+        /// <summary>
+        /// Task 11 (spec 9.1): one device's Watch v1 heartbeat report diagnostics - online evidence
+        /// (LastReportUnixMs) kept separate from the applied high-water tuple and the converged view.
+        /// Null when the device never delivered an accepted report.
+        /// </summary>
+        public WatchV1HeartbeatDiagnostic HeartbeatDiagnostics(string deviceId)
+        {
+            if (deviceId == null) return null;
+            WatchV1HeartbeatReports.ReportEntry entry = _reports.SnapshotOf(deviceId);
+            if (entry == null) return null;
+            WatchV1EffectiveTuple current = _publisher.LookupEffective(deviceId);
+            bool converged = entry.LastIdentityState == StateReady
+                && entry.LastPolicyProtocol == ProtocolWatchV1
+                && current != null
+                && current.PolicyId == entry.AppliedPolicyId
+                && current.EffectiveRev == entry.AppliedRev
+                && current.EffectiveHash == entry.AppliedHash;
+            return new WatchV1HeartbeatDiagnostic(entry.LastReportUnixMs,
+                entry.AppliedPolicyId, entry.AppliedRev, entry.AppliedHash,
+                entry.AppliedIdentityGeneration, entry.AppliedCacheSeq,
+                entry.LastIdentityState, entry.LastPolicyProtocol, entry.AgentCapabilities,
+                entry.HeartbeatIntervalMs, converged);
+        }
+
+        /// <summary>Task 11: the service-level heartbeat counters (all low-cardinality).</summary>
+        public WatchV1HeartbeatCounters HeartbeatCounters()
+        {
+            return new WatchV1HeartbeatCounters(_reports.ReportsAccepted, _reports.AppliedUpdates,
+                _reports.ReportsFenced, _approvals.Refusals);
+        }
+
+        /// <summary>
+        /// Task 11 (spec 11.1): issue ONE one-time re-registration approval for a device - the
+        /// allowed endpoint expansion (a fixed IP or an IPv4 CIDR) the device's next rebind may
+        /// bind, consumed exactly once and bounded by the TTL. The real provisioning UI is
+        /// Task 14; the approval content is never logged.
+        /// </summary>
+        public WatchV1RebindApproval IssueRebindApproval(string deviceId, string allowedEndpoint, long ttlMs)
+        {
+            return _approvals.Issue(deviceId, allowedEndpoint, ttlMs, _wallClock.UtcNowUnixMs);
+        }
+
+        /// <summary>
+        /// Task 11: handle one detected v1 POST (heartbeat/rebind). Always owns the response
+        /// lifecycle end to end. Never throws.
+        /// </summary>
+        public bool TryHandlePost(HttpListenerContext context, string path, string remoteIp, byte[] body)
+        {
+            try
+            {
+                HandlePost(context, path, remoteIp, body);
+            }
+            catch (Exception ex)
+            {
+                try { context.Response.Abort(); }
+                catch (Exception) { }
+                NetGuard.Server.Program.WatchV1NoteHttpFault(ex);
+            }
+            return true;
+        }
+
+        private void HandlePost(HttpListenerContext context, string path, string remoteIp, byte[] body)
+        {
+            HttpListenerRequest request = context.Request;
+            bool isHeartbeat = path == PathHeartbeat;
+            WatchV1Request v1 = new WatchV1Request();
+            v1.Method = "POST";
+            v1.Path = path;
+            v1.Body = body == null ? new byte[0] : body;
+
+            ParsedHeartbeat parsed;
+            string parseError = ParsePostRequest(request, v1, isHeartbeat, out parsed);
+            WatchV1SigningKey key = null;
+            if (WatchV1Ids.ValidIdentifier(v1.DeviceId) && WatchV1Ids.ValidIdentifier(v1.KeyId))
+            {
+                // The signing key is resolved whenever the identifiers are parseable, so a
+                // transport/schema failure for a known device still gets a signed error.
+                key = _store.ReadSigningKey(v1.DeviceId, v1.KeyId);
+            }
+            WatchV1HttpResponseWriter writer = new WatchV1HttpResponseWriter(context.Response,
+                key != null ? key.Secret : null, _writeTimeoutMs);
+
+            if (parseError != null)
+            {
+                int parseStatus = parseError == "too_large" ? 413 : 400;
+                WriteTerminal(writer, key != null
+                    ? _responses.BuildError(v1, parseStatus, parseError, 0L)
+                    : UnsignedError(v1, parseStatus, parseError));
+                return;
+            }
+
+            if (key == null)
+            {
+                // Unknown key: unsigned 401, an untrusted network failure.
+                WriteTerminal(writer, UnsignedError(v1, 401, "unknown_key"));
+                return;
+            }
+
+            // Device HMAC over the canonical request: the complete body hash participates in NGREQ1
+            // (bodySha256), executed independently of any admin token or cookie.
+            byte[] signature = DecodeSignatureHeader(request);
+            byte[] computed;
+            using (System.Security.Cryptography.HMACSHA256 hmac =
+                new System.Security.Cryptography.HMACSHA256(key.Secret))
+            {
+                computed = hmac.ComputeHash(WatchV1Canonical.RequestBytes(v1));
+            }
+            if (signature == null || !WatchV1Crypto.FixedTimeEquals(signature, computed))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 401, "signature_invalid", 0L));
+                return;
+            }
+
+            // Durable replay admission (Task 2): nonce/requestId, clock skew, revocation, body match.
+            WatchV1Admission admission = _store.TryAdmit(v1, remoteIp, v1.Body);
+            if (!admission.Accepted)
+            {
+                WriteTerminal(writer, admission.SignedError != null
+                    ? admission.SignedError.Response
+                    : UnsignedError(v1, admission.Status == 0 ? 503 : admission.Status,
+                        admission.ErrorCode == null ? "unavailable" : admission.ErrorCode));
+                return;
+            }
+
+            if (IsShutdown)
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 503, "maintenance", 1000L));
+                return;
+            }
+
+            // Task 11: the pre-dispatch revocation check closes the admitted-before-revocation
+            // window - a request admitted before the tombstone committed must never produce a
+            // 200/204 write after it (spec 5.3: 吊销开始后不得启动新 200 写回).
+            if (_store.IsRevoked(v1.DeviceId))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 403, "device_revoked", 0L));
+                return;
+            }
+
+            WatchV1DeviceIdentity identity = IdentityOf(v1, remoteIp);
+            if (isHeartbeat)
+            {
+                // The generic identity fence applies to the heartbeat (a higher generation with a
+                // dynamic identity change rebinds exactly like a watch; an endpoint change fails
+                // closed - the approval-gated rebind endpoint owns the expansion).
+                int fenceStatus;
+                string fenceError;
+                if (!ApplyIdentityFence(identity, out fenceStatus, out fenceError))
+                {
+                    WriteTerminal(writer, _responses.BuildError(v1, fenceStatus, fenceError, 0L));
+                    return;
+                }
+                HandleHeartbeat(v1, parsed, writer, remoteIp);
+                return;
+            }
+            HandleRebindPost(v1, writer, identity, remoteIp);
+        }
+
+        /// <summary>
+        /// The authenticated heartbeat (spec 9.1): update the per-device report state under the
+        /// identityGeneration/cacheSeq fencing and answer the signed 204 ack carrying the current
+        /// tuple headers (no business policy - heartbeatIntervalMs is Task 12's gate).
+        /// </summary>
+        private void HandleHeartbeat(WatchV1Request v1, ParsedHeartbeat parsed,
+            WatchV1HttpResponseWriter writer, string remoteIp)
+        {
+            WatchV1EffectiveTuple current = _publisher.LookupEffective(v1.DeviceId);
+            if (current == null)
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 503, "unavailable", 0L));
+                return;
+            }
+            _reports.ApplyReport(v1.DeviceId, v1.IdentityGeneration, parsed, _wallClock.UtcNowUnixMs);
+            WriteTerminal(writer, _responses.BuildUnchanged(v1, current));
+        }
+
+        /// <summary>
+        /// The approval-gated rebind (spec 11.1): a strictly higher identityGeneration plus ONE
+        /// consumed one-time approval whose allowed endpoint covers the OBSERVED socket
+        /// RemoteEndPoint (never a self-reported or forwarded value), then the rebind mutation (R)
+        /// strictly before the response, then the FULL effective snapshot 200.
+        /// </summary>
+        private void HandleRebindPost(WatchV1Request v1, WatchV1HttpResponseWriter writer,
+            WatchV1DeviceIdentity identity, string remoteIp)
+        {
+            int fenceStatus;
+            string fenceError;
+            if (!ApplyRebindFence(identity, out fenceStatus, out fenceError))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, fenceStatus, fenceError, 0L));
+                return;
+            }
+            string consumeReason;
+            if (!_approvals.TryConsume(v1.DeviceId, remoteIp, _wallClock.UtcNowUnixMs, out consumeReason))
+            {
+                // The approval is missing, expired, consumed, issued for another device, or does
+                // not cover the observed socket peer: fail closed, binding untouched.
+                WriteTerminal(writer, _responses.BuildError(v1, 403, "endpoint_forbidden", 0L));
+                return;
+            }
+            int rebindStatus;
+            string rebindError;
+            if (!RebindLocked(identity, out rebindStatus, out rebindError))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, rebindStatus, rebindError, 0L));
+                return;
+            }
+            // Spec 5.3: an identity rebind must cancel the old identity's pending before the new
+            // identity's requests continue (the rebind allocates no pending of its own; the old
+            // pending's owner receives its terminal and re-resolves on its next attempt).
+            _registry.CancelDevice(v1.DeviceId, _responses.BuildError(v1, 409, "stale_identity", 0L));
+            WatchV1EffectiveTuple current = _publisher.LookupEffective(v1.DeviceId);
+            WriteTerminal(writer, current == null
+                ? _responses.BuildError(v1, 503, "unavailable", 0L)
+                : _responses.BuildChanged(v1, current));
+        }
+
+        /// <summary>
+        /// The rebind-mode identity fence: a strictly HIGHER identityGeneration is required (equal:
+        /// 409 identity_conflict, lower: 409 stale_identity); the approval and the mutation - not
+        /// the fence - decide the binding below. A cold fence classifies against the durable
+        /// binding; an unbound device takes its first registration through this approval-gated flow.
+        /// </summary>
+        private bool ApplyRebindFence(WatchV1DeviceIdentity identity, out int status, out string errorCode)
+        {
+            status = 0;
+            errorCode = "";
+            if (!_publisher.IsUsable)
+            {
+                status = 503;
+                errorCode = "unavailable";
+                return false;
+            }
+            lock (_fence.StripeOf(identity.DeviceId))
+            {
+                WatchV1DeviceIdentity accepted;
+                _fence.TryGet(identity.DeviceId, out accepted);
+                if (accepted == null)
+                {
+                    bool bound = _publisher.LookupEffective(identity.DeviceId) != null;
+                    if (!bound)
+                    {
+                        // First registration through the approval-gated rebind flow.
+                        return true;
+                    }
+                    // Cold fence: classify against the durable binding generation.
+                    accepted = _publisher.LookupBinding(identity.DeviceId);
+                    if (accepted == null)
+                    {
+                        // A tuple without a binding is inconsistent durable state: fail closed.
+                        status = 503;
+                        errorCode = "unavailable";
+                        return false;
+                    }
+                }
+                if (identity.IdentityGeneration < accepted.IdentityGeneration)
+                {
+                    status = 409;
+                    errorCode = "stale_identity";
+                    return false;
+                }
+                if (identity.IdentityGeneration == accepted.IdentityGeneration)
+                {
+                    // Spec 11.1: a rebind requires a higher identityGeneration.
+                    status = 409;
+                    errorCode = "identity_conflict";
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Task 11: strict POST transport/schema validation. The common correlation fields travel
+        /// in the query (the transport's uniform URL; the correlation triple is attempt-derived and
+        /// cannot be pre-built into the body); the endpoint-specific report fields travel in the
+        /// strict JSON body. The body's report fields must agree with the query's tuple values.
+        /// Returns null on success or the error code.
+        /// </summary>
+        private string ParsePostRequest(HttpListenerRequest request, WatchV1Request v1,
+            bool isHeartbeat, out ParsedHeartbeat parsed)
+        {
+            parsed = null;
+            string query;
+            try { query = request.Url != null ? request.Url.Query : null; }
+            catch (Exception) { return "bad_request"; }
+            if (query == null) query = "";
+            // A best-effort single-decoded identity so a rejected request still resolves the
+            // signing key and echoes its correlation fields (spec 6.3), identical to the GET path.
+            v1.KeyId = Header(request, "X-NetGuard-Key-Id");
+            if (v1.KeyId != null && !WatchV1Ids.ValidIdentifier(v1.KeyId)) v1.KeyId = null;
+            string lenientDevice = LenientQueryValue(query, "deviceId");
+            if (lenientDevice != null && WatchV1Ids.ValidIdentifier(lenientDevice)) v1.DeviceId = lenientDevice;
+            string lenientRequest = LenientQueryValue(query, "requestId");
+            if (lenientRequest != null && WatchV1Ids.ValidHex32(lenientRequest)) v1.RequestId = lenientRequest;
+            string lenientWatch = LenientQueryValue(query, "clientWatchId");
+            if (lenientWatch != null && WatchV1Ids.ValidHex32(lenientWatch)) v1.ClientWatchId = lenientWatch;
+            string lenientNonce = Header(request, "X-NetGuard-Nonce");
+            if (lenientNonce != null && WatchV1Ids.ValidHex32(lenientNonce)) v1.Nonce = lenientNonce;
+            string lenientGeneration = LenientQueryValue(query, "identityGeneration");
+            if (lenientGeneration != null)
+            {
+                try
+                {
+                    long generation = WatchV1StrictJson.Int64(lenientGeneration);
+                    if (generation >= 0L) v1.IdentityGeneration = generation;
+                }
+                catch (Exception) { }
+            }
+            // Transport bounds (spec 6.1): URI <= 4096 bytes, POST body <= 64 KiB, JSON content type.
+            if (UriByteLength(request) > MaxUriBytes) return "too_large";
+            if (v1.Body.Length == 0) return "bad_request";
+            if (v1.Body.Length > MaxPostBodyBytes) return "too_large";
+            if (!IsPostJsonContentType(request.ContentType)) return "bad_request";
+            IDictionary<string, string> values;
+            try
+            {
+                values = WatchV1StrictJson.ParseQuery(query, FixedPolicyQueryFields);
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+            try
+            {
+                if (WatchV1StrictJson.Int64(Value(values, "watchVersion")) != 1L) return "bad_request";
+                v1.WatchVersion = 1;
+                v1.DeviceId = Value(values, "deviceId");
+                if (!WatchV1Ids.ValidIdentifier(v1.DeviceId)) return "bad_request";
+                v1.Hostname = Value(values, "hostname");
+                if (!ValidText(v1.Hostname, 256)) return "bad_request";
+                v1.Username = Value(values, "username");
+                if (!ValidText(v1.Username, 256)) return "bad_request";
+                v1.SessionId = WatchV1StrictJson.Int64(Value(values, "sessionId"));
+                if (v1.SessionId < 0L) return "bad_request";
+                v1.LogonId = WatchV1StrictJson.Int64(Value(values, "logonId"));
+                if (v1.LogonId < 0L) return "bad_request";
+                v1.IdentityGeneration = WatchV1StrictJson.Int64(Value(values, "identityGeneration"));
+                if (v1.IdentityGeneration < 1L) return "bad_request";
+                v1.Tuple.PolicyId = Value(values, "policyId");
+                if (!ValidPolicyId(v1.Tuple.PolicyId)) return "bad_request";
+                v1.Tuple.EffectiveRev = WatchV1StrictJson.Int64(Value(values, "effectiveRev"));
+                if (v1.Tuple.EffectiveRev < 0L) return "bad_request";
+                v1.Tuple.EffectiveHash = Value(values, "effectiveHash");
+                if (!ValidEffectiveHash(v1.Tuple.EffectiveHash)) return "bad_request";
+                v1.TimeoutMs = 0;
+                v1.ClientWatchId = Value(values, "clientWatchId");
+                if (!WatchV1Ids.ValidHex32(v1.ClientWatchId)) return "bad_request";
+                v1.RequestId = Value(values, "requestId");
+                if (!WatchV1Ids.ValidHex32(v1.RequestId)) return "bad_request";
+                v1.RequestSeq = WatchV1StrictJson.Int64(Value(values, "requestSeq"));
+                if (v1.RequestSeq < 1L) return "bad_request";
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+            // Authentication headers (spec 6.1).
+            string keyId = Header(request, "X-NetGuard-Key-Id");
+            if (keyId == null || !WatchV1Ids.ValidIdentifier(keyId)) return "bad_request";
+            v1.KeyId = keyId;
+            string timestamp = Header(request, "X-NetGuard-Timestamp");
+            if (timestamp == null) return "bad_request";
+            try { WatchV1Time.ParseTimestampUnixMs(timestamp); }
+            catch (Exception) { return "bad_request"; }
+            v1.Timestamp = timestamp;
+            string nonce = Header(request, "X-NetGuard-Nonce");
+            if (nonce == null || !WatchV1Ids.ValidHex32(nonce)) return "bad_request";
+            v1.Nonce = nonce;
+            string signature = Header(request, "X-NetGuard-Signature");
+            if (signature == null || signature.Trim().Length == 0) return "bad_request";
+            // The strict body schema.
+            IDictionary<string, object> bodyValues;
+            try
+            {
+                bodyValues = WatchV1StrictJson.ParseObject(v1.Body,
+                    isHeartbeat ? HeartbeatBodyFields : RebindBodyFields);
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+            try
+            {
+                if (!BodyInt64Equals(bodyValues, "watchVersion", 1L)) return "bad_request";
+                if (!SameBodyText(bodyValues, "deviceId", v1.DeviceId)) return "bad_request";
+                if (!SameBodyText(bodyValues, "hostname", v1.Hostname)) return "bad_request";
+                if (!SameBodyText(bodyValues, "username", v1.Username)) return "bad_request";
+                if (!BodyInt64Equals(bodyValues, "sessionId", v1.SessionId)) return "bad_request";
+                if (!BodyInt64Equals(bodyValues, "logonId", v1.LogonId)) return "bad_request";
+                if (!BodyInt64Equals(bodyValues, "identityGeneration", v1.IdentityGeneration)) return "bad_request";
+                if (!isHeartbeat)
+                {
+                    // The rebind body carries the common fields under their own names.
+                    if (!SameBodyText(bodyValues, "policyId", v1.Tuple.PolicyId)) return "bad_request";
+                    if (!BodyInt64Equals(bodyValues, "effectiveRev", v1.Tuple.EffectiveRev)) return "bad_request";
+                    if (!SameBodyText(bodyValues, "effectiveHash", v1.Tuple.EffectiveHash)) return "bad_request";
+                    return null;
+                }
+                // The heartbeat report (spec 9.1): policyId/appliedRev/appliedHash materialize the
+                // canonical tuple and must agree with the query's tuple values.
+                ParsedHeartbeat report = new ParsedHeartbeat();
+                if (!SameBodyText(bodyValues, "policyId", v1.Tuple.PolicyId)) return "bad_request";
+                report.PolicyId = v1.Tuple.PolicyId;
+                if (!BodyInt64Equals(bodyValues, "appliedRev", v1.Tuple.EffectiveRev)) return "bad_request";
+                report.AppliedRev = v1.Tuple.EffectiveRev;
+                if (!SameBodyText(bodyValues, "appliedHash", v1.Tuple.EffectiveHash)) return "bad_request";
+                report.AppliedHash = v1.Tuple.EffectiveHash;
+                object protocol;
+                if (!bodyValues.TryGetValue("policyProtocol", out protocol) || !(protocol is string)) return "bad_request";
+                report.PolicyProtocol = (string)protocol;
+                if (report.PolicyProtocol != ProtocolWatchV1 && report.PolicyProtocol != ProtocolLegacy) return "bad_request";
+                object state;
+                if (!bodyValues.TryGetValue("identityState", out state) || !(state is string)) return "bad_request";
+                report.IdentityState = (string)state;
+                if (report.IdentityState != StateReady && report.IdentityState != StateIdentityPending
+                    && report.IdentityState != StateRevoked) return "bad_request";
+                long cacheSeq;
+                if (!TryBodyInt64Of(bodyValues, "cacheSeq", 1L, out cacheSeq)) return "bad_request";
+                report.CacheSeq = cacheSeq;
+                long intervalMs;
+                if (!TryBodyInt64Of(bodyValues, "heartbeatIntervalMs", 1L, out intervalMs)) return "bad_request";
+                report.HeartbeatIntervalMs = intervalMs;
+                object identityHash;
+                if (!bodyValues.TryGetValue("identityHash", out identityHash) || !(identityHash is string)) return "bad_request";
+                report.IdentityHash = (string)identityHash;
+                if (report.IdentityHash.Length != 64) return "bad_request";
+                for (int i = 0; i < report.IdentityHash.Length; i++)
+                {
+                    char c = report.IdentityHash[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return "bad_request";
+                }
+                object capabilities;
+                if (!bodyValues.TryGetValue("agentCapabilities", out capabilities) || !(capabilities is string)) return "bad_request";
+                report.AgentCapabilities = (string)capabilities;
+                if (!ValidCapabilities(report.AgentCapabilities)) return "bad_request";
+                // The ready/pending tuple rules (spec 9.1): the protocol decides the hash namespace
+                // (禁止混用). A watch-v1 READY report carries the exact applied tuple; pending and
+                // revoked carry 0/empty. A legacy-protocol report never carries the legacy pair in
+                // the v1 report (the Task 8 wire rules pin a legacy cache's watch_ tuple EMPTY), so
+                // only the empty tuple is legal - the legacy pair lives outside the v1 namespace.
+                if (report.PolicyProtocol == ProtocolWatchV1 && report.IdentityState == StateReady)
+                {
+                    if (report.PolicyId.Length == 0 || report.AppliedRev < 1L || report.AppliedHash.Length != 71
+                        || !ValidEffectiveHash(report.AppliedHash)) return "bad_request";
+                }
+                else
+                {
+                    if (report.PolicyId.Length != 0 || report.AppliedRev != 0L || report.AppliedHash.Length != 0) return "bad_request";
+                }
+                parsed = report;
+                return null;
+            }
+            catch (Exception)
+            {
+                return "bad_request";
+            }
+        }
+
+        private static bool SameBodyText(IDictionary<string, object> bodyValues, string key, string queryValue)
+        {
+            object value;
+            if (!bodyValues.TryGetValue(key, out value) || !(value is string)) return false;
+            return string.Equals((string)value, queryValue == null ? "" : queryValue, StringComparison.Ordinal);
+        }
+
+        /// <summary>A strict JSON body integer: typed long (never a string), exactly the expected value.</summary>
+        private static bool BodyInt64Equals(IDictionary<string, object> bodyValues, string key, long expected)
+        {
+            object value;
+            if (!bodyValues.TryGetValue(key, out value) || !(value is long)) return false;
+            return (long)value == expected;
+        }
+
+        /// <summary>A strict JSON body integer: typed long (never a string), at least the minimum.</summary>
+        private static bool TryBodyInt64Of(IDictionary<string, object> bodyValues, string key, long minimum, out long result)
+        {
+            result = 0L;
+            object value;
+            if (!bodyValues.TryGetValue(key, out value) || !(value is long)) return false;
+            result = (long)value;
+            return result >= minimum;
+        }
+
+        /// <summary>Spec 9.1: agentCapabilities is a comma-separated token list containing policyWatchV1.</summary>
+        private static bool ValidCapabilities(string capabilities)
+        {
+            if (capabilities == null || capabilities.Length == 0 || capabilities.Length > 512) return false;
+            string[] tokens = capabilities.Split(',');
+            if (tokens.Length > 16) return false;
+            bool hasWatchV1 = false;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string token = tokens[i].Trim();
+                if (token.Length == 0 || token.Length > 64) return false;
+                for (int c = 0; c < token.Length; c++)
+                {
+                    char ch = token[c];
+                    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
+                    if (!ok) return false;
+                }
+                if (string.Equals(token, CapabilityPolicyWatchV1, StringComparison.Ordinal)) hasWatchV1 = true;
+            }
+            return hasWatchV1;
+        }
+
+        private static bool IsPostJsonContentType(string contentType)
+        {
+            if (contentType == null) return false;
+            int separator = contentType.IndexOf(';');
+            string mediaType = (separator < 0 ? contentType : contentType.Substring(0, separator)).Trim();
+            return string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The validated heartbeat report fields (spec 9.1).</summary>
+        internal sealed class ParsedHeartbeat
+        {
+            internal string PolicyId = "";
+            internal long AppliedRev;
+            internal string AppliedHash = "";
+            internal string PolicyProtocol = "";
+            internal long CacheSeq;
+            internal string IdentityState = "";
+            internal string IdentityHash = "";
+            internal string AgentCapabilities = "";
+            internal long HeartbeatIntervalMs;
         }
 
         /// <summary>
@@ -8657,6 +9260,14 @@ namespace NetGuard.Server
             if (IsShutdown)
             {
                 WriteTerminal(writer, _responses.BuildError(v1, 503, "maintenance", 1000L));
+                return;
+            }
+
+            // Task 11: the pre-dispatch revocation check closes the admitted-before-revocation
+            // window for the GET endpoints too (a revoked device must not start a new 200 write).
+            if (_store.IsRevoked(v1.DeviceId))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 403, "device_revoked", 0L));
                 return;
             }
 
@@ -9092,7 +9703,16 @@ namespace NetGuard.Server
                     }
                     if (stored.IdentityGeneration < identity.IdentityGeneration)
                     {
-                        // A higher generation with a legal dynamic identity change rebinds.
+                        // A higher generation with a legal dynamic identity change rebinds - but
+                        // Task 11 (spec 5.1 rule 5) never expands the ENDPOINT binding through the
+                        // watch/version/full-policy/heartbeat paths: a changed socket peer must go
+                        // through the approval-gated /api/devices/rebind registration flow.
+                        if (stored.Ip != identity.Ip)
+                        {
+                            status = 403;
+                            errorCode = "endpoint_forbidden";
+                            return false;
+                        }
                         return RebindLocked(identity, out status, out errorCode);
                     }
                     if (stored.IdentityGeneration > identity.IdentityGeneration)
@@ -9136,6 +9756,15 @@ namespace NetGuard.Server
                 {
                     // Legal dynamic console identity change: one rebind mutation (R) even
                     // with identical business content, strictly before watch registration.
+                    // Task 11 (spec 5.1 rule 5): a changed socket RemoteEndPoint may NOT ride
+                    // the higher generation here - the endpoint expansion belongs to the
+                    // approval-gated /api/devices/rebind registration flow (普通 Watch 不能扩大绑定).
+                    if (accepted.Ip != identity.Ip)
+                    {
+                        status = 403;
+                        errorCode = "endpoint_forbidden";
+                        return false;
+                    }
                     return RebindLocked(identity, out status, out errorCode);
                 }
                 if (SameIdentity(accepted, identity))
@@ -9206,6 +9835,381 @@ namespace NetGuard.Server
             return accepted.Hostname == identity.Hostname && accepted.Username == identity.Username &&
                 accepted.SessionId == identity.SessionId && accepted.LogonId == identity.LogonId &&
                 accepted.Ip != identity.Ip;
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Task 11 (Watch v1): the per-device heartbeat report state (spec 9.1) and the
+    // one-time re-registration approvals (spec 11.1).
+    //
+    // Shared source contract: C# 3 / .NET Framework 3.5 and .NET 8. No
+    // Task/async/await, no System.Text.Json, no post-.NET 3.5 APIs.
+    // ════════════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// One device's Watch v1 heartbeat report diagnostics (spec 9.1): the online evidence
+    /// (LastReportUnixMs) is kept strictly separate from the applied high-water tuple and the
+    /// converged view (a pending report advances online but is never counted converged).
+    /// </summary>
+    public sealed class WatchV1HeartbeatDiagnostic
+    {
+        internal WatchV1HeartbeatDiagnostic(long lastReportUnixMs, string appliedPolicyId, long appliedRev,
+            string appliedHash, long appliedIdentityGeneration, long appliedCacheSeq,
+            string lastIdentityState, string lastPolicyProtocol, string agentCapabilities,
+            long heartbeatIntervalMs, bool converged)
+        {
+            LastReportUnixMs = lastReportUnixMs;
+            AppliedPolicyId = appliedPolicyId;
+            AppliedRev = appliedRev;
+            AppliedHash = appliedHash;
+            AppliedIdentityGeneration = appliedIdentityGeneration;
+            AppliedCacheSeq = appliedCacheSeq;
+            LastIdentityState = lastIdentityState;
+            LastPolicyProtocol = lastPolicyProtocol;
+            AgentCapabilities = agentCapabilities;
+            HeartbeatIntervalMs = heartbeatIntervalMs;
+            Converged = converged;
+        }
+
+        /// <summary>The last ACCEPTED signed report time (unix ms) - the online evidence.</summary>
+        public long LastReportUnixMs { get; private set; }
+        /// <summary>The applied high-water policyId (empty before the first ready report).</summary>
+        public string AppliedPolicyId { get; private set; }
+        public long AppliedRev { get; private set; }
+        public string AppliedHash { get; private set; }
+        /// <summary>The identityGeneration whose ready report raised the applied tuple.</summary>
+        public long AppliedIdentityGeneration { get; private set; }
+        /// <summary>The last ACCEPTED ready report's cacheSeq for that identity.</summary>
+        public long AppliedCacheSeq { get; private set; }
+        /// <summary>The last report's local state (ready/identity-pending/revoked) - diagnostics only.</summary>
+        public string LastIdentityState { get; private set; }
+        public string LastPolicyProtocol { get; private set; }
+        public string AgentCapabilities { get; private set; }
+        /// <summary>The client's actually adopted base interval (heartbeatV1Enabled is Task 12's gate).</summary>
+        public long HeartbeatIntervalMs { get; private set; }
+        /// <summary>
+        /// True only when the LAST report was a watch-v1 READY report whose applied tuple equals the
+        /// device's CURRENT effective tuple: online and converged are two independent states.
+        /// </summary>
+        public bool Converged { get; private set; }
+    }
+
+    /// <summary>The service-level heartbeat counters (all low-cardinality).</summary>
+    public sealed class WatchV1HeartbeatCounters
+    {
+        internal WatchV1HeartbeatCounters(long reportsAccepted, long appliedUpdates, long reportsFenced, long rebindRefused)
+        {
+            ReportsAccepted = reportsAccepted;
+            AppliedUpdates = appliedUpdates;
+            ReportsFenced = reportsFenced;
+            RebindRefused = rebindRefused;
+        }
+
+        /// <summary>Accepted signed heartbeat reports that reached the report state.</summary>
+        public long ReportsAccepted { get; private set; }
+        /// <summary>Reports that updated the applied tuple (identityGeneration + cacheSeq fenced).</summary>
+        public long AppliedUpdates { get; private set; }
+        /// <summary>Reports that only updated diagnostics (old cacheSeq / pending / legacy protocol).</summary>
+        public long ReportsFenced { get; private set; }
+        /// <summary>Rebind requests refused by the approval ledger.</summary>
+        public long RebindRefused { get; private set; }
+    }
+
+    /// <summary>
+    /// The per-device Watch v1 heartbeat report state (spec 9.1), 16 stripes like the fence.
+    /// The applied tuple only moves for a READY watch-v1 report whose identityGeneration equals the
+    /// accepted binding and whose cacheSeq exceeds the last accepted ready report OF THAT IDENTITY;
+    /// every other report (older cacheSeq, pending/revoked, legacy protocol) updates the online
+    /// diagnostics only - the applied high-water tuple is never lowered.
+    /// The unsigned/legacy heartbeat never reaches this state (it is isolated in the legacy
+    /// ClientInfo namespace by the route detection).
+    /// </summary>
+    internal sealed class WatchV1HeartbeatReports
+    {
+        private const int StripeCount = 16;
+
+        private readonly object[] _stripes;
+        private readonly Dictionary<string, ReportEntry>[] _devices;
+        private long _reportsAccepted;
+        private long _appliedUpdates;
+        private long _reportsFenced;
+
+        internal WatchV1HeartbeatReports()
+        {
+            _stripes = new object[StripeCount];
+            _devices = new Dictionary<string, ReportEntry>[StripeCount];
+            for (int i = 0; i < StripeCount; i++)
+            {
+                _stripes[i] = new object();
+                _devices[i] = new Dictionary<string, ReportEntry>(StringComparer.Ordinal);
+            }
+        }
+
+        internal long ReportsAccepted { get { return Interlocked.Read(ref _reportsAccepted); } }
+        internal long AppliedUpdates { get { return Interlocked.Read(ref _appliedUpdates); } }
+        internal long ReportsFenced { get { return Interlocked.Read(ref _reportsFenced); } }
+
+        internal ReportEntry SnapshotOf(string deviceId)
+        {
+            if (deviceId == null) return null;
+            int stripe = WatchV1Fnv.Hash32(deviceId) % StripeCount;
+            lock (_stripes[stripe])
+            {
+                ReportEntry entry;
+                if (!_devices[stripe].TryGetValue(deviceId, out entry) || entry == null) return null;
+                return entry.Clone();
+            }
+        }
+
+        /// <summary>Apply one accepted (admitted + fence-accepted) heartbeat report (spec 9.1).</summary>
+        internal void ApplyReport(string deviceId, long identityGeneration, WatchV1HttpService.ParsedHeartbeat report, long nowUnixMs)
+        {
+            int stripe = WatchV1Fnv.Hash32(deviceId) % StripeCount;
+            lock (_stripes[stripe])
+            {
+                ReportEntry entry;
+                if (!_devices[stripe].TryGetValue(deviceId, out entry) || entry == null)
+                {
+                    entry = new ReportEntry(deviceId);
+                    _devices[stripe][deviceId] = entry;
+                }
+                // Online evidence: ANY accepted report from the device maintains it.
+                entry.LastReportUnixMs = nowUnixMs;
+                entry.LastIdentityState = report.IdentityState;
+                entry.LastPolicyProtocol = report.PolicyProtocol;
+                entry.AgentCapabilities = report.AgentCapabilities;
+                entry.HeartbeatIntervalMs = report.HeartbeatIntervalMs;
+                // The applied tuple fencing: only a READY watch-v1 report of the CURRENT accepted
+                // identityGeneration with a cacheSeq above that identity's last ready report moves it.
+                bool applied = report.IdentityState == "ready"
+                    && report.PolicyProtocol == "watch-v1"
+                    && (identityGeneration != entry.AppliedIdentityGeneration || report.CacheSeq > entry.AppliedCacheSeq);
+                if (applied)
+                {
+                    entry.AppliedPolicyId = report.PolicyId;
+                    entry.AppliedRev = report.AppliedRev;
+                    entry.AppliedHash = report.AppliedHash;
+                    entry.AppliedIdentityGeneration = identityGeneration;
+                    entry.AppliedCacheSeq = report.CacheSeq;
+                    Interlocked.Increment(ref _appliedUpdates);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _reportsFenced);
+                }
+                Interlocked.Increment(ref _reportsAccepted);
+            }
+        }
+
+        internal sealed class ReportEntry
+        {
+            internal readonly string DeviceId;
+            internal long LastReportUnixMs;
+            internal string AppliedPolicyId = "";
+            internal long AppliedRev;
+            internal string AppliedHash = "";
+            internal long AppliedIdentityGeneration;
+            internal long AppliedCacheSeq;
+            internal string LastIdentityState = "";
+            internal string LastPolicyProtocol = "";
+            internal string AgentCapabilities = "";
+            internal long HeartbeatIntervalMs;
+
+            internal ReportEntry(string deviceId)
+            {
+                DeviceId = deviceId;
+            }
+
+            internal ReportEntry Clone()
+            {
+                ReportEntry copy = new ReportEntry(DeviceId);
+                copy.LastReportUnixMs = LastReportUnixMs;
+                copy.AppliedPolicyId = AppliedPolicyId;
+                copy.AppliedRev = AppliedRev;
+                copy.AppliedHash = AppliedHash;
+                copy.AppliedIdentityGeneration = AppliedIdentityGeneration;
+                copy.AppliedCacheSeq = AppliedCacheSeq;
+                copy.LastIdentityState = LastIdentityState;
+                copy.LastPolicyProtocol = LastPolicyProtocol;
+                copy.AgentCapabilities = AgentCapabilities;
+                copy.HeartbeatIntervalMs = HeartbeatIntervalMs;
+                return copy;
+            }
+        }
+    }
+
+    /// <summary>
+    /// ONE pending one-time re-registration approval (spec 11.1): the allowed endpoint expansion
+    /// (a fixed IP or an IPv4 CIDR) one device's next rebind may bind, consumed exactly once and
+    /// bounded by ExpiresAtUnixMs. The approval is not a secret and is never logged; the real
+    /// provisioning UI that issues approvals is Task 14.
+    /// </summary>
+    public sealed class WatchV1RebindApproval
+    {
+        internal WatchV1RebindApproval(string deviceId, string allowedEndpoint, long expiresAtUnixMs)
+        {
+            DeviceId = deviceId;
+            AllowedEndpoint = allowedEndpoint;
+            ExpiresAtUnixMs = expiresAtUnixMs;
+        }
+
+        public string DeviceId { get; private set; }
+        /// <summary>The allowed endpoint expansion: a fixed IP or an IPv4 CIDR (a.b.c.d/len).</summary>
+        public string AllowedEndpoint { get; private set; }
+        public long ExpiresAtUnixMs { get; private set; }
+        public bool Consumed { get; internal set; }
+    }
+
+    /// <summary>
+    /// The one-time re-registration approval ledger (spec 11.1). In-memory by design in Task 11:
+    /// the approval TTL is short, the consumer is the device's own HMAC-authenticated rebind, and
+    /// the durable provisioning flow belongs to Task 14. Anti-replay: a consumed approval can never
+    /// be consumed again; a replayed HTTP request dies at the Task 2 nonce/requestId admission.
+    /// </summary>
+    public sealed class WatchV1RebindApprovals
+    {
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, List<WatchV1RebindApproval>> _byDevice =
+            new Dictionary<string, List<WatchV1RebindApproval>>(StringComparer.Ordinal);
+        private long _refusals;
+
+        /// <summary>Rebind requests refused by the ledger (low-cardinality counter).</summary>
+        public long Refusals { get { return Interlocked.Read(ref _refusals); } }
+
+        /// <summary>
+        /// Issue one approval for a device: the allowed endpoint (a fixed IP or an IPv4 CIDR) its
+        /// next rebind may bind, valid for ttlMs. ttlMs <= 0 issues an approval that is already
+        /// expired (the tests' expiry fixture). Returns null for an invalid device or endpoint.
+        /// </summary>
+        public WatchV1RebindApproval Issue(string deviceId, string allowedEndpoint, long ttlMs, long nowUnixMs)
+        {
+            if (!WatchV1Ids.ValidIdentifier(deviceId)) return null;
+            if (!ValidAllowedEndpoint(allowedEndpoint)) return null;
+            WatchV1RebindApproval approval = new WatchV1RebindApproval(deviceId, allowedEndpoint,
+                nowUnixMs + (ttlMs < 0 ? 0 : ttlMs));
+            lock (_gate)
+            {
+                List<WatchV1RebindApproval> list;
+                if (!_byDevice.TryGetValue(deviceId, out list) || list == null)
+                {
+                    list = new List<WatchV1RebindApproval>(4);
+                    _byDevice[deviceId] = list;
+                }
+                // Bounded: at most 8 outstanding approvals per device (Task 14 owns the real flow).
+                if (list.Count >= 8) list.RemoveAt(0);
+                list.Add(approval);
+            }
+            return approval;
+        }
+
+        /// <summary>
+        /// Consume the device's one usable approval for the OBSERVED socket RemoteEndPoint: an
+        /// unexpired, unconsumed approval whose allowed endpoint covers the observed peer. One-time:
+        /// the consumption is atomic with the check. The refusal reason is low-cardinality
+        /// (missing/expired/consumed/endpoint-not-covered) and never includes identity values.
+        /// </summary>
+        public bool TryConsume(string deviceId, string observedIp, long nowUnixMs, out string reason)
+        {
+            reason = "missing";
+            if (!WatchV1Ids.ValidIdentifier(deviceId) || !WatchV1Ids.ValidRemote(observedIp))
+            {
+                Interlocked.Increment(ref _refusals);
+                return false;
+            }
+            lock (_gate)
+            {
+                List<WatchV1RebindApproval> list;
+                if (!_byDevice.TryGetValue(deviceId, out list) || list == null)
+                {
+                    Interlocked.Increment(ref _refusals);
+                    return false;
+                }
+                WatchV1RebindApproval expiredCandidate = null;
+                WatchV1RebindApproval consumedCandidate = null;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    WatchV1RebindApproval approval = list[i];
+                    if (approval.Consumed)
+                    {
+                        if (consumedCandidate == null) consumedCandidate = approval;
+                        continue;
+                    }
+                    if (approval.ExpiresAtUnixMs <= nowUnixMs)
+                    {
+                        if (expiredCandidate == null) expiredCandidate = approval;
+                        continue;
+                    }
+                    if (!EndpointCovers(approval.AllowedEndpoint, observedIp))
+                    {
+                        reason = "endpoint-not-covered";
+                        continue;
+                    }
+                    approval.Consumed = true;
+                    reason = "";
+                    return true;
+                }
+                if (expiredCandidate != null) reason = "expired";
+                else if (consumedCandidate != null) reason = "consumed";
+                Interlocked.Increment(ref _refusals);
+                return false;
+            }
+        }
+
+        /// <summary>A fixed IP or an IPv4 CIDR (a.b.c.d/len, len 0..32).</summary>
+        private static bool ValidAllowedEndpoint(string allowedEndpoint)
+        {
+            if (allowedEndpoint == null || allowedEndpoint.Length == 0 || allowedEndpoint.Length > 64) return false;
+            int slash = allowedEndpoint.IndexOf('/');
+            if (slash < 0) return WatchV1Ids.ValidRemote(allowedEndpoint);
+            string network = allowedEndpoint.Substring(0, slash);
+            string lengthText = allowedEndpoint.Substring(slash + 1);
+            int length;
+            if (!int.TryParse(lengthText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out length)) return false;
+            if (length < 0 || length > 32) return false;
+            uint ignore;
+            return TryParseIPv4(network, out ignore);
+        }
+
+        /// <summary>True when the allowed endpoint (fixed IP or IPv4 CIDR) covers the observed peer.</summary>
+        private static bool EndpointCovers(string allowedEndpoint, string observedIp)
+        {
+            if (string.Equals(allowedEndpoint, observedIp, StringComparison.Ordinal)) return true;
+            int slash = allowedEndpoint.IndexOf('/');
+            if (slash < 0) return false;
+            uint network;
+            uint observed;
+            if (!TryParseIPv4(allowedEndpoint.Substring(0, slash), out network)) return false;
+            if (!TryParseIPv4(observedIp, out observed)) return false;
+            int length;
+            if (!int.TryParse(allowedEndpoint.Substring(slash + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out length)) return false;
+            if (length < 0 || length > 32) return false;
+            if (length == 0) return true;
+            uint mask = length == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> length);
+            return (network & mask) == (observed & mask);
+        }
+
+        private static bool TryParseIPv4(string text, out uint value)
+        {
+            value = 0;
+            if (text == null || text.Length == 0 || text.Length > 15) return false;
+            string[] parts = text.Split('.');
+            if (parts.Length != 4) return false;
+            uint result = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                string part = parts[i];
+                if (part.Length == 0 || part.Length > 3) return false;
+                int octet = 0;
+                for (int c = 0; c < part.Length; c++)
+                {
+                    if (part[c] < '0' || part[c] > '9') return false;
+                    octet = octet * 10 + (part[c] - '0');
+                }
+                if (octet > 255) return false;
+                result = (result << 8) | (uint)octet;
+            }
+            value = result;
+            return true;
         }
     }
 }

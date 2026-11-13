@@ -74,6 +74,13 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts", "Supervisor", Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts));
         tests.Add(new TestEntry("Supervisor_AdvanceRetriesUntilGenerationIncreases", "Supervisor", Supervisor_AdvanceRetriesUntilGenerationIncreases));
         tests.Add(new TestEntry("Supervisor_TwentyFourHourSimulationHoldsInvariants", "Supervisor", Supervisor_TwentyFourHourSimulationHoldsInvariants));
+        // Task 11 (Watch v1): the Service heartbeat reporter and the endpoint-rebind unlock flow.
+        tests.Add(new TestEntry("Heartbeat_InitialReadyHeartbeatWithin2Seconds", "Heartbeat", Heartbeat_InitialReadyHeartbeatWithin2Seconds));
+        tests.Add(new TestEntry("Heartbeat_PendingReportMapsBaselineAndBackoffIsIndependent", "Heartbeat", Heartbeat_PendingReportMapsBaselineAndBackoffIsIndependent));
+        tests.Add(new TestEntry("Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests", "Heartbeat", Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests));
+        tests.Add(new TestEntry("Heartbeat_RebindFlowUnlocksEndpointChange", "Heartbeat", Heartbeat_RebindFlowUnlocksEndpointChange));
+        tests.Add(new TestEntry("Heartbeat_RebindRefusalHoldsPendingBaseline", "Heartbeat", Heartbeat_RebindRefusalHoldsPendingBaseline));
+        tests.Add(new TestEntry("Heartbeat_ConnectionPolicyRaisesServicePointCapacity", "Heartbeat", Heartbeat_ConnectionPolicyRaisesServicePointCapacity));
         return tests;
     }
 
@@ -3765,7 +3772,9 @@ internal static class WatchV1ClientTests
         Expect(pending.State == WatchV1CacheState.IdentityPending && pending.IdentityGeneration == 6,
             "the forced advance did not write the generation-6 pending baseline");
 
-        // the new identity converges ready
+        // the new identity converges ready (Task 11: the post-advance request rides the POST
+        // rebind op; its scripted request stream delivers the body before the response)
+        fx.Wire.Requests[requestsBefore].DeliverStream();
         fx.Wire.Requests[requestsBefore].Complete(
             Signed200(AttemptOf(fx, requestsBefore), CallOf(fx, requestsBefore), TransportWallBase + 90000, "pol-rebind-01", 43));
         Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
@@ -3900,6 +3909,9 @@ internal static class WatchV1ClientTests
                 ScriptedRequest request = fx.Wire.Requests[index];
                 WatchV1Attempt attempt = AttemptOf(fx, index);
                 WatchV1TransportCall call = CallOf(fx, index);
+                // Task 11: an endpoint-rebind pending cycle rides the POST rebind op - the
+                // scripted request stream must deliver the body before the response completes.
+                if (string.Equals(request.Method, "POST", StringComparison.Ordinal)) request.DeliverStream();
                 // forced completion bursts use kinds 101..107; the prng mix uses 0..99
                 int kind = 0;
                 if (burstRemaining > 0)
@@ -4012,6 +4024,434 @@ internal static class WatchV1ClientTests
         Console.WriteLine("PASS Supervisor_TwentyFourHourSimulationHoldsInvariants"
             + " (requests=" + fx.Wire.Requests.Count + ", events=" + (networkEvents + identityEvents)
             + ", stale-drops=" + fx.Supervisor.StaleDropCount + ")");
+    }
+
+    // ============== Task 11: Service heartbeat reporter and endpoint rebind unlock ==============
+
+    /// <summary>
+    /// One Task 11 heartbeat reporter over the supervisor fixture: its OWN scripted wire (the
+    /// supervisor's policy wire is untouched), its OWN transport factory instance, its OWN one-shot
+    /// scheduler, and the supervisor's stores/clocks/random source. Attaching happens in the
+    /// constructor, exactly like the Task 13 bundle gate will wire it in production.
+    /// </summary>
+    private sealed class ReporterFixture
+    {
+        internal readonly SupervisorFixture Fx;
+        internal readonly ScriptedWire Wire;
+        internal readonly SupervisorTransportFactory TransportFactory;
+        internal readonly ScriptSchedulerFactory SchedulerFactory;
+        internal readonly WatchV1HeartbeatReporter Reporter;
+
+        internal ScriptScheduler Scheduler { get { return SchedulerFactory.Scheduler; } }
+        internal RecordingTransport Transport
+        {
+            get { return TransportFactory.Transports[TransportFactory.Transports.Count - 1]; }
+        }
+
+        internal ReporterFixture()
+        {
+            Fx = NewSupervisorFixture();
+            RecordingWire wire = new RecordingWire(Fx.Events);
+            Wire = wire.Inner;
+            TransportFactory = new SupervisorTransportFactory(wire, Fx.Wall, Fx.Time);
+            SchedulerFactory = new ScriptSchedulerFactory(Fx.Uptime);
+            Reporter = new WatchV1HeartbeatReporter(Fx.Supervisor,
+                "http://127.254.1.7:8788", TransportFactory, Fx.Credentials, Fx.CacheReader,
+                Fx.Uptime, Fx.Random, SchedulerFactory, Fx.Log);
+            Fx.Supervisor.AttachHeartbeatReporter(Reporter);
+        }
+    }
+
+    /// <summary>Advances the scripted clock to the reporter's armed due time and fires it.</summary>
+    private static void FireReporterScheduler(ReporterFixture rfx)
+    {
+        if (!rfx.Scheduler.Armed) return;
+        if (rfx.Fx.Uptime.Ms < rfx.Scheduler.DueAtMs) rfx.Fx.Uptime.Ms = rfx.Scheduler.DueAtMs;
+        rfx.Scheduler.Fire();
+    }
+
+    /// <summary>String extractor for the reporter's compact POST bodies (single-level JSON).</summary>
+    private static string WatchBodyText(string json, string key)
+    {
+        int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) return null;
+        index += key.Length + 3;
+        if (index >= json.Length || json[index] != '"') return null;
+        index++;
+        StringBuilder value = new StringBuilder();
+        while (index < json.Length)
+        {
+            char c = json[index++];
+            if (c == '"') return value.ToString();
+            if (c == '\\' && index < json.Length)
+            {
+                char escape = json[index++];
+                switch (escape)
+                {
+                    case '"': value.Append('"'); break;
+                    case '\\': value.Append('\\'); break;
+                    case '/': value.Append('/'); break;
+                    case 'n': value.Append('\n'); break;
+                    case 'r': value.Append('\r'); break;
+                    case 't': value.Append('\t'); break;
+                    case 'u':
+                        if (index + 4 > json.Length) return null;
+                        value.Append((char)Convert.ToInt32(json.Substring(index, 4), 16));
+                        index += 4;
+                        break;
+                    default: return null;
+                }
+                continue;
+            }
+            value.Append(c);
+        }
+        return null;
+    }
+
+    /// <summary>Number extractor for the reporter's compact POST bodies (strict Int64 text).</summary>
+    private static long WatchBodyNumber(string json, string key)
+    {
+        int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) throw new Exception("missing body number: " + key);
+        index += key.Length + 3;
+        int end = index;
+        while (end < json.Length && ((json[end] >= '0' && json[end] <= '9') || json[end] == '-')) end++;
+        return WatchV1StrictJson.Int64(json.Substring(index, end - index));
+    }
+
+    private static void Heartbeat_InitialReadyHeartbeatWithin2Seconds()
+    {
+        ReporterFixture rfx = new ReporterFixture();
+        SupervisorFixture fx = rfx.Fx;
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        // identity-pending first: the baseline is written before the first watch (Task 10)
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "a fresh device did not start identity-pending");
+
+        // the reporter started at ENGAGE: its startup beat is armed within the 2 s ready window
+        Expect(rfx.Reporter.Running, "the reporter did not start when the supervisor engaged");
+        Expect(rfx.Scheduler.Armed, "the reporter did not arm its startup beat");
+        long startupDelay = rfx.Scheduler.CurrentDelay;
+        Expect(startupDelay > 0 && startupDelay <= WatchV1HeartbeatReporter.StartupWindowMaxMs,
+            "the startup beat is not armed within (0, " + WatchV1HeartbeatReporter.StartupWindowMaxMs
+            + "] ms: " + startupDelay);
+
+        // converge to ready, then fire the startup beat
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the pending watch did not converge");
+        WatchV1CacheSnapshot ready = VerifiedCache(fx);
+        Expect(ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 41,
+            "the ready cache was not written before the heartbeat");
+
+        FireReporterScheduler(rfx);
+        Expect(rfx.Wire.Requests.Count == 1, "the startup beat did not start exactly one wire request");
+        ScriptedRequest beat = rfx.Wire.Requests[0];
+        Expect(string.Equals(beat.Method, "POST", StringComparison.Ordinal),
+            "the heartbeat request is not a POST: " + beat.Method);
+        Expect(beat.Url.IndexOf("/api/clients/heartbeat?", StringComparison.Ordinal) >= 0,
+            "the heartbeat request URL is not the heartbeat endpoint: " + beat.Url);
+        Expect(beat.Url.IndexOf("deviceId=PC-001", StringComparison.Ordinal) >= 0,
+            "the heartbeat URL lost the common correlation fields");
+        Expect(beat.Url.IndexOf("identityGeneration=5", StringComparison.Ordinal) >= 0,
+            "the heartbeat URL lost the fence generation");
+        Expect(beat.ContentTypeValue == "application/json; charset=utf-8",
+            "the heartbeat POST lost its JSON content type");
+        beat.DeliverStream();   // the scripted request stream: the transport writes the body on close
+
+        // the body maps the VERIFIED ready cache tuple exactly (spec 9.1)
+        string bodyText = Encoding.UTF8.GetString(beat.WrittenBody);
+        Expect(WatchBodyText(bodyText, "policyId") == "pol-ready-01",
+            "the heartbeat policyId is not the ready cache policyId");
+        Expect(WatchBodyNumber(bodyText, "appliedRev") == 41,
+            "the heartbeat appliedRev is not the ready cache effectiveRev");
+        Expect(WatchBodyText(bodyText, "appliedHash") == ModelHashFor("pol-ready-01"),
+            "the heartbeat appliedHash is not the ready cache effectiveHash");
+        Expect(WatchBodyText(bodyText, "policyProtocol") == "watch-v1",
+            "the heartbeat policyProtocol is not watch-v1");
+        Expect(WatchBodyNumber(bodyText, "cacheSeq") == ready.CacheSeq,
+            "the heartbeat cacheSeq is not the verified cache sequence");
+        Expect(WatchBodyText(bodyText, "identityState") == "ready",
+            "the heartbeat identityState is not the cache state");
+        Expect(WatchBodyText(bodyText, "identityHash") == ready.IdentityHash,
+            "the heartbeat identityHash is not the cache identity hash");
+        Expect(WatchBodyText(bodyText, "agentCapabilities").IndexOf(
+            "policyWatchV1", StringComparison.Ordinal) >= 0,
+            "the heartbeat capabilities lost policyWatchV1");
+        long interval = WatchBodyNumber(bodyText, "heartbeatIntervalMs");
+        Expect(interval >= WatchV1HeartbeatReporter.LegacyIntervalMinMs
+            && interval <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
+            "the reported interval is not the legacy 4500..6000 ms base: " + interval);
+        Expect(WatchBodyNumber(bodyText, "identityGeneration") == 5,
+            "the heartbeat body lost the fence generation");
+        Expect(WatchBodyNumber(bodyText, "sessionId") == 1 && WatchBodyNumber(bodyText, "logonId") == 100,
+            "the heartbeat body lost the session identity");
+        Expect(WatchBodyText(bodyText, "deviceId") == "PC-001" && WatchBodyText(bodyText, "username") == "user-a",
+            "the heartbeat body lost the identity fields");
+
+        // the signed 204 ack: the next round is armed with the LEGACY interval (no negotiation yet)
+        WatchV1Attempt beatAttempt = rfx.Transport.Attempts[0];
+        WatchV1TransportCall beatCall = rfx.Transport.Calls[0];
+        beat.Complete(Signed204(beatAttempt, beatCall, TransportWallBase + 1000));
+        Expect(rfx.Scheduler.Armed, "the successful heartbeat did not arm the next round");
+        long roundDelay = rfx.Scheduler.CurrentDelay;
+        Expect(roundDelay >= WatchV1HeartbeatReporter.LegacyIntervalMinMs
+            && roundDelay <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
+            "the next heartbeat round is not the legacy 4500..6000 ms interval: " + roundDelay);
+
+        // the reporter rides an INDEPENDENT transport instance with its own correlation
+        Expect(fx.TransportFactory.Transports.Count == 1 && rfx.TransportFactory.Transports.Count == 1,
+            "the reporter did not build its own transport instance");
+        Expect(!string.Equals(rfx.Transport.Correlation.ClientWatchId,
+            fx.Transport.Correlation.ClientWatchId, StringComparison.Ordinal),
+            "the reporter shared the supervisor's clientWatchId");
+        Expect(fx.Wire.Requests.Count == 2,
+            "the heartbeat round disturbed the supervisor's policy cycle");
+        Console.WriteLine("PASS Heartbeat_InitialReadyHeartbeatWithin2Seconds");
+    }
+
+    private static void Heartbeat_PendingReportMapsBaselineAndBackoffIsIndependent()
+    {
+        ReporterFixture rfx = new ReporterFixture();
+        SupervisorFixture fx = rfx.Fx;
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        WatchV1CacheSnapshot pending = VerifiedCache(fx);
+        Expect(pending != null && pending.State == WatchV1CacheState.IdentityPending,
+            "the pending baseline was not written before the heartbeat");
+
+        // the startup beat while IDENTITY-PENDING: the report maps the SafeBaseline state (applied 0/empty)
+        FireReporterScheduler(rfx);
+        ScriptedRequest beat = rfx.Wire.Requests[0];
+        beat.DeliverStream();   // the scripted request stream: the transport writes the body on close
+        string pendingBody = Encoding.UTF8.GetString(beat.WrittenBody);
+        Expect(WatchBodyText(pendingBody, "identityState") == "identity-pending",
+            "the pending heartbeat did not report identity-pending");
+        Expect(WatchBodyText(pendingBody, "policyId") == "" && WatchBodyNumber(pendingBody, "appliedRev") == 0
+            && WatchBodyText(pendingBody, "appliedHash") == "",
+            "the pending heartbeat did not report the empty applied tuple");
+        Expect(WatchBodyNumber(pendingBody, "cacheSeq") == pending.CacheSeq,
+            "the pending heartbeat lost the baseline cacheSeq");
+        Expect(WatchBodyText(pendingBody, "identityHash") == pending.IdentityHash,
+            "the pending heartbeat lost the baseline identityHash");
+        Expect(WatchBodyText(pendingBody, "policyProtocol") == "watch-v1",
+            "the pending heartbeat reported a legacy protocol");
+
+        // a NETWORK failure: the reporter backs off on its OWN ladder, the policy path is untouched
+        int policyRequests = fx.Wire.Requests.Count;
+        beat.Fail(new WebException("heartbeat network failure"));
+        Expect(rfx.Reporter.ConsecutiveFailures == 1,
+            "the heartbeat failure was not counted on the reporter's own ladder");
+        Expect(rfx.Scheduler.Armed, "the heartbeat failure did not arm the independent backoff");
+        long backoff = rfx.Scheduler.CurrentDelay;
+        Expect(backoff >= 800 && backoff <= 1200,
+            "the first heartbeat backoff is not the 1000 ms +-20% ladder step: " + backoff);
+        Expect(fx.Wire.Requests.Count == policyRequests,
+            "the heartbeat failure disturbed the supervisor's policy cycle");
+
+        // the backoff beat now reports the CONVERGED state: the 204 restores the legacy interval
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the pending watch did not converge");
+        FireReporterScheduler(rfx);
+        ScriptedRequest retryBeat = rfx.Wire.Requests[1];
+        retryBeat.DeliverStream();
+        string retryBody = Encoding.UTF8.GetString(retryBeat.WrittenBody);
+        Expect(WatchBodyText(retryBody, "identityState") == "ready",
+            "the retried heartbeat did not report the converged state");
+        Expect(WatchBodyNumber(retryBody, "appliedRev") == 41,
+            "the retried heartbeat lost the applied tuple");
+        retryBeat.Complete(Signed204(rfx.Transport.Attempts[1], rfx.Transport.Calls[1], TransportWallBase + 2000));
+        Expect(rfx.Reporter.ConsecutiveFailures == 0, "the successful heartbeat did not reset the failure chain");
+        long restored = rfx.Scheduler.CurrentDelay;
+        Expect(restored >= WatchV1HeartbeatReporter.LegacyIntervalMinMs
+            && restored <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
+            "the post-recovery heartbeat round left the legacy interval: " + restored);
+        Console.WriteLine("PASS Heartbeat_PendingReportMapsBaselineAndBackoffIsIndependent");
+    }
+
+    private static void Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests()
+    {
+        ReporterFixture rfx = new ReporterFixture();
+        SupervisorFixture fx = rfx.Fx;
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the supervisor did not converge");
+
+        // the startup beat answers with a signed 403 device_revoked: the INDEPENDENT heartbeat path
+        // stops the reporter AND the supervisor's policy requests immediately (spec 6.4).
+        FireReporterScheduler(rfx);
+        ScriptedRequest beat = rfx.Wire.Requests[0];
+        beat.DeliverStream();
+        beat.Complete(SignedError(rfx.Transport.Attempts[0], rfx.Transport.Calls[0],
+            403, "device_revoked", TransportWallBase + 1000, 0));
+        Expect(rfx.Reporter.Stopped, "the revoked heartbeat did not stop the reporter");
+        Expect(!rfx.Scheduler.Armed, "the stopped reporter armed another beat");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Revoked,
+            "the revoked heartbeat did not stop the supervisor's policy path");
+        Expect(fx.Wire.Requests[1].Aborts == 1,
+            "the reporter-triggered revocation did not abort the in-flight policy request");
+        WatchV1CacheSnapshot revoked = VerifiedCache(fx);
+        Expect(revoked != null && revoked.State == WatchV1CacheState.Revoked,
+            "the reporter-triggered revocation did not write the revoked SafeBaseline");
+        Expect(string.Equals(revoked.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the revoked SafeBaseline is not the exact frozen wire");
+        Expect(revoked.HighWaterRev == 41, "the revoked SafeBaseline lost the watch high-water");
+
+        // nothing reconnects: neither the policy path nor the reporter
+        int requestsAtRevoked = fx.Wire.Requests.Count;
+        int beatsAtRevoked = rfx.Wire.Requests.Count;
+        fx.Uptime.Ms += 3600000;
+        FireScheduler(fx);
+        FireReporterScheduler(rfx);
+        Expect(fx.Wire.Requests.Count == requestsAtRevoked, "the revoked supervisor reconnected");
+        Expect(rfx.Wire.Requests.Count == beatsAtRevoked, "the revoked reporter sent another beat");
+        Console.WriteLine("PASS Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests");
+    }
+
+    private static void Heartbeat_RebindFlowUnlocksEndpointChange()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-a", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the supervisor did not converge");
+
+        // the server confirms the endpoint change with a signed 409 endpoint_rebind_required
+        fx.Wire.Requests[1].Complete(SignedError(AttemptOf(fx, 1), CallOf(fx, 1),
+            409, "endpoint_rebind_required", TransportWallBase + 1000, 0));
+        // the local advance: generation 6 persisted, the SafeBaseline written, then the REBIND op
+        Expect(fx.IdentityStore.Record.IdentityGeneration == 6,
+            "the endpoint_rebind_required did not persist the local generation advance");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "the endpoint_rebind_required did not enter identity-pending");
+        WatchV1CacheSnapshot baseline = VerifiedCache(fx);
+        Expect(baseline.State == WatchV1CacheState.IdentityPending
+            && string.Equals(baseline.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the endpoint rebind pending state lost the SafeBaseline");
+        Expect(fx.Wire.Requests.Count == 3, "the endpoint rebind did not start exactly one new operation");
+        ScriptedRequest rebind = fx.Wire.Requests[2];
+        Expect(string.Equals(rebind.Method, "POST", StringComparison.Ordinal),
+            "the endpoint rebind retry was not a POST: " + rebind.Method);
+        Expect(rebind.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
+            "the endpoint rebind retry is not the rebind endpoint: " + rebind.Url);
+        Expect(rebind.Url.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
+            "the rebind URL lost the advanced generation");
+        Expect(rebind.Url.IndexOf("&effectiveRev=0&", StringComparison.Ordinal) >= 0,
+            "the rebind URL did not carry the empty pending tuple");
+        rebind.DeliverStream();   // the scripted request stream: the transport writes the body on close
+        string rebindBody = Encoding.UTF8.GetString(rebind.WrittenBody);
+        Expect(WatchBodyNumber(rebindBody, "identityGeneration") == 6,
+            "the rebind body lost the advanced generation");
+        Expect(WatchBodyNumber(rebindBody, "effectiveRev") == 0 && WatchBodyText(rebindBody, "policyId") == ""
+            && WatchBodyText(rebindBody, "effectiveHash") == "",
+            "the rebind body did not carry the empty pending tuple");
+        Expect(WatchBodyText(rebindBody, "deviceId") == "PC-001",
+            "the rebind body lost the device identity");
+
+        // the approved rebind answers the FULL effective snapshot: ready written with source=rebind,
+        // the pending rebind unlocks, and the normal watch cycle resumes with the applied tuple
+        rebind.Complete(Signed200(AttemptOf(fx, 2), CallOf(fx, 2), TransportWallBase + 2000, "pol-after-rebind", 42));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
+            "the successful rebind did not clear identity-pending");
+        WatchV1CacheSnapshot readyAfter = VerifiedCache(fx);
+        Expect(readyAfter.State == WatchV1CacheState.Ready && readyAfter.EffectiveRev == 42,
+            "the rebind 200 did not write the ready cache");
+        Expect(string.Equals(readyAfter.Source, "rebind", StringComparison.Ordinal),
+            "the rebind ready cache lost its rebind source");
+        Expect(fx.Wire.Requests.Count == 4, "the successful rebind did not resume the watch cycle");
+        Expect(fx.Wire.Requests[3].Url.IndexOf("/api/policy/watch?", StringComparison.Ordinal) >= 0,
+            "the post-rebind operation was not a watch");
+        Expect(fx.Wire.Requests[3].Url.IndexOf("effectiveRev=42&", StringComparison.Ordinal) >= 0,
+            "the post-rebind watch lost the newly applied tuple");
+        Expect(fx.Wire.Requests[3].Url.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
+            "the post-rebind watch lost the advanced generation");
+        Console.WriteLine("PASS Heartbeat_RebindFlowUnlocksEndpointChange");
+    }
+
+    private static void Heartbeat_RebindRefusalHoldsPendingBaseline()
+    {
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-a", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the supervisor did not converge");
+
+        // the endpoint change -> the local advance -> the rebind op -> the server REFUSES (no approval)
+        fx.Wire.Requests[1].Complete(SignedError(AttemptOf(fx, 1), CallOf(fx, 1),
+            409, "endpoint_rebind_required", TransportWallBase + 1000, 0));
+        Expect(fx.Wire.Requests.Count == 3, "the endpoint rebind did not start the rebind operation");
+        ScriptedRequest rebind = fx.Wire.Requests[2];
+        Expect(rebind.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
+            "the endpoint rebind retry was not the rebind endpoint");
+        rebind.DeliverStream();
+        rebind.Complete(SignedError(AttemptOf(fx, 2), CallOf(fx, 2),
+            403, "endpoint_forbidden", TransportWallBase + 2000, 0));
+
+        // the refusal: NeedsProvisioning, the pending SafeBaseline held, bounded rebind retries
+        Expect(fx.Supervisor.NeedsProvisioning,
+            "the refused rebind did not mark the device NeedsProvisioning");
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "the refused rebind left identity-pending");
+        WatchV1CacheSnapshot baseline = VerifiedCache(fx);
+        Expect(baseline.State == WatchV1CacheState.IdentityPending
+            && string.Equals(baseline.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the refused rebind lost the pending SafeBaseline");
+        Expect(fx.IdentityStore.Record.IdentityGeneration == 6,
+            "the refused rebind changed the persisted generation");
+        long refusalBackoff = fx.Scheduler.CurrentDelay;
+        Expect(refusalBackoff >= 30000,
+            "the refused rebind retried before the 30 s provisioning floor: " + refusalBackoff);
+
+        // the retry is ANOTHER rebind - never a watch, never a bypass (spec: 不得绕过)
+        FireScheduler(fx);
+        Expect(fx.Wire.Requests.Count == 4, "the refused rebind did not schedule its retry");
+        ScriptedRequest retry = fx.Wire.Requests[3];
+        Expect(retry.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
+            "the refused rebind retried through a non-rebind endpoint: " + retry.Url);
+        // refuse again: still pending, still the SafeBaseline, still bounded
+        retry.DeliverStream();
+        retry.Complete(SignedError(AttemptOf(fx, 3), CallOf(fx, 3),
+            403, "endpoint_forbidden", TransportWallBase + 4000, 0));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending
+            && fx.Supervisor.NeedsProvisioning,
+            "the second refusal changed the pending/needs-provisioning state");
+        WatchV1CacheSnapshot stillPending = VerifiedCache(fx);
+        Expect(stillPending.State == WatchV1CacheState.IdentityPending
+            && string.Equals(stillPending.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "the second refusal lost the pending SafeBaseline");
+        long secondBackoff = fx.Scheduler.CurrentDelay;
+        Expect(secondBackoff >= 30000,
+            "the second refusal retried before the 30 s provisioning floor: " + secondBackoff);
+        Console.WriteLine("PASS Heartbeat_RebindRefusalHoldsPendingBaseline");
+    }
+
+    private static void Heartbeat_ConnectionPolicyRaisesServicePointCapacity()
+    {
+        // The .NET 3.5 default is TWO connections per host: with the long-polling Watch plus the
+        // independent heartbeat (and the later audit upload), the transports would queue behind the
+        // limit. The explicit per-origin policy lifts ONE ServicePoint and never lowers it.
+        Uri origin = new Uri("http://127.0.0.1:8788");
+        ServicePoint point = ServicePointManager.FindServicePoint(origin);
+        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788", WatchV1ConnectionPolicy.DefaultCapacity);
+        Expect(point.ConnectionLimit >= WatchV1ConnectionPolicy.DefaultCapacity,
+            "the connection policy did not lift the ServicePoint capacity to "
+            + WatchV1ConnectionPolicy.DefaultCapacity + ": " + point.ConnectionLimit);
+        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788", 2);
+        Expect(point.ConnectionLimit >= WatchV1ConnectionPolicy.DefaultCapacity,
+            "the connection policy lowered an existing higher limit");
+        WatchV1ConnectionPolicy.RaiseCapacity("not-a-url", WatchV1ConnectionPolicy.DefaultCapacity);
+        WatchV1ConnectionPolicy.RaiseCapacity(null, WatchV1ConnectionPolicy.DefaultCapacity);
+
+        // the supervisor's Start wires the same policy for its own origin
+        SupervisorFixture fx = NewSupervisorFixture();
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        ServicePoint supervisorPoint = ServicePointManager.FindServicePoint(new Uri("http://127.254.1.7:8788"));
+        Expect(supervisorPoint.ConnectionLimit >= WatchV1ConnectionPolicy.DefaultCapacity,
+            "the supervisor start did not raise the connection capacity for its own origin: "
+            + supervisorPoint.ConnectionLimit);
+        Console.WriteLine("PASS Heartbeat_ConnectionPolicyRaisesServicePointCapacity");
     }
 
     private static WatchV1Request WatchDefault()

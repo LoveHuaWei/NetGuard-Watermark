@@ -764,6 +764,25 @@ public sealed class WatchV1CredentialStore
         }
     }
 
+    /// <summary>
+    /// True when the device has a durable revocation tombstone (Task 11: the pre-dispatch check
+    /// closes the admitted-before-revocation window - a request admitted before the tombstone
+    /// committed must not produce a 200/204 write after it). A failed/unusable store reports false:
+    /// every admission through it fails closed anyway.
+    /// </summary>
+    public bool IsRevoked(string deviceId)
+    {
+        if (_openFailed) return false;
+        if (!WatchV1Ids.ValidIdentifier(deviceId)) return false;
+        Shard shard = _shards[ShardIndex(deviceId)];
+        lock (shard.Sync)
+        {
+            DeviceState device;
+            if (!shard.Devices.TryGetValue(deviceId, out device) || device == null) return false;
+            return device.Revoked;
+        }
+    }
+
     private static void ValidateSeed(WatchV1CredentialSeed seed, HashSet<string> seenDeviceIds)
     {
         if (seed == null) throw new ArgumentNullException("devices");

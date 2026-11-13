@@ -72,8 +72,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -741,12 +744,21 @@ namespace NetGuard.Service
         public const string WatchPath = "/api/policy/watch";
         public const string VersionPath = "/api/policy/version";
         public const string FullPolicyPath = "/api/policy";
+        /// <summary>Task 11 (spec 6.1/11.1): the approval-gated re-registration endpoint.</summary>
+        public const string RebindPath = "/api/devices/rebind";
+        /// <summary>
+        /// Task 11 (spec 8.1): the explicit per-origin HTTP connection capacity raised at Start -
+        /// the .NET 3.5 default of two connections per host would serialize the long-polling Watch
+        /// behind the independent heartbeat (and the later audit upload).
+        /// </summary>
+        public const int TransportConnectionCapacity = 4;   // watch 1 + heartbeat 1 + audit 1 + margin
 
         // ---- policy operation kinds ----
         private const int OpWatch = 0;
         private const int OpWatchProbe = 1;
         private const int OpVersion = 2;
         private const int OpFullPolicy = 3;
+        private const int OpRebind = 4;
 
         // ---- failure classes ----
         private const int FailureNetwork = 0;
@@ -830,6 +842,9 @@ namespace NetGuard.Service
         private bool _degraded;                       // the version-fallback mode
         private bool _needsProvisioning;
         private bool _configErrorAlarmRaised;
+        private bool _rebindRefusalAlarmed;            // Task 11: one refusal alarm per episode
+        private bool _pendingEndpointRebind;            // Task 11: the endpoint change rides the approval-gated rebind op
+        private WatchV1HeartbeatReporter _heartbeatReporter;   // Task 11: optional (null until attached)
         private WatchV1Credential _credential;
         private IWatchV1Transport _transport;
         private InFlightOp _inFlight;
@@ -988,6 +1003,11 @@ namespace NetGuard.Service
                     _log.Info("watch supervisor: explicit legacy mode; the 30 s pull path owns the policy");
                     return;
                 }
+                // Task 11 (spec 8.1): raise the per-origin connection capacity BEFORE any transport
+                // runs - the .NET 3.5 default of two connections per host would serialize the
+                // long-polling Watch behind the independent heartbeat (and the later audit upload).
+                // Explicit and local (ONE ServicePoint, never process-global), never unbounded threads.
+                WatchV1ConnectionPolicy.RaiseCapacity(_config.UrlBase, TransportConnectionCapacity);
                 _log.Info("watch supervisor starting");
                 ObserveIdentityForEngage();
             }
@@ -1011,7 +1031,64 @@ namespace NetGuard.Service
                     try { _transport.AbortCurrent(); } catch (Exception) { }
                 }
                 _log.Info("watch supervisor stopped");
+                PushHeartbeatStateLocked();
             }
+        }
+
+        /// <summary>
+        /// Task 11: attach the (optional) heartbeat reporter. Call BEFORE Start - the Task 13
+        /// full-bundle gate wires the supervisor and the reporter together; attaching after an
+        /// engage immediately pushes the engaged state (the reporter arms its startup beat).
+        /// </summary>
+        public void AttachHeartbeatReporter(WatchV1HeartbeatReporter reporter)
+        {
+            if (reporter == null) throw new ArgumentNullException("reporter");
+            lock (_gate)
+            {
+                if (_heartbeatReporter != null)
+                {
+                    throw new InvalidOperationException("a heartbeat reporter is already attached");
+                }
+                _heartbeatReporter = reporter;
+                if (Engaged)
+                {
+                    reporter.OnSupervisorState(_fence == null ? null : _fence.Clone(), true, _state);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Task 11: a valid signed device_revoked observed by the INDEPENDENT heartbeat transport
+        /// stops the policy path immediately (spec 6.4) - the long-polling Watch could hold its
+        /// response for another 28 s. Called by the reporter with NO reporter lock held.
+        /// </summary>
+        public void OnHeartbeatRevoked(string remoteEndpointIp)
+        {
+            lock (_gate)
+            {
+                if (_state == WatchV1SupervisorState.Stopped
+                    || _state == WatchV1SupervisorState.Legacy
+                    || _state == WatchV1SupervisorState.Revoked)
+                {
+                    return;
+                }
+                WatchV1Identity identity = _fence;
+                if (identity == null) return;
+                EnterRevokedLocked(identity,
+                    string.IsNullOrEmpty(remoteEndpointIp) ? _lastEndpointIp : remoteEndpointIp);
+            }
+        }
+
+        /// <summary>
+        /// Task 11: push the supervisor state to the attached heartbeat reporter. Runs UNDER the
+        /// supervisor gate: the reporter's hook only takes its own gate, stores the state and arms
+        /// its scheduler - it never calls back into the supervisor (no lock cycle can form).
+        /// </summary>
+        private void PushHeartbeatStateLocked()
+        {
+            WatchV1HeartbeatReporter reporter = _heartbeatReporter;
+            if (reporter == null) return;
+            reporter.OnSupervisorState(_fence == null ? null : _fence.Clone(), Engaged, _state);
         }
 
         /// <summary>
@@ -1166,6 +1243,7 @@ namespace NetGuard.Service
                 _fence = observed.Clone();
                 _state = WatchV1SupervisorState.Revoked;
                 _log.Info("watch supervisor: local cache revoked for the current identity; waiting for reprovisioning");
+                PushHeartbeatStateLocked();
                 return;
             }
             bool readyForFence = cache != null
@@ -1179,6 +1257,7 @@ namespace NetGuard.Service
                 _applied = TupleFromSnapshot(cache);
                 _state = WatchV1SupervisorState.Watching;
                 _log.Info("watch supervisor engaged: watching with the trusted ready tuple");
+                PushHeartbeatStateLocked();
                 BeginOp(OpWatch);
                 return;
             }
@@ -1221,17 +1300,22 @@ namespace NetGuard.Service
             }
             _state = WatchV1SupervisorState.IdentityPending;
             _log.Info("watch supervisor: identity changed; identity-pending SafeBaseline written");
+            PushHeartbeatStateLocked();
             RunNextPolicyOperation();
         }
 
         /// <summary>
-        /// A signed endpoint_rebind_required (spec 6.4): the endpoint change is real
-        /// but invisible to the local source, so a FORCED Advance. While the source is
-        /// unresolved the advance retries with the shared backoff until the generation
-        /// ACTUALLY increases - an unresolved advance is never treated as success.
+        /// A signed endpoint_rebind_required or endpoint_forbidden (spec 6.4/11.1): the endpoint
+        /// change is real but invisible to the local source, so a FORCED Advance. While the source is
+        /// unresolved the advance retries with the shared backoff until the generation ACTUALLY
+        /// increases - an unresolved advance is never treated as success. Task 11: the retry after the
+        /// advance rides the APPROVAL-GATED rebind op (/api/devices/rebind), never the plain watch -
+        /// a higher generation alone cannot expand the endpoint binding (普通 Watch 不能扩大绑定);
+        /// a refused rebind keeps the pending SafeBaseline and the bounded rebind retries.
         /// </summary>
         private void EnterPendingViaAdvance()
         {
+            _pendingEndpointRebind = true;
             long fenceGeneration = _fence == null ? 0 : _fence.IdentityGeneration;
             long before = _sourceProbe.UnresolvedCount;
             WatchV1Identity advanced = _tracker.Advance();
@@ -1272,6 +1356,14 @@ namespace NetGuard.Service
                 return;
             }
             if (_transport == null || _fence == null) return;
+            if (_pendingEndpointRebind)
+            {
+                // Task 11: the endpoint-change unlock rides the approval-gated rebind op until it
+                // succeeds - the plain watch would 403 endpoint_forbidden forever (the fence never
+                // expands the endpoint binding at any generation).
+                BeginOp(OpRebind);
+                return;
+            }
             if (_degraded)
             {
                 if (_probeValid > 0)
@@ -1313,13 +1405,45 @@ namespace NetGuard.Service
                 call.Path = VersionPath;
                 call.TimeoutMs = 0;
             }
-            else
+            else if (opKind == OpFullPolicy)
             {
                 call.Path = FullPolicyPath;
                 call.TimeoutMs = 0;
             }
-            call.Body = new byte[0];
+            else
+            {
+                // Task 11 (spec 6.1/11.1): the approval-gated rebind is a POST carrying the common
+                // fields (query) and its own body; the applied tuple is the CURRENT local tuple
+                // (empty while endpoint-rebind pending).
+                call.Method = "POST";
+                call.Path = RebindPath;
+                call.TimeoutMs = 0;
+                call.Body = BuildRebindBody(_fence, _applied);
+            }
             return call;
+        }
+
+        /// <summary>
+        /// Task 11: the rebind POST body - the common fields minus the correlation triple (the
+        /// transport puts the correlation into the query; the body cannot carry the attempt-derived
+        /// requestId/nonce/requestSeq because they are allocated inside the transport's Begin).
+        /// </summary>
+        private static byte[] BuildRebindBody(WatchV1Identity fence, WatchV1Tuple applied)
+        {
+            WatchV1Tuple tuple = applied == null ? new WatchV1Tuple() : applied;
+            StringBuilder b = new StringBuilder(320);
+            b.Append("{\"watchVersion\":1");
+            b.Append(",\"deviceId\":").Append(WatchV1ClientJson.Text(fence.DeviceId));
+            b.Append(",\"hostname\":").Append(WatchV1ClientJson.Text(fence.Hostname));
+            b.Append(",\"username\":").Append(WatchV1ClientJson.Text(fence.Username));
+            b.Append(",\"sessionId\":").Append(fence.SessionId.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"logonId\":").Append(fence.LogonId.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"identityGeneration\":").Append(fence.IdentityGeneration.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"policyId\":").Append(WatchV1ClientJson.Text(tuple.PolicyId));
+            b.Append(",\"effectiveRev\":").Append(tuple.EffectiveRev.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"effectiveHash\":").Append(WatchV1ClientJson.Text(tuple.EffectiveHash));
+            b.Append('}');
+            return Encoding.UTF8.GetBytes(b.ToString());
         }
 
         private void BeginOp(int opKind)
@@ -1468,11 +1592,33 @@ namespace NetGuard.Service
                     _applied = CloneTuple(response.Tuple);
                     if (_state == WatchV1SupervisorState.IdentityPending)
                         _state = _degraded ? WatchV1SupervisorState.VersionFallback : WatchV1SupervisorState.Watching;
+                    PushHeartbeatStateLocked();
                     ScheduleNextOperation(HealthyVersionDelay());
                 }
                 else
                 {
                     RecordFailure(op, FailureInvalid, "ready-rejected");
+                }
+                return;
+            }
+            if (op.OpKind == OpRebind)
+            {
+                // Task 11: the approved rebind answers the FULL effective snapshot: ready written
+                // with source=rebind, the endpoint change unlocks, the normal cycle resumes.
+                if (WriteReadyFromResponse(op, response, "rebind"))
+                {
+                    ResetFailureChains();
+                    _lastEndpointIp = response.RemoteEndpointIp == null ? _lastEndpointIp : response.RemoteEndpointIp;
+                    _applied = CloneTuple(response.Tuple);
+                    _pendingEndpointRebind = false;
+                    if (_state == WatchV1SupervisorState.IdentityPending)
+                        _state = _degraded ? WatchV1SupervisorState.VersionFallback : WatchV1SupervisorState.Watching;
+                    PushHeartbeatStateLocked();
+                    BeginOp(_degraded ? OpWatchProbe : OpWatch);
+                }
+                else
+                {
+                    RecordFailure(op, FailureInvalid, "rebind-ready-rejected");
                 }
                 return;
             }
@@ -1509,6 +1655,7 @@ namespace NetGuard.Service
             _applied = CloneTuple(response.Tuple);
             if (_state != WatchV1SupervisorState.Revoked && _state != WatchV1SupervisorState.Legacy)
                 _state = _degraded ? WatchV1SupervisorState.VersionFallback : WatchV1SupervisorState.Watching;
+            PushHeartbeatStateLocked();
             if (wasPending)
                 _log.Info("watch supervisor: identity converged ready");
             // a valid 200 writes the cache and immediately builds the next watch
@@ -1518,6 +1665,12 @@ namespace NetGuard.Service
 
         private void Handle204(InFlightOp op, WatchV1ValidatedResponse response)
         {
+            if (op.OpKind == OpRebind)
+            {
+                // Task 11: the rebind is a POST that answers 200 or a signed error - never a 204.
+                RecordFailure(op, FailureInvalid, "rebind-204");
+                return;
+            }
             if (_state == WatchV1SupervisorState.IdentityPending)
             {
                 // a 204 can never clear identity-pending (spec 7.2): protocol error
@@ -1564,9 +1717,15 @@ namespace NetGuard.Service
                 EnterRevoked(op, response);
                 return;
             }
-            if (string.Equals(code, "identity_forbidden", StringComparison.Ordinal)
-                || string.Equals(code, "endpoint_forbidden", StringComparison.Ordinal)
-                || string.Equals(code, "stale_identity", StringComparison.Ordinal)
+            if (string.Equals(code, "identity_forbidden", StringComparison.Ordinal))
+            {
+                // cancel this identity's request semantics and re-read the local state;
+                // a REAL identity change enters the pending flow inside ObserveIdentity
+                ObserveIdentity();
+                RecordFailure(op, FailureAuth, code);
+                return;
+            }
+            if (string.Equals(code, "stale_identity", StringComparison.Ordinal)
                 || string.Equals(code, "identity_conflict", StringComparison.Ordinal))
             {
                 // cancel this identity's request semantics and re-read the local state;
@@ -1575,8 +1734,32 @@ namespace NetGuard.Service
                 RecordFailure(op, FailureAuth, code);
                 return;
             }
+            if (string.Equals(code, "endpoint_forbidden", StringComparison.Ordinal))
+            {
+                if (op.OpKind == OpRebind)
+                {
+                    // Task 11 (spec 11.1): the one-time registration approval is missing, expired,
+                    // consumed or does not cover the observed socket peer. Keep the pending
+                    // SafeBaseline, mark NeedsProvisioning, and retry the rebind on the bounded
+                    // backoff (>= 30 s while marked) - NEVER bypass back to the watch (不得绕过).
+                    EngageNeedsProvisioning("rebind-approval");
+                    if (!_rebindRefusalAlarmed)
+                    {
+                        _rebindRefusalAlarmed = true;
+                        _log.Alarm("watch rebind refused: the one-time registration approval is missing or expired");
+                    }
+                    RecordFailure(op, FailureAuth, "rebind-refused");
+                    return;
+                }
+                // The watch/version/full-policy path observed an endpoint change (Task 11: a
+                // higher generation cannot expand the endpoint binding either): enter the
+                // approval-gated rebind flow (local advance, SafeBaseline, then the rebind op).
+                EnterPendingViaAdvance();
+                return;
+            }
             if (string.Equals(code, "endpoint_rebind_required", StringComparison.Ordinal))
             {
+                // Task 11: the local advance retry rides the approval-gated rebind op.
                 EnterPendingViaAdvance();
                 return;
             }
@@ -1703,6 +1886,7 @@ namespace NetGuard.Service
             _nextProbeDueMs = _uptime.UptimeMs + Uniform(ProbeMinMs, ProbeMaxMs);
             if (_state == WatchV1SupervisorState.Watching) _state = WatchV1SupervisorState.VersionFallback;
             _log.Info("watch entered the bounded version fallback");
+            PushHeartbeatStateLocked();
         }
 
         private void ExitFallback()
@@ -1713,6 +1897,7 @@ namespace NetGuard.Service
             _nextProbeDueMs = -1;
             if (_state == WatchV1SupervisorState.VersionFallback) _state = WatchV1SupervisorState.Watching;
             _log.Info("watch recovered: three consecutive valid watch responses");
+            PushHeartbeatStateLocked();
         }
 
         private void ResetProbeAfterFailure()
@@ -1723,10 +1908,29 @@ namespace NetGuard.Service
 
         private void EnterRevoked(InFlightOp op, WatchV1ValidatedResponse response)
         {
-            string endpointIp = response.RemoteEndpointIp == null ? _lastEndpointIp : response.RemoteEndpointIp;
+            EnterRevokedLocked(op.Identity,
+                response.RemoteEndpointIp == null ? _lastEndpointIp : response.RemoteEndpointIp);
+        }
+
+        /// <summary>
+        /// The revoked terminal (under the supervisor gate): the revoked SafeBaseline write, the
+        /// bounded teardown, and the Task 11 heartbeat-reporter stand-down. A heartbeat-observed
+        /// revocation races an in-flight policy request: it is untracked and aborted first (its
+        /// late completion is a stale drop).
+        /// </summary>
+        private void EnterRevokedLocked(WatchV1Identity identity, string endpointIp)
+        {
+            if (_inFlight != null)
+            {
+                _inFlight = null;
+                if (_transport != null)
+                {
+                    try { _transport.AbortCurrent(); } catch (Exception) { }
+                }
+            }
             try
             {
-                WatchV1CacheWriteResult result = _cacheWriter.WriteRevoked(op.Identity, endpointIp);
+                WatchV1CacheWriteResult result = _cacheWriter.WriteRevoked(identity, endpointIp);
                 if (result == WatchV1CacheWriteResult.Rejected)
                     _log.Alarm("watch revoked SafeBaseline write rejected by anti-rollback");
             }
@@ -1740,9 +1944,9 @@ namespace NetGuard.Service
             _nextProbeDueMs = -1;
             _due.Clear();
             Rearm();
-            _inFlight = null;
             _state = WatchV1SupervisorState.Revoked;
             _log.Alarm("watch device revoked: policy requests stopped until secure reprovisioning");
+            PushHeartbeatStateLocked();
         }
 
         private void EnterLegacy()
@@ -1762,6 +1966,7 @@ namespace NetGuard.Service
             Rearm();
             _state = WatchV1SupervisorState.Legacy;
             _log.Info("watch v1 unavailable on an old server; supervisor entered legacy mode");
+            PushHeartbeatStateLocked();
         }
 
         private bool WriteReadyFromResponse(InFlightOp op, WatchV1ValidatedResponse response, string source)
@@ -1826,6 +2031,7 @@ namespace NetGuard.Service
             _consecInvalid = 0;
             _consecCredentialFailures = 0;
             _configErrorAlarmRaised = false;
+            _rebindRefusalAlarmed = false;   // Task 11: a fresh refusal episode may alarm again
             if (_needsProvisioning && Engaged)
             {
                 _needsProvisioning = false;
@@ -2079,6 +2285,619 @@ namespace NetGuard.Service
             tuple.EffectiveRev = snapshot.EffectiveRev;
             tuple.EffectiveHash = snapshot.EffectiveHash;
             return tuple;
+        }
+    }
+
+    /// <summary>JSON string escaping shared by the Task 11 POST body builders (both classes).</summary>
+    internal static class WatchV1ClientJson
+    {
+        internal static string Text(string value)
+        {
+            StringBuilder text = new StringBuilder((value ?? "").Length + 2);
+            text.Append('"');
+            if (value != null)
+            {
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == '"' || c == '\\')
+                    {
+                        text.Append('\\').Append(c);
+                        continue;
+                    }
+                    if (c < 0x20)
+                    {
+                        text.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        continue;
+                    }
+                    text.Append(c);
+                }
+            }
+            text.Append('"');
+            return text.ToString();
+        }
+    }
+
+    /// <summary>
+    /// Task 11 (spec 8.1): the explicit per-origin HTTP connection capacity for the .NET 3.5
+    /// client transports. The .NET 3.5 default of TWO connections per host would serialize the
+    /// long-polling Watch behind every independent heartbeat (and the later audit upload) -
+    /// Watch + heartbeat + audit would queue and deadlock against the 2-connection limit.
+    /// RaiseCapacity lifts ONE ServicePoint (the server origin) to minCapacity and NEVER lowers an
+    /// existing higher limit; it is local and explicit (never ServicePointManager.DefaultConnectionLimit,
+    /// never an unbounded thread pool) and never throws - a malformed URL is silently ignored
+    /// (the supervisor logs the capacity raise at Start; a failure keeps the default, it can only
+    /// slow the transports down, never break them).
+    /// </summary>
+    internal static class WatchV1ConnectionPolicy
+    {
+        /// <summary>watch 1 + heartbeat 1 + audit 1 + one spare for overlap during rotation.</summary>
+        public const int DefaultCapacity = 4;
+
+        internal static void RaiseCapacity(string urlBase, int minCapacity)
+        {
+            if (minCapacity <= 0) return;
+            try
+            {
+                Uri uri = new Uri(urlBase);
+                ServicePoint point = ServicePointManager.FindServicePoint(uri);
+                if (point != null && point.ConnectionLimit < minCapacity)
+                {
+                    point.ConnectionLimit = minCapacity;
+                }
+            }
+            catch (Exception)
+            {
+                // A malformed URL or an unavailable ServicePointManager keeps the platform default.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The Service Watch v1 heartbeat reporter (spec 9.1/9.2): ONE authenticated heartbeat per
+    /// device on its OWN transport instance and its OWN single in-flight beat (never shared with
+    /// the Watch), reporting the VERIFIED local cache state - the applied tuple, cacheSeq,
+    /// identityState, policyProtocol, capabilities and the client's ACTUALLY adopted base
+    /// interval. The supervisor pushes its state transitions (OnSupervisorState); the first beat
+    /// goes out within 2 s of the supervisor engaging (组件 ready). While heartbeatV1Enabled stays
+    /// off (Task 12's gate) the base period is the legacy uniform 4500..6000 ms draw per round;
+    /// heartbeat failures back off independently (1, 2, 4, 8, 16, 30, 30... s with +-20% jitter)
+    /// and never disturb the policy path.
+    ///
+    /// Locking: the supervisor calls OnSupervisorState UNDER its own gate - the hook only takes
+    /// the reporter gate, stores the state and arms the scheduler, and NEVER calls back into the
+    /// supervisor (no lock cycle can form). The beat reads the supervisor-pushed state and the
+    /// cache OUTSIDE the reporter gate; OnHeartbeatRevoked is called from the completion path with
+    /// NO reporter gate held.
+    ///
+    /// DORMANT by default: nothing constructs or attaches it until the Task 13 full-bundle gate
+    /// wires it next to the supervisor (real provisioning is Task 14).
+    /// Compiled into WatermarkService.exe and the Watch v1 client test exe only (.NET 3.5 / C# 3).
+    /// </summary>
+    public sealed class WatchV1HeartbeatReporter
+    {
+        /// <summary>Spec 9.2/10.2: the legacy base period while heartbeatV1Enabled stays off.</summary>
+        public const long LegacyIntervalMinMs = 4500;
+        public const long LegacyIntervalMaxMs = 6000;
+
+        /// <summary>Spec 9.2: the startup beat goes out within 2 s of the component becoming ready.</summary>
+        public const long StartupWindowMinMs = 200;
+        public const long StartupWindowMaxMs = 2000;
+
+        public const string HeartbeatPath = "/api/clients/heartbeat";
+        public const string CapabilityPolicyWatchV1 = "policyWatchV1";
+
+        /// <summary>The independent failure backoff (spec 9.2: 故障退避独立计算).</summary>
+        public static readonly long[] BackoffStepsMs = new long[] { 1000, 2000, 4000, 8000, 16000, 30000 };
+        public const long BackoffMaxMs = 30000;
+        public const double BackoffJitter = 0.2;
+        public const long RetryAfterMaxMs = 60000;
+        public const double RetryAfterJitter = 0.2;
+        public const long ClockSkewRetryMs = 1000;
+        public const long MidTransitionRetryMs = 1000;
+
+        private const string ProtocolWatchV1 = "watch-v1";
+        private const string ProtocolLegacy = "legacy";
+
+        private readonly WatchV1Supervisor _supervisor;
+        private readonly string _urlBase;
+        private readonly IWatchV1TransportFactory _transportFactory;
+        private readonly IWatchV1CredentialProvider _credentials;
+        private readonly WatchV1CacheReader _cacheReader;
+        private readonly IWatchV1UptimeClock _uptime;
+        private readonly IWatchV1RandomSource _random;
+        private readonly IWatchV1SupervisorLog _log;
+        private readonly IWatchV1Scheduler _scheduler;
+        private readonly object _gate = new object();
+
+        private bool _started;                        // armed by an engaged push
+        private bool _stopped;                        // terminal: Revoked/Legacy/Stopped/first revocation
+        private bool _beatInFlight;
+        private WatchV1Identity _fence;               // the last pushed supervisor fence
+        private bool _engaged;
+        private WatchV1SupervisorState _supervisorState;
+        private long _intervalBaseMs;                 // the currently adopted base period
+        private int _consecFailures;
+        private WatchV1Credential _credential;
+        private IWatchV1Transport _transport;
+        private long _beatsStarted;
+        private long _staleCompletions;
+
+        public WatchV1HeartbeatReporter(WatchV1Supervisor supervisor, string urlBase,
+            IWatchV1TransportFactory transportFactory, IWatchV1CredentialProvider credentialProvider,
+            WatchV1CacheReader cacheReader, IWatchV1UptimeClock uptime, IWatchV1RandomSource random,
+            IWatchV1SchedulerFactory schedulerFactory, IWatchV1SupervisorLog log)
+        {
+            if (supervisor == null) throw new ArgumentNullException("supervisor");
+            if (string.IsNullOrEmpty(urlBase)) throw new ArgumentException("urlBase is required", "urlBase");
+            if (!urlBase.StartsWith("http://", StringComparison.Ordinal)
+                && !urlBase.StartsWith("https://", StringComparison.Ordinal))
+                throw new ArgumentException("urlBase must be an absolute http(s) URL", "urlBase");
+            if (transportFactory == null) throw new ArgumentNullException("transportFactory");
+            if (credentialProvider == null) throw new ArgumentNullException("credentialProvider");
+            if (cacheReader == null) throw new ArgumentNullException("cacheReader");
+            if (uptime == null) throw new ArgumentNullException("uptime");
+            if (random == null) throw new ArgumentNullException("random");
+            if (schedulerFactory == null) throw new ArgumentNullException("schedulerFactory");
+            if (log == null) throw new ArgumentNullException("log");
+            _supervisor = supervisor;
+            _urlBase = urlBase;
+            _transportFactory = transportFactory;
+            _credentials = credentialProvider;
+            _cacheReader = cacheReader;
+            _uptime = uptime;
+            _random = random;
+            _log = log;
+            _scheduler = schedulerFactory.Create(OnScheduledFired);
+        }
+
+        /// <summary>True while the reporter runs (started by an engage push, not stopped).</summary>
+        public bool Running { get { lock (_gate) { return _started && !_stopped; } } }
+
+        /// <summary>True after the terminal stand-down (Revoked/Legacy/Stopped/first revocation).</summary>
+        public bool Stopped { get { lock (_gate) { return _stopped; } } }
+
+        /// <summary>The last pushed supervisor engagement flag (diagnostics).</summary>
+        public bool SupervisorEngaged { get { lock (_gate) { return _engaged; } } }
+
+        /// <summary>The last pushed supervisor state (diagnostics).</summary>
+        public WatchV1SupervisorState SupervisorState { get { lock (_gate) { return _supervisorState; } } }
+
+        /// <summary>The client's currently adopted base interval (the value the next beat reports).</summary>
+        public long ReportedIntervalMs { get { lock (_gate) { return _intervalBaseMs; } } }
+
+        /// <summary>The independent failure chain since the last valid response.</summary>
+        public int ConsecutiveFailures { get { lock (_gate) { return _consecFailures; } } }
+
+        /// <summary>Beats started since the reporter armed (low-cardinality health metric).</summary>
+        public long BeatsStarted { get { lock (_gate) { return _beatsStarted; } } }
+
+        /// <summary>Late/superseded beat completions (low-cardinality health metric).</summary>
+        public long StaleCompletions { get { lock (_gate) { return _staleCompletions; } } }
+
+        /// <summary>
+        /// The supervisor push (UNDER the supervisor gate): store the state and arm the startup
+        /// beat on the first ENGAGED push. A standing-down push (Revoked/Legacy/Stopped) stops the
+        /// reporter permanently - reprovisioning rebuilds the supervisor AND the reporter together.
+        /// Never calls back into the supervisor.
+        /// </summary>
+        public void OnSupervisorState(WatchV1Identity fence, bool engaged, WatchV1SupervisorState state)
+        {
+            lock (_gate)
+            {
+                if (_stopped) return;
+                _fence = fence;
+                _engaged = engaged;
+                _supervisorState = state;
+                if (!engaged)
+                {
+                    StopLocked();
+                    return;
+                }
+                if (_started) return;
+                _started = true;
+                _consecFailures = 0;
+                _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
+                _scheduler.Arm(Uniform(StartupWindowMinMs, StartupWindowMaxMs));
+            }
+        }
+
+        /// <summary>Stop: disarm and abort the in-flight beat. Idempotent; a stopped reporter never restarts.</summary>
+        public void Stop()
+        {
+            IWatchV1Transport transport;
+            lock (_gate)
+            {
+                transport = _transport;
+                StopLocked();
+            }
+            if (transport != null)
+            {
+                try { transport.AbortCurrent(); } catch (Exception) { }
+            }
+        }
+
+        private void StopLocked()
+        {
+            _stopped = true;
+            _started = false;
+            _scheduler.Disarm();
+        }
+
+        private void OnScheduledFired()
+        {
+            lock (_gate)
+            {
+                if (_stopped || !_started || _beatInFlight) return;
+            }
+            RunBeat();
+        }
+
+        // ---- the beat ----
+
+        private void RunBeat()
+        {
+            WatchV1Identity fence;
+            lock (_gate) { fence = _fence; }
+            if (fence == null)
+            {
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            WatchV1Credential credential = TryReadCredentials();
+            if (credential == null)
+            {
+                // Not provisioned: the supervisor owns the NeedsProvisioning mark; back off here.
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            WatchV1CacheSnapshot cache;
+            try { cache = _cacheReader.ReadVerified(); }
+            catch (Exception) { cache = null; }
+            if (cache == null || cache.IdentityGeneration != fence.IdentityGeneration)
+            {
+                // No verified cache for the pushed fence (a mid-transition window between the fence
+                // advance and the SafeBaseline write): retry shortly, never a fabricated report.
+                ScheduleRetry(MidTransitionRetryMs);
+                return;
+            }
+            IWatchV1Transport transport = TransportFor(credential);
+            if (transport == null)
+            {
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            WatchV1TransportCall call = BuildHeartbeatCall(fence, cache);
+            lock (_gate)
+            {
+                if (_stopped || !_started || _beatInFlight) return;
+                _beatInFlight = true;
+                _beatsStarted++;
+            }
+            try
+            {
+                transport.Begin(call, OnBeatCompleted);
+            }
+            catch (Exception ex)
+            {
+                // A synchronous Begin failure (argument validation): the bounded failure path.
+                lock (_gate) { _beatInFlight = false; }
+                _log.Info("watch heartbeat begin failed: " + ex.GetType().Name);
+                ScheduleFailureBackoff(-1);
+            }
+        }
+
+        private WatchV1TransportCall BuildHeartbeatCall(WatchV1Identity fence, WatchV1CacheSnapshot cache)
+        {
+            bool ready = cache.State == WatchV1CacheState.Ready;
+            // A legacy-marked ready cache carries the EMPTY v1 tuple by the frozen Task 8 wire rules:
+            // the legacy pair never enters the v1 report (禁止混用).
+            string policyId = ready ? cache.PolicyId : "";
+            long appliedRev = ready ? cache.EffectiveRev : 0;
+            string appliedHash = ready ? cache.EffectiveHash : "";
+            string policyProtocol = ready && string.Equals(cache.Source, ProtocolLegacy, StringComparison.Ordinal)
+                ? ProtocolLegacy : ProtocolWatchV1;
+            long intervalMs;
+            lock (_gate) { intervalMs = _intervalBaseMs; }
+            WatchV1TransportCall call = new WatchV1TransportCall();
+            call.Method = "POST";
+            call.Path = HeartbeatPath;
+            call.UrlBase = _urlBase;
+            call.DeviceId = fence.DeviceId;
+            call.Hostname = fence.Hostname;
+            call.Username = fence.Username;
+            call.SessionId = fence.SessionId;
+            call.LogonId = fence.LogonId;
+            call.IdentityGeneration = fence.IdentityGeneration;
+            call.AppliedTuple = new WatchV1Tuple();
+            call.AppliedTuple.PolicyId = policyId;
+            call.AppliedTuple.EffectiveRev = appliedRev;
+            call.AppliedTuple.EffectiveHash = appliedHash;
+            call.TimeoutMs = 0;
+            call.Body = BuildHeartbeatBody(fence, cache, policyId, appliedRev, appliedHash,
+                policyProtocol, IdentityStateText(cache.State), intervalMs);
+            return call;
+        }
+
+        /// <summary>
+        /// The heartbeat POST body (spec 9.1): the report fields - the common correlation fields
+        /// travel in the query (the transport's uniform URL; the attempt-derived
+        /// requestId/nonce/requestSeq are allocated inside the transport's Begin and cannot be
+        /// pre-built into the body).
+        /// </summary>
+        private static byte[] BuildHeartbeatBody(WatchV1Identity fence, WatchV1CacheSnapshot cache,
+            string policyId, long appliedRev, string appliedHash, string policyProtocol,
+            string identityState, long intervalMs)
+        {
+            StringBuilder b = new StringBuilder(512);
+            b.Append("{\"watchVersion\":1");
+            b.Append(",\"deviceId\":").Append(WatchV1ClientJson.Text(fence.DeviceId));
+            b.Append(",\"hostname\":").Append(WatchV1ClientJson.Text(fence.Hostname));
+            b.Append(",\"username\":").Append(WatchV1ClientJson.Text(fence.Username));
+            b.Append(",\"sessionId\":").Append(fence.SessionId.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"logonId\":").Append(fence.LogonId.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"identityGeneration\":").Append(fence.IdentityGeneration.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"policyId\":").Append(WatchV1ClientJson.Text(policyId));
+            b.Append(",\"appliedRev\":").Append(appliedRev.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"appliedHash\":").Append(WatchV1ClientJson.Text(appliedHash));
+            b.Append(",\"policyProtocol\":").Append(WatchV1ClientJson.Text(policyProtocol));
+            b.Append(",\"cacheSeq\":").Append(cache.CacheSeq.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"identityState\":").Append(WatchV1ClientJson.Text(identityState));
+            b.Append(",\"identityHash\":").Append(WatchV1ClientJson.Text(cache.IdentityHash));
+            b.Append(",\"agentCapabilities\":").Append(WatchV1ClientJson.Text(CapabilityPolicyWatchV1));
+            b.Append(",\"heartbeatIntervalMs\":").Append(intervalMs.ToString(CultureInfo.InvariantCulture));
+            b.Append('}');
+            return Encoding.UTF8.GetBytes(b.ToString());
+        }
+
+        private static string IdentityStateText(WatchV1CacheState state)
+        {
+            switch (state)
+            {
+                case WatchV1CacheState.Ready: return "ready";
+                case WatchV1CacheState.IdentityPending: return "identity-pending";
+                default: return "revoked";
+            }
+        }
+
+        private void OnBeatCompleted(WatchV1AttemptCompletion completion)
+        {
+            lock (_gate)
+            {
+                _beatInFlight = false;
+                if (_stopped) return;
+            }
+            // Everything below runs with NO reporter gate held (the revocation notification takes
+            // the supervisor gate).
+            if (!completion.IsCurrent
+                && completion.Kind != WatchV1CompletionKind.Timeout
+                && completion.Kind != WatchV1CompletionKind.Aborted)
+            {
+                lock (_gate) { _staleCompletions++; }
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            switch (completion.Kind)
+            {
+                case WatchV1CompletionKind.Timeout:
+                case WatchV1CompletionKind.NetworkFailure:
+                    ScheduleFailureBackoff(-1);
+                    return;
+                case WatchV1CompletionKind.Aborted:
+                    // Only our own Stop (handled above) or a defensive abort: stay bounded.
+                    ScheduleFailureBackoff(-1);
+                    return;
+                case WatchV1CompletionKind.Unsigned:
+                    HandleUnsigned(completion);
+                    return;
+                case WatchV1CompletionKind.InvalidResponse:
+                    ScheduleFailureBackoff(-1);
+                    return;
+                case WatchV1CompletionKind.ValidResponse:
+                    HandleValid(completion);
+                    return;
+            }
+        }
+
+        private void HandleValid(WatchV1AttemptCompletion completion)
+        {
+            WatchV1ValidatedResponse response = completion.Response;
+            if (response == null)
+            {
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            string code = response.ErrorCode == null ? "" : response.ErrorCode;
+            if (response.Status == 204)
+            {
+                // The signed ack: draw the next legacy base and arm the next round. The response
+                // tuple (the server's current) is diagnostics only - never a policy fetch trigger.
+                ScheduleSuccessRound();
+                return;
+            }
+            if (response.Status == 403 && string.Equals(code, "device_revoked", StringComparison.Ordinal))
+            {
+                // A valid device_revoked seen by the independent heartbeat: stop the reporter and
+                // stop the supervisor's policy requests IMMEDIATELY (the Watch may be long-polling
+                // for another 28 s). Called with NO reporter gate held.
+                lock (_gate) { StopLocked(); }
+                _log.Alarm("watch heartbeat observed device_revoked; reporter stopped");
+                _supervisor.OnHeartbeatRevoked(response.RemoteEndpointIp);
+                return;
+            }
+            if (response.Status == 401 && string.Equals(code, "clock_skew", StringComparison.Ordinal))
+            {
+                // The transport already fed the signed time sample: the 1 s sample spacing.
+                ScheduleRetry(ClockSkewRetryMs);
+                return;
+            }
+            if (string.Equals(code, "signature_invalid", StringComparison.Ordinal)
+                || string.Equals(code, "nonce_replay", StringComparison.Ordinal)
+                || string.Equals(code, "unknown_key", StringComparison.Ordinal))
+            {
+                OnCredentialFailure();
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            if (response.Status == 429
+                && (string.Equals(code, "overloaded", StringComparison.Ordinal)
+                    || string.Equals(code, "replacement_rate", StringComparison.Ordinal)))
+            {
+                ScheduleRetryAfter(response.RetryAfterMs);
+                return;
+            }
+            // Every other signed error: the independent backoff (never the policy path's state).
+            ScheduleFailureBackoff(-1);
+        }
+
+        private void HandleUnsigned(WatchV1AttemptCompletion completion)
+        {
+            if (completion.Status == 401)
+            {
+                // An unsigned unknown-key 401: a credential failure - rotation check + backoff.
+                OnCredentialFailure();
+                ScheduleFailureBackoff(-1);
+                return;
+            }
+            ScheduleFailureBackoff(-1);
+        }
+
+        private void OnCredentialFailure()
+        {
+            WatchV1Credential fresh = TryReadCredentials();
+            lock (_gate)
+            {
+                if (fresh != null && !SameCredential(fresh, _credential))
+                {
+                    // Rotated credentials: the next round rebuilds its own transport over the new key.
+                    _transport = null;
+                    _credential = null;
+                    _consecFailures = 0;
+                    _log.Info("watch heartbeat credentials rotated");
+                }
+            }
+        }
+
+        private IWatchV1Transport TransportFor(WatchV1Credential credential)
+        {
+            lock (_gate)
+            {
+                if (_transport != null && SameCredential(credential, _credential)) return _transport;
+            }
+            try
+            {
+                IWatchV1Transport transport = _transportFactory.Create(credential);
+                lock (_gate)
+                {
+                    _transport = transport;
+                    _credential = credential;
+                }
+                return transport;
+            }
+            catch (Exception ex)
+            {
+                _log.Info("watch heartbeat transport creation failed: " + ex.GetType().Name);
+                return null;
+            }
+        }
+
+        private WatchV1Credential TryReadCredentials()
+        {
+            try { return _credentials.TryRead(); }
+            catch (Exception) { return null; }
+        }
+
+        // ---- scheduling (every delay from the injectable random source) ----
+
+        private void ScheduleSuccessRound()
+        {
+            lock (_gate)
+            {
+                if (_stopped || !_started) return;
+                _consecFailures = 0;
+                _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
+                _scheduler.Arm(_intervalBaseMs);
+            }
+        }
+
+        private void ScheduleRetry(long fixedDelayMs)
+        {
+            lock (_gate)
+            {
+                if (_stopped || !_started) return;
+                _scheduler.Arm(fixedDelayMs < 1 ? 1 : fixedDelayMs);
+            }
+        }
+
+        private void ScheduleRetryAfter(long retryAfterMs)
+        {
+            long delay;
+            if (retryAfterMs < 1000)
+            {
+                delay = BackoffDelay(_consecFailures + 1);
+            }
+            else
+            {
+                delay = (long)Math.Round(retryAfterMs * (1.0 + RetryAfterJitter * NextUnit()));
+                if (delay > RetryAfterMaxMs) delay = RetryAfterMaxMs;
+                if (delay < 1) delay = 1;
+            }
+            lock (_gate)
+            {
+                if (_stopped || !_started) return;
+                _consecFailures++;
+                _scheduler.Arm(delay);
+            }
+        }
+
+        private void ScheduleFailureBackoff(long fixedDelayMs)
+        {
+            lock (_gate)
+            {
+                if (_stopped || !_started) return;
+                _consecFailures++;
+                long delay = fixedDelayMs >= 0 ? fixedDelayMs : BackoffDelay(_consecFailures);
+                _scheduler.Arm(delay);
+            }
+        }
+
+        private long BackoffDelay(int step)
+        {
+            long basis = step <= 0 ? BackoffStepsMs[0]
+                : step <= BackoffStepsMs.Length ? BackoffStepsMs[step - 1]
+                : BackoffStepsMs[BackoffStepsMs.Length - 1];
+            long delay = (long)Math.Round(basis * (0.8 + (2.0 * BackoffJitter) * NextUnit()));
+            if (delay > BackoffMaxMs) delay = BackoffMaxMs;
+            if (delay < 1) delay = 1;
+            return delay;
+        }
+
+        private long Uniform(long minInclusive, long maxInclusive)
+        {
+            if (maxInclusive < minInclusive) maxInclusive = minInclusive;
+            double unit = NextUnit();
+            long value = minInclusive + (long)Math.Floor(unit * (double)(maxInclusive - minInclusive + 1));
+            if (value > maxInclusive) value = maxInclusive;
+            return value;
+        }
+
+        private double NextUnit()
+        {
+            try { return _random.NextUnit(); }
+            catch (Exception) { return 0.5; }
+        }
+
+        private static bool SameCredential(WatchV1Credential a, WatchV1Credential b)
+        {
+            if (a == null || b == null) return a == b;
+            if (!string.Equals(a.DeviceId, b.DeviceId, StringComparison.Ordinal)) return false;
+            if (!string.Equals(a.KeyId, b.KeyId, StringComparison.Ordinal)) return false;
+            if (a.Secret.Length != b.Secret.Length) return false;
+            for (int i = 0; i < a.Secret.Length; i++)
+            {
+                if (a.Secret[i] != b.Secret[i]) return false;
+            }
+            return true;
         }
     }
 }
