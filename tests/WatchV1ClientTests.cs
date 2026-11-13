@@ -69,6 +69,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Supervisor_TenthCredentialFailureMarksNeedsProvisioning", "Supervisor", Supervisor_TenthCredentialFailureMarksNeedsProvisioning));
         tests.Add(new TestEntry("Supervisor_WatchRecoveryRequiresThreeValidResponses", "Supervisor", Supervisor_WatchRecoveryRequiresThreeValidResponses));
         tests.Add(new TestEntry("Supervisor_Unsigned404CannotDowngradeEstablishedV1", "Supervisor", Supervisor_Unsigned404CannotDowngradeEstablishedV1));
+        tests.Add(new TestEntry("Supervisor_PendingRestartRetainsV1TrustAndRejectsUnsignedLegacy", "Supervisor", Supervisor_PendingRestartRetainsV1TrustAndRejectsUnsignedLegacy));
         tests.Add(new TestEntry("Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests", "Supervisor", Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests));
         tests.Add(new TestEntry("Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts", "Supervisor", Supervisor_UnresolvedDoesNotChurnIdentityAndAlerts));
         tests.Add(new TestEntry("Supervisor_AdvanceRetriesUntilGenerationIncreases", "Supervisor", Supervisor_AdvanceRetriesUntilGenerationIncreases));
@@ -3510,6 +3511,96 @@ internal static class WatchV1ClientTests
         fx3.Supervisor.OnIdentityChanged();
         Expect(fx3.Wire.Requests.Count == 0, "explicit legacy mode issued a v1 policy request after a session change");
         Console.WriteLine("PASS Supervisor_Unsigned404CannotDowngradeEstablishedV1");
+    }
+
+    /// <summary>
+    /// Fix round 1: protocol trust is DEVICE-level. A VERIFIED identity-pending (or
+    /// revoked) SafeBaseline cache that preserved a positive watch high-water proves v1
+    /// was already established (only a converged v1 200 ever raises the high-water),
+    /// so a restart out of a legal pending state must NOT treat an unsigned 404 as an
+    /// old server and enter Legacy (spec 10.2). The FIRST migration without any v1
+    /// evidence (no cache, or a pending/legacy wire with high-water 0) keeps the
+    /// allowLegacyInitial old-server exit, and the revoked terminal semantics are
+    /// unchanged.
+    /// </summary>
+    private static void Supervisor_PendingRestartRetainsV1TrustAndRejectsUnsignedLegacy()
+    {
+        // Phase 1: establish v1 trust the normal way, then enter a LEGAL identity-pending
+        // state whose signed wire is source=safe-baseline with the high-water PRESERVED -
+        // exactly what a restart sees after a crash or a service stop mid-pending.
+        SupervisorFixture fx = new SupervisorFixture(true, false);
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        fx.Wire.Requests[0].Complete(Signed200(AttemptOf(fx, 0), CallOf(fx, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the seed 200 did not reach Watching");
+        WatchV1CacheSnapshot ready = VerifiedCache(fx);
+        Expect(ready.State == WatchV1CacheState.Ready && ready.HighWaterRev == 41,
+            "the ready cache did not establish the watch high-water");
+        fx.IdentitySource.Current = SupIdentity("user-b", 1, 200, 5);
+        fx.Uptime.Ms += 2000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.IdentityPending,
+            "the identity change did not enter identity-pending");
+        WatchV1CacheSnapshot pending = VerifiedCache(fx);
+        Expect(pending.Source == "safe-baseline" && pending.HighWaterRev == 41,
+            "the pending SafeBaseline wire did not preserve the watch high-water");
+        fx.Supervisor.Stop();
+
+        // Phase 2: RESTART over the same stores with AllowLegacyInitial=true. The signed
+        // pending cache (watch_version=1, high-water 41 > 0) proves v1 was established,
+        // so an unsigned 404 must stay a bounded v1 network failure - never Legacy.
+        WatchV1SupervisorConfig config = new WatchV1SupervisorConfig();
+        config.UrlBase = "http://127.254.1.7:8788";
+        config.WatchTimeoutMs = 28000;
+        config.AllowLegacyInitial = true;
+        config.ExplicitLegacy = false;
+        WatchV1Supervisor restarted = new WatchV1Supervisor(config, fx.IdentitySource, fx.IdentityStore,
+            fx.Credentials, fx.TransportFactory, fx.CacheWriter, fx.CacheReader, fx.Uptime, fx.Random,
+            fx.SchedulerFactory, fx.Log);
+        restarted.Start();
+        Expect(restarted.State == WatchV1SupervisorState.IdentityPending,
+            "the restart did not resume the identity-pending flow");
+        Expect(fx.Wire.Requests.Count == 4, "the restart did not begin the empty-tuple pending watch");
+        Expect(fx.Transport.Attempts.Count == 1, "the restart did not build its own transport");
+
+        int armsBefore = fx.Scheduler.ArmedDelays.Count;
+        int savesBefore = fx.CacheStore.Saves;
+        fx.Wire.Requests[3].Complete(UnsignedError(fx.Transport.Attempts[0], 404, "route_unavailable"));
+        Expect(restarted.State != WatchV1SupervisorState.Legacy,
+            "an unsigned 404 downgraded a device whose signed cache proves v1 (pending high-water restart)");
+        Expect(restarted.State == WatchV1SupervisorState.IdentityPending,
+            "the unsigned 404 changed the pending state");
+        Expect(fx.Scheduler.ArmedDelays.Count == armsBefore + 1,
+            "the unsigned 404 did not take the bounded v1 shared backoff");
+        Expect(fx.CacheStore.Saves == savesBefore,
+            "the unsigned 404 rewrote the signed cache state");
+        WatchV1CacheSnapshot after = VerifiedCache(fx);
+        Expect(after.State == WatchV1CacheState.IdentityPending && after.HighWaterRev == 41
+            && string.Equals(after.Kv, WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            "identity-pending did not keep the exact SafeBaseline and high-water after the unsigned 404");
+
+        // the bounded v1 flow recovers: the backoff fires, the empty-tuple pending watch
+        // gets a signed 200 for the new identity and converges ready
+        FireScheduler(fx);
+        Expect(fx.Transport.Attempts.Count == 2, "the backoff did not rebuild the pending watch");
+        fx.Wire.Requests[4].Complete(Signed200(fx.Transport.Attempts[1], fx.Transport.Calls[1],
+            TransportWallBase + 300000, "pol-restart-02", 42));
+        Expect(restarted.State == WatchV1SupervisorState.Watching,
+            "the pending restart did not converge ready on the signed 200");
+        WatchV1CacheSnapshot recovered = VerifiedCache(fx);
+        Expect(recovered.State == WatchV1CacheState.Ready && recovered.EffectiveRev == 42
+            && recovered.HighWaterRev == 42,
+            "the recovered ready cache did not raise the preserved high-water");
+        restarted.Stop();
+
+        // Contrast (unchanged first migration): NO v1 evidence at all - a fresh device
+        // with allowLegacyInitial may still treat the first unsigned 404 as an old server.
+        SupervisorFixture fresh = new SupervisorFixture(true, false);
+        SeedIdentity(fresh, SupIdentity("user-a", 1, 100, 5));
+        fresh.Supervisor.Start();
+        fresh.Wire.Requests[0].Complete(UnsignedError(AttemptOf(fresh, 0), 404, "route_unavailable"));
+        Expect(fresh.Supervisor.State == WatchV1SupervisorState.Legacy,
+            "the first migration without any v1 evidence lost its allowLegacyInitial old-server exit");
     }
 
     private static void Supervisor_ValidDeviceRevokedEntersRevokedAndStopsRequests()

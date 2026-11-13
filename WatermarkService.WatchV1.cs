@@ -1157,7 +1157,7 @@ namespace NetGuard.Service
             _credential = credential;
             _needsProvisioning = false;
             WatchV1CacheSnapshot cache = ReadVerifiedCache();
-            if (cache != null && IsV1ReadySource(cache.Source)) _v1TrustEstablished = true;
+            if (cache != null && CacheProvesV1Trust(cache)) _v1TrustEstablished = true;
             if (cache != null && cache.State == WatchV1CacheState.Revoked
                 && cache.IdentityGeneration == observed.IdentityGeneration)
             {
@@ -2002,6 +2002,26 @@ namespace NetGuard.Service
             return string.Equals(source, "watch", StringComparison.Ordinal)
                 || string.Equals(source, "version-poll", StringComparison.Ordinal)
                 || string.Equals(source, "rebind", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Whether ONE VERIFIED signed cache proves the DEVICE has already established
+        /// v1 (fix round 1: protocol trust is device-level, never identity-level).
+        /// A ready watch/version-poll/rebind wire proves it, and so does an
+        /// identity-pending or revoked SafeBaseline wire that PRESERVED a positive
+        /// watch high-water: only a converged v1 200 ever raises the high-water, so a
+        /// restart out of a legal pending state keeps the trust and an unsigned
+        /// 404/401 can never enter Legacy (spec 10.2). A legacy mark (high-water 0 by
+        /// the Task 8 wire rules), a pending wire that never converged (high-water 0)
+        /// and a missing cache prove NOTHING - the first migration with
+        /// allowLegacyInitial keeps its old-server exit. A provisioned identity
+        /// record alone is never a trust proof either.
+        /// </summary>
+        private static bool CacheProvesV1Trust(WatchV1CacheSnapshot cache)
+        {
+            if (cache == null) return false;
+            if (IsV1ReadySource(cache.Source)) return true;
+            return cache.HighWaterRev > 0;
         }
 
         private static bool SameFenceGeneration(WatchV1Identity a, WatchV1Identity b)
