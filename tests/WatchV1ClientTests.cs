@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -50,6 +51,12 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Cache_EventLossRecoveredByTwoSecondPoll", "PolicyCache", Cache_EventLossRecoveredByTwoSecondPoll));
         tests.Add(new TestEntry("Cache_StoreReadFailureDoesNotRebaselineOrWrite", "PolicyCache", Cache_StoreReadFailureDoesNotRebaselineOrWrite));
         tests.Add(new TestEntry("Cache_ReadyRejectsStaleIdentityEvenWithHigherRev", "PolicyCache", Cache_ReadyRejectsStaleIdentityEvenWithHigherRev));
+        tests.Add(new TestEntry("Transport_Late200204409CannotChangeCurrentRequest", "Transport", Transport_Late200204409CannotChangeCurrentRequest));
+        tests.Add(new TestEntry("Transport_NonceAndRequestIdAreFreshPerAttempt", "Transport", Transport_NonceAndRequestIdAreFreshPerAttempt));
+        tests.Add(new TestEntry("Transport_OnlyCurrentSignedClockSkewCanSupplyTime", "Transport", Transport_OnlyCurrentSignedClockSkewCanSupplyTime));
+        tests.Add(new TestEntry("Transport_ThreeSamplesUseMedianAndRejectRollback", "Transport", Transport_ThreeSamplesUseMedianAndRejectRollback));
+        tests.Add(new TestEntry("Transport_AbortInvalidatesCallbacks", "Transport", Transport_AbortInvalidatesCallbacks));
+        tests.Add(new TestEntry("Transport_TenThousandOutOfOrderCompletionStorm", "Transport", Transport_TenThousandOutOfOrderCompletionStorm));
         return tests;
     }
 
@@ -1369,6 +1376,1082 @@ internal static class WatchV1ClientTests
             && ready.IdentityGeneration == 8 && ready.CacheSeq == 3,
             "the legitimate current-generation 200 did not become ready");
         Console.WriteLine("PASS Cache_ReadyRejectsStaleIdentityEvenWithHigherRev");
+    }
+
+    // ================= Task 9: APM transport, correlation, and trusted time =================
+
+    /// <summary>A fixed wall-clock base for the transport fixtures (unix ms).</summary>
+    private const long TransportWallBase = 1792000000000L;
+
+    private static string Ts(long unixMs)
+    {
+        return WatchV1Timestamp.FormatUnixMs(unixMs);
+    }
+
+    private sealed class ScriptUptime : IWatchV1UptimeClock
+    {
+        internal long Ms;
+        public long UptimeMs { get { return Ms; } }
+    }
+
+    private sealed class ScriptWall : IWatchV1WallClock
+    {
+        internal long Ms;
+        public long UtcNowUnixMs { get { return Ms; } }
+    }
+
+    private sealed class MemoryTimeStore : IWatchV1TimeStore
+    {
+        internal WatchV1TimeRecord Record;
+        internal int Saves;
+
+        public WatchV1TimeRecord Load() { return Record; }
+        public void Save(WatchV1TimeRecord record) { Saves++; Record = record; }
+    }
+
+    private sealed class FileTimeStore : IWatchV1TimeStore
+    {
+        private readonly string _path;
+        private readonly UTF8Encoding _utf8 = new UTF8Encoding(false);
+
+        internal FileTimeStore(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            _path = Path.Combine(dir, "trusted-time.txt");
+        }
+
+        public WatchV1TimeRecord Load()
+        {
+            try
+            {
+                if (!File.Exists(_path)) return null;
+                return WatchV1TimeRecord.Decode(File.ReadAllText(_path, _utf8));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public void Save(WatchV1TimeRecord record)
+        {
+            File.WriteAllText(_path, WatchV1TimeRecord.Encode(record), _utf8);
+        }
+    }
+
+    private sealed class ScriptedAsyncResult : IAsyncResult
+    {
+        private readonly object _state;
+
+        internal ScriptedAsyncResult(object state)
+        {
+            _state = state;
+        }
+
+        public object AsyncState { get { return _state; } }
+        public WaitHandle AsyncWaitHandle { get { return null; } }
+        public bool CompletedSynchronously { get { return false; } }
+        public bool IsCompleted { get { return true; } }
+    }
+
+    private sealed class ScriptedWebResponse : IWatchV1WebResponse
+    {
+        internal int Status;
+        internal string Type;
+        internal byte[] WireBytes;
+        internal Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public int StatusCode { get { return Status; } }
+        public string ContentType { get { return Type; } }
+        public string Header(string name)
+        {
+            string value;
+            return Headers.TryGetValue(name, out value) ? value : null;
+        }
+        public Stream OpenBody() { return new MemoryStream(WireBytes ?? new byte[0]); }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// The scripted HTTP request: it records what the transport built (URL,
+    /// headers, total timeout, body) and lets the test complete or fail it in
+    /// ANY order, as often as it likes, mirroring the late-completion races of
+    /// a real stack. Abort() only counts (like a live aborted socket the
+    /// callback stays pending until the script decides its fate).
+    /// </summary>
+    private sealed class ScriptedRequest : IWatchV1HttpRequest
+    {
+        internal readonly string Method;
+        internal readonly string Url;
+        internal readonly long TotalTimeoutMs;
+        internal readonly Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        internal string ContentTypeValue;
+        internal long ContentLengthValue = -1;
+        internal int Aborts;
+        internal byte[] WrittenBody;
+        private ScriptedWebResponse _pending;
+        private Exception _failWith;
+        private AsyncCallback _onStream;
+        private object _streamState;
+        private AsyncCallback _onResponse;
+        private object _responseState;
+
+        internal ScriptedRequest(string method, string url, long totalTimeoutMs)
+        {
+            Method = method;
+            Url = url;
+            TotalTimeoutMs = totalTimeoutMs;
+        }
+
+        public void SetHeader(string name, string value) { Headers[name] = value; }
+        public void SetContentType(string value) { ContentTypeValue = value; }
+        public void SetContentLength(long value) { ContentLengthValue = value; }
+
+        public IAsyncResult BeginGetRequestStream(AsyncCallback callback, object state)
+        {
+            _onStream = callback;
+            _streamState = state;
+            return new ScriptedAsyncResult(state);
+        }
+
+        public Stream EndGetRequestStream(IAsyncResult result)
+        {
+            return new ScriptedRequestStream(this);
+        }
+
+        public IAsyncResult BeginGetResponse(AsyncCallback callback, object state)
+        {
+            _onResponse = callback;
+            _responseState = state;
+            return new ScriptedAsyncResult(state);
+        }
+
+        public IWatchV1WebResponse EndGetResponse(IAsyncResult result)
+        {
+            if (_failWith != null) throw _failWith;
+            return _pending;
+        }
+
+        public void Abort() { Aborts++; }
+
+        internal void DeliverStream()
+        {
+            if (_onStream != null) _onStream(new ScriptedAsyncResult(_streamState));
+        }
+
+        internal void Complete(ScriptedWebResponse response)
+        {
+            _pending = response;
+            if (_onResponse != null) _onResponse(new ScriptedAsyncResult(_responseState));
+        }
+
+        internal void Fail(Exception error)
+        {
+            _failWith = error;
+            if (_onResponse != null) _onResponse(new ScriptedAsyncResult(_responseState));
+        }
+    }
+
+    private sealed class ScriptedRequestStream : MemoryStream
+    {
+        private readonly ScriptedRequest _owner;
+
+        internal ScriptedRequestStream(ScriptedRequest owner)
+        {
+            _owner = owner;
+        }
+
+        public override void Close()
+        {
+            try { _owner.WrittenBody = ToArray(); }
+            catch (Exception) { }
+            base.Close();
+        }
+    }
+
+    private sealed class ScriptedWire : IWatchV1HttpWire
+    {
+        internal readonly List<ScriptedRequest> Requests = new List<ScriptedRequest>();
+
+        public IWatchV1HttpRequest Create(string method, string url, long totalTimeoutMs)
+        {
+            ScriptedRequest request = new ScriptedRequest(method, url, totalTimeoutMs);
+            Requests.Add(request);
+            return request;
+        }
+    }
+
+    /// <summary>
+    /// A transport over the scripted wire with hand-pushed wall/monotonic
+    /// clocks, an isolated time store, and a completion recorder.
+    /// </summary>
+    private sealed class TransportFixture
+    {
+        internal readonly ScriptedWire Wire = new ScriptedWire();
+        internal readonly ScriptWall Wall = new ScriptWall();
+        internal readonly ScriptUptime Uptime = new ScriptUptime();
+        internal readonly WatchV1ApmTransport Transport;
+        internal readonly List<WatchV1AttemptCompletion> Completions = new List<WatchV1AttemptCompletion>();
+
+        internal TransportFixture(IWatchV1TimeStore store)
+        {
+            Wall.Ms = TransportWallBase;
+            Transport = new WatchV1ApmTransport(Wire, "key-001", Secret(), Wall, new WatchV1TimeRecovery(Uptime, store));
+        }
+
+        internal WatchV1Attempt Begin(WatchV1TransportCall call)
+        {
+            return Transport.Begin(call, delegate(WatchV1AttemptCompletion completion)
+            {
+                lock (Completions) Completions.Add(completion);
+            });
+        }
+    }
+
+    private static WatchV1TransportCall WatchCall()
+    {
+        WatchV1TransportCall call = new WatchV1TransportCall();
+        call.Method = "GET";
+        call.Path = "/api/policy/watch";
+        call.UrlBase = "http://127.0.0.1:8788";
+        call.DeviceId = "PC-001";
+        call.Hostname = "pc-001";
+        call.Username = "user-a";
+        call.SessionId = 1;
+        call.LogonId = 100;
+        call.IdentityGeneration = 7;
+        call.AppliedTuple = CommonTuple();
+        call.TimeoutMs = 28000;
+        call.Body = new byte[0];
+        return call;
+    }
+
+    private static WatchV1TransportCall VersionCall()
+    {
+        WatchV1TransportCall call = WatchCall();
+        call.Path = "/api/policy/version";
+        call.TimeoutMs = 0;
+        return call;
+    }
+
+    private static string JsonText(string value)
+    {
+        StringBuilder b = new StringBuilder((value == null ? 0 : value.Length) + 2);
+        b.Append('"');
+        if (value != null)
+        {
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '"' || c == '\\') { b.Append('\\').Append(c); continue; }
+                if (c < 0x20)
+                {
+                    b.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                    continue;
+                }
+                b.Append(c);
+            }
+        }
+        b.Append('"');
+        return b.ToString();
+    }
+
+    /// <summary>The fixed effective-flat business field set every 200 carries.</summary>
+    private static WatchV1Policy BuildModelPolicy(string policyId)
+    {
+        WatchV1Policy policy = new WatchV1Policy();
+        policy.PolicyId = policyId;
+        policy.Fields["template"] = "{username} | {dept} | {ip} | {time}";
+        policy.Fields["dept"] = "部门A";
+        policy.Fields["timeFormat"] = "yyyy-MM-dd HH:mm";
+        policy.Fields["fontFamily"] = "Microsoft YaHei";
+        policy.Fields["colorRgb"] = "120,120,120";
+        policy.Fields["screenshotPolicy"] = "audit";
+        policy.Fields["wmOutlineColorRgb"] = null;          // empty flat string projects to null
+        policy.Fields["badgeHoverAction"] = "hide";
+        policy.Fields["badgeText"] = "泄露必究，拍照留痕";
+        policy.Fields["badgeColorRgb"] = "178,34,34";
+        policy.Fields["badgeBgColorRgb"] = null;             // empty flat string projects to null
+        policy.Fields["shot_vault"] = "on";
+        policy.Fields["forensic_fetch"] = "on";
+        policy.Fields["shot_auto_sync"] = "off";
+        policy.Fields["lineSpacing"] = "1.45";              // the decimal field enters NGPOL1 as an invariant 0.## string
+        policy.Fields["opacity"] = 22L;
+        policy.Fields["fontSize"] = 13L;
+        policy.Fields["spacingX"] = 380L;
+        policy.Fields["spacingY"] = 240L;
+        policy.Fields["angle"] = -22L;
+        policy.Fields["watermarkRefreshMs"] = 1000L;
+        policy.Fields["wmOutlineWidth"] = 0L;
+        policy.Fields["wmOutlineAlpha"] = 0L;
+        policy.Fields["badgeFontSize"] = 17L;
+        policy.Fields["badgeMarginRight"] = 40L;
+        policy.Fields["badgeMarginTop"] = 14L;
+        policy.Fields["badgePosX"] = 1000L;
+        policy.Fields["badgePosY"] = 0L;
+        policy.Fields["badgeBgAlpha"] = 80L;
+        policy.Fields["badgeTextAlpha"] = 235L;
+        policy.Fields["tileOffsetX"] = -100L;
+        policy.Fields["tileOffsetY"] = 40L;
+        policy.Fields["adaptiveStrength"] = 80L;
+        policy.Fields["shot_vault_max_mb"] = 512L;
+        policy.Fields["shot_vault_days"] = 90L;
+        policy.Fields["isBold"] = false;
+        policy.Fields["antiCapture"] = true;
+        policy.Fields["adaptiveColor"] = true;
+        policy.Fields["watermarkEnabled"] = true;
+        policy.Fields["wmOutline"] = false;
+        policy.Fields["badgeEnabled"] = true;
+        policy.Fields["badgeHideOnHover"] = true;
+        policy.Fields["badgePerMonitor"] = true;
+        return policy;
+    }
+
+    private static string ModelHashFor(string policyId)
+    {
+        return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(BuildModelPolicy(policyId)));
+    }
+
+    /// <summary>The flat JSON projection exactly as the server appends its meta tuple.</summary>
+    private static string BuildFlatJson(string policyId, long rev, string hash)
+    {
+        StringBuilder b = new StringBuilder(640);
+        b.Append('{');
+        b.Append("\"template\":").Append(JsonText("{username} | {dept} | {ip} | {time}"));
+        b.Append(",\"dept\":").Append(JsonText("部门A"));
+        b.Append(",\"timeFormat\":").Append(JsonText("yyyy-MM-dd HH:mm"));
+        b.Append(",\"fontFamily\":").Append(JsonText("Microsoft YaHei"));
+        b.Append(",\"colorRgb\":").Append(JsonText("120,120,120"));
+        b.Append(",\"screenshotPolicy\":").Append(JsonText("audit"));
+        b.Append(",\"wmOutlineColorRgb\":").Append(JsonText(""));
+        b.Append(",\"badgeHoverAction\":").Append(JsonText("hide"));
+        b.Append(",\"badgeText\":").Append(JsonText("泄露必究，拍照留痕"));
+        b.Append(",\"badgeColorRgb\":").Append(JsonText("178,34,34"));
+        b.Append(",\"badgeBgColorRgb\":").Append(JsonText(""));
+        b.Append(",\"shot_vault\":").Append(JsonText("on"));
+        b.Append(",\"forensic_fetch\":").Append(JsonText("on"));
+        b.Append(",\"shot_auto_sync\":").Append(JsonText("off"));
+        b.Append(",\"opacity\":22,\"fontSize\":13,\"lineSpacing\":1.45,\"spacingX\":380,\"spacingY\":240,\"angle\":-22");
+        b.Append(",\"watermarkRefreshMs\":1000,\"wmOutlineWidth\":0,\"wmOutlineAlpha\":0");
+        b.Append(",\"badgeFontSize\":17,\"badgeMarginRight\":40,\"badgeMarginTop\":14,\"badgePosX\":1000,\"badgePosY\":0");
+        b.Append(",\"badgeBgAlpha\":80,\"badgeTextAlpha\":235");
+        b.Append(",\"tileOffsetX\":-100,\"tileOffsetY\":40,\"adaptiveStrength\":80");
+        b.Append(",\"shot_vault_max_mb\":512,\"shot_vault_days\":90");
+        b.Append(",\"isBold\":false,\"antiCapture\":true,\"adaptiveColor\":true,\"watermarkEnabled\":true,\"wmOutline\":false");
+        b.Append(",\"badgeEnabled\":true,\"badgeHideOnHover\":true,\"badgePerMonitor\":true");
+        b.Append(",\"updatedAt\":").Append(JsonText("2026-11-12 00:00:00"));
+        b.Append(",\"policyRev\":5,\"policyHash\":").Append(JsonText("fnv:5"));
+        b.Append(",\"effectivePolicyId\":").Append(JsonText(policyId));
+        b.Append(",\"effectiveRev\":").Append(rev.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"effectiveHash\":").Append(JsonText(hash));
+        b.Append('}');
+        return b.ToString();
+    }
+
+    private static string BuildKvText(string policyId, long rev, string hash)
+    {
+        StringBuilder b = new StringBuilder(256);
+        b.Append("# NetGuard server policy (v3.0) - persisted by SYSTEM service into HKLM\r\n");
+        b.Append("template={username} | {dept} | {ip} | {time}\r\n");
+        b.Append("dept=部门A\r\n");
+        b.Append("watermark_enabled=1\r\n");
+        b.Append("font_family=Microsoft YaHei\r\n");
+        b.Append("line_spacing=1.45\r\n");
+        b.Append("opacity=22\r\n");
+        b.Append("font_size=13\r\n");
+        b.Append("spacing_x=380\r\n");
+        b.Append("spacing_y=240\r\n");
+        b.Append("angle=-22\r\n");
+        b.Append("policy_rev=5\r\n");
+        b.Append("policy_hash=fnv:5\r\n");
+        b.Append("effective_policy_id=").Append(policyId).Append("\r\n");
+        b.Append("effective_rev=").Append(rev.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        b.Append("effective_hash=").Append(hash).Append("\r\n");
+        return b.ToString();
+    }
+
+    /// <summary>The 200 body exactly in the server ChangedBody shape.</summary>
+    private static byte[] BuildChangedBody(WatchV1Attempt attempt, WatchV1TransportCall call, string serverTimeUtc,
+        string policyId, long rev, string hash, string kv, string flat, string remoteEndpointIp)
+    {
+        StringBuilder b = new StringBuilder(900);
+        b.Append("{\"watchVersion\":1");
+        b.Append(",\"requestId\":").Append(JsonText(attempt.Id));
+        b.Append(",\"nonce\":").Append(JsonText(attempt.Nonce));
+        b.Append(",\"clientWatchId\":").Append(JsonText(attempt.ClientWatchId));
+        b.Append(",\"requestSeq\":").Append(attempt.RequestSeq.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"deviceId\":").Append(JsonText(call.DeviceId));
+        b.Append(",\"hostname\":").Append(JsonText(call.Hostname));
+        b.Append(",\"username\":").Append(JsonText(call.Username));
+        b.Append(",\"sessionId\":").Append(call.SessionId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"logonId\":").Append(call.LogonId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"identityGeneration\":").Append(call.IdentityGeneration.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"remoteEndpointIp\":").Append(JsonText(remoteEndpointIp));
+        b.Append(",\"policyId\":").Append(JsonText(policyId));
+        b.Append(",\"effectiveRev\":").Append(rev.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"effectiveHash\":").Append(JsonText(hash));
+        b.Append(",\"kv\":").Append(JsonText(kv));
+        b.Append(",\"flat\":").Append(JsonText(flat));
+        b.Append(",\"serverTimeUtc\":").Append(JsonText(serverTimeUtc));
+        b.Append('}');
+        return Bytes(b.ToString());
+    }
+
+    private static byte[] ErrorBodyText(string requestId, string errorCode, string serverTimeUtc, long retryAfterMs)
+    {
+        StringBuilder b = new StringBuilder(160);
+        b.Append("{\"watchVersion\":1,\"requestId\":").Append(JsonText(requestId));
+        b.Append(",\"errorCode\":").Append(JsonText(errorCode));
+        b.Append(",\"serverTimeUtc\":").Append(JsonText(serverTimeUtc));
+        b.Append(",\"retryAfterMs\":").Append(retryAfterMs.ToString(CultureInfo.InvariantCulture));
+        b.Append('}');
+        return Bytes(b.ToString());
+    }
+
+    /// <summary>
+    /// Signs a scripted wire response exactly the way the server renders it:
+    /// the NGRSP1 canonical bytes over the status/path/correlation/tuple/
+    /// error code/retry/body hash, echoed in the X-NetGuard-* headers.
+    /// omitSignature renders the unsigned shape (untrusted network failure).
+    /// </summary>
+    private static ScriptedWebResponse BuildSignedResponse(WatchV1Attempt attempt, WatchV1TransportCall call,
+        int status, string serverTimeUtc, string policyId, long effectiveRev, string effectiveHash,
+        string errorCode, long retryAfterMs, byte[] body, string contentType, bool omitSignature)
+    {
+        WatchV1Response response = new WatchV1Response();
+        response.Status = status;
+        response.Path = call.Path;
+        response.RequestId = attempt.Id;
+        response.Nonce = attempt.Nonce;
+        response.ClientWatchId = attempt.ClientWatchId;
+        response.IdentityGeneration = attempt.IdentityGeneration;
+        response.ServerTimeUtc = serverTimeUtc;
+        response.Tuple.PolicyId = policyId;
+        response.Tuple.EffectiveRev = effectiveRev;
+        response.Tuple.EffectiveHash = effectiveHash;
+        response.ErrorCode = errorCode;
+        response.RetryAfterMs = retryAfterMs;
+        response.Body = body ?? new byte[0];
+        ScriptedWebResponse wire = new ScriptedWebResponse();
+        wire.Status = status;
+        wire.Type = contentType;
+        wire.WireBytes = response.Body;
+        if (!omitSignature)
+        {
+            wire.Headers["X-NetGuard-Signature"] =
+                WatchV1Crypto.HmacBase64(Secret(), WatchV1Canonical.ResponseBytes(response));
+            wire.Headers["X-NetGuard-Request-Id"] = attempt.Id;
+            wire.Headers["X-NetGuard-Nonce"] = attempt.Nonce;
+            wire.Headers["X-NetGuard-Client-Watch-Id"] = attempt.ClientWatchId;
+            wire.Headers["X-NetGuard-Identity-Generation"] =
+                attempt.IdentityGeneration.ToString(CultureInfo.InvariantCulture);
+            wire.Headers["X-NetGuard-Server-Time"] = serverTimeUtc;
+            wire.Headers["X-NetGuard-Policy-Id"] = policyId;
+            wire.Headers["X-NetGuard-Effective-Rev"] = effectiveRev.ToString(CultureInfo.InvariantCulture);
+            wire.Headers["X-NetGuard-Effective-Hash"] = effectiveHash;
+            if (retryAfterMs >= 1000)
+                wire.Headers["Retry-After"] = (retryAfterMs / 1000).ToString(CultureInfo.InvariantCulture);
+        }
+        return wire;
+    }
+
+    private static ScriptedWebResponse Signed200(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev)
+    {
+        string hash = ModelHashFor(policyId);
+        string flat = BuildFlatJson(policyId, rev, hash);
+        string kv = BuildKvText(policyId, rev, hash);
+        byte[] body = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash, kv, flat, "10.1.2.3");
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
+    private static ScriptedWebResponse Signed204(WatchV1Attempt attempt, WatchV1TransportCall call, long serverTimeMs)
+    {
+        return BuildSignedResponse(attempt, call, 204, Ts(serverTimeMs),
+            call.AppliedTuple.PolicyId, call.AppliedTuple.EffectiveRev, call.AppliedTuple.EffectiveHash,
+            "", 0, new byte[0], null, false);
+    }
+
+    private static ScriptedWebResponse SignedError(WatchV1Attempt attempt, WatchV1TransportCall call,
+        int status, string errorCode, long serverTimeMs, long retryAfterMs)
+    {
+        byte[] body = ErrorBodyText(attempt.Id, errorCode, Ts(serverTimeMs), retryAfterMs);
+        return BuildSignedResponse(attempt, call, status, Ts(serverTimeMs), "", 0, "",
+            errorCode, retryAfterMs, body, "application/json; charset=utf-8", false);
+    }
+
+    private static ScriptedWebResponse UnsignedError(WatchV1Attempt attempt, int status, string errorCode)
+    {
+        ScriptedWebResponse wire = new ScriptedWebResponse();
+        wire.Status = status;
+        wire.Type = "application/json; charset=utf-8";
+        wire.WireBytes = ErrorBodyText(attempt.Id, errorCode, Ts(TransportWallBase), 1000);
+        return wire;
+    }
+
+    /// <summary>A signed 200 whose WIRE body bytes were swapped after signing: the signed bodySha256 no longer matches the actual body.</summary>
+    private static ScriptedWebResponse Signed200TamperedBody(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev)
+    {
+        ScriptedWebResponse response = Signed200(attempt, call, serverTimeMs, policyId, rev);
+        response.WireBytes = Bytes("{\"watchVersion\":1,\"tampered\":true}");
+        return response;
+    }
+
+    private static WatchV1AttemptCompletion CompletionOf(TransportFixture fixture, WatchV1Attempt attempt)
+    {
+        lock (fixture.Completions)
+        {
+            for (int i = 0; i < fixture.Completions.Count; i++)
+                if (object.ReferenceEquals(fixture.Completions[i].Attempt, attempt)) return fixture.Completions[i];
+        }
+        return null;
+    }
+
+    private static int CompletionCount(TransportFixture fixture, WatchV1Attempt attempt)
+    {
+        int count = 0;
+        lock (fixture.Completions)
+        {
+            for (int i = 0; i < fixture.Completions.Count; i++)
+                if (object.ReferenceEquals(fixture.Completions[i].Attempt, attempt)) count++;
+        }
+        return count;
+    }
+
+    private static void Transport_Late200204409CannotChangeCurrentRequest()
+    {
+        TransportFixture fixture = new TransportFixture(new FileTimeStore(FixtureDir("transport-late")));
+        WatchV1TransportCall call = WatchCall();
+        WatchV1Attempt oldRequest = fixture.Begin(call);
+        WatchV1Attempt newRequest = fixture.Begin(call);
+        Expect(newRequest.RequestSeq == oldRequest.RequestSeq + 1,
+            "a second attempt did not advance requestSeq");
+        Expect(fixture.Transport.Correlation.RequestId == newRequest.Id,
+            "the correlation did not track the newest attempt");
+        Expect(fixture.Wire.Requests[0].Aborts == 1,
+            "a new Begin did not abort the previous in-flight policy request");
+        Expect(fixture.Wire.Requests[1].Aborts == 0, "the current policy request was aborted");
+
+        long serverTimeNew = TransportWallBase + 40000;
+        long serverTimeOld = TransportWallBase - 20000;   // 60 s earlier: feeding it must trip the rollback alarm
+
+        // the NEW attempt completes first with a signed 200...
+        fixture.Wire.Requests[1].Complete(Signed200(newRequest, call, serverTimeNew, "pol-target-42", 4242));
+        // ...then the OLD signed 409/200/204 arrive late, each properly signed for the OLD attempt
+        fixture.Wire.Requests[0].Complete(SignedError(oldRequest, call, 409, "watch_replaced", serverTimeOld, 0));
+        fixture.Wire.Requests[0].Complete(Signed200(oldRequest, call, serverTimeOld, "pol-default-01", 41));
+        fixture.Wire.Requests[0].Complete(Signed204(oldRequest, call, serverTimeNew));
+
+        Expect(fixture.Completions.Count == 2,
+            "the late old completions delivered more than the single terminal state each attempt owns");
+        WatchV1AttemptCompletion oldCompletion = CompletionOf(fixture, oldRequest);
+        WatchV1AttemptCompletion newCompletion = CompletionOf(fixture, newRequest);
+        Expect(oldCompletion != null && newCompletion != null, "a completion went missing");
+        Expect(!oldCompletion.IsCurrent, "an old 409 completion arriving after the new 200 was still current");
+        Expect(oldCompletion.Kind == WatchV1CompletionKind.ValidResponse
+            && oldCompletion.Response != null
+            && oldCompletion.Response.ErrorCode == "watch_replaced",
+            "the old 409 was not validated as a signed watch_replaced error");
+        Expect(oldCompletion.Response.Status == 409, "the old completion lost the wire status");
+        Expect(newCompletion.IsCurrent, "the completion of the current request was not current");
+        Expect(newCompletion.Kind == WatchV1CompletionKind.ValidResponse
+            && newCompletion.Response.Status == 200
+            && newCompletion.Response.Tuple.EffectiveRev == 4242,
+            "the current signed 200 was not fully validated");
+        Expect(fixture.Transport.Correlation.RequestId == newRequest.Id,
+            "a late 409 moved the correlation off the current request");
+        Expect(!fixture.Transport.Time.AlarmRaised,
+            "a stale response fed the trusted time and tripped the rollback alarm");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == serverTimeNew,
+            "the stale 409/200/204 changed the trusted-time high-water");
+        Console.WriteLine("PASS Transport_Late200204409CannotChangeCurrentRequest");
+    }
+
+    private static void Transport_NonceAndRequestIdAreFreshPerAttempt()
+    {
+        TransportFixture fixture = new TransportFixture(new MemoryTimeStore());
+        WatchV1TransportCall call = WatchCall();
+        WatchV1Attempt a = fixture.Begin(call);
+        WatchV1Attempt b = fixture.Begin(call);
+        Expect(a.Id != b.Id, "two attempts reused the same requestId");
+        Expect(a.Nonce != b.Nonce, "two attempts reused the same nonce");
+        Expect(a.RequestSeq == 1 && b.RequestSeq == 2, "requestSeq did not start at 1 and advance per attempt");
+        Expect(string.Equals(a.ClientWatchId, b.ClientWatchId, StringComparison.Ordinal),
+            "clientWatchId changed between attempts of one process");
+        Regex hex32 = new Regex("^[0-9a-f]{32}$");
+        Expect(hex32.IsMatch(a.Id) && hex32.IsMatch(b.Id) && hex32.IsMatch(a.Nonce)
+            && hex32.IsMatch(b.Nonce) && hex32.IsMatch(a.ClientWatchId),
+            "a random identifier was not 128-bit lowercase hex");
+
+        ScriptedRequest ra = fixture.Wire.Requests[0];
+        Expect(ra.Url.StartsWith("http://127.0.0.1:8788/api/policy/watch?", StringComparison.Ordinal),
+            "the request URL was not base + path + query");
+        Expect(ra.Url.Length <= 4096, "the watch URI exceeded the 4096 byte bound");
+        Expect(ra.TotalTimeoutMs == 28000 + 7000,
+            "the HTTP total timeout was not timeoutMs + 7000 ms");
+        string query = ra.Url.Substring(ra.Url.IndexOf('?') + 1);
+        IDictionary<string, string> q = WatchV1StrictJson.ParseQuery(query,
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash", "timeoutMs",
+            "clientWatchId", "requestId", "requestSeq");
+        Expect(q["requestId"] == a.Id && q["clientWatchId"] == a.ClientWatchId,
+            "the query did not carry the fresh request correlation");
+        Expect(q["requestSeq"] == "1" && q["timeoutMs"] == "28000",
+            "the query did not carry requestSeq/timeoutMs");
+        Expect(q["deviceId"] == "PC-001" && q["hostname"] == "pc-001" && q["username"] == "user-a",
+            "the query did not carry the identity");
+        Expect(q["sessionId"] == "1" && q["logonId"] == "100" && q["identityGeneration"] == "7",
+            "the query did not carry the session/generation");
+        Expect(q["policyId"] == "pol-default-01" && q["effectiveRev"] == "41"
+            && q["effectiveHash"] == CommonTuple().EffectiveHash,
+            "the query did not carry the applied tuple");
+        Expect(ra.Headers["X-NetGuard-Key-Id"] == "key-001", "the key id header was missing");
+        Expect(ra.Headers["X-NetGuard-Nonce"] == a.Nonce, "the nonce header did not match the attempt");
+        Expect(WatchV1Timestamp.ParseUnixMs(ra.Headers["X-NetGuard-Timestamp"]) == TransportWallBase,
+            "the signed timestamp was not the trusted (wall + offset) time");
+
+        // the signed request verifies through the SERVER's canonical form, byte for byte
+        WatchV1Request round = new WatchV1Request();
+        round.Method = "GET";
+        round.Path = "/api/policy/watch";
+        round.DeviceId = q["deviceId"];
+        round.Hostname = q["hostname"];
+        round.Username = q["username"];
+        round.SessionId = WatchV1StrictJson.Int64(q["sessionId"]);
+        round.LogonId = WatchV1StrictJson.Int64(q["logonId"]);
+        round.IdentityGeneration = WatchV1StrictJson.Int64(q["identityGeneration"]);
+        round.PolicyId = q["policyId"];
+        round.EffectiveRev = WatchV1StrictJson.Int64(q["effectiveRev"]);
+        round.EffectiveHash = q["effectiveHash"];
+        round.TimeoutMs = 28000;
+        round.ClientWatchId = q["clientWatchId"];
+        round.RequestId = q["requestId"];
+        round.RequestSeq = WatchV1StrictJson.Int64(q["requestSeq"]);
+        round.KeyId = ra.Headers["X-NetGuard-Key-Id"];
+        round.Timestamp = ra.Headers["X-NetGuard-Timestamp"];
+        round.Nonce = ra.Headers["X-NetGuard-Nonce"];
+        round.Body = new byte[0];
+        Expect(WatchV1Crypto.HmacBase64(Secret(), WatchV1Canonical.RequestBytes(round))
+            == ra.Headers["X-NetGuard-Signature"],
+            "the signed request did not verify through the server canonical form");
+
+        // a version call materializes timeoutMs as 0 with no timeoutMs query field and a 7 s total timeout
+        WatchV1Attempt c = fixture.Begin(VersionCall());
+        ScriptedRequest rc = fixture.Wire.Requests[2];
+        Expect(rc.TotalTimeoutMs == 7000, "a non-watch request did not get a 0 + 7000 ms total timeout");
+        string versionQuery = rc.Url.Substring(rc.Url.IndexOf('?') + 1);
+        // the version query parses cleanly WITHOUT timeoutMs in the allowlist:
+        // a non-watch request never carries the field (it is materialized as 0)
+        IDictionary<string, string> vq = WatchV1StrictJson.ParseQuery(versionQuery,
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash",
+            "clientWatchId", "requestId", "requestSeq");
+        Expect(vq["requestId"] == c.Id && vq["requestSeq"] == "3",
+            "the version query did not carry its own correlation");
+
+        // percent-encoding round trips through the server's strict single decode
+        WatchV1TransportCall special = WatchCall();
+        special.Username = "a+b%20 c&d=é";
+        WatchV1Attempt d = fixture.Begin(special);
+        ScriptedRequest rd = fixture.Wire.Requests[3];
+        string specialQuery = rd.Url.Substring(rd.Url.IndexOf('?') + 1);
+        IDictionary<string, string> sq = WatchV1StrictJson.ParseQuery(specialQuery,
+            "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash", "timeoutMs",
+            "clientWatchId", "requestId", "requestSeq");
+        Expect(sq["username"] == "a+b%20 c&d=é",
+            "the query encoding did not round trip reserved characters through one strict decode");
+
+        // a POST goes through BeginGetRequestStream: the body is written and bodySha256 is signed
+        WatchV1TransportCall post = VersionCall();
+        post.Method = "POST";
+        post.Path = "/api/devices/rebind";
+        post.Body = Bytes("{\"watchVersion\":1,\"probe\":true}");
+        WatchV1Attempt e = fixture.Begin(post);
+        ScriptedRequest re = fixture.Wire.Requests[4];
+        re.DeliverStream();
+        AssertBytes(post.Body, re.WrittenBody, "the POST body written through the request stream");
+        Expect(re.ContentTypeValue == "application/json; charset=utf-8", "the POST content type was not JSON");
+        Expect(re.ContentLengthValue == post.Body.Length, "the POST content length was not set");
+        WatchV1Request roundPost = new WatchV1Request();
+        roundPost.Method = "POST";
+        roundPost.Path = "/api/devices/rebind";
+        roundPost.DeviceId = "PC-001";
+        roundPost.Hostname = "pc-001";
+        roundPost.Username = "user-a";
+        roundPost.SessionId = 1;
+        roundPost.LogonId = 100;
+        roundPost.IdentityGeneration = 7;
+        roundPost.TimeoutMs = 0;
+        roundPost.KeyId = re.Headers["X-NetGuard-Key-Id"];
+        roundPost.Timestamp = re.Headers["X-NetGuard-Timestamp"];
+        roundPost.Nonce = re.Headers["X-NetGuard-Nonce"];
+        roundPost.Body = post.Body;
+        roundPost.ClientWatchId = e.ClientWatchId;
+        roundPost.RequestId = e.Id;
+        roundPost.RequestSeq = e.RequestSeq;
+        roundPost.PolicyId = "pol-default-01";
+        roundPost.EffectiveRev = 41;
+        roundPost.EffectiveHash = CommonTuple().EffectiveHash;
+        Expect(WatchV1Crypto.HmacBase64(Secret(), WatchV1Canonical.RequestBytes(roundPost))
+            == re.Headers["X-NetGuard-Signature"],
+            "the POST signature did not cover bodySha256");
+        Console.WriteLine("PASS Transport_NonceAndRequestIdAreFreshPerAttempt");
+    }
+
+    private static void Transport_OnlyCurrentSignedClockSkewCanSupplyTime()
+    {
+        string dir = FixtureDir("transport-clock");
+        TransportFixture fixture = new TransportFixture(new FileTimeStore(dir));
+        WatchV1TimeRecovery time = fixture.Transport.Time;
+        WatchV1TransportCall call = WatchCall();
+        time.BeginSampling();
+
+        // an UNSIGNED unknown-key 401 is never a time source: untrusted network failure
+        WatchV1Attempt a = fixture.Begin(call);
+        fixture.Wire.Requests[0].Complete(UnsignedError(a, 401, "unknown_key"));
+        WatchV1AttemptCompletion unsignedCompletion = CompletionOf(fixture, a);
+        Expect(unsignedCompletion != null && unsignedCompletion.Kind == WatchV1CompletionKind.Unsigned,
+            "an unsigned 401 was not classified as an untrusted network failure");
+        Expect(unsignedCompletion.IsCurrent, "the unsigned 401 of the current request was not delivered as current");
+        Expect(unsignedCompletion.Response == null && unsignedCompletion.Status == 401,
+            "the unsigned 401 leaked trusted response content");
+        Expect(time.PendingSampleCount == 0 && time.OffsetMs == 0,
+            "an unsigned 401 supplied a trusted time sample");
+
+        // a signed clock_skew for the CURRENT request supplies the first sample
+        WatchV1Attempt b = fixture.Begin(call);
+        fixture.Wall.Ms = TransportWallBase;
+        fixture.Wire.Requests[1].Complete(SignedError(b, call, 401, "clock_skew", TransportWallBase + 7000, 1000));
+        WatchV1AttemptCompletion skew = CompletionOf(fixture, b);
+        Expect(skew != null && skew.Kind == WatchV1CompletionKind.ValidResponse
+            && skew.Response.ErrorCode == "clock_skew" && skew.Response.RetryAfterMs == 1000,
+            "the signed clock_skew was not validated");
+        Expect(time.PendingSampleCount == 1, "the signed clock_skew did not supply a sample");
+
+        // a signed 200 with a WRONG BODY HASH never supplies time: the signature covers bodySha256 of the actual bytes
+        WatchV1Attempt c = fixture.Begin(call);
+        fixture.Wall.Ms = TransportWallBase + 100;
+        fixture.Wire.Requests[2].Complete(Signed200TamperedBody(c, call, TransportWallBase + 7300, "pol-target-42", 4242));
+        WatchV1AttemptCompletion tampered = CompletionOf(fixture, c);
+        Expect(tampered != null && tampered.Kind == WatchV1CompletionKind.InvalidResponse,
+            "a tampered-body 200 was not rejected as an invalid response");
+        Expect(tampered.InvalidReason == "signature", "the tampered body was not rejected by the body hash signature");
+        Expect(time.PendingSampleCount == 1, "an invalid response supplied a trusted time sample");
+
+        // a signed 404 route_unavailable is valid but is not a time source
+        WatchV1Attempt d = fixture.Begin(call);
+        fixture.Wire.Requests[3].Complete(SignedError(d, call, 404, "route_unavailable", TransportWallBase + 7400, 0));
+        WatchV1AttemptCompletion notFound = CompletionOf(fixture, d);
+        Expect(notFound != null && notFound.Kind == WatchV1CompletionKind.ValidResponse
+            && notFound.Response.Status == 404,
+            "the signed 404 route_unavailable was not validated");
+        Expect(time.PendingSampleCount == 1, "a 404 route_unavailable supplied a trusted time sample");
+
+        // a signed 204 for the current request supplies the second sample
+        WatchV1Attempt e = fixture.Begin(call);
+        fixture.Uptime.Ms = 1200;
+        fixture.Wall.Ms = TransportWallBase + 200;
+        fixture.Wire.Requests[4].Complete(Signed204(e, call, TransportWallBase + 7400));
+        Expect(time.PendingSampleCount == 2, "the signed 204 did not supply the second sample");
+
+        // a LATE signed clock_skew for the superseded attempt must not feed time
+        WatchV1Attempt f = fixture.Begin(call);
+        fixture.Wire.Requests[1].Complete(SignedError(b, call, 401, "clock_skew", TransportWallBase + 300000, 1000));
+        Expect(CompletionCount(fixture, b) == 1, "a late completion was delivered for an already-terminal attempt");
+        Expect(time.PendingSampleCount == 2, "a late clock_skew of a superseded request supplied a time sample");
+
+        // the current request's signed 200 completes the series: the MEDIAN offset is adopted and persisted
+        fixture.Uptime.Ms = 2500;
+        fixture.Wall.Ms = TransportWallBase + 100;
+        fixture.Wire.Requests[5].Complete(Signed200(f, call, TransportWallBase + 7800, "pol-target-42", 4242));
+        Expect(time.Sampling == false && time.PendingSampleCount == 0,
+            "the completed series did not close the sampling window");
+        Expect(time.OffsetMs == 7200, "the median offset (7000,7200,7700) was not adopted");
+        Expect(time.TrustedUnixMs(fixture.Wall.Ms) == fixture.Wall.Ms + 7200,
+            "the trusted time did not apply the adopted offset");
+        Expect(time.LastAuthenticatedServerTimeMs == TransportWallBase + 7800,
+            "the adopted series did not set the authenticated server-time high-water");
+        Expect(!time.AlarmRaised, "a valid series raised the time alarm");
+
+        // the record survives a restart: a fresh recovery (identity/key rotation) loads the high-water
+        WatchV1TimeRecovery reloaded = new WatchV1TimeRecovery(fixture.Uptime, new FileTimeStore(dir));
+        Expect(reloaded.OffsetMs == 7200 && reloaded.LastAuthenticatedServerTimeMs == TransportWallBase + 7800,
+            "the trusted-time high-water did not survive a restart");
+        Console.WriteLine("PASS Transport_OnlyCurrentSignedClockSkewCanSupplyTime");
+    }
+
+    private static void Transport_ThreeSamplesUseMedianAndRejectRollback()
+    {
+        string dir = FixtureDir("transport-time-recovery");
+        ScriptUptime uptime = new ScriptUptime();
+        ScriptWall wall = new ScriptWall();
+        wall.Ms = TransportWallBase;
+        WatchV1TimeRecovery time = new WatchV1TimeRecovery(uptime, new FileTimeStore(dir));
+        Expect(time.OffsetMs == 0 && time.LastAuthenticatedServerTimeMs == 0 && !time.Sampling,
+            "a fresh store did not start without a trusted-time baseline");
+
+        // three samples at least 1 s apart within 15 s: the MEDIAN offset is adopted
+        time.BeginSampling();
+        uptime.Ms = 1000;
+        Expect(time.ObserveSample(TransportWallBase + 7000, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the first sample did not join the series");
+        uptime.Ms = 2100;
+        Expect(time.ObserveSample(TransportWallBase + 7300, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the second sample did not join the series");
+        uptime.Ms = 3200;
+        wall.Ms = TransportWallBase - 3600000;   // the LOCAL WALL CLOCK rolls back an hour between samples
+        Expect(time.ObserveSample(TransportWallBase + 7800, wall.Ms) == WatchV1SampleOutcome.Adopted,
+            "the third sample did not complete the series");
+        Expect(time.OffsetMs == 7300,
+            "the median offset of (7000, 7300, 3607800-outlier) was not adopted");
+        Expect(time.TrustedUnixMs(wall.Ms) == wall.Ms + 7300,
+            "the trusted time did not apply the adopted offset");
+        Expect(time.LastAuthenticatedServerTimeMs == TransportWallBase + 7800,
+            "the adoption did not persist the last authenticated server time");
+        Expect(!time.Sampling && time.PendingSampleCount == 0, "the series stayed open after adoption");
+
+        // the record codec round trips and rejects malformed vectors
+        WatchV1TimeRecord record = new WatchV1TimeRecord();
+        record.ServerTimeUnixMs = 1792000000000L;
+        record.OffsetMs = -7200L;
+        WatchV1TimeRecord decoded = WatchV1TimeRecord.Decode(WatchV1TimeRecord.Encode(record));
+        Expect(decoded != null && decoded.ServerTimeUnixMs == 1792000000000L && decoded.OffsetMs == -7200L,
+            "the trusted-time record did not round trip");
+        string[] badRecords = new string[]
+        {
+            null, "", "NGTM2|1|0", "NGTM1|-1|0", "NGTM1||0", "NGTM1|1|", "NGTM1|1",
+            "NGTM1|01|0", "NGTM1|+1|0", "NGTM1|1|x", "NGTM1|1|0|x", "NGTM1|1|0X", "NGTM1|1|0|2"
+        };
+        for (int i = 0; i < badRecords.Length; i++)
+            Expect(WatchV1TimeRecord.Decode(badRecords[i]) == null,
+                "a malformed trusted-time record was accepted: " + (badRecords[i] ?? "(null)"));
+
+        // the record survives a restart (identity/key rotation never resets the high-water)
+        WatchV1TimeRecovery reloaded = new WatchV1TimeRecovery(uptime, new FileTimeStore(dir));
+        Expect(reloaded.OffsetMs == 7300 && reloaded.LastAuthenticatedServerTimeMs == TransportWallBase + 7800,
+            "the trusted-time high-water did not survive a restart");
+
+        // steady state: a forward sample advances the high-water
+        Expect(time.ObserveSample(TransportWallBase + 9000, wall.Ms) == WatchV1SampleOutcome.SteadyAccepted,
+            "a steady forward sample was not accepted");
+        Expect(time.LastAuthenticatedServerTimeMs == TransportWallBase + 9000,
+            "a steady forward sample did not advance the high-water");
+
+        // a > 5 s rollback is rejected, alarmed, and triggers resampling without lowering the high-water
+        Expect(time.ObserveSample(TransportWallBase + 2000, wall.Ms) == WatchV1SampleOutcome.RejectedRollback,
+            "a 7 s rollback sample was not rejected");
+        Expect(time.AlarmRaised, "a rejected rollback did not raise the time alarm");
+        Expect(time.Sampling, "a rejected rollback did not trigger resampling");
+        Expect(time.OffsetMs == 7300 && time.LastAuthenticatedServerTimeMs == TransportWallBase + 9000,
+            "a rejected rollback changed the offset or lowered the high-water");
+        // still inconsistent while resampling: time updates stop entirely
+        Expect(time.ObserveSample(TransportWallBase + 1500, wall.Ms) == WatchV1SampleOutcome.RejectedRollback,
+            "a repeated rollback during resampling was not rejected");
+        Expect(time.TimeUpdatesStopped, "a repeated rollback during resampling did not stop time updates");
+        Expect(time.ObserveSample(TransportWallBase + 9500, wall.Ms) == WatchV1SampleOutcome.Stopped,
+            "a sample was processed after time updates were stopped");
+        time.ResumeUpdates();
+        Expect(!time.TimeUpdatesStopped && !time.AlarmRaised,
+            "the ops remediation did not resume time updates or clear the alarm");
+
+        // sampling hygiene on a fresh store: too soon is skipped, drift fails the series, a late third sample misses the window
+        WatchV1TimeRecovery fresh =
+            new WatchV1TimeRecovery(uptime, new FileTimeStore(FixtureDir("transport-time-window")));
+        fresh.BeginSampling();
+        uptime.Ms = 5000;
+        Expect(fresh.ObserveSample(TransportWallBase + 100000, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the first sample of a fresh series did not join");
+        uptime.Ms = 5500;
+        Expect(fresh.ObserveSample(TransportWallBase + 101000, wall.Ms) == WatchV1SampleOutcome.Skipped,
+            "a sample under 1 s after the previous one was not skipped");
+        Expect(fresh.PendingSampleCount == 1, "a skipped sample changed the series");
+        // serverTime delta 20 s vs a 2.1 s monotonic delta: drift, the series fails
+        uptime.Ms = 7100;
+        Expect(fresh.ObserveSample(TransportWallBase + 120000, wall.Ms) == WatchV1SampleOutcome.RejectedDrift,
+            "a sample whose serverTime delta disagrees with the monotonic delta was not rejected");
+        Expect(!fresh.Sampling, "a drift rejection left the series open");
+        // a third sample beyond the 15 s window fails the series
+        fresh.BeginSampling();
+        uptime.Ms = 8000;
+        Expect(fresh.ObserveSample(TransportWallBase + 121000, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the first sample of the retried series did not join");
+        uptime.Ms = 9100;
+        Expect(fresh.ObserveSample(TransportWallBase + 122100, wall.Ms) == WatchV1SampleOutcome.Collected,
+            "the second sample of the retried series did not join");
+        uptime.Ms = 24000;
+        Expect(fresh.ObserveSample(TransportWallBase + 123000, wall.Ms) == WatchV1SampleOutcome.SeriesWindowMiss,
+            "a series completing after the 15 s window was not failed");
+        Expect(!fresh.Sampling && fresh.OffsetMs == 0,
+            "a window-missed series adopted an offset or stayed open");
+        Console.WriteLine("PASS Transport_ThreeSamplesUseMedianAndRejectRollback");
+    }
+
+    private static void Transport_AbortInvalidatesCallbacks()
+    {
+        TransportFixture fixture = new TransportFixture(new FileTimeStore(FixtureDir("transport-abort")));
+        WatchV1TransportCall call = WatchCall();
+        WatchV1Attempt a = fixture.Begin(call);
+        fixture.Transport.AbortCurrent();
+        Expect(fixture.Wire.Requests[0].Aborts == 1, "AbortCurrent did not abort the in-flight request");
+        Expect(fixture.Transport.Correlation.RequestId == a.Id,
+            "an abort moved the correlation off the aborted attempt");
+
+        // the real APM abort completion: HttpWebRequest Abort raises the pending callback with RequestCanceled
+        fixture.Wire.Requests[0].Fail(
+            new WebException("aborted", null, WebExceptionStatus.RequestCanceled, null));
+        Expect(fixture.Completions.Count == 1, "the abort did not produce exactly one completion");
+        WatchV1AttemptCompletion aborted = CompletionOf(fixture, a);
+        Expect(aborted != null && aborted.Kind == WatchV1CompletionKind.Aborted && !aborted.IsCurrent,
+            "the abort completion was current or misclassified");
+        Expect(aborted.Response == null, "an aborted attempt delivered trusted response content");
+
+        // a late signed 200 on the aborted attempt is swallowed: the terminal state never reopens
+        fixture.Wire.Requests[0].Complete(Signed200(a, call, TransportWallBase - 60000, "pol-default-01", 41));
+        Expect(fixture.Completions.Count == 1,
+            "a late completion on an aborted attempt was delivered a second time");
+        Expect(!fixture.Transport.Time.AlarmRaised,
+            "a late response on an aborted attempt fed the trusted time");
+
+        // an abort with nothing in flight is a no-op
+        fixture.Transport.AbortCurrent();
+        Expect(fixture.Completions.Count == 1, "an abort with nothing in flight delivered a completion");
+
+        // the CURRENT attempt completes normally, then an aborted (validated but inert) 204 arrives late
+        WatchV1Attempt b = fixture.Begin(call);
+        fixture.Transport.AbortCurrent();
+        WatchV1Attempt c = fixture.Begin(call);
+        fixture.Wire.Requests[2].Complete(Signed200(c, call, TransportWallBase, "pol-target-42", 4242));
+        WatchV1AttemptCompletion current = CompletionOf(fixture, c);
+        Expect(current != null && current.IsCurrent && current.Kind == WatchV1CompletionKind.ValidResponse,
+            "the fresh current attempt did not complete as a validated current response");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase,
+            "the current 200 did not advance the trusted-time high-water");
+
+        // b was aborted and superseded: its validated 204 arrives with a server time 60 s earlier -
+        // delivered INERT (never current), and it must not feed time (which would trip the rollback alarm)
+        fixture.Wire.Requests[1].Complete(Signed204(b, call, TransportWallBase - 60000));
+        Expect(fixture.Completions.Count == 3,
+            "the aborted attempt's late 204 did not deliver its single terminal completion");
+        WatchV1AttemptCompletion inert = CompletionOf(fixture, b);
+        Expect(inert != null && inert.Kind == WatchV1CompletionKind.ValidResponse && !inert.IsCurrent,
+            "a validated completion for an aborted attempt was current");
+        Expect(inert.Response.Status == 204, "the inert 204 lost its status");
+        Expect(!fixture.Transport.Time.AlarmRaised,
+            "an aborted attempt's late response fed the trusted time and tripped the rollback alarm");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase,
+            "an aborted attempt's late response changed the trusted-time high-water");
+        Console.WriteLine("PASS Transport_AbortInvalidatesCallbacks");
+    }
+
+    private static void Transport_TenThousandOutOfOrderCompletionStorm()
+    {
+        MemoryTimeStore store = new MemoryTimeStore();
+        TransportFixture fixture = new TransportFixture(store);
+        WatchV1TransportCall call = WatchCall();
+        List<WatchV1Attempt> attempts = new List<WatchV1Attempt>(10500);
+        List<WatchV1TransportCall> calls = new List<WatchV1TransportCall>(10500);
+        Dictionary<string, int> deliveries = new Dictionary<string, int>(10500, StringComparer.Ordinal);
+
+        // pre-feed the trusted-time high-water so any wrong (stale) feed trips the rollback alarm
+        WatchV1Attempt seed = fixture.Begin(call);
+        calls.Add(call);
+        attempts.Add(seed);
+        fixture.Wire.Requests[0].Complete(Signed200(seed, call, TransportWallBase, "pol-default-01", 41));
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs == TransportWallBase,
+            "the storm seed did not establish the trusted-time high-water");
+
+        uint prng = 123456789U;
+        int begun = 1;
+        int outOfOrderEvents = 0;
+        for (int i = 1; i <= 20000; i++)
+        {
+            prng = prng * 1664525U + 1013904223U;
+            int action = (int)((prng >> 16) & 7);
+            WatchV1TransportCall thisCall = (i & 1) == 0 ? WatchCall() : VersionCall();
+            if (action <= 2)
+            {
+                WatchV1Attempt attempt = fixture.Begin(thisCall);
+                calls.Add(thisCall);
+                attempts.Add(attempt);
+                begun++;
+                fixture.Wall.Ms = TransportWallBase + i;
+                fixture.Uptime.Ms = i * 10;
+            }
+            else if (action == 3)
+            {
+                fixture.Transport.AbortCurrent();
+                outOfOrderEvents++;
+            }
+            else
+            {
+                if (attempts.Count == 0) continue;
+                prng = prng * 1664525U + 1013904223U;
+                int index = (int)((prng >> 8) % (uint)attempts.Count);
+                ScriptedRequest request = fixture.Wire.Requests[index];
+                WatchV1Attempt owner = attempts[index];
+                WatchV1TransportCall ownerCall = calls[index];
+                bool current = index == attempts.Count - 1;
+                long serverTime = current
+                    ? TransportWallBase + i * 100
+                    : TransportWallBase - 3600000;   // stale completions are an hour back: feeding them trips the alarm
+                prng = prng * 1664525U + 1013904223U;
+                int kind = (int)((prng >> 4) & 3);
+                switch (kind)
+                {
+                    case 0: request.Complete(Signed200(owner, ownerCall, serverTime, "pol-target-42", 4242)); break;
+                    case 1: request.Complete(Signed204(owner, ownerCall, serverTime)); break;
+                    case 2: request.Complete(SignedError(owner, ownerCall, 409, "watch_replaced", serverTime, 0)); break;
+                    default:
+                        request.Fail(new WebException("canceled", null, WebExceptionStatus.RequestCanceled, null));
+                        break;
+                }
+                outOfOrderEvents++;
+                lock (fixture.Completions)
+                {
+                    for (int d = 0; d < fixture.Completions.Count; d++)
+                    {
+                        WatchV1AttemptCompletion completion = fixture.Completions[d];
+                        int count;
+                        deliveries.TryGetValue(completion.Attempt.Id, out count);
+                        deliveries[completion.Attempt.Id] = count + 1;
+                    }
+                    fixture.Completions.Clear();
+                }
+            }
+        }
+        Expect(outOfOrderEvents >= 10000,
+            "the storm did not exercise 10000 out-of-order completion/abort events: " + outOfOrderEvents);
+
+        foreach (KeyValuePair<string, int> entry in deliveries)
+            Expect(entry.Value <= 1,
+                "an attempt delivered more than one completion under the out-of-order storm: " + entry.Key);
+        Expect(fixture.Wire.Requests.Count == begun,
+            "the transport created a duplicated network operation (wire requests != attempts)");
+        int maxAborts = 0;
+        for (int r = 0; r < fixture.Wire.Requests.Count; r++)
+            maxAborts = Math.Max(maxAborts, fixture.Wire.Requests[r].Aborts);
+        Expect(maxAborts <= 1, "a single attempt was aborted more than once");
+        Expect(!fixture.Transport.Time.AlarmRaised,
+            "a stale or aborted completion fed the trusted time during the storm");
+        Expect(fixture.Transport.Time.LastAuthenticatedServerTimeMs >= TransportWallBase,
+            "the trusted-time high-water regressed during the storm");
+
+        // the state machine is still healthy: a fresh current attempt completes as current
+        WatchV1Attempt last = fixture.Begin(call);
+        fixture.Wall.Ms = TransportWallBase + 200000;
+        fixture.Wire.Requests[fixture.Wire.Requests.Count - 1]
+            .Complete(Signed200(last, call, TransportWallBase + 200000, "pol-target-42", 4242));
+        WatchV1AttemptCompletion lastCompletion = CompletionOf(fixture, last);
+        Expect(lastCompletion != null && lastCompletion.IsCurrent
+            && lastCompletion.Kind == WatchV1CompletionKind.ValidResponse
+            && lastCompletion.Response.Tuple.EffectiveRev == 4242,
+            "the transport did not return to a healthy current state after the storm");
+        Expect(fixture.Transport.Correlation.RequestId == last.Id,
+            "the correlation did not track the post-storm current attempt");
+        Console.WriteLine("PASS Transport_TenThousandOutOfOrderCompletionStorm");
     }
 
     private static WatchV1Request WatchDefault()

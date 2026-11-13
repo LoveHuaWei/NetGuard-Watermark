@@ -45,6 +45,16 @@
 //                                  provisioned (NeedsProvisioning). This
 //                                  provider NEVER creates or writes a default
 //                                  device secret; real provisioning is Task 14.
+//   WatchV1RegistryTimeStore (Task 9) persists the trusted-time high-water
+//                                  (spec 11.3: last authenticated serverTime
+//                                  and adopted offset) as ONE non-secret REG_SZ
+//                                  under the same HKLM\SOFTWARE\NetGuard root:
+//                                  SYSTEM/Administrators write, normal users
+//                                  read-only, identity/key rotation never resets
+//                                  it. The APM transport/correlation/validator
+//                                  components it feeds live in the shared
+//                                  WatchV1Protocol.cs (compiled into the server
+//                                  and the client test exe as well).
 //
 // Compiled only into WatermarkService.exe together with WatermarkService.cs
 // (.NET 3.5 / C# 3: no Task/async/await, no System.Text.Json, no HttpClient,
@@ -382,6 +392,52 @@ namespace NetGuard.Service
             if (value >= 'a' && value <= 'f') return value - 'a' + 10;
             if (value >= 'A' && value <= 'F') return value - 'A' + 10;
             return -1;
+        }
+    }
+
+    /// <summary>
+    /// Persists the trusted-time high-water (spec 11.3: the last authenticated
+    /// serverTimeUtc and the adopted offset) as ONE non-secret REG_SZ machine
+    /// value under HKLM\SOFTWARE\NetGuard, the same machine state the SYSTEM
+    /// service already writes through WatchV1RegistryIdentityStore: a normal
+    /// user can read the record but never write it, so the high-water can
+    /// never be lowered by an unprivileged process. Identity or key rotation
+    /// NEVER resets the record; a missing or malformed record has no baseline
+    /// and is rebuilt only by the next full three-sample adoption. The tests
+    /// never touch this store: they use isolated file fixtures.
+    /// </summary>
+    public sealed class WatchV1RegistryTimeStore : IWatchV1TimeStore
+    {
+        public const string ValueName = "WatchV1Time";
+
+        public WatchV1TimeRecord Load()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
+                {
+                    if (key == null) return null;
+                    return WatchV1TimeRecord.Decode(key.GetValue(ValueName) as string);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public void Save(WatchV1TimeRecord record)
+        {
+            if (record == null) throw new ArgumentNullException("record");
+            // One single-value write keeps the record atomic: a crash can never
+            // leave a torn serverTime/offset pair, and the record only ever
+            // moves forward (the recovery never writes a lower high-water).
+            using (RegistryKey key = Registry.LocalMachine.CreateSubKey(NgStorage.RegistryKeyPath))
+            {
+                if (key == null)
+                    throw new InvalidOperationException("cannot open HKLM\\" + NgStorage.RegistryKeyPath + " for writing");
+                key.SetValue(ValueName, WatchV1TimeRecord.Encode(record), RegistryValueKind.String);
+            }
         }
     }
 }
