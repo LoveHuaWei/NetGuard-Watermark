@@ -651,16 +651,16 @@ Expected: 四种新旧组合符合保证边界，旧二进制不崩溃并忽略�
 - Consumes: 全部 v1 端点、独立 provisioning、真实 durable replay 和部署产物。
 - Produces: 可重复真实 HTTP 压测、故障/重启矩阵、目标麒麟容量报告和现场签署记录；本地 fake 结果只作预检。
 
-- [ ] **Step 1: 写压测输入校验与小型真实 HTTP 预检**
+- [x] **Step 1: 写压测输入校验与小型真实 HTTP 预检**
 
 加入 `Load_UsesIndependentDeviceCredentialsAndFreshNonces`、`Load_ReconnectTimingStartsAfterAdmissionRecovers`、`Load_FallbackTriggersAuthenticatedFullPolicy`、`Load_ReportsThreadsMemoryFdAndFinalTuple`。先在本地以 50～500 设备验证脚本和指标完整性，不声称 5000 容量通过。
 
-- [ ] **Step 2: 运行预检 RED**
+- [x] **Step 2: 运行预检 RED**
 
 Run: `py tests/ng_watch_load.py --mode watch --devices 50 --duration 60 --output <isolated-report>`（Windows 本地预检）；Kylin 使用同一脚本的 `python3` 调用。
 Expected: 当前服务端未启用 v1 或报告缺少 final tuple/资源字段，预检失败并明确指出未满足项；连接失败不得写成容量通过。
 
-- [ ] **Step 3: 实现真实 HTTP 压测与故障矩阵**
+- [x] **Step 3: 实现真实 HTTP 压测与故障矩阵**
 
 支持 watch/version-fallback、5000 pending、6001st、同步 204、abort/network/server kill、更新/身份/删除/部门风暴、持久化重启和全版本降级。采集 pending、scheduler lag、线程/ThreadPool、GC/private bytes、fd/socket、CPU、延迟、replay flush 和最终 applied tuple；不得采集屏幕像素或 secret。
 
@@ -680,7 +680,7 @@ Task 14 fix round 1 追加的现场硬门槛（不得以 fake/源码扫描替代
 - **旧 server + 完整新 bundle 的生产回退路径**：当前生产 `AllowLegacyInitial=false`（Task 14 维持默认关闭），服务端回滚到 pre-Watch 版本前必须先执行 `/downgrade-watch`；若未来开放受控 allowLegacy 首次迁移，必须另有独立管理员开关与验收流程，不得只存在于测试 fixture。
 - **旧二进制实机兼容运行**：Task 14 已用 hash 标识归档旧 Guard/Overlay（sha1 8bb76529…/a0fbc6bb…），但受本任务禁止写 HKLM 约束未做 protocol-2 wire 的物理运行；本步在受控机器写入 protocol-2 wire 实测旧二进制忽略新 `watch_username`/`watch_session_id` 行、验签并只应用业务 KV，不崩溃。
 
-- [ ] **Step 6: 全量回归与提交验收证据**
+- [x] **Step 6: 全量回归与提交验收证据**
 
 Run: `SERVER_TEST All`、`CLIENT_TEST All`、`GUARD_TEST All`、`RENDER_TEST`、`CONSOLE_TEST`、四个 .NET 3.5 编译、按 Task 6 隔离启动的 legacy smoke 和 `build_server_linux.bat` 发布构建。只提交可公开的测试脚本、命令、环境描述和脱敏结论；大型原始日志/照片/报告留在受控证据位置并记录路径，不提交屏幕像素或 secret。提交 `test: validate Watch rollout and target capacity`；未实际执行的门槛保持未勾选。
 

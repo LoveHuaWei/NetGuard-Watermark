@@ -50,6 +50,27 @@ else
   printf 'SKIP watch/status: unexpected status %s\n' "$watch_status"
 fi
 
+# Task 15 (spec 6.1/10.2): a v1-claimed route must answer the STRICT v1 validation - a
+# JSON error body carrying "watchVersion":1 + "errorCode" - and NEVER the legacy KV text
+# (an unauthenticated probe without device credentials gets the unsigned v1 400 shape).
+# A pre-Watch server 404s the route (SKIP, old servers stay smoke-valid); a "template="
+# answer on the v1 route is a FAIL.
+watch_probe_status=$(curl --silent --show-error --connect-timeout 3 --max-time 8 \
+  -o /dev/null -w '%{http_code}' "$base_url/api/policy/watch?watchVersion=1")
+watch_probe=$(curl --silent --show-error --connect-timeout 3 --max-time 8 \
+  "$base_url/api/policy/watch?watchVersion=1")
+if [ "$watch_probe_status" = "404" ]; then
+  printf 'SKIP watch route: pre-Watch server (404)\n'
+elif printf '%s' "$watch_probe" | grep -q '"watchVersion":1' && \
+     printf '%s' "$watch_probe" | grep -q '"errorCode"'; then
+  printf 'PASS watch route: strict v1 validation, never the legacy KV\n'
+elif printf '%s' "$watch_probe" | grep -q '^template='; then
+  printf 'FAIL watch route answered the legacy KV on a v1-claimed route\n'
+  exit 1
+else
+  printf 'SKIP watch route: unexpected status %s\n' "$watch_probe_status"
+fi
+
 policy=$(curl --fail --silent --show-error --connect-timeout 3 --max-time 8 \
   "$base_url/api/policy")
 printf '%s\n' "$policy" | grep -q '^template='

@@ -562,6 +562,8 @@ bodySha256=64:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n
 
 证据包含前后 thread dump/计数、ThreadPool 峰值、GC/private bytes、pending 对象、open fd 峰值、socket state、CPU、延迟直方图、replay flush 延迟和完整错误日志。`LimitNOFILE=65536` 只是上限配置，不能代替实测。
 
+本节矩阵与第 15 节门槛由 `tests/ng_watch_load.py` 提供可复现执行（Task 15）：纯标准库真实 HTTP，每台设备独立 keyId/secret 与新鲜 nonce/requestId，NGREQ1/NGRSP1 签名与 durable replay 全程校验；模式覆盖 watch 稳态、version-fallback 全版本降级、sync204 同 deadline 边界、fault（abort/网络故障/server kill 重启/跨重启重放）、更新-身份-删除-部门风暴、6001st pending 上限（`--devices 6001`）与 5000 首次认证注册冷启动（`--server-cmd` + 全新 data root）。报告 JSON 固定携带 preflight 未满足项、阈值判定、资源采样（pending/scheduler lag/线程/ThreadPool/GC/内存/fd 或平台等价/最终 applied tuple）与 not_run 清单：非目标硬件运行一律标 observed_only/not_run，绝不写成容量通过；目标麒麟运行以 `--target-hardware` 执行同一脚本并把阈值判定为真实 pass/fail。
+
 ## 15. 验收标准
 
 全部满足才可声明设计落地：

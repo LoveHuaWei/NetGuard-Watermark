@@ -6718,7 +6718,9 @@ namespace NetGuard.Server
         internal static string WatchV1StatusJson()
         {
             StringBuilder sb = new StringBuilder(1024);
-            sb.Append("{\"success\":true");
+            // Task 15 pre-check found this emitted {"success":true"effective":... - an
+            // INVALID JSON document (missing comma) no client could parse since 064874d.
+            sb.Append("{\"success\":true,");
 
             // The global DEFAULT policy's effective tuple: the current publish generation and
             // the SHA-256 recomputed from the live default flat (read-only; never served as a
