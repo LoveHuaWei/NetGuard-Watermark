@@ -674,6 +674,12 @@ Task 4 评审裁定（fix round 1）追加的必测场景——5000 台首次认
 
 完成 Win7 无 .NET 4、XP SP3+.NET 3.5 SP1、SYSTEM HKLM ACL、普通用户写拒绝、旧二进制、RDP/session、吊销和 XP TLS 独立验证。XP WDA-block 不得误报支持；只有实际通过的矩阵才在 spec/plan 标记完成。Task 14 凭证子键现场验证：普通用户读取 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials\WatchDeviceSecret` 必须失败（该子键 ACL 仅 SYSTEM/Administrators 可读写、普通用户不可读），SYSTEM/Administrators 可读写；根键 `WatchV1Identity` 身份记录普通用户保持只读，Guard/Overlay 对根键 PolicyCache 的普通用户读取不受影响。
 
+Task 14 fix round 1 追加的现场硬门槛（不得以 fake/源码扫描替代；未实测不得勾选）：
+
+- **实机各执行一次 `install.cmd /provision-watch` 与 `/downgrade-watch`**：目标 Windows 现场按脚本流程完整跑通一次配发（secret 校验 → 子键创建 + regini ACL 硬化 → secret 写入 → 双 protocol-2 marker 确认 → 置 `WatchV1BundleEnabled` → 整组重启）与一次降级（清开关 → 删除双 marker → 整组重启回 Legacy），记录退出码、`/api/watch/status` 与三组件通道证据；regini 失败与非法 secret 必须以退出码 13 fail-closed（不写 secret、不置开关、不重启）。
+- **旧 server + 完整新 bundle 的生产回退路径**：当前生产 `AllowLegacyInitial=false`（Task 14 维持默认关闭），服务端回滚到 pre-Watch 版本前必须先执行 `/downgrade-watch`；若未来开放受控 allowLegacy 首次迁移，必须另有独立管理员开关与验收流程，不得只存在于测试 fixture。
+- **旧二进制实机兼容运行**：Task 14 已用 hash 标识归档旧 Guard/Overlay（sha1 8bb76529…/a0fbc6bb…），但受本任务禁止写 HKLM 约束未做 protocol-2 wire 的物理运行；本步在受控机器写入 protocol-2 wire 实测旧二进制忽略新 `watch_username`/`watch_session_id` 行、验签并只应用业务 KV，不崩溃。
+
 - [ ] **Step 6: 全量回归与提交验收证据**
 
 Run: `SERVER_TEST All`、`CLIENT_TEST All`、`GUARD_TEST All`、`RENDER_TEST`、`CONSOLE_TEST`、四个 .NET 3.5 编译、按 Task 6 隔离启动的 legacy smoke 和 `build_server_linux.bat` 发布构建。只提交可公开的测试脚本、命令、环境描述和脱敏结论；大型原始日志/照片/报告留在受控证据位置并记录路径，不提交屏幕像素或 secret。提交 `test: validate Watch rollout and target capacity`；未实际执行的门槛保持未勾选。

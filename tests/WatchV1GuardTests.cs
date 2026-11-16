@@ -1318,6 +1318,37 @@ internal static class WatchV1GuardTests
         Expect(markerCheckAt < flagSetAt && flagSetAt < restartCallAt,
             "the enable order changed: markers must be confirmed before the flag, the flag before the whole-group restart ("
             + markerCheckAt + "/" + flagSetAt + "/" + restartCallAt + ")");
+        // Task 14 fix round 1 (I2): the provisioning block FAILS CLOSED - the out-of-band secret
+        // is validated in memory BEFORE any secret value exists, a regini ACL hardening
+        // failure EXITS before any secret write / flag / restart, and the flag is never set
+        // while the hardening failed.
+        int validateCallAt = -1;
+        int reginiExitAt = -1;
+        int firstSecretWriteAt = -1;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r');
+            if (validateCallAt < 0 && line.IndexOf("call :WATCH_VALIDATE_SECRET", StringComparison.Ordinal) >= 0)
+                validateCallAt = i;
+            if (reginiExitAt < 0 && line.IndexOf("exit /b 13", StringComparison.OrdinalIgnoreCase) >= 0)
+                reginiExitAt = i;
+            if (firstSecretWriteAt < 0 && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0
+                && line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0
+                && (line.IndexOf("WatchDeviceId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchKeyId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchDeviceSecret", StringComparison.Ordinal) >= 0))
+                firstSecretWriteAt = i;
+        }
+        Expect(validateCallAt >= 0,
+            "install.cmd does not validate NG_WATCH_DEVICE_SECRET in memory before provisioning");
+        Expect(reginiExitAt >= 0,
+            "install.cmd does not fail closed when the regini ACL hardening fails");
+        Expect(firstSecretWriteAt >= 0, "install.cmd does not write the provisioned secret values");
+        Expect(validateCallAt < firstSecretWriteAt, "install.cmd writes the secret before validating it");
+        Expect(reginiExitAt < firstSecretWriteAt,
+            "install.cmd writes the secret even when the regini hardening failed");
+        Expect(reginiExitAt < flagSetAt,
+            "install.cmd sets the enablement flag before the regini failure exit");
         // The whole-group restart block covers all three components: sc stop + sc start the
         // Service, kill + relaunch Guard AND Overlay (one bundle, never a dual channel).
         int restartLabel = -1;

@@ -5259,11 +5259,33 @@ internal static class WatchV1ClientTests
         // users must keep reading PolicyCache); the regini INVOCATION line only feeds the temp
         // script file and carries no key name.
         string[] lines = install.Split('\n');
+        int reginiScriptAt = -1;
+        int firstSecretWriteAt = -1;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (reginiScriptAt < 0 && line.ToLowerInvariant().IndexOf("regini", StringComparison.Ordinal) >= 0
+                && line.IndexOf("WATCH_REGINI", StringComparison.Ordinal) >= 0)
+                reginiScriptAt = i;
+            if (firstSecretWriteAt < 0 && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0
+                && line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0
+                && (line.IndexOf("WatchDeviceId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchKeyId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchDeviceSecret", StringComparison.Ordinal) >= 0))
+                firstSecretWriteAt = i;
+        }
+        // Task 14 fix round 1 (I2): the subkey ACL is hardened BEFORE any secret value exists -
+        // no window where a normal user could read the provisioned secret.
+        Expect(reginiScriptAt >= 0, "install.cmd does not run regini for the subkey ACL hardening");
+        Expect(firstSecretWriteAt >= 0, "install.cmd does not write the provisioned secret values");
+        Expect(reginiScriptAt >= 0 && firstSecretWriteAt >= 0 && reginiScriptAt < firstSecretWriteAt,
+            "install.cmd writes the secret before the subkey ACL is hardened (a normal user could read it)");
         for (int i = 0; i < lines.Length; i++)
         {
             string line = lines[i].Trim('\r').Trim();
             if (line.ToLowerInvariant().IndexOf("regini", StringComparison.Ordinal) < 0) continue;
             if (line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;   // comment lines
+            if (line.StartsWith("echo", StringComparison.OrdinalIgnoreCase)) continue;  // message text lines
             if (line.IndexOf("WATCH_REGINI", StringComparison.Ordinal) >= 0) continue;   // the invocation
             Expect(line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0,
                 "the installer hardened a registry key other than the WatchV1Credentials subkey: " + line);

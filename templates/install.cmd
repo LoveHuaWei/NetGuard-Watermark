@@ -635,21 +635,36 @@ if not exist "!NG_INSTALL_PATH!\!NG_SERVICE!" (
     exit /b 11
 )
 set "WATCH_AUDIT=!NG_INSTALL_PATH!\audit"
-rem (1) the dedicated credential subkey: values ONLY from the environment, then the
-rem     hardened ACL (regini [1 17] = Administrators full + SYSTEM full; normal
-rem     users get NO entry, so they cannot read the secret).
-reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceId /t REG_SZ /d "%NG_WATCH_DEVICE_ID%" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchKeyId /t REG_SZ /d "%NG_WATCH_KEY_ID%" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceSecret /t REG_SZ /d "%NG_WATCH_DEVICE_SECRET%" /f >nul 2>&1
+rem (1) validate the out-of-band secret IN MEMORY first (fix round 1 I2): hex chars
+rem     only, at least 64 hex chars = 32 bytes = 256 bits. A bad value FAILS CLOSED:
+rem     nothing is written, no flag, no restart. The validator never echoes the secret.
+call :WATCH_VALIDATE_SECRET
+if "!WATCH_SECRET_OK!"=="0" (
+    echo [X] NG_WATCH_DEVICE_SECRET is not valid hex of at least 64 hex chars (256 bits).
+    echo     No secret was written, WatchV1BundleEnabled was NOT set, nothing was restarted.
+    exit /b 13
+)
+rem (2) create the dedicated credential subkey and HARDEN ITS ACL BEFORE any secret
+rem     value exists (fix round 1 I2): regini [1 17] = Administrators full + SYSTEM full;
+rem     normal users get NO ACE, so they can never read the secret. A regini failure
+rem     FAILS CLOSED with exit 13 BEFORE the secret is written and before the enablement
+rem     flag or any restart - never continue with a normal-user-readable subkey.
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /f >nul 2>&1
 set "WATCH_REGINI=%TEMP%\ng_watch_creds_acl.txt"
 > "!WATCH_REGINI!" echo \Registry\Machine\SOFTWARE\NetGuard\WatchV1Credentials [1 17]
 regini "!WATCH_REGINI!" >nul 2>&1
 if errorlevel 1 (
-    echo [WARN] The WatchV1Credentials subkey ACL hardening failed - a normal user
-    echo        may still read the secret. Fix the ACL manually before enabling Watch.
+    echo [X] The WatchV1Credentials subkey ACL hardening FAILED. No secret was written,
+    echo     WatchV1BundleEnabled was NOT set and nothing was restarted. Fix the regini
+    echo     access manually and re-run install.cmd /provision-watch.
+    exit /b 13
 )
 del /q "!WATCH_REGINI!" >nul 2>&1
-rem (2) BOTH capability markers must prove protocol 2 (the plaintext identity wire)
+rem (3) the credential values from the environment, into the hardened subkey only.
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceId /t REG_SZ /d "%NG_WATCH_DEVICE_ID%" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchKeyId /t REG_SZ /d "%NG_WATCH_KEY_ID%" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceSecret /t REG_SZ /d "%NG_WATCH_DEVICE_SECRET%" /f >nul 2>&1
+rem (4) BOTH capability markers must prove protocol 2 (the plaintext identity wire)
 rem     BEFORE the enablement flag is set - old protocol-1 consumers would freeze
 rem     on the new wire, so a partial bundle stays Legacy.
 set "WATCH_MARKERS_BAD=0"
@@ -671,10 +686,10 @@ if errorlevel 1 (
     echo     Upgrade Overlay to the new build and start it once, then retry.
     exit /b 12
 )
-rem (3) the enablement flag: the Service bundle gate reads it; this script NEVER
+rem (5) the enablement flag: the Service bundle gate reads it; this script NEVER
 rem     starts Watch mode by itself.
 reg add "HKLM\SOFTWARE\NetGuard" /v WatchV1BundleEnabled /t REG_SZ /d "1" /f >nul 2>&1
-rem (4) restart the WHOLE bundle: the Service re-evaluates the gate on start, the
+rem (6) restart the WHOLE bundle: the Service re-evaluates the gate on start, the
 rem     new Guard/Overlay resolve Watch mode from the fresh v1 wire on their start.
 rem     Never leave a running old Guard/Overlay on its own channels (no dual channel).
 call :WATCH_RESTART_BUNDLE
@@ -731,4 +746,46 @@ ping -n 2 127.0.0.1 >nul
 start "" "!NG_INSTALL_PATH!\!NG_OVERLAY!"
 start "" "!NG_INSTALL_PATH!\!NG_GUARD!"
 ping -n 4 127.0.0.1 >nul
+goto :eof
+
+rem ================= Task 14 secret validator (internal, fix round 1 I2) ==============
+rem Validates NG_WATCH_DEVICE_SECRET purely in memory: hex chars only and at least
+rem 64 hex chars (32 bytes = 256 bits). Sets WATCH_SECRET_OK=1 only for a valid value;
+rem anything else leaves it 0 and the caller FAILS CLOSED with exit 13 (no write, no
+rem flag, no restart). The secret is NEVER echoed to a pipe/subshell (delayed
+rem expansion only, so nothing in the value can execute).
+:WATCH_VALIDATE_SECRET
+set "WATCH_SECRET_OK=0"
+set "WATCH_VS=!NG_WATCH_DEVICE_SECRET!"
+if not defined WATCH_VS goto :eof
+if "!WATCH_VS:~63!"=="" goto :eof
+set "WATCH_VS_POS=0"
+:WATCH_VS_CHAR
+set "WATCH_VS_C=!WATCH_VS:~%WATCH_VS_POS%,1!"
+if not defined WATCH_VS_C goto :WATCH_VS_DONE
+if "!WATCH_VS_C!"=="0" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="1" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="2" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="3" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="4" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="5" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="6" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="7" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="8" goto :WATCH_VS_NEXT
+if "!WATCH_VS_C!"=="9" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="a" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="b" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="c" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="d" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="e" goto :WATCH_VS_NEXT
+if /i "!WATCH_VS_C!"=="f" goto :WATCH_VS_NEXT
+goto :eof
+:WATCH_VS_NEXT
+set /a WATCH_VS_POS+=1
+goto :WATCH_VS_CHAR
+:WATCH_VS_DONE
+set "WATCH_SECRET_OK=1"
+set "WATCH_VS="
+set "WATCH_VS_C="
+set "WATCH_VS_POS="
 goto :eof

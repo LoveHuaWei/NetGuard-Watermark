@@ -86,6 +86,9 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout", "WatchV1Rollout", delegate { HttpNamed("Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout", Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout); }));
         tests.Add(new EvidenceServerTests.TestEntry("Provisioning_DoesNotEmbedDeviceSecretInPublicPackage", "WatchV1Rollout", delegate { HttpNamed("Provisioning_DoesNotEmbedDeviceSecretInPublicPackage", Provisioning_DoesNotEmbedDeviceSecretInPublicPackage); }));
         tests.Add(new EvidenceServerTests.TestEntry("Provisioning_ReRegistrationRestoresLostGenerationSafely", "WatchV1Rollout", delegate { HttpNamed("Provisioning_ReRegistrationRestoresLostGenerationSafely", Provisioning_ReRegistrationRestoresLostGenerationSafely); }));
+        // Task 14 fix round 1 (I1): the crash window between the rebind mutation and the
+        // consumption commit can never make the one-time approval reusable.
+        tests.Add(new EvidenceServerTests.TestEntry("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval", "WatchV1Rollout", delegate { HttpNamed("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval", Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -7546,6 +7549,56 @@ internal static class WatchV1ServerTests
             }
         }
 
+        // (b2) Task 14 fix round 1 (I2): the provisioning block FAILS CLOSED before anything is
+        // enabled - the out-of-band secret is validated in memory (hex, >= 64 hex chars) BEFORE
+        // any secret value exists, and a regini ACL hardening failure EXITS (13) before any
+        // secret is written and before the enablement flag or a restart.
+        int validateCallAt = -1;
+        int reginiAt = -1;
+        int reginiExitAt = -1;
+        int firstSecretWriteAt = -1;
+        for (int i = 0; i < installLines.Length; i++)
+        {
+            string line = installLines[i].Trim('\r');
+            if (validateCallAt < 0 && line.IndexOf("call :WATCH_VALIDATE_SECRET", StringComparison.Ordinal) >= 0)
+                validateCallAt = i;
+            if (reginiAt < 0 && line.IndexOf("regini ", StringComparison.OrdinalIgnoreCase) >= 0
+                && line.IndexOf("WATCH_REGINI", StringComparison.Ordinal) >= 0)
+                reginiAt = i;
+            if (reginiExitAt < 0 && line.IndexOf("exit /b 13", StringComparison.OrdinalIgnoreCase) >= 0)
+                reginiExitAt = i;
+            if (firstSecretWriteAt < 0 && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0
+                && line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0
+                && (line.IndexOf("WatchDeviceId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchKeyId", StringComparison.Ordinal) >= 0
+                    || line.IndexOf("WatchDeviceSecret", StringComparison.Ordinal) >= 0))
+                firstSecretWriteAt = i;
+        }
+        Expect(validateCallAt >= 0,
+            "install.cmd does not validate NG_WATCH_DEVICE_SECRET in memory before provisioning");
+        Expect(reginiAt >= 0, "install.cmd does not run regini for the subkey ACL hardening");
+        Expect(reginiExitAt >= 0,
+            "install.cmd does not fail closed when the regini ACL hardening fails");
+        Expect(firstSecretWriteAt >= 0, "install.cmd does not write the provisioned secret values");
+        Expect(validateCallAt < firstSecretWriteAt,
+            "install.cmd writes the secret before validating it");
+        Expect(reginiAt < firstSecretWriteAt,
+            "install.cmd writes the secret before the subkey ACL is hardened (a normal user could read it)");
+        Expect(reginiExitAt < firstSecretWriteAt,
+            "install.cmd writes the secret even when the regini hardening failed");
+        // The exit is inside the regini failure branch: the hardening exit precedes the
+        // enablement flag (the flag is never set when hardening fails).
+        int flagAt = -1;
+        for (int i = 0; i < installLines.Length; i++)
+        {
+            string line = installLines[i].Trim('\r');
+            if (flagAt < 0 && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0
+                && line.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0)
+                flagAt = i;
+        }
+        Expect(flagAt > reginiExitAt,
+            "install.cmd sets WatchV1BundleEnabled before the regini failure exit");
+
         // (c) The server-side provisioning path enforces the >= 256-bit secret.
         byte[] tooShort = ParseHex("000102030405060708090a0b0c0d0e0f");
         using (WatchHttpHarness harness = new WatchHttpHarness("provision-size", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs))
@@ -7698,6 +7751,108 @@ internal static class WatchV1ServerTests
             Expect(reReserved != null, "the released approval was burnt by the failed mutation: " + reReason);
             Expect(glitchC.Commit(reReserved), "the released approval could not be committed on the retry");
             EvidenceServerTests.Pass("Provisioning_ReRegistrationRestoresLostGenerationSafely");
+        }
+    }
+
+    /// <summary>
+    /// Task 14 fix round 1 (I1): a crash between the rebind MUTATION and the consumption
+    /// COMMIT can never make the one-time approval reusable. The reservation is DURABLE
+    /// (persisted at TryReserve), so a restarted ledger reads a reserved-but-uncommitted
+    /// record as CRASH-BURNT: the burn is observable (CommitMisses), the record can never be
+    /// re-reserved, and a fresh nonce with a HIGHER identityGeneration cannot run a second
+    /// mutation over the same approval. A normal RELEASE persists the cleared reservation, so
+    /// a mutation-failed approval stays retryable across a restart (not burned).
+    /// </summary>
+    private static void Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("rereg-crash", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Bind at generation 7.
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            bind.IdentityGeneration = 7;
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            WatchV1EffectiveTuple tuple = harness.Publisher.LookupEffective("PC-001");
+            Expect(tuple != null, "the bind did not allocate a tuple");
+            long rev = tuple.EffectiveRev;
+
+            // ONE approval. The reservation is persisted DURABLY at TryReserve time.
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 300000);
+            Expect(approval != null, "the crash-window approval was not issued");
+            string reason;
+            WatchV1RebindReservation reservation = harness.Service.RebindApprovals.TryReserve("PC-001", "127.0.0.1", out reason);
+            Expect(reservation != null, "the crash-window reservation failed: " + reason);
+
+            // The MUTATION commits through the same publisher call RebindLocked makes - then
+            // the process "crashes" BEFORE the Commit: the reservation stays durable on disk.
+            WatchV1DeviceIdentity gen8 = new WatchV1DeviceIdentity("PC-001", "pc-001", "", "127.0.0.1", 0, 0, 8);
+            Expect(harness.Publisher.Rebind(gen8, harness.Definitions()).NoOp == false,
+                "the simulated crash mutation was a no-op");
+            WatchV1DeviceIdentity afterMutation = harness.Publisher.LookupBinding("PC-001");
+            Expect(afterMutation != null && afterMutation.IdentityGeneration == 8,
+                "the simulated crash mutation did not move the binding to generation 8");
+            // NO Commit - the crash.
+
+            // The RESTARTED ledger burns the reserved-but-uncommitted record: observable and
+            // never re-reservable.
+            WatchV1RebindApprovalLedger restarted = new WatchV1RebindApprovalLedger(
+                harness.RebindLedgerRoot, harness.Wall, null,
+                delegate(string deviceId) { return harness.Store.AuthHighWaterUnixMs(deviceId); });
+            Expect(restarted.IsUsable, "the crashed-out ledger did not recover its durable state");
+            Expect(restarted.CommitMisses >= 1,
+                "the crash-burnt reservation was not observable in CommitMisses");
+            string refuseReason;
+            Expect(restarted.TryReserve("PC-001", "127.0.0.1", out refuseReason) == null,
+                "a fresh ledger instance re-reserved a crash-burnt approval: " + refuseReason);
+            Expect(refuseReason == "consumed" || refuseReason == "missing" || refuseReason == "expired",
+                "the crash-burnt refusal carried an unexpected reason: " + refuseReason);
+
+            // A SECOND rebind at a HIGHER generation with FRESH nonce/requestId cannot reuse
+            // the same approval: 403 endpoint_forbidden, and the binding changed EXACTLY ONCE.
+            WatchTestRequest second = NextRebindRequest(harness, secret, "PC-001", 9, "", 0, "");
+            WatchHttpFreshIds(second);
+            WatchHttpResponse secondResponse = harness.SendPost(second, "127.0.0.1");
+            WatchAssertSigned(secondResponse, WatchRebindPathText, second, secret, 403);
+            Expect(secondResponse.BodyText.IndexOf("endpoint_forbidden", StringComparison.Ordinal) >= 0,
+                "the second rebind after the crash was refused with the wrong error");
+            WatchV1DeviceIdentity afterSecond = harness.Publisher.LookupBinding("PC-001");
+            Expect(afterSecond.IdentityGeneration == 8,
+                "the crash window allowed a second mutation of the binding: " + afterSecond.IdentityGeneration);
+            WatchV1EffectiveTuple tupleAfter = harness.Publisher.LookupEffective("PC-001");
+            Expect(tupleAfter.EffectiveRev >= rev,
+                "the second rebind attempt moved the tuple backwards");
+
+            // The burn is durable: ANOTHER restart neither revives nor double-counts it.
+            WatchV1RebindApprovalLedger third = new WatchV1RebindApprovalLedger(
+                harness.RebindLedgerRoot, harness.Wall, null,
+                delegate(string deviceId) { return harness.Store.AuthHighWaterUnixMs(deviceId); });
+            Expect(third.CommitMisses == restarted.CommitMisses,
+                "the second restart double-counted the crash burn");
+            Expect(third.TryReserve("PC-001", "127.0.0.1", out refuseReason) == null,
+                "a third instance re-reserved the crash-burnt approval");
+
+            // Contrast: a RELEASED (mutation-failed, never committed) reservation persists the
+            // CLEARED reservation, so the approval stays retryable across a restart - burned
+            // only by a commit-less crash, never by a release.
+            WatchV1RebindApproval released = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 300000);
+            Expect(released != null, "the release-contrast approval was not issued");
+            WatchV1RebindReservation hold = harness.Service.RebindApprovals.TryReserve("PC-001", "127.0.0.1", out reason);
+            Expect(hold != null, "the release-contrast reservation failed: " + reason);
+            harness.Service.RebindApprovals.Release(hold, "mutation-failed");
+            WatchV1RebindApprovalLedger afterRelease = new WatchV1RebindApprovalLedger(
+                harness.RebindLedgerRoot, harness.Wall, null,
+                delegate(string deviceId) { return harness.Store.AuthHighWaterUnixMs(deviceId); });
+            long missesAfterRelease = afterRelease.CommitMisses;
+            WatchV1RebindReservation retried = afterRelease.TryReserve("PC-001", "127.0.0.1", out reason);
+            Expect(retried != null,
+                "a released (not committed) reservation was burned by the restart: " + reason);
+            Expect(afterRelease.Commit(retried), "the released approval could not be committed after the restart");
+            Expect(afterRelease.CommitMisses == missesAfterRelease,
+                "the released-then-committed retry was counted as a crash burn");
+            EvidenceServerTests.Pass("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval");
         }
     }
 }

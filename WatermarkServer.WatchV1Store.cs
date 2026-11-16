@@ -1584,11 +1584,17 @@ public sealed class WatchV1CredentialStore
 //   2. Cap        - at most MaxOutstandingPerDevice outstanding (unconsumed,
 //      unexpired) approvals per device; the next Issue is REJECTED observably
 //      (CapRejections), never a silent RemoveAt(0) eviction.
-//   3. Mutation   - the rebind handler RESERVES, runs the rebind mutation,
-//      then COMMITS the consumption; a failed mutation RELEASES the
-//      reservation (MutationReleases) so the approval is never silently
-//      burnt. A crash between reserve and commit leaves the approval
-//      unconsumed on disk (fail closed for the approval, safe for no one).
+//   3. Mutation   - the rebind handler RESERVES (the reservation is DURABLE:
+//      persisted into the approval record at TryReserve time), runs the rebind
+//      mutation, then COMMITS the consumption atomically; a failed mutation
+//      RELEASES the reservation (persisting the CLEARED reservation, observable
+//      MutationReleases) so the approval is never silently burnt and stays
+//      retryable. A CRASH between the mutation and the commit leaves the
+//      reservation durable on disk: a restarted ledger reads a
+//      reserved-but-uncommitted record as CRASH-BURNT - it counts as observable
+//      CommitMisses, is persisted consumed, and can NEVER be re-reserved, so a
+//      fresh nonce with a HIGHER identityGeneration can never run a second
+//      mutation over the same one-time approval.
 //
 // A failed/unloadable ledger is FAIL-CLOSED: every Issue/TryReserve is
 // refused until the durable state recovers, and /api/watch/status shows
@@ -1791,10 +1797,13 @@ public sealed class WatchV1RebindApprovalLedger
     /// <summary>
     /// Reserve the device's one usable approval for the OBSERVED socket RemoteEndPoint: an
     /// unexpired, unconsumed, unreserved approval whose allowed endpoint covers the observed
-    /// peer. The reservation does NOT consume: the rebind handler runs the mutation first and
-    /// then Commits (spec 11.1 / Task 11 fix round 1 I2: a failed mutation Releases instead of
-    /// burning the approval). The refusal reason is low-cardinality (missing/expired/consumed/
-    /// endpoint-not-covered) and never carries identity.
+    /// peer. The reservation is DURABLE (persisted into the approval record, fix round 1 I1):
+    /// a crash after the rebind mutation but before the Commit leaves the reservation on disk,
+    /// and the restarted ledger burns that record (observable CommitMisses) instead of ever
+    /// re-reserving it. The reservation still does NOT consume on the live instance: the
+    /// rebind handler runs the mutation first and then Commits (a failed mutation Releases).
+    /// The refusal reason is low-cardinality (missing/expired/consumed/endpoint-not-covered)
+    /// and never carries identity.
     /// </summary>
     public WatchV1RebindReservation TryReserve(string deviceId, string observedIp, out string reason)
     {
@@ -1843,6 +1852,10 @@ public sealed class WatchV1RebindApprovalLedger
                 }
                 if (!EndpointCovers(record.Approval.AllowedEndpoint, observedIp)) continue;
                 record.Reserved = true;
+                // The reservation itself is durable (fix round 1 I1): a crash between the
+                // rebind mutation and the Commit leaves this record reserved on disk, and the
+                // restarted ledger burns it - the one-time approval can never be re-reserved.
+                PersistLocked();
                 reason = "";
                 return new WatchV1RebindReservation(deviceId, record.Approval.AllowedEndpoint,
                     record.Approval.ExpiresAtUnixMs, record);
@@ -1858,8 +1871,9 @@ public sealed class WatchV1RebindApprovalLedger
     /// <summary>
     /// Commit the consumption of the reserved approval AFTER the rebind mutation succeeded
     /// (the mutation-first order is the Task 11 fix-round atomicity fix). The reserved
-    /// approval is consumed and persisted; a missing/expired reservation records CommitMisses
-    /// (observable) and returns false - the mutation already happened, the anomaly is visible.
+    /// approval is consumed and persisted atomically together with the CLEARED reservation;
+    /// a missing/expired reservation records CommitMisses (observable) and returns false - the
+    /// mutation already happened, the anomaly is visible.
     /// </summary>
     public bool Commit(WatchV1RebindReservation reservation)
     {
@@ -1894,8 +1908,9 @@ public sealed class WatchV1RebindApprovalLedger
 
     /// <summary>
     /// Release the reservation after a FAILED rebind mutation: the approval is NOT consumed
-    /// (never a silent burn), the release is observable (MutationReleases), and the approval
-    /// stays usable for the retry.
+    /// (never a silent burn), the CLEARED reservation is persisted (so a restart treats the
+    /// approval as outstanding and retryable, never as crash-burnt), the release is observable
+    /// (MutationReleases), and the approval stays usable for the retry.
     /// </summary>
     public void Release(WatchV1RebindReservation reservation, string reason)
     {
@@ -1905,6 +1920,8 @@ public sealed class WatchV1RebindApprovalLedger
             Record record = reservation.ApprovalRecord as Record;
             if (record != null) record.Reserved = false;
             _mutationReleases++;   // low-cardinality, observable; the reason text is diagnostics-only
+            // Persist the CLEARED reservation together with the counter (fix round 1 I1): a
+            // restart reads the approval as plain outstanding, not as a crash reservation.
             PersistLocked();
         }
     }
@@ -1961,6 +1978,7 @@ public sealed class WatchV1RebindApprovalLedger
             throw new FormatException("rebind approval ledger header is invalid");
         }
         long nowMs = _clock.UtcNowUnixMs;
+        bool crashBurns = false;
         for (int i = 1; i < lines.Length; i++)
         {
             string line = lines[i];
@@ -1980,26 +1998,56 @@ public sealed class WatchV1RebindApprovalLedger
                 continue;
             }
             if (line[0] != 'A') throw new FormatException("rebind approval ledger record is invalid");
-            // A <deviceId> <allowedEndpoint> <expiresAtUnixMs> <consumed 0|1>
+            // A <deviceId> <allowedEndpoint> <expiresAtUnixMs> <consumed 0|1> <reserved 0|1>
             string[] fields = line.Split(' ');
-            if (fields.Length != 5) throw new FormatException("rebind approval ledger record fields are invalid");
+            if (fields.Length != 6) throw new FormatException("rebind approval ledger record fields are invalid");
             if (!WatchV1Ids.ValidIdentifier(fields[1])) throw new FormatException("rebind approval ledger deviceId is invalid");
             if (!ValidAllowedEndpoint(fields[2])) throw new FormatException("rebind approval ledger endpoint is invalid");
             long expiresAt = WatchV1StrictJson.Int64(fields[3]);
             bool consumed = fields[4] == "1";
+            bool reserved = fields[5] == "1";
             // Already-expired approvals are NOT carried across the restart (a restart that
             // skipped the window must still see them expired - and now it just sees them gone).
             // Consumed records age out with the window too (a replayed rebind then reads
             // "missing" - fail closed either way).
             if (expiresAt <= nowMs || expiresAt <= _timeHighWaterUnixMs) continue;
             if (consumed) continue;
-            List<Record> list;
-            if (!_byDevice.TryGetValue(fields[1], out list) || list == null)
+            if (reserved)
             {
-                list = new List<Record>(4);
-                _byDevice[fields[1]] = list;
+                // Fix round 1 (I1): a reserved-but-uncommitted record is a CRASH between the
+                // rebind mutation and the Commit - the reservation is durable precisely so this
+                // window can never make the one-time approval reusable. Burn it: observable
+                // CommitMisses, persisted consumed, never re-reservable.
+                WatchV1RebindApproval burnt = new WatchV1RebindApproval(fields[1], fields[2], expiresAt);
+                burnt.Consumed = true;
+                _consumed++;
+                _commitMisses++;
+                List<Record> list;
+                if (!_byDevice.TryGetValue(fields[1], out list) || list == null)
+                {
+                    list = new List<Record>(4);
+                    _byDevice[fields[1]] = list;
+                }
+                Record record = new Record(burnt);
+                record.Reserved = false;
+                list.Add(record);   // loaded consumed: ages out with the window, never re-reserved
+                crashBurns = true;
+                continue;
             }
-            list.Add(new Record(new WatchV1RebindApproval(fields[1], fields[2], expiresAt)));
+            List<Record> outstanding;
+            if (!_byDevice.TryGetValue(fields[1], out outstanding) || outstanding == null)
+            {
+                outstanding = new List<Record>(4);
+                _byDevice[fields[1]] = outstanding;
+            }
+            outstanding.Add(new Record(new WatchV1RebindApproval(fields[1], fields[2], expiresAt)));
+        }
+        if (crashBurns)
+        {
+            // Persist the burn + the observable counter IMMEDIATELY so a second restart can
+            // neither revive the record nor double-count it.
+            try { PersistLocked(); }
+            catch (Exception) { /* the in-memory state stays burned - fail closed for the approval */ }
         }
     }
 
@@ -2028,6 +2076,7 @@ public sealed class WatchV1RebindApprovalLedger
                     .Append(' ').Append(approval.AllowedEndpoint)
                     .Append(' ').Append(approval.ExpiresAtUnixMs.ToString(CultureInfo.InvariantCulture))
                     .Append(' ').Append(approval.Consumed ? '1' : '0')
+                    .Append(' ').Append(pair.Value[i].Reserved ? '1' : '0')
                     .Append('\n');
             }
         }
