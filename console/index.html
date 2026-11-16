@@ -1196,6 +1196,22 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
+    <div class="card" id="card-watchops">
+      <div class="card-title">Watch 实时策略状态 <span class="chip chip-evt-blue">v3.1 · 只读</span></div>
+      <div class="card-desc">每 30 秒只读拉取 <span class="inline-code">GET /api/watch/status</span>（管理员会话专用，设备密钥不可读）。展示当前默认策略生效 tuple（policyId / 版本 / SHA-256）、Watch 等待与调度延迟、版本降级轮询（未收敛设备）、identity-pending 设备、replay 持久化状态与 re-registration 审批台账。指标全部为低基数计数，不含 deviceId/用户名明细。<b>本视图只读：刷新不会触发任何策略下发。</b></div>
+      <div class="fleet-toolbar">
+        <div class="ft-cell"><button class="btn btn-sm" id="watchOpsRefreshBtn" onclick="refreshWatchStatus()">立即刷新</button></div>
+      </div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th style="width:32%">项目</th><th>当前值</th></tr></thead>
+          <tbody id="watchOpsBody">
+            <tr><td colspan="2" style="color:#8798ad;">尚未加载 —— 点击"立即刷新"或切换回本页签时拉取</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card" id="card-protect">
       <div class="card-title">终端防护模型 (不可轻易终止 / 无感知运行)</div>
       <div class="card-desc">三角互护架构：任何一环被终止都会被其余环节秒级复活，并上报防篡改告警。</div>
@@ -1565,6 +1581,59 @@ table.data tr:hover td { background: #f8fbff; }
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
     if (name === "policy") renderPreview();
     if (name === "logs") { refreshLogs(); }   // v2.27: 运行日志页签打开即刷新(手动操作, 不受自动刷新开关限制)
+    if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
+  };
+
+  /* ── v3.1 Task 14: Watch 实时策略状态 (只读) ──
+     GET /api/watch/status (管理员会话专用)。本视图只读: 只发起 GET 请求, 绝不
+     dispatch 任何策略 mutation (无 upsert/savePolicy/回滚); 指标全部低基数, 无
+     deviceId/用户名。服务端未启用 Watch v1 时 /api/watch/status 仍返回 (v1Open=false),
+     未登录时由统一 401 处理跳登录。 */
+  var _watchOpsLoading = false;
+  window.refreshWatchStatus = function () {
+    if (_watchOpsLoading) return;   // 在途去重 (api() 只合并 GET, 这里再挡一层手动连点)
+    _watchOpsLoading = true;
+    api("GET", "/api/watch/status", null, function (err, data) {
+      _watchOpsLoading = false;
+      var body = $("watchOpsBody");
+      if (!body) return;
+      if (err || !data || !data.success) {
+        body.innerHTML = '<tr><td colspan="2" style="color:#c0392b;">Watch 状态加载失败: 服务器为旧版本或会话已过期</td></tr>';
+        return;
+      }
+      var rows = [];
+      function row(label, value) { rows.push('<tr><td style="color:#3c4a5c;font-weight:700;">' + label + '</td><td>' + value + "</td></tr>"); }
+      function num(v, suffix) { return (v === null || v === undefined ? "0" : String(v)) + (suffix || ""); }
+      var e = data.effective || {};
+      row("当前生效 tuple (默认策略)", esc(String(e.policyId || "")) + " · rev <b>" + esc(String(e.effectiveRev || "0")) + "</b> · " + esc(String(e.effectiveHash || "")));
+      var w = data.watch || {};
+      row("Watch v1 admission", w.v1Open ? "开启 (设备 HMAC 认证)" : "关闭 (全部设备走 legacy 通道)");
+      row("heartbeatV1Enabled", w.heartbeatV1Enabled
+        ? ("开启 · canary 批内 " + num(w.heartbeatV1DeviceCount) + " 台 · 基础周期 " + num(w.heartbeatV1IntervalMs) + " ms")
+        : "关闭 (所有响应省略 heartbeatIntervalMs)");
+      row("等待中 Watch (pendingDevices)", num(w.pendingDevices) + " 台 · 写出中 " + num(w.inFlightWrites));
+      row("调度延迟 (schedulerLag)", "最近 " + num(w.schedulerLagLastMs) + " ms · 峰值 " + num(w.schedulerLagMaxMs) + " ms");
+      var p = data.publish || {};
+      row("发布代数 (generation)", num(p.generation) + " · 观察者故障 " + num(p.observerFaults));
+      var r = data.replay || {};
+      row("replay 持久化", r.admissionUsable ? "正常 (durable admission)" : "不可用 (v1 admission 已停止)");
+      var h = data.heartbeat || {};
+      row("认证心跳报告", "接受 " + num(h.reportsAccepted) + " · applied 更新 " + num(h.appliedUpdates)
+        + " · 诊断 " + num(h.reportsFenced) + " · 周期钳制修正 " + num(h.intervalCorrections));
+      var f = data.fleet || {};
+      row("identity-pending 设备", num(f.identityPendingDevices) + " 台");
+      row("版本降级轮询 (未收敛设备)", num(f.notConvergedDevices) + " 台 · v1 上报 " + num(f.v1ReportedDevices) + " · 完整 bundle " + num(f.watchBundles));
+      var a = data.approvals || {};
+      row("re-registration 审批台账", (a.usable ? "正常" : "<b style='color:#c0392b;'>不可用 (全部 rebind 已拒绝)</b>")
+        + " · 活跃 " + num(a.activeCount) + " / 已消耗 " + num(a.consumed)
+        + " · 拒绝 " + num(a.refusals) + " · 上限拒绝 " + num(a.capRejections)
+        + " · 变更失败归还 " + num(a.mutationReleases));
+      var res = data.resources || {};
+      row("服务端资源 (参考值)", "线程 " + num(res.threads) + " · 线程池可用 " + num(res.threadPoolAvailable)
+        + " · 工作集 " + num(Math.round((res.workingSetBytes || 0) / 1048576)) + " MB · GC " + num(res.gcCollections)
+        + " <span style='color:#8798ad;'>(fd/容量证据以 Task 15 实测为准)</span>");
+      body.innerHTML = rows.join("");
+    });
   };
 
   /* ── v3.0 可折叠卡片: 标题点击折叠/展开, 状态记忆在 localStorage(ng_card_state) ──
@@ -5680,6 +5749,14 @@ table.data tr:hover td { background: #f8fbff; }
     // v2.27: 运行日志独立 10 秒轮询(仅页签激活+页面可见), 不与 tick/auditTick/clientErrTick 耦合
     if ($("logDate") && !$("logDate").value) $("logDate").value = logToday();   // IE8 无 placeholder/date 控件, 预填当天
     window.setInterval(logTick, LOG_AUTO_MS);
+    // v3.1 Task 14: Watch 只读状态 30 秒轮询(仅部署页签激活+页面可见); 只 GET, 不触发策略下发
+    window.setInterval(function () {
+      try {
+        if (pageHidden()) return;
+        var sec = $("tab-deploy");
+        if (sec && String(sec.className || "").indexOf("active") >= 0) refreshWatchStatus();
+      } catch (e) {}
+    }, 30000);
     if (document.addEventListener) {
       document.addEventListener("visibilitychange", logOnShow, false);
     } else if (document.attachEvent) {

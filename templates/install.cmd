@@ -28,6 +28,13 @@ echo %* | findstr /i /c:"/user" >nul 2>&1
 if not errorlevel 1 set "USERMODE=1"
 echo %* | findstr /i /c:"/elevated" >nul 2>&1
 if not errorlevel 1 set "ELEVATED=1"
+rem Task 14: standalone Watch v1 provisioning / downgrade modes (admin only).
+set "PROVISION_WATCH=0"
+echo %* | findstr /i /c:"/provision-watch" >nul 2>&1
+if not errorlevel 1 set "PROVISION_WATCH=1"
+set "DOWNGRADE_WATCH=0"
+echo %* | findstr /i /c:"/downgrade-watch" >nul 2>&1
+if not errorlevel 1 set "DOWNGRADE_WATCH=1"
 set "MODE=interactive"
 if "!SILENT!"=="1" set "MODE=silent"
 :: v3.0: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
@@ -129,6 +136,9 @@ exit /b 0
 :USER_BODY_CONT
 
 :ADMIN_OK
+rem Task 14: standalone provisioning/downgrade modes - admin was verified above.
+if "!PROVISION_WATCH!"=="1" goto :WATCH_PROVISION
+if "!DOWNGRADE_WATCH!"=="1" goto :WATCH_DOWNGRADE
 
 :: -- 执行主体: 静默=只写日志; 交互=写日志并同步打印到屏幕 --
 set "BODYLBL=:BODY"
@@ -586,3 +596,139 @@ echo    请让系统管理员在本机双击 install.cmd (或右键"以管理员身份运行") 重新安装
 echo    管理员模式会覆盖本用户模式安装。
 echo ==================================================================
 exit /b 0
+
+
+rem ================= Task 14 Watch v1 provisioning (admin only) =================
+rem Invoke: install.cmd /provision-watch
+rem The device secret arrives OUT OF BAND through the environment:
+rem   NG_WATCH_DEVICE_ID / NG_WATCH_KEY_ID / NG_WATCH_DEVICE_SECRET
+rem   (NG_WATCH_DEVICE_SECRET is hex REG_SZ, at least 32 bytes = 256 bits).
+rem The PUBLIC package never contains a device secret. This block writes the
+rem credentials ONLY into the dedicated HKLM\SOFTWARE\NetGuard\WatchV1Credentials
+rem subkey, hardened to SYSTEM/Administrators (normal users cannot read the
+rem secret). The NetGuard ROOT key is NEVER hardened here: normal users keep
+rem reading PolicyCache. The secret value is never echoed to the log.
+:WATCH_PROVISION
+if "!USERMODE!"=="1" (
+    echo [X] /provision-watch needs admin/SYSTEM. Watch mode needs the SYSTEM service.
+    exit /b 10
+)
+if not defined NG_WATCH_DEVICE_ID (
+    echo [X] NG_WATCH_DEVICE_ID is not set. Provision it out of band.
+    exit /b 11
+)
+if not defined NG_WATCH_KEY_ID (
+    echo [X] NG_WATCH_KEY_ID is not set.
+    exit /b 11
+)
+if not defined NG_WATCH_DEVICE_SECRET (
+    echo [X] NG_WATCH_DEVICE_SECRET is not set (hex, at least 32 bytes = 256 bits).
+    exit /b 11
+)
+for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "NG_INSTALL_PATH=%%B"
+if not defined NG_INSTALL_PATH (
+    echo [X] InstallPath is not registered - run the admin install first.
+    exit /b 11
+)
+if not exist "!NG_INSTALL_PATH!\!NG_SERVICE!" (
+    echo [X] The installed service was not found: !NG_INSTALL_PATH!\!NG_SERVICE!
+    exit /b 11
+)
+set "WATCH_AUDIT=!NG_INSTALL_PATH!\audit"
+rem (1) the dedicated credential subkey: values ONLY from the environment, then the
+rem     hardened ACL (regini [1 17] = Administrators full + SYSTEM full; normal
+rem     users get NO entry, so they cannot read the secret).
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceId /t REG_SZ /d "%NG_WATCH_DEVICE_ID%" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchKeyId /t REG_SZ /d "%NG_WATCH_KEY_ID%" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceSecret /t REG_SZ /d "%NG_WATCH_DEVICE_SECRET%" /f >nul 2>&1
+set "WATCH_REGINI=%TEMP%\ng_watch_creds_acl.txt"
+> "!WATCH_REGINI!" echo \Registry\Machine\SOFTWARE\NetGuard\WatchV1Credentials [1 17]
+regini "!WATCH_REGINI!" >nul 2>&1
+if errorlevel 1 (
+    echo [WARN] The WatchV1Credentials subkey ACL hardening failed - a normal user
+    echo        may still read the secret. Fix the ACL manually before enabling Watch.
+)
+del /q "!WATCH_REGINI!" >nul 2>&1
+rem (2) BOTH capability markers must prove protocol 2 (the plaintext identity wire)
+rem     BEFORE the enablement flag is set - old protocol-1 consumers would freeze
+rem     on the new wire, so a partial bundle stays Legacy.
+set "WATCH_MARKERS_BAD=0"
+for %%F in ("watch_v1_guard.cap" "watch_v1_overlay.cap") do if not exist "!WATCH_AUDIT!\%%~F" set "WATCH_MARKERS_BAD=1"
+if "!WATCH_MARKERS_BAD!"=="1" (
+    echo [X] The Guard/Overlay capability markers are missing. Start the NEW
+    echo     Guard and Overlay once first so they publish their markers, then retry.
+    exit /b 12
+)
+findstr /c:"policyWatchV1 2 guard" "!WATCH_AUDIT!\watch_v1_guard.cap" >nul 2>&1
+if errorlevel 1 (
+    echo [X] The Guard capability marker does not prove protocol 2 (identity wire).
+    echo     Upgrade Guard to the new build and start it once, then retry.
+    exit /b 12
+)
+findstr /c:"policyWatchV1 2 overlay" "!WATCH_AUDIT!\watch_v1_overlay.cap" >nul 2>&1
+if errorlevel 1 (
+    echo [X] The Overlay capability marker does not prove protocol 2 (identity wire).
+    echo     Upgrade Overlay to the new build and start it once, then retry.
+    exit /b 12
+)
+rem (3) the enablement flag: the Service bundle gate reads it; this script NEVER
+rem     starts Watch mode by itself.
+reg add "HKLM\SOFTWARE\NetGuard" /v WatchV1BundleEnabled /t REG_SZ /d "1" /f >nul 2>&1
+rem (4) restart the WHOLE bundle: the Service re-evaluates the gate on start, the
+rem     new Guard/Overlay resolve Watch mode from the fresh v1 wire on their start.
+rem     Never leave a running old Guard/Overlay on its own channels (no dual channel).
+call :WATCH_RESTART_BUNDLE
+echo [OK] Watch v1 enabled: credentials provisioned into the hardened subkey,
+echo     WatchV1BundleEnabled=1 set, Service + Guard + Overlay restarted as one bundle.
+exit /b 0
+
+rem ================= Task 14 Watch v1 downgrade (admin only) =================
+rem Invoke: install.cmd /downgrade-watch
+rem Clears the enablement flag, DELETES both capability markers (a stale
+rem re-enable can never pass the gate over stale markers) and restarts the
+rem whole bundle: the Service returns to the legacy 30 s pull and Guard/Overlay
+rem resolve Legacy from the legacy wire on their next start. The server/client
+rem revisions and high-water marks NEVER roll back.
+:WATCH_DOWNGRADE
+if "!USERMODE!"=="1" (
+    echo [X] /downgrade-watch needs admin/SYSTEM.
+    exit /b 10
+)
+for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "NG_INSTALL_PATH=%%B"
+if not defined NG_INSTALL_PATH (
+    echo [X] InstallPath is not registered - run the admin install first.
+    exit /b 11
+)
+set "WATCH_AUDIT=!NG_INSTALL_PATH!\audit"
+rem (1) clear the enablement flag FIRST: the Service gate never re-enables while
+rem     the flag is off.
+reg delete "HKLM\SOFTWARE\NetGuard" /v WatchV1BundleEnabled /f >nul 2>&1
+rem (2) invalidate BOTH capability markers: a later WatchV1BundleEnabled re-set
+rem     must fail the gate until fresh protocol-2 consumers publish them again.
+del /q "!WATCH_AUDIT!\watch_v1_guard.cap" >nul 2>&1
+del /q "!WATCH_AUDIT!\watch_v1_overlay.cap" >nul 2>&1
+rem (3) restart the whole bundle back onto the legacy channels.
+call :WATCH_RESTART_BUNDLE
+echo [OK] Watch v1 downgraded: WatchV1BundleEnabled cleared, capability markers
+echo     deleted, Service + Guard + Overlay restarted on the legacy channels.
+exit /b 0
+
+rem ================= Task 14 whole-bundle restart (internal) =================
+rem Stops the Service and kills Guard/Overlay, then starts all three again as
+rem ONE bundle: the enable order is markers confirmed, flag set, whole-group
+rem restart (never a dual-channel window), and the downgrade order is flag
+rem cleared, markers invalidated, whole-group restart.
+:WATCH_RESTART_BUNDLE
+sc stop "!NG_SVCNAME!" >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
+taskkill /f /im "!NG_GUARD!" >nul 2>&1
+taskkill /f /im "!NG_SERVICE!" >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+sc config "!NG_SVCNAME!" binPath= "\"!NG_INSTALL_PATH!\!NG_SERVICE!\"" start= auto >nul 2>&1
+sc start "!NG_SVCNAME!" >nul 2>&1
+ping -n 2 127.0.0.1 >nul
+start "" "!NG_INSTALL_PATH!\!NG_OVERLAY!"
+start "" "!NG_INSTALL_PATH!\!NG_GUARD!"
+ping -n 4 127.0.0.1 >nul
+goto :eof

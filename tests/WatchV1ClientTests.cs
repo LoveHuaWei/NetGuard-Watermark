@@ -83,6 +83,9 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Heartbeat_ProcessIdentitySharedAcrossChannels", "Heartbeat", Heartbeat_ProcessIdentitySharedAcrossChannels));
         tests.Add(new TestEntry("Heartbeat_ConnectionPolicyRaisesServicePointCapacity", "Heartbeat", Heartbeat_ConnectionPolicyRaisesServicePointCapacity));
         tests.Add(new TestEntry("Heartbeat_MissingAfterNegotiationRetainsInterval", "Heartbeat", Heartbeat_MissingAfterNegotiationRetainsInterval));
+        // Task 14 (Watch v1): provisioning, mixed-version rollout and operations views.
+        tests.Add(new TestEntry("Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy", "Rollout", Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy));
+        tests.Add(new TestEntry("Provisioning_CredentialsStayInHardenedSubkeyNotRootKey", "Rollout", Provisioning_CredentialsStayInHardenedSubkeyNotRootKey));
         return tests;
     }
 
@@ -5006,5 +5009,265 @@ internal static class WatchV1ClientTests
             }
         }
         return 0;
+    }
+
+    // --- Task 14: provisioning, mixed-version rollout and operations views (suite Rollout) ---
+
+    /// <summary>Locates a repository source file from the running test assembly (walks up to the repo root).</summary>
+    private static string RepoFile(string relativeName)
+    {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        for (int i = 0; i < 8; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "version.txt"))
+                && File.Exists(Path.Combine(dir, "WatermarkServer.cs")))
+                return Path.Combine(dir, relativeName);
+            DirectoryInfo parent = Directory.GetParent(dir);
+            if (parent == null) break;
+            dir = parent.FullName;
+        }
+        throw new Exception("repository root not found from " + AppDomain.CurrentDomain.BaseDirectory);
+    }
+
+    /// <summary>
+    /// Task 14: the unsigned-404 old-server exit belongs to the FIRST migration with
+    /// allowLegacyInitial ONLY. A fresh device without allowLegacy treats the same 404 as a
+    /// bounded v1 failure, and an ESTABLISHED v1 device never downgrades on unsigned 404/401 -
+    /// the trusted ready policy and the watch high-water are never lowered.
+    /// </summary>
+    private static void Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy()
+    {
+        // (a) FRESH device + allowLegacyInitial: the FIRST unsigned 404 enters Legacy; the
+        // supervisor stops issuing v1 policy requests and never writes a v1 cache state.
+        SupervisorFixture allowLegacy = new SupervisorFixture(true, false);
+        SeedIdentity(allowLegacy, SupIdentity("user-a", 1, 100, 5));
+        allowLegacy.Supervisor.Start();
+        Expect(allowLegacy.Wire.Requests.Count == 1, "the fresh allowLegacy device did not start a v1 watch");
+        allowLegacy.Wire.Requests[0].Complete(UnsignedError(AttemptOf(allowLegacy, 0), 404, "route_unavailable"));
+        Expect(allowLegacy.Supervisor.State == WatchV1SupervisorState.Legacy,
+            "the first unsigned 404 with allowLegacyInitial did not enter Legacy");
+        int legacyRequests = allowLegacy.Wire.Requests.Count;
+        allowLegacy.Uptime.Ms += 120000;
+        FireScheduler(allowLegacy);
+        allowLegacy.Supervisor.OnIdentityChanged();
+        Expect(allowLegacy.Wire.Requests.Count == legacyRequests,
+            "the Legacy supervisor kept issuing v1 policy requests");
+        // The legacy entry NEVER fabricates a v1 tuple: the local cache may hold the
+        // legal identity-pending SafeBaseline (OnIdentityChanged keeps fencing), but no
+        // READY v1 tuple and no watch high-water ever appear.
+        WatchV1CacheSnapshot legacyCache = VerifiedCache(allowLegacy);
+        Expect(legacyCache == null
+            || (legacyCache.State != WatchV1CacheState.Ready && legacyCache.HighWaterRev == 0),
+            "the legacy entry fabricated a v1 ready tuple/high-water: "
+            + (legacyCache == null ? "<null>" : legacyCache.State.ToString() + "/" + legacyCache.Source));
+        allowLegacy.Supervisor.Stop();
+
+        // (b) FRESH device WITHOUT allowLegacy (the production default): the same unsigned 404 is
+        // a bounded v1 network failure - NEVER a legacy entry.
+        SupervisorFixture noLegacy = NewSupervisorFixture();
+        SeedIdentity(noLegacy, SupIdentity("user-a", 1, 100, 5));
+        noLegacy.Supervisor.Start();
+        Expect(noLegacy.Wire.Requests.Count == 1, "the fresh device did not start a v1 watch");
+        noLegacy.Wire.Requests[0].Complete(UnsignedError(AttemptOf(noLegacy, 0), 404, "route_unavailable"));
+        Expect(noLegacy.Supervisor.State != WatchV1SupervisorState.Legacy,
+            "an unsigned 404 moved a non-allowLegacy device into Legacy");
+        for (int i = 0; i < 3; i++)
+        {
+            FireScheduler(noLegacy);
+            int index = noLegacy.Wire.Requests.Count - 1;
+            Expect(noLegacy.Wire.Requests.Count > 0, "the bounded v1 chain stopped issuing attempts");
+            noLegacy.Wire.Requests[index].Complete(UnsignedError(AttemptOf(noLegacy, index), 404, "route_unavailable"));
+            Expect(noLegacy.Supervisor.State != WatchV1SupervisorState.Legacy,
+                "repeated unsigned 404s downgraded a non-allowLegacy device into Legacy");
+        }
+        // A fresh device starts in the IdentityPending flow; repeated unsigned 404s keep the
+        // bounded v1 chain (IdentityPending / VersionFallback) - NEVER a legacy entry.
+        Expect(noLegacy.Supervisor.State == WatchV1SupervisorState.IdentityPending
+            || noLegacy.Supervisor.State == WatchV1SupervisorState.VersionFallback,
+            "the non-allowLegacy device left the bounded v1 chain: "
+            + noLegacy.Supervisor.State.ToString() + " requests=" + noLegacy.Wire.Requests.Count.ToString());
+        WatchV1CacheSnapshot noLegacyCache = VerifiedCache(noLegacy);
+        Expect(noLegacyCache == null
+            || (noLegacyCache.State != WatchV1CacheState.Ready && noLegacyCache.HighWaterRev == 0),
+            "the unsigned failures fabricated a v1 ready tuple/high-water");
+        noLegacy.Supervisor.Stop();
+
+        // (c) ESTABLISHED v1 trust: unsigned 404 AND unsigned 401 never downgrade; the trusted
+        // ready policy and the watch high-water survive (rev/high-water 不回降).
+        SupervisorFixture established = new SupervisorFixture(true, false);
+        SeedIdentity(established, SupIdentity("user-a", 1, 100, 5));
+        established.Supervisor.Start();
+        established.Wire.Requests[0].Complete(Signed200(AttemptOf(established, 0),
+            CallOf(established, 0), TransportWallBase, "pol-ready-01", 41));
+        Expect(established.Supervisor.State == WatchV1SupervisorState.Watching,
+            "the seed 200 did not reach Watching");
+        WatchV1CacheSnapshot ready = VerifiedCache(established);
+        Expect(ready.State == WatchV1CacheState.Ready && ready.HighWaterRev == 41,
+            "the seed 200 did not establish the watch high-water");
+        for (int i = 0; i < 3; i++)
+        {
+            FireScheduler(established);
+            int index = established.Wire.Requests.Count - 1;
+            established.Wire.Requests[index].Complete(UnsignedError(AttemptOf(established, index), 404, "route_unavailable"));
+            Expect(established.Supervisor.State != WatchV1SupervisorState.Legacy,
+                "an unsigned 404 downgraded an ESTABLISHED v1 device into Legacy");
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            FireScheduler(established);
+            int index = established.Wire.Requests.Count - 1;
+            established.Wire.Requests[index].Complete(UnsignedError(AttemptOf(established, index), 401, "unknown_key"));
+            Expect(established.Supervisor.State != WatchV1SupervisorState.Legacy,
+                "an unsigned 401 downgraded an ESTABLISHED v1 device into Legacy");
+        }
+        WatchV1CacheSnapshot afterFailures = VerifiedCache(established);
+        Expect(afterFailures.State == WatchV1CacheState.Ready
+            && afterFailures.HighWaterRev == 41
+            && string.Equals(afterFailures.PolicyId, "pol-ready-01", StringComparison.Ordinal),
+            "the unsigned failures lowered the trusted rev/high-water");
+        established.Supervisor.Stop();
+        Console.WriteLine("PASS Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy");
+    }
+
+    /// <summary>
+    /// A fake credential subkey: the values the production registry reader would return.
+    /// </summary>
+    private sealed class FakeSubkeyReader : IWatchV1CredentialSubkeyReader
+    {
+        internal bool SubkeyExists = true;
+        internal Dictionary<string, string> Values = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        public bool TryReadValue(string valueName, out string text)
+        {
+            text = null;
+            if (!SubkeyExists) return false;
+            return Values.TryGetValue(valueName, out text);
+        }
+    }
+
+    /// <summary>
+    /// Task 14: the provisioned device credentials live ONLY in the dedicated
+    /// HKLM\SOFTWARE\NetGuard\WatchV1Credentials subkey under the EXACT value names; a missing
+    /// subkey, a missing value or a partial triple is NeedsProvisioning (TryRead null); the
+    /// secret is at least 256 bits; the provider never writes, and the root key's WatchV1Identity
+    /// record stays a different, non-credential value.
+    /// </summary>
+    private static void Provisioning_CredentialsStayInHardenedSubkeyNotRootKey()
+    {
+        // The exact contract.
+        Expect(WatchV1CredentialProvider.CredentialSubKeyName == "WatchV1Credentials",
+            "the credential subkey name changed");
+        Expect(WatchV1CredentialProvider.DeviceIdValueName == "WatchDeviceId",
+            "the device id value name changed");
+        Expect(WatchV1CredentialProvider.KeyIdValueName == "WatchKeyId",
+            "the key id value name changed");
+        Expect(WatchV1CredentialProvider.DeviceSecretValueName == "WatchDeviceSecret",
+            "the device secret value name changed");
+        Expect(WatchV1CredentialProvider.MinSecretBytes == 32,
+            "the minimum device secret is no longer 256 bits");
+
+        byte[] secret = Secret();
+        string secretHex = Hex(secret);
+        Expect(secret.Length >= 32, "the fixture secret is under 256 bits");
+
+        // (a) A missing SUBKEY is NeedsProvisioning.
+        FakeSubkeyReader missing = new FakeSubkeyReader();
+        missing.SubkeyExists = false;
+        Expect(new WatchV1CredentialProvider(missing).TryRead() == null,
+            "a missing credential subkey provisioned a credential");
+
+        // (b) Missing / partial / empty values fail closed to null (NEVER a weaker usable secret).
+        FakeSubkeyReader empty = new FakeSubkeyReader();
+        Expect(new WatchV1CredentialProvider(empty).TryRead() == null,
+            "an empty subkey provisioned a credential");
+        FakeSubkeyReader deviceIdOnly = new FakeSubkeyReader();
+        deviceIdOnly.Values[WatchV1CredentialProvider.DeviceIdValueName] = "PC-001";
+        Expect(new WatchV1CredentialProvider(deviceIdOnly).TryRead() == null,
+            "a deviceId-only subkey provisioned a credential");
+        FakeSubkeyReader deviceAndKey = new FakeSubkeyReader();
+        deviceAndKey.Values[WatchV1CredentialProvider.DeviceIdValueName] = "PC-001";
+        deviceAndKey.Values[WatchV1CredentialProvider.KeyIdValueName] = "key-001";
+        Expect(new WatchV1CredentialProvider(deviceAndKey).TryRead() == null,
+            "a subkey without the secret provisioned a credential");
+        FakeSubkeyReader emptySecret = new FakeSubkeyReader();
+        emptySecret.Values[WatchV1CredentialProvider.DeviceIdValueName] = "PC-001";
+        emptySecret.Values[WatchV1CredentialProvider.KeyIdValueName] = "key-001";
+        emptySecret.Values[WatchV1CredentialProvider.DeviceSecretValueName] = "";
+        Expect(new WatchV1CredentialProvider(emptySecret).TryRead() == null,
+            "an empty secret provisioned a credential");
+
+        // (c) A malformed hex or an under-256-bit secret reads as MISSING (fail closed).
+        FakeSubkeyReader badHex = new FakeSubkeyReader();
+        badHex.Values[WatchV1CredentialProvider.DeviceIdValueName] = "PC-001";
+        badHex.Values[WatchV1CredentialProvider.KeyIdValueName] = "key-001";
+        badHex.Values[WatchV1CredentialProvider.DeviceSecretValueName] = "zz" + secretHex.Substring(2);
+        Expect(new WatchV1CredentialProvider(badHex).TryRead() == null,
+            "a malformed hex secret provisioned a credential");
+        FakeSubkeyReader shortSecret = new FakeSubkeyReader();
+        shortSecret.Values[WatchV1CredentialProvider.DeviceIdValueName] = "PC-001";
+        shortSecret.Values[WatchV1CredentialProvider.KeyIdValueName] = "key-001";
+        shortSecret.Values[WatchV1CredentialProvider.DeviceSecretValueName] = secretHex.Substring(0, 32);
+        Expect(new WatchV1CredentialProvider(shortSecret).TryRead() == null,
+            "a 128-bit secret provisioned a credential");
+
+        // (d) The valid triple: the credential carries the trimmed ids and the exact secret.
+        FakeSubkeyReader valid = new FakeSubkeyReader();
+        valid.Values[WatchV1CredentialProvider.DeviceIdValueName] = "  PC-001  ";
+        valid.Values[WatchV1CredentialProvider.KeyIdValueName] = " key-001 ";
+        valid.Values[WatchV1CredentialProvider.DeviceSecretValueName] = " " + secretHex + " ";
+        WatchV1Credential credential = new WatchV1CredentialProvider(valid).TryRead();
+        Expect(credential != null, "the valid triple did not provision a credential");
+        Expect(credential.DeviceId == "PC-001" && credential.KeyId == "key-001",
+            "the provisioned ids were not trimmed");
+        Expect(credential.Secret.Length == secret.Length, "the provisioned secret length changed");
+        for (int i = 0; i < secret.Length; i++)
+            Expect(credential.Secret[i] == secret[i], "the provisioned secret bytes changed at " + i);
+
+        // (e) Root-key isolation: the root key's identity record stays a DIFFERENT value name and
+        // the provider's read path opens ONLY the dedicated subkey (read-only, never a write).
+        Expect(WatchV1RegistryIdentityStore.ValueName == "WatchV1Identity",
+            "the root-key identity record is not the WatchV1Identity value");
+        Expect(WatchV1RegistryIdentityStore.ValueName != WatchV1CredentialProvider.DeviceIdValueName
+            && WatchV1RegistryIdentityStore.ValueName != WatchV1CredentialProvider.KeyIdValueName
+            && WatchV1RegistryIdentityStore.ValueName != WatchV1CredentialProvider.DeviceSecretValueName,
+            "the root-key identity record collides with a credential value name");
+
+        // (f) Source locks: the provider opens the subkey READ-ONLY and the registry reader never
+        // creates or writes keys; the installer hardens ONLY the subkey (never the NetGuard root).
+        string source = File.ReadAllText(RepoFile("WatermarkService.WatchV1.cs"), Encoding.UTF8);
+        Expect(source.IndexOf("Registry.LocalMachine.OpenSubKey(", StringComparison.Ordinal) >= 0
+            && source.IndexOf("NgStorage.RegistryKeyPath + \"\\\\\" + WatchV1CredentialProvider.CredentialSubKeyName", StringComparison.Ordinal) >= 0,
+            "the credential provider no longer opens the dedicated subkey");
+        int providerAt = source.IndexOf("public sealed class WatchV1CredentialProvider", StringComparison.Ordinal);
+        Expect(providerAt >= 0, "the credential provider was not found in the shared source");
+        int providerEnd = source.IndexOf("public sealed class WatchV1RegistryTimeStore", StringComparison.Ordinal);
+        Expect(providerEnd > providerAt, "the credential provider region could not be bounded");
+        string providerSource = source.Substring(providerAt, providerEnd - providerAt);
+        Expect(providerSource.IndexOf("CreateSubKey", StringComparison.Ordinal) < 0,
+            "the credential provider creates registry keys");
+        Expect(providerSource.IndexOf("SetValue", StringComparison.Ordinal) < 0,
+            "the credential provider writes registry values");
+
+        string install = File.ReadAllText(RepoFile("templates\\install.cmd"), Encoding.UTF8);
+        Expect(install.IndexOf("SOFTWARE\\NetGuard\\WatchV1Credentials", StringComparison.Ordinal) >= 0,
+            "the installer does not harden the WatchV1Credentials subkey");
+        Expect(install.IndexOf("[1 17]", StringComparison.Ordinal) >= 0,
+            "the installer does not restrict the subkey ACL to Administrators+SYSTEM");
+        Expect(install.ToLowerInvariant().IndexOf("regini", StringComparison.Ordinal) >= 0,
+            "the installer does not apply the subkey ACL through regini");
+        // The regini SCRIPT CONTENT hardens ONLY the subkey (never the NetGuard root: normal
+        // users must keep reading PolicyCache); the regini INVOCATION line only feeds the temp
+        // script file and carries no key name.
+        string[] lines = install.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (line.ToLowerInvariant().IndexOf("regini", StringComparison.Ordinal) < 0) continue;
+            if (line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;   // comment lines
+            if (line.IndexOf("WATCH_REGINI", StringComparison.Ordinal) >= 0) continue;   // the invocation
+            Expect(line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0,
+                "the installer hardened a registry key other than the WatchV1Credentials subkey: " + line);
+        }
+        Console.WriteLine("PASS Provisioning_CredentialsStayInHardenedSubkeyNotRootKey");
     }
 }

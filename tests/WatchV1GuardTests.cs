@@ -80,6 +80,15 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Bundle_PublishesCapabilityMarkerInLegacyMode", "Bundle", Bundle_PublishesCapabilityMarkerInLegacyMode));
         tests.Add(new TestEntry("Bundle_FreshStartActivationOrderHasNoCircularWait", "Bundle",
             Bundle_FreshStartActivationOrderHasNoCircularWait));
+        // Task 14 (Watch v1): the identity wire, the protocol-2 bundle gate and the downgrade flow.
+        tests.Add(new TestEntry("Bundle_IdentityMismatchUsesSafeBaseline", "Bundle",
+            Bundle_IdentityMismatchUsesSafeBaseline));
+        tests.Add(new TestEntry("Rollout_RequiresIdentityWireCapableConsumersBeforeEnable", "Bundle",
+            Rollout_RequiresIdentityWireCapableConsumersBeforeEnable));
+        tests.Add(new TestEntry("Rollout_EnableRestartsWholeBundle", "Bundle",
+            Rollout_EnableRestartsWholeBundle));
+        tests.Add(new TestEntry("Rollout_DowngradeInvalidatesConsumerMarkers", "Bundle",
+            Rollout_DowngradeInvalidatesConsumerMarkers));
         return tests;
     }
 
@@ -152,6 +161,13 @@ internal static class WatchV1GuardTests
     private static void WriteReadyWire(IWatchV1PolicyCacheStore store, WatchV1Identity identity,
         string policyId, long rev, string kv)
     {
+        // Task 14: the wire carries the plaintext identity; the fixture consumer resolves the
+        // SAME local identity (the production consumer compares against the real session).
+        WatchV1ConsumerIdentity.UsernameOverride = delegate
+        {
+            return WatchV1ConsumerIdentity.NormalizeUsername(identity.Username);
+        };
+        WatchV1ConsumerIdentity.SessionIdOverride = delegate { return identity.SessionId; };
         WatchV1CacheWriteResult result = NewWriter(store).WriteReady(
             policyId, rev, HashOf(policyId), kv, identity, "10.1.1.1", "watch");
         Expect(result == WatchV1CacheWriteResult.Written, "the fixture ready wire was rejected: " + result);
@@ -159,6 +175,11 @@ internal static class WatchV1GuardTests
 
     private static void WritePendingWire(IWatchV1PolicyCacheStore store, WatchV1Identity identity)
     {
+        WatchV1ConsumerIdentity.UsernameOverride = delegate
+        {
+            return WatchV1ConsumerIdentity.NormalizeUsername(identity.Username);
+        };
+        WatchV1ConsumerIdentity.SessionIdOverride = delegate { return identity.SessionId; };
         WatchV1CacheWriteResult result = NewWriter(store).WriteIdentityPending(identity, "10.1.1.1");
         Expect(result == WatchV1CacheWriteResult.Written, "the fixture pending wire was rejected: " + result);
     }
@@ -1029,6 +1050,415 @@ internal static class WatchV1GuardTests
     private static void Expect(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+    }
+
+    // --- Task 14: the identity wire, the protocol-2 bundle gate and the downgrade flow ---
+
+    /// <summary>Locates a repository source file from the running test assembly (walks up to the repo root).</summary>
+    private static string RepoFile(string relativeName)
+    {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        for (int i = 0; i < 8; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "version.txt"))
+                && File.Exists(Path.Combine(dir, "WatermarkServer.cs")))
+                return Path.Combine(dir, relativeName);
+            DirectoryInfo parent = Directory.GetParent(dir);
+            if (parent == null) break;
+            dir = parent.FullName;
+        }
+        throw new Exception("repository root not found from " + AppDomain.CurrentDomain.BaseDirectory);
+    }
+
+    /// <summary>Sets the consumer-side local identity override and restores the previous pair on Dispose.</summary>
+    private sealed class LocalIdentityScope : IDisposable
+    {
+        private readonly Func<string> _previousUsername;
+        private readonly Func<long> _previousSessionId;
+
+        internal LocalIdentityScope(string username, long sessionId)
+        {
+            _previousUsername = WatchV1ConsumerIdentity.UsernameOverride;
+            _previousSessionId = WatchV1ConsumerIdentity.SessionIdOverride;
+            WatchV1ConsumerIdentity.UsernameOverride = delegate { return username; };
+            WatchV1ConsumerIdentity.SessionIdOverride = delegate { return sessionId; };
+        }
+
+        public void Dispose()
+        {
+            WatchV1ConsumerIdentity.UsernameOverride = _previousUsername;
+            WatchV1ConsumerIdentity.SessionIdOverride = _previousSessionId;
+        }
+    }
+
+    /// <summary>
+    /// The Task 14 identity wire: the consumer compares the signed plaintext
+    /// watch_username/watch_session_id against the LOCAL normalized Environment.UserName +
+    /// session id. A missing field or a mismatch applies the SAME fixed SafeBaseline - the
+    /// Service being down can never let session B consume user A's ready KV - and a matching
+    /// local identity consumes the ready wire normally.
+    /// </summary>
+    private static void Bundle_IdentityMismatchUsesSafeBaseline()
+    {
+        // (a) GUARD: user A's ready wire vs a session-B consumer -> the fixed SafeBaseline.
+        ResetGuardWatchConsumer();
+        MemoryStore guardStore = new MemoryStore();
+        WriteReadyWire(guardStore, Ident("user-a", 3, 100, 5), "pol-a", 7,
+            "screenshot_policy=audit\nopacity=90\nemp_id=alice\npolicy_id=pol-a\npolicy_rev=7\npolicy_hash=fnv-a\n");
+        GuardProgram.WatchCacheStoreOverride = guardStore;
+        GuardProgram.ResolveWatchBundleMode();
+        Expect(GuardProgram.WatchBundleMode == WatchV1BundleMode.Watch, "the fixture did not resolve Guard Watch mode");
+        using (LocalIdentityScope mismatch = new LocalIdentityScope("user-b", 3))
+        {
+            SetField(typeof(GuardProgram), "_screenshotPolicy", "allow");
+            Expect(GuardProgram.RunWatchPolicyTick(), "the mismatched identity tick did not run");
+            Expect((string)GuardScreenshotPolicy() == "block",
+                "an identity-MISMATCHED ready wire moved the Guard's screenshot policy");
+            WritePendingWire(guardStore, Ident("user-a", 3, 100, 5));
+            Expect(GuardProgram.RunWatchPolicyTick(), "the pending tick did not run");
+            Expect((string)GuardScreenshotPolicy() == "block",
+                "the pending SafeBaseline did not keep the Guard on block");
+        }
+        // The MATCHING local identity consumes the same session's ready wire.
+        using (LocalIdentityScope match = new LocalIdentityScope("user-a", 3))
+        {
+            WriteReadyWire(guardStore, Ident("user-a", 3, 100, 5), "pol-a2", 9,
+                "screenshot_policy=watermark\nopacity=77\nemp_id=alice\npolicy_id=pol-a2\npolicy_rev=9\npolicy_hash=fnv-b\n");
+            Expect(GuardProgram.RunWatchPolicyTick(), "the matching identity tick did not run");
+            Expect((string)GuardScreenshotPolicy() == "watermark",
+                "the MATCHING local identity did not consume the ready wire");
+        }
+        // A SESSION mismatch is a mismatch too (same user, different session). The wire is
+        // written first (the fixture write sets the consumer override to the WIRE identity);
+        // the mismatch scope then flips ONLY the consumer's session before the tick.
+        WriteReadyWire(guardStore, Ident("user-a", 3, 100, 6), "pol-a3", 11,
+            "screenshot_policy=allow\nopacity=55\nemp_id=alice\npolicy_id=pol-a3\npolicy_rev=11\npolicy_hash=fnv-c\n");
+        using (LocalIdentityScope sessionMismatch = new LocalIdentityScope("user-a", 9))
+        {
+            Expect(GuardProgram.RunWatchPolicyTick(), "the session-mismatch tick did not run");
+            Expect((string)GuardScreenshotPolicy() == "block",
+                "a session-MISMATCHED ready wire moved the Guard's screenshot policy");
+        }
+        GuardProgram.WatchCacheStoreOverride = null;
+
+        // (b) OVERLAY: the same three-way rule on the UI consumer.
+        WatermarkForm form = NewOverlayForm();
+        try
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            MemoryStore overlayStore = new MemoryStore();
+            WriteReadyWire(overlayStore, Ident("user-a", 3, 100, 5), "pol-a", 7,
+                "screenshot_policy=audit\nopacity=90\nemp_id=alice\npolicy_id=pol-a\npolicy_rev=7\npolicy_hash=fnv-a\n");
+            form.WatchCacheStoreOverride = overlayStore;
+            form.BundleMode = WatchV1BundleMode.Watch;
+            using (LocalIdentityScope mismatch = new LocalIdentityScope("mallory", 3))
+            {
+                Expect(form.RunWatchCacheTick(), "the mismatched identity tick did not run");
+                Expect((string)Field(form, "_empId") == "",
+                    "an identity-MISMATCHED ready wire kept the overlay emp_id");
+                Expect((int)Field(form, "_opacity") == 22,
+                    "an identity-MISMATCHED ready wire kept the overlay opacity");
+                Expect((string)Field(form, "_screenshotPolicy") == "block",
+                    "an identity-MISMATCHED ready wire kept the overlay screenshot policy");
+            }
+            using (LocalIdentityScope match = new LocalIdentityScope("user-a", 3))
+            {
+                Expect(form.RunWatchCacheTick(), "the matching identity tick did not run");
+                Expect((string)Field(form, "_empId") == "alice",
+                    "the MATCHING local identity did not consume the overlay ready wire");
+                Expect((int)Field(form, "_opacity") == 90,
+                    "the MATCHING local identity did not apply the overlay opacity");
+            }
+            // A SESSION mismatch is a mismatch too: the wire is written first (the fixture write
+            // sets the consumer override to the wire identity), the scope flips ONLY the session.
+            WriteReadyWire(overlayStore, Ident("user-a", 3, 100, 6), "pol-a9", 12,
+                "screenshot_policy=allow\nopacity=55\nemp_id=eve\npolicy_id=pol-a9\npolicy_rev=12\npolicy_hash=fnv-d\n");
+            using (LocalIdentityScope sessionMismatch = new LocalIdentityScope("user-a", 9))
+            {
+                Expect(form.RunWatchCacheTick(), "the session-mismatch tick did not run");
+                Expect((string)Field(form, "_empId") == "",
+                    "a session-MISMATCHED ready wire kept the overlay emp_id");
+                Expect((int)Field(form, "_opacity") == 22,
+                    "a session-MISMATCHED ready wire kept the overlay opacity");
+            }
+        }
+        finally
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            form.Dispose();
+        }
+
+        // (c) The strict reader REQUIRES the plaintext identity fields: a protocol-1 wire (the
+        // Task 13 ten-metadata format without watch_username/watch_session_id) fails closed.
+        MemoryStore oldWireStore = new MemoryStore();
+        oldWireStore.Save(BuildProtocolOneReadyWire(Ident("user-a", 3, 100, 5),
+            "pol-a", 7, "screenshot_policy=audit\nopacity=90\npolicy_id=pol-a\npolicy_rev=7\n"));
+        WatchV1CacheReader reader = new WatchV1CacheReader(oldWireStore, LocalPolicyKey());
+        Expect(reader.ReadVerified() == null,
+            "a protocol-1 wire without the plaintext identity fields still verified");
+        Expect(WatchV1BundleGate.ResolveConsumerMode(reader) == WatchV1BundleMode.Legacy,
+            "a protocol-1 wire enabled Watch mode on an identity-wire-capable consumer");
+        Console.WriteLine("PASS Bundle_IdentityMismatchUsesSafeBaseline");
+    }
+
+    /// <summary>
+    /// Builds the Task 13 protocol-1 wire (ten metadata lines, no watch_username/watch_session_id)
+    /// for the strict-reader rejection fixture.
+    /// </summary>
+    private static string BuildProtocolOneReadyWire(WatchV1Identity identity, string policyId, long rev, string kv)
+    {
+        // Derive the protocol-1 bytes from the protocol-2 writer output by stripping the two
+        // identity lines and re-signing (the local HMAC key is the same).
+        MemoryStore scratch = new MemoryStore();
+        WatchV1CacheWriter writer = new WatchV1CacheWriter(scratch, LocalPolicyKey(), null);
+        Expect(writer.WriteReady(policyId, rev, HashOf(policyId), kv, identity, "10.1.1.1", "watch")
+            == WatchV1CacheWriteResult.Written, "the fixture protocol-2 wire was rejected");
+        string wire = scratch.Load();
+        int usernameAt = wire.IndexOf("watch_username=", StringComparison.Ordinal);
+        Expect(usernameAt > 0, "the fixture wire lacks the username field");
+        int sessionEnd = wire.IndexOf('\n', wire.IndexOf("watch_session_id=", StringComparison.Ordinal));
+        Expect(sessionEnd > usernameAt, "the fixture wire lacks the session field");
+        string stripped = wire.Substring(0, usernameAt) + wire.Substring(sessionEnd + 1);
+        string body = stripped.Substring(0, stripped.LastIndexOf("#hmac=", StringComparison.Ordinal));
+        byte[] code;
+        using (HMACSHA256 hmac = new HMACSHA256(LocalPolicyKey()))
+            code = hmac.ComputeHash(Encoding.UTF8.GetBytes(body));
+        StringBuilder text = new StringBuilder(code.Length * 2);
+        for (int i = 0; i < code.Length; i++) text.Append(code[i].ToString("x2", CultureInfo.InvariantCulture));
+        return body + "#hmac=" + text;
+    }
+
+    /// <summary>
+    /// The Task 13 wire-capability gate: WatchV1ConsumerCapability.BundleProtocol is 2 (the
+    /// plaintext identity wire); the Service bundle gate passes ONLY when BOTH markers declare
+    /// protocol 2 - old protocol-1 markers keep the whole bundle on Legacy.
+    /// </summary>
+    private static void Rollout_RequiresIdentityWireCapableConsumersBeforeEnable()
+    {
+        string auditDir = Path.Combine(Path.GetTempPath(), "ng-guard-rollout-" + Guid.NewGuid().ToString("N"));
+        TempDirs.Add(auditDir);
+        Directory.CreateDirectory(auditDir);
+        try
+        {
+            Expect(WatchV1ConsumerCapability.BundleProtocol == 2,
+                "the identity wire did not raise the bundle consumer protocol to 2");
+
+            // A protocol-1 marker (an old Task 13 consumer) NEVER passes the current gate.
+            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName),
+                "policyWatchV1 1 guard\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
+                "policyWatchV1 1 overlay\n", new UTF8Encoding(false));
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "protocol-1 markers passed the protocol-2 bundle gate");
+
+            // A partial upgrade (a protocol-2 Guard marker over a protocol-1 Overlay marker) fails.
+            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.GuardComponent);
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "a partial protocol-2/protocol-1 bundle passed the bundle gate");
+            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "both protocol-2 markers did not pass the bundle gate");
+
+            // The markers are EXACT: a wrong capability, protocol or component never passes.
+            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
+                "policyWatchV1 2 guard\n", new UTF8Encoding(false));
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "a wrong-component marker passed the bundle gate");
+            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "the restored protocol-2 overlay marker did not pass the bundle gate");
+
+            // The flag still gates everything: no markers matter without the enablement flag.
+            Expect(!WatchV1ServiceBundleGate.Evaluate(false, auditDir),
+                "the bundle gate passed without the enablement flag");
+        }
+        finally
+        {
+            try { Directory.Delete(auditDir, true); } catch { }
+            TempDirs.Remove(auditDir);
+        }
+        Console.WriteLine("PASS Rollout_RequiresIdentityWireCapableConsumersBeforeEnable");
+    }
+
+    /// <summary>
+    /// The enable flow restarts the WHOLE bundle in the documented order: confirm BOTH
+    /// protocol-2 markers, set the enablement flag, then restart Service + Guard + Overlay
+    /// together (never a dual-channel window), and a service restart recreates the supervisor
+    /// over the CURRENT credential (a reprovision that changed the deviceId never reuses the
+    /// old bundle).
+    /// </summary>
+    private static void Rollout_EnableRestartsWholeBundle()
+    {
+        string installPath = RepoFile("templates\\install.cmd");
+        string install = null;
+        try { install = File.ReadAllText(installPath, Encoding.UTF8); }
+        catch (DecoderFallbackException) { install = File.ReadAllText(installPath, Encoding.Default); }
+        string[] lines = install.Split('\n');
+        int markerCheckAt = -1;
+        int flagSetAt = -1;
+        int restartCallAt = -1;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r');
+            if (markerCheckAt < 0 && line.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) >= 0
+                && line.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) >= 0)
+                markerCheckAt = i;
+            if (flagSetAt < 0 && line.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0
+                && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0)
+                flagSetAt = i;
+            if (restartCallAt < 0 && line.IndexOf("call :WATCH_RESTART_BUNDLE", StringComparison.Ordinal) >= 0)
+                restartCallAt = i;
+        }
+        Expect(markerCheckAt >= 0,
+            "install.cmd does not confirm BOTH capability markers before enabling the bundle");
+        Expect(flagSetAt >= 0,
+            "install.cmd does not set the WatchV1BundleEnabled enablement flag");
+        Expect(restartCallAt >= 0,
+            "install.cmd does not restart the whole bundle (Service + Guard + Overlay) after enabling");
+        Expect(markerCheckAt < flagSetAt && flagSetAt < restartCallAt,
+            "the enable order changed: markers must be confirmed before the flag, the flag before the whole-group restart ("
+            + markerCheckAt + "/" + flagSetAt + "/" + restartCallAt + ")");
+        // The whole-group restart block covers all three components: sc stop + sc start the
+        // Service, kill + relaunch Guard AND Overlay (one bundle, never a dual channel).
+        int restartLabel = -1;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Trim('\r').StartsWith(":WATCH_RESTART_BUNDLE", StringComparison.Ordinal))
+            {
+                restartLabel = i;
+                break;
+            }
+        }
+        Expect(restartLabel > 0, "install.cmd has no :WATCH_RESTART_BUNDLE block");
+        StringBuilder restartBlock = new StringBuilder();
+        for (int i = restartLabel; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r');
+            restartBlock.Append(line).Append('\n');
+            if (line.IndexOf("goto :eof", StringComparison.OrdinalIgnoreCase) >= 0) break;
+        }
+        string restartText = restartBlock.ToString();
+        Expect(restartText.IndexOf("sc stop", StringComparison.OrdinalIgnoreCase) >= 0
+            && restartText.IndexOf("sc start", StringComparison.OrdinalIgnoreCase) >= 0,
+            "the whole-group restart does not stop and start the Service");
+        Expect(restartText.IndexOf("NG_SERVICE", StringComparison.Ordinal) >= 0
+            && restartText.IndexOf("NG_OVERLAY", StringComparison.Ordinal) >= 0
+            && restartText.IndexOf("NG_GUARD", StringComparison.Ordinal) >= 0,
+            "the whole-group restart does not cover Service + Guard + Overlay");
+        Expect(restartText.IndexOf("taskkill", StringComparison.OrdinalIgnoreCase) >= 0,
+            "the whole-group restart does not kill the running Guard/Overlay processes");
+
+        // A service restart recreates the supervisor bundle over the CURRENT credential: the
+        // stopped latch is cleared, so the next StartSupervisor builds a NEW bundle (the
+        // reprovisioned deviceId cannot survive in the old bundle).
+        Expect(Field(typeof(WatchV1ServiceWatch), "_supervisor") == null,
+            "the supervisor latch was running before the test");
+        WatchV1ServiceWatch.StopSupervisor();
+        Expect(Field(typeof(WatchV1ServiceWatch), "_supervisor") == null,
+            "StopSupervisor left the supervisor latch set (a restart would not recreate the bundle)");
+        Console.WriteLine("PASS Rollout_EnableRestartsWholeBundle");
+    }
+
+    /// <summary>
+    /// The downgrade flow invalidates the capability markers and returns all three components to
+    /// the Legacy channels: the invalidation deletes BOTH marker files, a stale re-enable with
+    /// the flag but no markers stays Legacy, protocol-1 markers stay Legacy, and a local
+    /// legacy wire resolves the consumers back to Legacy mode.
+    /// </summary>
+    private static void Rollout_DowngradeInvalidatesConsumerMarkers()
+    {
+        string auditDir = Path.Combine(Path.GetTempPath(), "ng-guard-downgrade-" + Guid.NewGuid().ToString("N"));
+        TempDirs.Add(auditDir);
+        Directory.CreateDirectory(auditDir);
+        try
+        {
+            // Enabled state: protocol-2 markers + the flag.
+            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.GuardComponent);
+            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir), "the enabled state did not pass the gate");
+
+            // The downgrade invalidation deletes BOTH marker files.
+            WatchV1ConsumerCapability.InvalidateMarkers(auditDir);
+            Expect(!File.Exists(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName)),
+                "the downgrade left the guard capability marker behind");
+            Expect(!File.Exists(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName)),
+                "the downgrade left the overlay capability marker behind");
+            // A stale re-enable (the flag set again, no markers) stays Legacy.
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "a re-enable over invalidated markers passed the bundle gate");
+            // Stale protocol-1 markers (an old build restored over the new markers) stay Legacy.
+            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName),
+                "policyWatchV1 1 guard\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
+                "policyWatchV1 1 overlay\n", new UTF8Encoding(false));
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "protocol-1 markers passed the bundle gate after a downgrade");
+
+            // The components return to the Legacy channels: a legacy local wire resolves Legacy.
+            MemoryStore store = new MemoryStore();
+            store.Save(LegacyWire("screenshot_policy=audit\nopacity=80\npolicy_id=pol-x\npolicy_rev=4\n"));
+            WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
+            Expect(WatchV1BundleGate.ResolveConsumerMode(reader) == WatchV1BundleMode.Legacy,
+                "a downgraded (legacy) local wire did not resolve the consumers back to Legacy");
+
+            // The installer carries the downgrade flow: clear the flag, invalidate the markers,
+            // restart the whole bundle - in that order.
+            string installPath = RepoFile("templates\\install.cmd");
+            string install = null;
+            try { install = File.ReadAllText(installPath, Encoding.UTF8); }
+            catch (DecoderFallbackException) { install = File.ReadAllText(installPath, Encoding.Default); }
+            string[] lines = install.Split('\n');
+            int downgradeLabel = -1;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].Trim('\r').StartsWith(":WATCH_DOWNGRADE", StringComparison.Ordinal))
+                {
+                    downgradeLabel = i;
+                    break;
+                }
+            }
+            Expect(downgradeLabel >= 0, "install.cmd does not carry the Watch downgrade block");
+            StringBuilder downgradeBlock = new StringBuilder();
+            for (int i = downgradeLabel; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim('\r');
+                if (i > downgradeLabel && line.StartsWith(":WATCH_", StringComparison.Ordinal)) break;
+                downgradeBlock.Append(line).Append('\n');
+                if (line.IndexOf("goto :eof", StringComparison.OrdinalIgnoreCase) >= 0) break;
+            }
+            string downgradeText = downgradeBlock.ToString();
+            Expect(downgradeText.IndexOf("reg delete", StringComparison.OrdinalIgnoreCase) >= 0
+                && downgradeText.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0,
+                "the downgrade block does not clear the enablement flag");
+            Expect(downgradeText.IndexOf("del ", StringComparison.OrdinalIgnoreCase) >= 0
+                && downgradeText.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) >= 0
+                && downgradeText.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) >= 0,
+                "the downgrade block does not delete both capability marker files");
+            Expect(downgradeText.IndexOf("call :WATCH_RESTART_BUNDLE", StringComparison.Ordinal) >= 0,
+                "the downgrade block does not restart the whole bundle back onto the legacy channels");
+            // The flag clear precedes the marker deletion (the gate never re-enables while the
+            // flag is off; the markers only guard a later re-enable).
+            int flagClearAt = -1;
+            int markerDeleteAt = -1;
+            for (int i = downgradeLabel; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim('\r');
+                if (flagClearAt < 0 && line.IndexOf("reg delete", StringComparison.OrdinalIgnoreCase) >= 0
+                    && line.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0)
+                    flagClearAt = i;
+                if (markerDeleteAt < 0 && line.IndexOf("del ", StringComparison.OrdinalIgnoreCase) >= 0
+                    && line.IndexOf(".cap", StringComparison.Ordinal) >= 0)
+                    markerDeleteAt = i;
+            }
+            Expect(flagClearAt >= 0 && markerDeleteAt >= 0 && flagClearAt < markerDeleteAt,
+                "the downgrade order changed: the flag must clear before the markers are invalidated");
+        }
+        finally
+        {
+            try { Directory.Delete(auditDir, true); } catch { }
+            TempDirs.Remove(auditDir);
+        }
+        Console.WriteLine("PASS Rollout_DowngradeInvalidatesConsumerMarkers");
     }
 
     private static int Main(string[] args)

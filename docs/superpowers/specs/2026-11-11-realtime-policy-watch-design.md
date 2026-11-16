@@ -351,7 +351,7 @@ applied 的定义是“指定身份的签名 HKLM cacheSeq 已由 Service 提交
 
 ### 9.2 周期协商与阶段开关
 
-新服务端配置 `heartbeatV1Enabled`，默认关闭。关闭时，认证 heartbeat 和 Watch 200 **必须省略** heartbeatIntervalMs；Watch 可用不隐含着可以改成 60 秒。
+新服务端配置 `heartbeatV1Enabled`，默认关闭。关闭时，认证 heartbeat 和 Watch 200 **必须省略** heartbeatIntervalMs；Watch 可用不隐含着可以改成 60 秒。开启后也**不全局追加**（Task 12 复审门槛，Task 14 落地）：心跳协商按**设备 canary 批次**（管理员路由 `/api/watch/heartbeat/devices`，持久化于 `watch-heartbeat-v1.json`）决定，默认（空批次）对全部设备继续省略，pre-Task-12 客户端永远收不到未知字段；设备上报的 `heartbeatIntervalMs` 在入库/在线窗口计算前钳到 15000～120000 ms，越界修正记录低基数计数。
 
 | 收到的签名字段 | 客户端行为 |
 |---|---|
@@ -402,13 +402,20 @@ applied 的定义是“指定身份的签名 HKLM cacheSeq 已由 Service 提交
 
 能力发现 `/api/version.features` 可声明 `policyWatchV1`、`policyVersionV1`、`effectiveHashSha256`。首次 allowLegacy 设备可把无签名 404 当旧服务端；一旦已验证 v1，无签名 404、401 或伪造能力缺失都不能造成降级。
 
+**Task 14 落地规则**：
+
+- **bundle-consumer 协议版本**：capability marker 携带 `policyWatchV1 2 guard/overlay`（协议 2 = 明文身份 wire 消费者）。Service bundle 门控（`WatchV1BundleEnabled` + 双 marker）只在**两个 marker 都明确声明协议 2** 时通过；协议 1 marker（Task 13 消费者）保持 Legacy，绝不冻结在启动快照上。启用顺序固定为：先升级三组件 → 新 Guard/Overlay 首次启动发布协议 2 marker → 管理员确认双 marker → 设置 `WatchV1BundleEnabled=1`（`install.cmd /provision-watch`）→ **整组重启 Service/Guard/Overlay** → 验证明文身份消费后才允许写入 v1 wire。降级（`install.cmd /downgrade-watch`）先清开关、再删除/失效双 marker（陈旧 marker 不得让重新开启通过门控）、最后整组重启回 Legacy 旧通道；revision/high-water 不回降。
+- **每设备 provisioning**：设备 secret（≥256 bit hex）只经管理员路由 `/api/watch/devices` 或 `install.cmd /provision-watch` 的环境变量带外配发，绝不进 ConfigBaked/公共安装包。客户端凭证只写专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials`（regini ACL `[1 17]` = Administrators+SYSTEM 全权，普通用户无任何访问位，不可读），精确值名 `WatchDeviceId/WatchKeyId/WatchDeviceSecret`；根键 `HKLM\SOFTWARE\NetGuard` 不硬化（普通用户仍读 PolicyCache），根键只保留非密 `WatchV1Identity` 身份记录。缺子键/缺值/部分值一律 NeedsProvisioning。
+- **durable 一次性登记批准**：`/api/watch/rebind` 的批准台账持久化于数据树，TTL 以与 replay admission 相同的持久化可信时钟口径（max(wall clock、台账持久化时间高水位、设备持久化认证时间高水位)）签发与判定，重启不复活过窗批准、wall clock 回退不可复活；每设备至多 8 条未消耗批准，第 9 条**可观测拒绝**（不静默驱逐）；消耗采用**先 mutation 后原子 commit**（或失败路径显式归还并计数），不得静默烧批准。台账不可用（加载失败）时全部 rebind fail-closed 且在 `/api/watch/status` 可见。
+- **运维视图**：`/api/watch/status` 仅管理员会话可读（公共路由白名单不含它，设备 HMAC 亦不可读全网状态），返回低基数只读状态（默认策略 effective tuple、Watch pending/scheduler lag、发布代数、replay 可用性、心跳计数与周期钳制修正、identity-pending/未收敛/完整 bundle 设备计数、审批台账计数、进程资源参考值），无 deviceId/username 标签。没有 legacy ClientInfo 的 v1-only 设备经**只读合并视图**出现在 list/summary/groups：v1 tuple 走明确的 `watch*` 命名空间字段，绝不改写 legacy `appliedRev/appliedHash/policySynced`，legacy 子集计数不得冒充 fleet 完整计数。
+
 ## 11. 安全设计
 
 ### 11.1 凭证与 endpoint 约束
 
 - 每设备独立至少 256 bit secret 和 keyId，存于 SYSTEM/Administrators 可读的 HKLM 或等效机器密钥容器；Guard/Overlay 无需读取网络 secret。
 - 服务端保存 deviceId、keyId、secret 引用、状态、固定 IP 或受限 CIDR、绑定 identityGeneration 和 durable replay state；secret 不进入控制台、KV、审计或日志。
-- 首次配发和重装通过安全 provisioning/登记完成，不使用管理员 token 作为长期设备凭证。轮换采用双 keyId 短暂重叠和明确旧 key 到期；吊销后密钥以 signing-only tombstone 保留，只用于签名 `device_revoked`，不得再授权策略，直至该设备安全重新配发或管理员确认退役后 purge。
+- 首次配发和重装通过安全 provisioning/登记完成，不使用管理员 token 作为长期设备凭证。轮换采用双 keyId 短暂重叠和明确旧 key 到期；吊销后密钥以 signing-only tombstone 保留，只用于签名 `device_revoked`，不得再授权策略，直至该设备安全重新配发或管理员确认退役后 purge。管理员路由 `/api/watch/devices`（≥256 bit secret hex）与 `/api/watch/rebind-approval` 完成配发与一次性批准签发；本地重装丢失 generation 只能经更高 identityGeneration 的批准登记恢复，普通 Watch 不得重置服务端高水位。
 - 策略匹配可使用签名 device/hostname/user 与 socket RemoteEndPoint；不信任自报 IP、X-Forwarded-For 或 Host。固定 IP 精确匹配，DHCP/NAT 设备落入管理员配置的受限 CIDR。
 - hostname、固定 endpoint 或 CIDR 扩张走 `/api/devices/rebind`：除设备 HMAC、较高 identityGeneration 和完整 body hash 外，还需现有安全登记流程的一次性批准。普通 Watch 不能扩大绑定。
 - `X-Admin-Token` 或管理员 Cookie 不能替代设备 HMAC；设备 HMAC 也不能调用管理 mutation。设备响应只含本设备有效策略。

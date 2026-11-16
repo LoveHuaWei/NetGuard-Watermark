@@ -765,6 +765,104 @@ public sealed class WatchV1CredentialStore
     }
 
     /// <summary>
+    /// Task 14: the device's PERSISTED authentication-time high-water (spec 11.2: the wall
+    /// clock may roll back, the high-water never does). The durable rebind-approval ledger
+    /// uses this as part of its trusted TTL basis; 0 for an unknown device or an unusable store.
+    /// </summary>
+    public long AuthHighWaterUnixMs(string deviceId)
+    {
+        if (_openFailed) return 0;
+        if (!WatchV1Ids.ValidIdentifier(deviceId)) return 0;
+        Shard shard = _shards[ShardIndex(deviceId)];
+        lock (shard.Sync)
+        {
+            DeviceState device;
+            if (!shard.Devices.TryGetValue(deviceId, out device) || device == null) return 0;
+            return device.AuthHighWaterUnixMs;
+        }
+    }
+
+    /// <summary>
+    /// Task 14: provision ONE device credential durably - the admin provisioning path (spec
+    /// 11.1: an independent >= 256-bit per-device secret, provisioned out of band, never baked
+    /// into the public package). A FRESH device starts at credential generation 1; an existing
+    /// ACTIVE device has its current key replaced at generation + 1 (the durable
+    /// re-provisioning of the same device - the server identity fence/binding is untouched, so
+    /// a reinstalled client still needs the approval-gated re-registration at a HIGHER
+    /// identityGeneration); a REVOKED device is refused until it is explicitly re-registered
+    /// through the tombstone flow (its keys stay signing-only). Persisting follows the same
+    /// durable shard path as rotate/revoke; a failed write changes nothing (fail closed).
+    /// </summary>
+    public bool Provision(string deviceId, string keyId, byte[] secret, out string error)
+    {
+        error = "";
+        if (!WatchV1Ids.ValidIdentifier(deviceId) || !WatchV1Ids.ValidIdentifier(keyId))
+        {
+            error = ErrorBadRequest;
+            return false;
+        }
+        if (secret == null || secret.Length < MinSecretBytes)
+        {
+            error = ErrorBadRequest;
+            return false;
+        }
+        if (_openFailed)
+        {
+            error = ErrorUnavailable;
+            return false;
+        }
+        Shard shard = _shards[ShardIndex(deviceId)];
+        PendingRecord record = new PendingRecord();
+        lock (shard.FlushSync)
+        {
+            lock (shard.Sync)
+            {
+                DeviceState device;
+                if (!shard.Devices.TryGetValue(deviceId, out device) || device == null)
+                {
+                    device = new DeviceState(deviceId);
+                    device.CurrentKey = new KeyState(keyId, (byte[])secret.Clone());
+                    device.CredentialGeneration = 1;
+                    shard.Devices[deviceId] = device;
+                    record.NewDevice = true;   // FailBatch removes it again when the write fails
+                }
+                else
+                {
+                    if (device.Revoked)
+                    {
+                        error = ErrorDeviceRevoked;   // re-provisioning a revoked device is the tombstone flow
+                        return false;
+                    }
+                    if (device.CurrentKey.KeyId == keyId
+                        || (device.OverlapKey != null && device.OverlapKey.KeyId == keyId))
+                    {
+                        error = ErrorDuplicateKey;
+                        return false;
+                    }
+                    record.Snapshot = device.CloneCredentialState();   // FailBatch restores on a failed write
+                    device.CurrentKey = new KeyState(keyId, (byte[])secret.Clone());
+                    device.OverlapKey = null;   // a provisioned replacement retires any overlap key
+                    device.CredentialGeneration = device.CredentialGeneration + 1;
+                }
+                record.Device = device;
+                record.Bytes = FrameRecord(EncodeCredential(device));
+                shard.Pending.Add(record);
+            }
+            FlushShardLocked(shard);
+            lock (shard.Sync)
+            {
+                if (record.Committed)
+                {
+                    error = "";
+                    return true;
+                }
+                error = ErrorUnavailable;   // FailBatch already rolled the in-memory state back
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
     /// True when the device has a durable revocation tombstone (Task 11: the pre-dispatch check
     /// closes the admitted-before-revocation window - a request admitted before the tombstone
     /// committed must not produce a 200/204 write after it). A failed/unusable store reports false:
@@ -1469,5 +1567,531 @@ public sealed class WatchV1CredentialStore
         internal byte[] Bytes;
         internal bool Committed;
         internal bool Failed;
+    }
+}
+
+// ============================================================================
+// Task 14 (Watch v1): the DURABLE one-time re-registration approval ledger
+// (spec 11.1; moved here from WatermarkServer.cs and made durable).
+//
+// The three Task 11 fix-round glitches are fixed structurally:
+//   1. TTL clock  - ExpiresAtUnixMs is issued AND judged on the same persisted
+//      trusted-clock basis as the Task 2 replay admission:
+//      max(durable wall clock, the LEDGER's persisted time high-water, the
+//      device's persisted auth-time high-water). A restart reloads the ledger
+//      plus its high-water, so an approval whose window passed is ALREADY
+//      expired after the restart, and a wall-clock rollback cannot revive it.
+//   2. Cap        - at most MaxOutstandingPerDevice outstanding (unconsumed,
+//      unexpired) approvals per device; the next Issue is REJECTED observably
+//      (CapRejections), never a silent RemoveAt(0) eviction.
+//   3. Mutation   - the rebind handler RESERVES, runs the rebind mutation,
+//      then COMMITS the consumption; a failed mutation RELEASES the
+//      reservation (MutationReleases) so the approval is never silently
+//      burnt. A crash between reserve and commit leaves the approval
+//      unconsumed on disk (fail closed for the approval, safe for no one).
+//
+// A failed/unloadable ledger is FAIL-CLOSED: every Issue/TryReserve is
+// refused until the durable state recovers, and /api/watch/status shows
+// usable=false. (The pre-Task 14 in-memory ledger silently lost EVERYTHING on
+// restart - all rebinds refused until re-issued; that remains the behavior
+// while usable=false, but it is now visible in the ops view.)
+//
+// Shared source contract: C# 3 / .NET Framework 3.5 and .NET 8. No
+// Task/async/await, no System.Text.Json, no HttpClient, no post-3.5 APIs.
+// ============================================================================
+
+/// <summary>
+/// ONE durable one-time re-registration approval (spec 11.1): the allowed endpoint expansion
+/// (a fixed IP or an IPv4 CIDR) one device's next rebind may bind, consumed exactly once and
+/// bounded by ExpiresAtUnixMs on the trusted persistent clock basis. The approval is not a
+/// secret and is never logged with identity values.
+/// </summary>
+public sealed class WatchV1RebindApproval
+{
+    internal WatchV1RebindApproval(string deviceId, string allowedEndpoint, long expiresAtUnixMs)
+    {
+        DeviceId = deviceId;
+        AllowedEndpoint = allowedEndpoint;
+        ExpiresAtUnixMs = expiresAtUnixMs;
+    }
+
+    public string DeviceId { get; private set; }
+    /// <summary>The allowed endpoint expansion: a fixed IP or an IPv4 CIDR (a.b.c.d/len).</summary>
+    public string AllowedEndpoint { get; private set; }
+    public long ExpiresAtUnixMs { get; private set; }
+    public bool Consumed { get; internal set; }
+}
+
+/// <summary>
+/// ONE in-flight reservation of an approval: TryReserve hands it to the rebind handler, the
+/// handler runs the rebind mutation, then either Commit (the consumption is durable) or
+/// Release (the mutation failed - the approval is NOT consumed, never a silent burn).
+/// </summary>
+public sealed class WatchV1RebindReservation
+{
+    internal WatchV1RebindReservation(string deviceId, string approvedEndpoint, long expiresAtUnixMs,
+        object approvalRecord)
+    {
+        DeviceId = deviceId;
+        ApprovedEndpoint = approvedEndpoint;
+        ExpiresAtUnixMs = expiresAtUnixMs;
+        ApprovalRecord = approvalRecord;
+    }
+
+    public string DeviceId { get; private set; }
+    public string ApprovedEndpoint { get; private set; }
+    public long ExpiresAtUnixMs { get; private set; }
+    /// <summary>The internal record reference (never exposed to callers).</summary>
+    internal object ApprovalRecord { get; private set; }
+}
+
+/// <summary>The durable one-time re-registration approval ledger (spec 11.1, Task 14).</summary>
+public sealed class WatchV1RebindApprovalLedger
+{
+    /// <summary>Spec 11.1: at most this many outstanding approvals per device (the cap is OBSERVABLE, never a silent eviction).</summary>
+    public const int MaxOutstandingPerDevice = 8;
+
+    private const string StateFileName = "approvals.ngbap";
+    private const string TempSuffix = ".tmp";
+    private const string MagicHeader = "NGBAP1";
+
+    private readonly object _gate = new object();
+    private readonly string _root;
+    private readonly IWatchV1Clock _clock;
+    private readonly IWatchV1Durability _durability;
+    private readonly Func<string, long> _deviceAuthHighWaterUnixMs;
+    private readonly Dictionary<string, List<Record>> _byDevice =
+        new Dictionary<string, List<Record>>(StringComparer.Ordinal);
+    private bool _usable;
+    private long _timeHighWaterUnixMs;
+    private long _issued;
+    private long _consumed;
+    private long _refusals;
+    private long _capRejections;
+    private long _mutationReleases;
+    private long _commitMisses;
+
+    /// <summary>One durable approval plus its in-memory reservation flag.</summary>
+    private sealed class Record
+    {
+        internal readonly WatchV1RebindApproval Approval;
+        internal bool Reserved;
+        internal Record(WatchV1RebindApproval approval) { Approval = approval; }
+    }
+
+    public WatchV1RebindApprovalLedger(string rootDirectory, IWatchV1Clock clock,
+        IWatchV1Durability durability, Func<string, long> deviceAuthHighWaterUnixMs)
+    {
+        if (rootDirectory == null || rootDirectory.Length == 0) throw new ArgumentNullException("rootDirectory");
+        if (clock == null) throw new ArgumentNullException("clock");
+        _root = rootDirectory;
+        _clock = clock;
+        _durability = durability ?? new WatchV1FileDurability();
+        _deviceAuthHighWaterUnixMs = deviceAuthHighWaterUnixMs;
+        try
+        {
+            _durability.EnsureDirectory(_root);
+            Load();
+            _usable = true;
+        }
+        catch (Exception)
+        {
+            _usable = false;   // fail closed: refuse everything until the durable state recovers
+        }
+    }
+
+    /// <summary>False when the durable state failed to load (fail closed; /api/watch/status shows it).</summary>
+    public bool IsUsable { get { lock (_gate) { return _usable; } } }
+
+    /// <summary>Approvals ever issued (durable counter, survives restarts).</summary>
+    public long IssuedCount { get { lock (_gate) { return _issued; } } }
+
+    /// <summary>Approvals ever consumed (durable counter, survives restarts).</summary>
+    public long ConsumedCount { get { lock (_gate) { return _consumed; } } }
+
+    /// <summary>Reserve/consume refusals (missing/expired/consumed/endpoint-not-covered; low-cardinality).</summary>
+    public long Refusals { get { lock (_gate) { return _refusals; } } }
+
+    /// <summary>Issue-side cap rejections - the OBSERVABLE per-device cap (no silent eviction).</summary>
+    public long CapRejections { get { lock (_gate) { return _capRejections; } } }
+
+    /// <summary>Reservations released after a failed rebind mutation (the approval was NOT consumed).</summary>
+    public long MutationReleases { get { lock (_gate) { return _mutationReleases; } } }
+
+    /// <summary>Commit anomalies (the mutation committed but the consumption commit missed; low-cardinality).</summary>
+    public long CommitMisses { get { lock (_gate) { return _commitMisses; } } }
+
+    /// <summary>The current outstanding (unconsumed, unexpired) approval count.</summary>
+    public int ActiveCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int count = 0;
+                long basis = BasisLocked("");
+                foreach (KeyValuePair<string, List<Record>> pair in _byDevice)
+                {
+                    for (int i = 0; i < pair.Value.Count; i++)
+                    {
+                        if (!pair.Value[i].Approval.Consumed
+                            && pair.Value[i].Approval.ExpiresAtUnixMs > basis) count++;
+                    }
+                }
+                return count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Issue one approval for a device: the allowed endpoint its next rebind may bind, valid for
+    /// ttlMs on the TRUSTED basis. ttlMs &lt;= 0 issues an approval that is already expired (the
+    /// tests' expiry fixture). Returns null for an invalid device/endpoint, an unusable ledger,
+    /// or the OBSERVABLE per-device cap rejection (never a silent eviction).
+    /// </summary>
+    public WatchV1RebindApproval Issue(string deviceId, string allowedEndpoint, long ttlMs)
+    {
+        if (!WatchV1Ids.ValidIdentifier(deviceId) || !ValidAllowedEndpoint(allowedEndpoint)) return null;
+        lock (_gate)
+        {
+            if (!_usable)
+            {
+                return null;   // fail closed while the durable state is unavailable
+            }
+            long basis = BasisLocked(deviceId);
+            AdvanceTimeHighWaterLocked(basis);
+            List<Record> list;
+            if (!_byDevice.TryGetValue(deviceId, out list) || list == null)
+            {
+                list = new List<Record>(4);
+                _byDevice[deviceId] = list;
+            }
+            PruneExpiredLocked(list, basis);
+            // The cap: count the outstanding approvals for THIS device and REJECT observably.
+            int outstanding = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!list[i].Approval.Consumed) outstanding++;
+            }
+            if (outstanding >= MaxOutstandingPerDevice)
+            {
+                _capRejections++;
+                PersistLocked();   // the counter must survive the restart too
+                return null;
+            }
+            WatchV1RebindApproval approval = new WatchV1RebindApproval(deviceId, allowedEndpoint,
+                basis + (ttlMs < 0 ? 0 : ttlMs));
+            list.Add(new Record(approval));
+            _issued++;
+            PersistLocked();
+            return approval;
+        }
+    }
+
+    /// <summary>
+    /// Reserve the device's one usable approval for the OBSERVED socket RemoteEndPoint: an
+    /// unexpired, unconsumed, unreserved approval whose allowed endpoint covers the observed
+    /// peer. The reservation does NOT consume: the rebind handler runs the mutation first and
+    /// then Commits (spec 11.1 / Task 11 fix round 1 I2: a failed mutation Releases instead of
+    /// burning the approval). The refusal reason is low-cardinality (missing/expired/consumed/
+    /// endpoint-not-covered) and never carries identity.
+    /// </summary>
+    public WatchV1RebindReservation TryReserve(string deviceId, string observedIp, out string reason)
+    {
+        reason = "missing";
+        if (!WatchV1Ids.ValidIdentifier(deviceId) || !WatchV1Ids.ValidRemote(observedIp))
+        {
+            lock (_gate) { _refusals++; }
+            return null;
+        }
+        lock (_gate)
+        {
+            if (!_usable)
+            {
+                _refusals++;
+                return null;   // fail closed (all rebinds refused until re-issued/recovered)
+            }
+            long previousHighWater = _timeHighWaterUnixMs;
+            long basis = BasisLocked(deviceId);
+            AdvanceTimeHighWaterLocked(basis);
+            // The trusted basis advances DURABLY on every reserve: a later instance with a
+            // rolled-back wall clock re-loads this high-water and can never revive an approval
+            // whose window already passed (spec 11.2 semantics, the Task 2 trusted-clock basis).
+            if (_timeHighWaterUnixMs > previousHighWater) PersistLocked();
+            List<Record> list;
+            if (!_byDevice.TryGetValue(deviceId, out list) || list == null)
+            {
+                _refusals++;
+                return null;
+            }
+            PruneExpiredLocked(list, basis);
+            bool sawExpired = false;
+            bool sawConsumed = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Record record = list[i];
+                if (record.Reserved) continue;
+                if (record.Approval.Consumed)
+                {
+                    sawConsumed = true;
+                    continue;
+                }
+                if (record.Approval.ExpiresAtUnixMs <= basis)
+                {
+                    sawExpired = true;
+                    continue;
+                }
+                if (!EndpointCovers(record.Approval.AllowedEndpoint, observedIp)) continue;
+                record.Reserved = true;
+                reason = "";
+                return new WatchV1RebindReservation(deviceId, record.Approval.AllowedEndpoint,
+                    record.Approval.ExpiresAtUnixMs, record);
+            }
+            if (sawExpired) reason = "expired";
+            else if (sawConsumed) reason = "consumed";
+            else reason = "endpoint-not-covered";
+            _refusals++;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Commit the consumption of the reserved approval AFTER the rebind mutation succeeded
+    /// (the mutation-first order is the Task 11 fix-round atomicity fix). The reserved
+    /// approval is consumed and persisted; a missing/expired reservation records CommitMisses
+    /// (observable) and returns false - the mutation already happened, the anomaly is visible.
+    /// </summary>
+    public bool Commit(WatchV1RebindReservation reservation)
+    {
+        if (reservation == null) return false;
+        lock (_gate)
+        {
+            if (!_usable) return false;
+            long basis = BasisLocked(reservation.DeviceId);
+            AdvanceTimeHighWaterLocked(basis);
+            Record record = reservation.ApprovalRecord as Record;
+            if (record == null || !record.Reserved)
+            {
+                _commitMisses++;
+                PersistLocked();
+                return false;
+            }
+            if (record.Approval.Consumed
+                || !string.Equals(record.Approval.DeviceId, reservation.DeviceId, StringComparison.Ordinal))
+            {
+                _commitMisses++;
+                record.Reserved = false;
+                PersistLocked();
+                return false;
+            }
+            record.Reserved = false;
+            record.Approval.Consumed = true;
+            _consumed++;
+            PersistLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Release the reservation after a FAILED rebind mutation: the approval is NOT consumed
+    /// (never a silent burn), the release is observable (MutationReleases), and the approval
+    /// stays usable for the retry.
+    /// </summary>
+    public void Release(WatchV1RebindReservation reservation, string reason)
+    {
+        if (reservation == null) return;
+        lock (_gate)
+        {
+            Record record = reservation.ApprovalRecord as Record;
+            if (record != null) record.Reserved = false;
+            _mutationReleases++;   // low-cardinality, observable; the reason text is diagnostics-only
+            PersistLocked();
+        }
+    }
+
+    // ---- trusted clock basis ----
+
+    /// <summary>
+    /// The persisted trusted-clock basis (spec 11.2 semantics): max(durable wall clock, the
+    /// LEDGER's persisted time high-water, the device's persisted auth-time high-water). The
+    /// wall clock may roll back; the basis never does.
+    /// </summary>
+    private long BasisLocked(string deviceId)
+    {
+        long basis = _clock.UtcNowUnixMs;
+        if (_timeHighWaterUnixMs > basis) basis = _timeHighWaterUnixMs;
+        if (_deviceAuthHighWaterUnixMs != null && !string.IsNullOrEmpty(deviceId))
+        {
+            long deviceHighWater = 0;
+            try { deviceHighWater = _deviceAuthHighWaterUnixMs(deviceId); }
+            catch (Exception) { deviceHighWater = 0; }
+            if (deviceHighWater > basis) basis = deviceHighWater;
+        }
+        return basis;
+    }
+
+    private void AdvanceTimeHighWaterLocked(long basis)
+    {
+        if (basis > _timeHighWaterUnixMs) _timeHighWaterUnixMs = basis;
+    }
+
+    private void PruneExpiredLocked(List<Record> list, long basis)
+    {
+        // Expired approvals (consumed or not) leave the durable state at the next write.
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Approval.ExpiresAtUnixMs <= basis) list.RemoveAt(i);
+        }
+    }
+
+    // ---- durable state ----
+
+    private string StatePath()
+    {
+        return Path.Combine(_root, StateFileName);
+    }
+
+    private void Load()
+    {
+        string path = StatePath();
+        if (!File.Exists(path)) return;
+        string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+        if (lines.Length == 0 || lines[0] != MagicHeader)
+        {
+            throw new FormatException("rebind approval ledger header is invalid");
+        }
+        long nowMs = _clock.UtcNowUnixMs;
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (line.Length == 0) continue;
+            if (line[0] == 'H')
+            {
+                // H <timeHighWater> <issued> <consumed> <refusals> <capRejections> <mutationReleases> <commitMisses>
+                string[] header = line.Split(' ');
+                if (header.Length != 8) throw new FormatException("rebind approval ledger header fields are invalid");
+                _timeHighWaterUnixMs = WatchV1StrictJson.Int64(header[1]);
+                _issued = WatchV1StrictJson.Int64(header[2]);
+                _consumed = WatchV1StrictJson.Int64(header[3]);
+                _refusals = WatchV1StrictJson.Int64(header[4]);
+                _capRejections = WatchV1StrictJson.Int64(header[5]);
+                _mutationReleases = WatchV1StrictJson.Int64(header[6]);
+                _commitMisses = WatchV1StrictJson.Int64(header[7]);
+                continue;
+            }
+            if (line[0] != 'A') throw new FormatException("rebind approval ledger record is invalid");
+            // A <deviceId> <allowedEndpoint> <expiresAtUnixMs> <consumed 0|1>
+            string[] fields = line.Split(' ');
+            if (fields.Length != 5) throw new FormatException("rebind approval ledger record fields are invalid");
+            if (!WatchV1Ids.ValidIdentifier(fields[1])) throw new FormatException("rebind approval ledger deviceId is invalid");
+            if (!ValidAllowedEndpoint(fields[2])) throw new FormatException("rebind approval ledger endpoint is invalid");
+            long expiresAt = WatchV1StrictJson.Int64(fields[3]);
+            bool consumed = fields[4] == "1";
+            // Already-expired approvals are NOT carried across the restart (a restart that
+            // skipped the window must still see them expired - and now it just sees them gone).
+            // Consumed records age out with the window too (a replayed rebind then reads
+            // "missing" - fail closed either way).
+            if (expiresAt <= nowMs || expiresAt <= _timeHighWaterUnixMs) continue;
+            if (consumed) continue;
+            List<Record> list;
+            if (!_byDevice.TryGetValue(fields[1], out list) || list == null)
+            {
+                list = new List<Record>(4);
+                _byDevice[fields[1]] = list;
+            }
+            list.Add(new Record(new WatchV1RebindApproval(fields[1], fields[2], expiresAt)));
+        }
+    }
+
+    /// <summary>ONE atomic full-state write (the ledger is small and admin-rare).</summary>
+    private void PersistLocked()
+    {
+        long basis = _clock.UtcNowUnixMs;
+        if (_timeHighWaterUnixMs > basis) basis = _timeHighWaterUnixMs;
+        StringBuilder text = new StringBuilder(256);
+        text.Append(MagicHeader).Append('\n');
+        text.Append("H ").Append(_timeHighWaterUnixMs.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_issued.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_consumed.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_refusals.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_capRejections.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_mutationReleases.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(_commitMisses.ToString(CultureInfo.InvariantCulture))
+            .Append('\n');
+        foreach (KeyValuePair<string, List<Record>> pair in _byDevice)
+        {
+            for (int i = 0; i < pair.Value.Count; i++)
+            {
+                WatchV1RebindApproval approval = pair.Value[i].Approval;
+                if (approval.ExpiresAtUnixMs <= basis) continue;   // expired records leave the durable state
+                text.Append("A ").Append(approval.DeviceId)
+                    .Append(' ').Append(approval.AllowedEndpoint)
+                    .Append(' ').Append(approval.ExpiresAtUnixMs.ToString(CultureInfo.InvariantCulture))
+                    .Append(' ').Append(approval.Consumed ? '1' : '0')
+                    .Append('\n');
+            }
+        }
+        string tempPath = StatePath() + TempSuffix;
+        File.WriteAllBytes(tempPath, Encoding.UTF8.GetBytes(text.ToString()));
+        _durability.AtomicReplace(tempPath, StatePath());
+        _durability.SyncDirectory(_root);
+    }
+
+    /// <summary>A fixed IP or an IPv4 CIDR (a.b.c.d/len, len 0..32).</summary>
+    private static bool ValidAllowedEndpoint(string allowedEndpoint)
+    {
+        if (allowedEndpoint == null || allowedEndpoint.Length == 0 || allowedEndpoint.Length > 64) return false;
+        if (allowedEndpoint.IndexOf(' ') >= 0) return false;
+        int slash = allowedEndpoint.IndexOf('/');
+        if (slash < 0) return WatchV1Ids.ValidRemote(allowedEndpoint);
+        string network = allowedEndpoint.Substring(0, slash);
+        string lengthText = allowedEndpoint.Substring(slash + 1);
+        int length;
+        if (!int.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length)) return false;
+        if (length < 0 || length > 32) return false;
+        uint ignore;
+        return TryParseIPv4(network, out ignore);
+    }
+
+    /// <summary>True when the allowed endpoint (fixed IP or IPv4 CIDR) covers the observed peer.</summary>
+    private static bool EndpointCovers(string allowedEndpoint, string observedIp)
+    {
+        if (string.Equals(allowedEndpoint, observedIp, StringComparison.Ordinal)) return true;
+        int slash = allowedEndpoint.IndexOf('/');
+        if (slash < 0) return false;
+        uint network;
+        uint observed;
+        if (!TryParseIPv4(allowedEndpoint.Substring(0, slash), out network)) return false;
+        if (!TryParseIPv4(observedIp, out observed)) return false;
+        int length;
+        if (!int.TryParse(allowedEndpoint.Substring(slash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out length)) return false;
+        if (length < 0 || length > 32) return false;
+        if (length == 0) return true;
+        uint mask = length == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> length);
+        return (network & mask) == (observed & mask);
+    }
+
+    private static bool TryParseIPv4(string text, out uint value)
+    {
+        value = 0;
+        if (text == null || text.Length == 0 || text.Length > 15) return false;
+        string[] parts = text.Split('.');
+        if (parts.Length != 4) return false;
+        uint result = 0;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = parts[i];
+            if (part.Length == 0 || part.Length > 3) return false;
+            int octet = 0;
+            for (int c = 0; c < part.Length; c++)
+            {
+                if (part[c] < '0' || part[c] > '9') return false;
+                octet = octet * 10 + (part[c] - '0');
+            }
+            if (octet > 255) return false;
+            result = (result << 8) | (uint)octet;
+        }
+        value = result;
+        return true;
     }
 }

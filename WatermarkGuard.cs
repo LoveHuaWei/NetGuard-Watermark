@@ -79,6 +79,7 @@ namespace NetGuard.Guard
         private static WatchV1CacheReader _watchCacheReader;
         private static IWatchV1PolicyCacheStore _watchCacheReaderStore;   // 缓存 reader 绑定的持久层实例
         private static long _watchAppliedCacheSeq = -1;   // 最近一次已应用的 v1 cacheSeq
+        private static bool _watchAppliedIdentityMatch = false;   // Task 14: 最近一次应用时本机会话身份是否匹配 wire
         private static string _lastWatchLegacyText = null;  // Watch 模式下最近一次消费的 legacy wire 文本
         private static volatile bool _httpPolicyLoopStop = false;   // 测试停止栓; 生产永不置位
         private static int _httpPolicyLoopStarts = 0;
@@ -1197,8 +1198,10 @@ namespace NetGuard.Guard
             WatchV1CacheSnapshot snapshot = WatchCacheReader().ReadVerified();
             if (snapshot != null)
             {
-                ApplyWatchSnapshot(snapshot);
+                bool identityMatches = WatchV1ConsumerIdentity.MatchesLocalIdentity(snapshot);
+                ApplyWatchSnapshot(snapshot, identityMatches);
                 _watchAppliedCacheSeq = snapshot.CacheSeq;
+                _watchAppliedIdentityMatch = identityMatches;
             }
         }
 
@@ -1444,6 +1447,9 @@ namespace NetGuard.Guard
         /// identity-pending/revoked 应用同一固定 SafeBaseline (上一用户内容绝不残留);
         /// 任何验签失败一律失败关闭 (保持最后已应用策略)。本地没有 v1 wire 时 (Service 侧
         /// 回滚到旧版), 沿用旧验签逻辑消费 legacy wire —— 依旧零网络请求。
+        /// Task 14 (spec 8.3): 快照的明文 watch_username/watch_session_id 与本机规范化
+        /// Environment.UserName+会话比较, 缺失或不匹配一律同一固定 SafeBaseline —— Service
+        /// 停机也绝不能让 B 会话应用 A 的 ready KV; 匹配态翻转回来时同一 cacheSeq 重新消费。
         /// 返回 true 表示应用了新的本地缓存内容。internal: guard 测试逐 tick 驱动。
         /// </summary>
         internal static bool RunWatchPolicyTick()
@@ -1454,9 +1460,15 @@ namespace NetGuard.Guard
                 WatchV1CacheSnapshot snapshot = WatchCacheReader().ReadVerified();
                 if (snapshot != null)
                 {
-                    if (snapshot.CacheSeq == _watchAppliedCacheSeq) return false;   // 204/重复写不重放
-                    ApplyWatchSnapshot(snapshot);
+                    bool identityMatches = WatchV1ConsumerIdentity.MatchesLocalIdentity(snapshot);
+                    if (snapshot.CacheSeq == _watchAppliedCacheSeq
+                        && identityMatches == _watchAppliedIdentityMatch)
+                    {
+                        return false;   // 204/重复写不重放; 匹配态翻转回来时重新消费
+                    }
+                    ApplyWatchSnapshot(snapshot, identityMatches);
                     _watchAppliedCacheSeq = snapshot.CacheSeq;
+                    _watchAppliedIdentityMatch = identityMatches;
                     return true;
                 }
                 // 没有 v1 wire: 旧服务端的 legacy wire (或空) —— 旧验签消费路径, 依旧零网络
@@ -1474,15 +1486,15 @@ namespace NetGuard.Guard
         }
 
         /// <summary>
-        /// v3.5 Task 13 (spec 8.3): 应用一条验签通过的快照。ready 应用完整业务 KV
+        /// v3.5 Task 13 (spec 8.3): 应用一条验签通过的快照。ready 且身份匹配应用完整业务 KV
         /// (截屏管控策略立即生效 —— 截屏钩子/剪贴板守护循环每轮读取 _screenshotPolicy);
-        /// identity-pending/revoked 应用同一固定 SafeBaseline —— wire 的 KV 块本身即
-        /// 逐字节等于 SafeBaseline (Task 8 冻结契约), 这里仍显式从常量取, 永不信任
-        /// pending/revoked 状态下的 wire 业务内容。
+        /// identity-pending/revoked 或身份不匹配应用同一固定 SafeBaseline —— wire 的 KV 块
+        /// 本身即逐字节等于 SafeBaseline (Task 8 冻结契约), 这里仍显式从常量取, 永不信任
+        /// pending/revoked 状态或他人会话下的 wire 业务内容。
         /// </summary>
-        private static void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot)
+        private static void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot, bool identityMatches)
         {
-            bool ready = snapshot.State == WatchV1CacheState.Ready;
+            bool ready = snapshot.State == WatchV1CacheState.Ready && identityMatches;
             string kv = ready ? snapshot.Kv : WatchV1SafeBaseline.KvText;
             ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
         }

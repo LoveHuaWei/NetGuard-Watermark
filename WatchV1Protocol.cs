@@ -1929,13 +1929,25 @@ public sealed class WatchV1ResponseValidator
         }
         else if (unchanged)
         {
-            // 204: only the requested (applied) tuple may come back unchanged,
-            // never a pending empty tuple (spec 7.2).
+            // 204: only a well-formed CURRENT tuple may come back. For /api/policy/watch the
+            // tuple must additionally be EXACTLY the requested (applied) tuple - never a
+            // pending empty tuple (spec 7.2). For /api/clients/heartbeat the signed 204 is an
+            // ACK (Task 12 fix round 2/Task 14): a pending device (its report carries the empty
+            // applied tuple) or a device whose applied tuple lags the current tuple must still
+            // verify against the CURRENT tuple the server answers - the applied-tuple equality
+            // rule is watch-path-only and must never force a protocol error or a 30 s beat
+            // cadence on a converging device.
             WatchV1Tuple applied = call.AppliedTuple ?? new WatchV1Tuple();
-            if (policyId.Length == 0 || !IsSha256Hash(hashText) || effectiveRev < 1
-                || !string.Equals(policyId, applied.PolicyId, StringComparison.Ordinal)
-                || effectiveRev != applied.EffectiveRev
-                || !string.Equals(hashText, applied.EffectiveHash, StringComparison.Ordinal))
+            bool heartbeatAck = string.Equals(call.Path, HeartbeatPath, StringComparison.Ordinal);
+            if (policyId.Length == 0 || !IsSha256Hash(hashText) || effectiveRev < 1)
+            {
+                invalidReason = "tuple_204";
+                return null;
+            }
+            if (!heartbeatAck
+                && (!string.Equals(policyId, applied.PolicyId, StringComparison.Ordinal)
+                    || effectiveRev != applied.EffectiveRev
+                    || !string.Equals(hashText, applied.EffectiveHash, StringComparison.Ordinal)))
             {
                 invalidReason = "tuple_204";
                 return null;

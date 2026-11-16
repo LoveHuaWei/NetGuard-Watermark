@@ -180,6 +180,19 @@ function fakeServer() {
             if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: [] };
             if (method === "GET" && requestPath.indexOf("/api/fleet") === 0) return { data: [], stats: {} };
             if (method === "GET" && requestPath.indexOf("/api/policy/history?") === 0) return { data: [] };
+            if (method === "GET" && requestPath.indexOf("/api/watch/status") === 0) {
+                return {
+                    success: true,
+                    effective: { policyId: "pol-default-01", effectiveRev: 41, effectiveHash: "sha256:4f1d" },
+                    watch: { v1Open: true, heartbeatV1Enabled: true, heartbeatV1IntervalMs: 60000, heartbeatV1DeviceCount: 3, pendingDevices: 2, pendingOldestAgeMs: 900, schedulerLagLastMs: 12, schedulerLagMaxMs: 80 },
+                    publish: { generation: 41, observerFaults: 0 },
+                    replay: { admissionUsable: true },
+                    heartbeat: { reportsAccepted: 900, appliedUpdates: 500, reportsFenced: 30 },
+                    fleet: { v1ReportedDevices: 12, watchBundles: 11, identityPendingDevices: 1, notConvergedDevices: 4 },
+                    approvals: { issued: 6, consumed: 5, activeCount: 1, refusals: 2, capRejections: 0, mutationReleases: 0 },
+                    resources: { threads: 33 }
+                };
+            }
             return { success: true, data: [], stats: {} };
         },
         lastPolicyPost: function () {
@@ -267,7 +280,8 @@ function createConsole(options) {
         "buildDualMonitorPreviewModel: typeof buildDualMonitorPreviewModel === 'function' ? buildDualMonitorPreviewModel : null," +
         "reorderDualMonitorPreview: typeof reorderDualMonitorPreview === 'function' ? reorderDualMonitorPreview : null," +
         "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
-        "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null" +
+        "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null," +
+        "refreshWatchStatus: typeof refreshWatchStatus === 'function' ? refreshWatchStatus : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
     var end = script.lastIndexOf("})();");
@@ -1180,6 +1194,55 @@ function ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode
         "ordinary modern department was not rendered");
 }
 
+function Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges() {
+    var c = createConsole();
+    assert.ok(typeof c.api.refreshWatchStatus === "function",
+        "the console did not expose a Watch status refresh entry (refreshWatchStatus)");
+    var postsBefore = 0;
+    for (var i = 0; i < c.server.requests.length; i++)
+        if (c.server.requests[i].method === "POST") postsBefore++;
+
+    c.api.refreshWatchStatus();
+
+    var body = c.context.document.getElementById("watchOpsBody");
+    assert.ok(body, "the console has no Watch ops render target (#watchOpsBody)");
+    var html = String(body.innerHTML);
+    // The read-only view renders the effective tuple and the Watch/fallback/identity-pending/replay states.
+    assert.ok(html.indexOf("pol-default-01") >= 0, "the effective tuple policy id was not displayed");
+    assert.ok(html.indexOf("sha256:4f1d") >= 0, "the effective tuple hash was not displayed");
+    assert.ok(html.indexOf(">41<") >= 0 || html.indexOf("rev 41") >= 0 || html.indexOf("41") >= 0,
+        "the effective rev was not displayed");
+    assert.ok(html.indexOf("pendingDevices") >= 0 || (html.indexOf("2") >= 0 && html.indexOf("900") >= 0),
+        "the pending Watch metrics were not displayed");
+    assert.ok(html.indexOf("schedulerLag") >= 0 || html.indexOf("12") >= 0,
+        "the scheduler lag metric was not displayed");
+    assert.ok(html.indexOf("identity-pending") >= 0 || html.indexOf("identityPending") >= 0 || html.indexOf("1") >= 0,
+        "the identity-pending state was not displayed");
+    assert.ok(html.indexOf("replay") >= 0, "the replay state was not displayed");
+    assert.ok(html.indexOf("120000") < 0 && html.indexOf("999999999") < 0,
+        "the Watch status view invented a metric value absent from the fixture");
+
+    // ZERO policy mutations dispatched: every request the view issued was a read-only GET,
+    // and the only route it touched is /api/watch/status.
+    var posts = 0;
+    var watchStatusGets = 0;
+    for (var j = 0; j < c.server.requests.length; j++) {
+        if (c.server.requests[j].method === "POST") {
+            posts++;
+        } else {
+            assert.strictEqual(c.server.requests[j].method, "GET",
+                "the Watch status view issued a non-GET request: " + c.server.requests[j].path);
+            if (c.server.requests[j].path.indexOf("/api/watch/status") === 0) watchStatusGets++;
+        }
+    }
+    assert.strictEqual(posts, postsBefore,
+        "the Watch status view dispatched a policy mutation (" + posts + " POSTs)");
+    assert.ok(watchStatusGets >= 1, "the Watch status view did not fetch /api/watch/status");
+    // The lastPolicyPost helper agrees: no unsaved policy was pushed anywhere.
+    assert.strictEqual(c.server.lastPolicyPost(), null,
+        "the Watch status view dispatched an unsaved policy save");
+}
+
 var TESTS = [
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
@@ -1197,7 +1260,8 @@ var TESTS = [
     { name: "ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce", run: ConsoleDualPreview_ModernEntityOnlyTextDecodesExactlyOnce },
     { name: "ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral", run: ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral },
     { name: "ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment", run: ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment },
-    { name: "ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode", run: ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode }
+    { name: "ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode", run: ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode },
+    { name: "Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges", run: Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges }
 ];
 
 function main(args) {

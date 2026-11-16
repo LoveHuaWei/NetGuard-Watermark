@@ -74,22 +74,36 @@
 // never read for the local cache (spec 11.4).
 //
 // Wire schema (spec 8.3): the single HKLM value holds the full UTF-8 text
-// with FIXED LF line endings; the first ten lines are the fixed metadata,
+// with FIXED LF line endings; the first twelve lines are the fixed metadata,
 // then the business KV block, and the LAST line is
 // "#hmac=<64 lowercase hex>" covering ALL preceding bytes:
 //
 //   watch_version=1
 //   watch_state=ready|identity-pending|revoked
 //   watch_policy_id=<policy id>            (empty only for the legacy mark)
-//   watch_effective_rev=<rev>              (0 for pending/revoked/legacy)
-//   watch_effective_hash=sha256:<64 hex>   (empty for pending/revoked/legacy)
+//   watch_effective_rev=<rev>               (0 for pending/revoked/legacy)
+//   watch_effective_hash=sha256:<64 hex>    (empty for pending/revoked/legacy)
 //   watch_identity_hash=<64 hex>
 //   watch_identity_generation=<generation>
-//   watch_cache_seq=<monotonic 64-bit seq> (204/duplicates never bump it)
+//   watch_username=<normalized username>   (Task 14: HMAC-covered plaintext,
+//                                           fixed between identity_generation
+//                                           and cache_seq, all three states)
+//   watch_session_id=<session id>          (Task 14: HMAC-covered plaintext)
+//   watch_cache_seq=<monotonic 64-bit seq>  (204/duplicates never bump it)
 //   watch_high_water_rev=<rev>             (kept across identity-pending)
 //   watch_source=watch|version-poll|rebind|legacy|safe-baseline
 //   <business KV lines>
 //   #hmac=<64 lowercase hex>
+//
+// The plaintext identity pair is the Task 14 bundle-consumer protocol 2 wire
+// (spec 8.3): consumers compare it against the LOCAL normalized
+// Environment.UserName + session id and apply the SAME fixed SafeBaseline on
+// any mismatch, so the Service being down can never let session B consume
+// user A's ready KV. OLD Guard/Overlay line parsers ignore every watch_ line
+// (Task 13 compatibility); the strict Task 13 reader (protocol 1, without the
+// two fields) REJECTS this wire and stays Legacy - which is exactly why
+// WatchV1ConsumerCapability.BundleProtocol is 2 and the Service bundle gate
+// requires BOTH protocol-2 markers before any v1 wire is ever written.
 //
 // Compiled into WatermarkService.exe, WatermarkGuard.exe, WatermarkOverlay.exe
 // and the Watch v1 client/guard test exes
@@ -146,6 +160,10 @@ public sealed class WatchV1CacheSnapshot
     public string EffectiveHash { get; set; }
     public string IdentityHash { get; set; }
     public long IdentityGeneration { get; set; }
+    /// <summary>Task 14 (spec 8.3): the HMAC-covered plaintext watch_username of the wire.</summary>
+    public string Username { get; set; }
+    /// <summary>Task 14 (spec 8.3): the HMAC-covered plaintext watch_session_id of the wire.</summary>
+    public long SessionId { get; set; }
     public long CacheSeq { get; set; }
     public long HighWaterRev { get; set; }
     public string Source { get; set; }
@@ -286,13 +304,17 @@ internal static class WatchV1PolicyCacheWire
     {
         "watch_version", "watch_state", "watch_policy_id", "watch_effective_rev",
         "watch_effective_hash", "watch_identity_hash", "watch_identity_generation",
+        "watch_username", "watch_session_id",
         "watch_cache_seq", "watch_high_water_rev", "watch_source"
     };
 
     internal static string Build(WatchV1CacheState state, string policyId, long effectiveRev,
-        string effectiveHash, string identityHash, long identityGeneration, long cacheSeq,
+        string effectiveHash, string identityHash, long identityGeneration,
+        string username, long sessionId, long cacheSeq,
         long highWaterRev, string source, string kv, byte[] hmacKey)
     {
+        if (username == null) username = "";
+        if (username.IndexOf('\n') >= 0 || username.IndexOf('\r') >= 0) username = "";   // never a torn metadata line
         StringBuilder body = new StringBuilder(256 + kv.Length);
         body.Append("watch_version=1\n");
         body.Append("watch_state=").Append(StateText(state)).Append('\n');
@@ -301,6 +323,8 @@ internal static class WatchV1PolicyCacheWire
         body.Append("watch_effective_hash=").Append(effectiveHash).Append('\n');
         body.Append("watch_identity_hash=").Append(identityHash).Append('\n');
         body.Append("watch_identity_generation=").Append(identityGeneration.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("watch_username=").Append(username).Append('\n');
+        body.Append("watch_session_id=").Append(sessionId.ToString(CultureInfo.InvariantCulture)).Append('\n');
         body.Append("watch_cache_seq=").Append(cacheSeq.ToString(CultureInfo.InvariantCulture)).Append('\n');
         body.Append("watch_high_water_rev=").Append(highWaterRev.ToString(CultureInfo.InvariantCulture)).Append('\n');
         body.Append("watch_source=").Append(source).Append('\n');
@@ -361,11 +385,17 @@ internal static class WatchV1PolicyCacheWire
         if (!IsLowerHex64(values[5])) return false;
         long identityGeneration;
         if (!TryStrictDecimal(values[6], 1, out identityGeneration)) return false;
+        // Task 14 (spec 8.3): the HMAC-covered plaintext identity pair. The username may be
+        // empty (the no-active-user identity); the session id is a non-negative decimal.
+        string username = values[7];
+        if (username.IndexOf('\r') >= 0) return false;
+        long sessionId;
+        if (!TryStrictDecimal(values[8], 0, out sessionId)) return false;
         long cacheSeq;
-        if (!TryStrictDecimal(values[7], 1, out cacheSeq)) return false;
+        if (!TryStrictDecimal(values[9], 1, out cacheSeq)) return false;
         long highWaterRev;
-        if (!TryStrictDecimal(values[8], 0, out highWaterRev)) return false;
-        string source = values[9];
+        if (!TryStrictDecimal(values[10], 0, out highWaterRev)) return false;
+        string source = values[11];
         if (!IsKnownSource(source)) return false;
 
         if (string.Equals(source, "legacy", StringComparison.Ordinal))
@@ -399,6 +429,8 @@ internal static class WatchV1PolicyCacheWire
         parsed.EffectiveHash = effectiveHash;
         parsed.IdentityHash = values[5];
         parsed.IdentityGeneration = identityGeneration;
+        parsed.Username = username;
+        parsed.SessionId = sessionId;
         parsed.CacheSeq = cacheSeq;
         parsed.HighWaterRev = highWaterRev;
         parsed.Source = source;
@@ -561,7 +593,8 @@ public sealed class WatchV1CacheWriter
             }
             long cacheSeq = (current == null ? 0 : current.CacheSeq) + 1;
             string wire = WatchV1PolicyCacheWire.Build(WatchV1CacheState.Ready, policyId, effectiveRev,
-                effectiveHash, identityHash, identity.IdentityGeneration, cacheSeq, effectiveRev,
+                effectiveHash, identityHash, identity.IdentityGeneration,
+                identity.Username, identity.SessionId, cacheSeq, effectiveRev,
                 source, normalizedKv, _hmacKey);
             _store.Save(wire);                       // ONE atomic write; failures propagate
             if (_event != null) _event.Signal();      // only real writes signal
@@ -612,7 +645,8 @@ public sealed class WatchV1CacheWriter
             long cacheSeq = (current == null ? 0 : current.CacheSeq) + 1;
             long highWaterRev = current == null ? 0 : current.HighWaterRev;
             string wire = WatchV1PolicyCacheWire.Build(state, WatchV1SafeBaseline.PolicyId, 0, "",
-                identityHash, identity.IdentityGeneration, cacheSeq, highWaterRev,
+                identityHash, identity.IdentityGeneration,
+                identity.Username, identity.SessionId, cacheSeq, highWaterRev,
                 "safe-baseline", WatchV1SafeBaseline.KvText, _hmacKey);
             _store.Save(wire);                       // ONE atomic write; failures propagate
             if (_event != null) _event.Signal();      // only real writes signal
@@ -1014,8 +1048,16 @@ public static class WatchV1ConsumerCapability
     /// <summary>The capability a Watch-consumer Guard/Overlay build declares (spec 9.1).</summary>
     public const string Capability = "policyWatchV1";
 
-    /// <summary>The bundle-consumer protocol version carried in every marker.</summary>
-    public const int BundleProtocol = 1;
+    /// <summary>
+    /// The bundle-consumer protocol version carried in every marker. Task 14 raised it to 2:
+    /// a protocol-2 consumer parses the plaintext identity wire (watch_username/
+    /// watch_session_id, spec 8.3) and compares it against the LOCAL session, so a ready KV
+    /// written for user A can never be consumed by session B while the Service is down. A
+    /// protocol-1 marker (the Task 13 consumer) REJECTS the protocol-2 wire and freezes on its
+    /// startup snapshot, so the Service bundle gate may only ever pass when BOTH markers
+    /// declare protocol 2 - old markers keep the whole bundle on Legacy (the safe direction).
+    /// </summary>
+    public const int BundleProtocol = 2;
 
     public const string GuardComponent = "guard";
     public const string OverlayComponent = "overlay";
@@ -1093,4 +1135,117 @@ public static class WatchV1ConsumerCapability
             return false;
         }
     }
+
+    /// <summary>
+    /// Task 14 (the downgrade flow): invalidate BOTH capability markers - the files are deleted
+    /// so a later WatchV1BundleEnabled re-set without freshly upgraded protocol-2 consumers can
+    /// never pass the Service gate over stale markers, and the three components return to the
+    /// Legacy channels until a new Guard/Overlay start republishes them. Best-effort per file;
+    /// the deleted flag is returned per component so the downgrade log can name a survivor.
+    /// </summary>
+    public static bool InvalidateMarkers(string auditDir)
+    {
+        bool allDeleted = true;
+        try
+        {
+            if (string.IsNullOrEmpty(auditDir)) return false;
+            for (int i = 0; i < 2; i++)
+            {
+                string component = i == 0 ? GuardComponent : OverlayComponent;
+                try
+                {
+                    string path = Path.Combine(auditDir, MarkerFileName(component));
+                    if (File.Exists(path)) File.Delete(path);
+                }
+                catch
+                {
+                    allDeleted = false;   // an undeletable marker stays Legacy (conservative)
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return allDeleted;
+    }
+}
+
+/// <summary>
+/// Task 14 (spec 8.3): the LOCAL consumer identity - the normalized Environment.UserName and
+/// the current WTS session id of THIS Guard/Overlay process. The consumer compares it against
+/// the wire's HMAC-covered plaintext watch_username/watch_session_id: a missing field (a
+/// protocol-1 wire never verifies) or ANY mismatch applies the SAME fixed SafeBaseline, so the
+/// Service being down can never let session B consume user A's ready KV. The username folds
+/// EXACTLY like the identity the Service signed (NFC -> ToLowerInvariant -> NFC, the request
+/// canonical case-fold), so a persisted generation and a re-read wire can never disagree.
+///
+/// The two static Override hooks are the test seams (the tests never touch WTS or HKLM);
+/// production leaves them null and resolves the real values.
+/// </summary>
+public static class WatchV1ConsumerIdentity
+{
+    /// <summary>The test seam for the local username (null in production).</summary>
+    public static Func<string> UsernameOverride;
+    /// <summary>The test seam for the local session id (null in production).</summary>
+    public static Func<long> SessionIdOverride;
+
+    /// <summary>The LOCAL normalized username (the same case-fold the Service signs).</summary>
+    public static string CurrentUsername()
+    {
+        if (UsernameOverride != null)
+        {
+            try { return NormalizeUsername(UsernameOverride()); }
+            catch { return ""; }
+        }
+        try { return NormalizeUsername(Environment.UserName); }
+        catch { return ""; }
+    }
+
+    /// <summary>The LOCAL WTS session id of this process (0 when the query fails - a fail-closed mismatch).</summary>
+    public static long CurrentSessionId()
+    {
+        if (SessionIdOverride != null)
+        {
+            try { return SessionIdOverride(); }
+            catch { return 0; }
+        }
+        try
+        {
+            uint sessionId;
+            if (!ProcessIdToSessionId(GetCurrentProcessId(), out sessionId)) return 0;
+            return sessionId;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// True only when the VERIFIED wire's plaintext identity equals the LOCAL normalized
+    /// username and session id (spec 8.3). A null snapshot never matches. Both usernames are
+    /// normalized through the same case-fold, so a persisted generation and a re-read wire
+    /// can never disagree.
+    /// </summary>
+    public static bool MatchesLocalIdentity(WatchV1CacheSnapshot snapshot)
+    {
+        if (snapshot == null) return false;
+        return string.Equals(NormalizeUsername(snapshot.Username), CurrentUsername(), StringComparison.Ordinal)
+            && snapshot.SessionId == CurrentSessionId();
+    }
+
+    /// <summary>NFC -> ToLowerInvariant -> NFC: the exact request-canonical username fold.</summary>
+    public static string NormalizeUsername(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        return value.Trim().Normalize(NormalizationForm.FormC)
+            .ToLowerInvariant().Normalize(NormalizationForm.FormC);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
 }

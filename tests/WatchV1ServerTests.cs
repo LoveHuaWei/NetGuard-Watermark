@@ -76,6 +76,16 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_FieldOmittedUntilFeatureEnabled", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_FieldOmittedUntilFeatureEnabled", Heartbeat_FieldOmittedUntilFeatureEnabled); }));
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_EnabledUsesSignedMetadataAckWithInterval", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_EnabledUsesSignedMetadataAckWithInterval", Heartbeat_EnabledUsesSignedMetadataAckWithInterval); }));
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary", Heartbeat_OnlineTimeoutIsConsistentForListAndSummary); }));
+        // Task 14 (Watch v1): provisioning, mixed-version rollout and operations views.
+        tests.Add(new EvidenceServerTests.TestEntry("Rollout_FourServerClientCombinationsMatchGuarantees", "WatchV1Rollout", delegate { HttpNamed("Rollout_FourServerClientCombinationsMatchGuarantees", Rollout_FourServerClientCombinationsMatchGuarantees); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Rollout_PartialBundleDoesNotClaimSingleCache", "WatchV1Rollout", delegate { HttpNamed("Rollout_PartialBundleDoesNotClaimSingleCache", Rollout_PartialBundleDoesNotClaimSingleCache); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Rollout_VersionFeaturesDeclareExactV1Capabilities", "WatchV1Rollout", delegate { HttpNamed("Rollout_VersionFeaturesDeclareExactV1Capabilities", Rollout_VersionFeaturesDeclareExactV1Capabilities); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Rollout_HeartbeatFieldIsPerDeviceNotGlobal", "WatchV1Rollout", delegate { HttpNamed("Rollout_HeartbeatFieldIsPerDeviceNotGlobal", Rollout_HeartbeatFieldIsPerDeviceNotGlobal); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups", "WatchV1Rollout", delegate { HttpNamed("Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups", Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_Pending204DoesNotRequireAppliedTuple", "WatchV1Rollout", delegate { HttpNamed("Heartbeat_Pending204DoesNotRequireAppliedTuple", Heartbeat_Pending204DoesNotRequireAppliedTuple); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout", "WatchV1Rollout", delegate { HttpNamed("Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout", Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Provisioning_DoesNotEmbedDeviceSecretInPublicPackage", "WatchV1Rollout", delegate { HttpNamed("Provisioning_DoesNotEmbedDeviceSecretInPublicPackage", Provisioning_DoesNotEmbedDeviceSecretInPublicPackage); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Provisioning_ReRegistrationRestoresLostGenerationSafely", "WatchV1Rollout", delegate { HttpNamed("Provisioning_ReRegistrationRestoresLostGenerationSafely", Provisioning_ReRegistrationRestoresLostGenerationSafely); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -3853,6 +3863,7 @@ internal static class WatchV1ServerTests
     private sealed class WatchHttpHarness : IDisposable
     {
         public readonly string Root;
+        public readonly string RebindLedgerRoot;
         public readonly WatchV1CredentialStore Store;
         public readonly WatchV1Publisher Publisher;
         public readonly WatchV1HttpService Service;
@@ -3874,9 +3885,15 @@ internal static class WatchV1ServerTests
             GlobalFlat = PublisherGlobalFlat("{}");
             if (Publisher.HasPersistedState) Publisher.Recover(Definitions());
             else Publisher.MigrateFromLegacy(Definitions(), new WatchV1DeviceIdentity[0], 0, 0);
+            // Task 14: the durable re-registration approval ledger rooted with the harness
+            // (the trusted TTL basis = the durable wall clock + the store's auth high-water).
+            RebindLedgerRoot = Path.Combine(Root, "rebind-approvals");
+            WatchV1RebindApprovalLedger ledger = new WatchV1RebindApprovalLedger(
+                RebindLedgerRoot, Wall, null,
+                delegate(string deviceId) { return Store.AuthHighWaterUnixMs(deviceId); });
             Service = new WatchV1HttpService(Publisher, Store,
                 new WatchV1DefinitionsProvider(Definitions),
-                Wall, Mono, writeTimeoutMs);
+                Wall, Mono, writeTimeoutMs, ledger);
             Registry = Service.Registry;
             _listener = new HttpListener();
             Port = BindLoopback(_listener);
@@ -5649,7 +5666,9 @@ internal static class WatchV1ServerTests
             Expect(diag.LastIdentityState == "ready", "the last report state is not ready");
             Expect(diag.LastPolicyProtocol == "watch-v1", "the last report protocol is not watch-v1");
             Expect(diag.AgentCapabilities == "policyWatchV1", "the capabilities were not recorded");
-            Expect(diag.HeartbeatIntervalMs == 5250, "the reported interval was not recorded");
+            // Task 12 gate 3 (Task 14): the REPORTED interval is clamped into 15000..120000
+            // before it enters the report state (5250 ms -> the 15000 ms floor).
+            Expect(diag.HeartbeatIntervalMs == 15000, "the reported interval was not clamped into the protocol range");
             Expect(diag.LastReportUnixMs >= BaseWatchTime(), "the report time was not recorded");
             WatchV1HeartbeatCounters counters = harness.Service.HeartbeatCounters();
             Expect(counters.ReportsAccepted == 1, "the accepted report was not counted");
@@ -6460,7 +6479,9 @@ internal static class WatchV1ServerTests
             Expect(offAck.Body.Length == 0, "the disabled heartbeat ack carried a body");
 
             // ENABLED (default 60000 ms): the full-snapshot 200 carries the negotiated field...
+            // Task 14: heartbeatV1Enabled is PER DEVICE - PC-001 joins the canary batch.
             harness.Service.SetHeartbeatV1Enabled(true);
+            harness.Service.SetHeartbeatV1Devices(new string[] { "PC-001" });
             Expect(harness.Service.HeartbeatV1Enabled && harness.Service.HeartbeatV1IntervalMs == 60000,
                 "enabling heartbeatV1Enabled did not adopt the 60000 ms default interval");
             WatchHttpResponse on = SendFullPolicyProbe(harness, secret, "PC-001", policyId, rev, hash);
@@ -6510,6 +6531,9 @@ internal static class WatchV1ServerTests
             // The configured interval is clamped to the protocol range and the correction is
             // returned (the production wiring logs it; the client also clamps signed values).
             harness.Service.SetHeartbeatV1Enabled(true);
+            // Task 14: heartbeatV1Enabled is PER DEVICE - the canary batch carries the field;
+            // this device is PC-001's first canary entry.
+            harness.Service.SetHeartbeatV1Devices(new string[] { "PC-001" });
             Expect(harness.Service.SetHeartbeatV1IntervalMs(45000) == 45000,
                 "an in-range configured interval was not adopted verbatim");
             Expect(harness.Service.SetHeartbeatV1IntervalMs(5000) == 15000,
@@ -6707,6 +6731,973 @@ internal static class WatchV1ServerTests
                 PublisherSetProgramField("_clientRegistry", savedRegistry);
             }
             EvidenceServerTests.Pass("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary");
+        }
+    }
+
+    // --- Task 14: provisioning, mixed-version rollout and operations views (suite WatchV1Rollout) ---
+    //
+    // The suite covers the Task 11/12/13 fix-round hard gates assigned to Task 14: the
+    // per-device heartbeat negotiation, the v1-only fleet row merge, the path-specific
+    // 204 tuple rule, the reported-interval clamp, the public-package secret ban, the
+    // durable re-registration approval ledger (trusted TTL clock, observable cap,
+    // mutation-failure release) and the mixed-version guarantee boundaries.
+
+    /// <summary>Locates a repository source file from the running test assembly (walks up to the repo root).</summary>
+    private static string RepoFile(string relativeName)
+    {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        for (int i = 0; i < 8; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "version.txt"))
+                && File.Exists(Path.Combine(dir, "WatermarkServer.cs")))
+                return Path.Combine(dir, relativeName);
+            DirectoryInfo parent = Directory.GetParent(dir);
+            if (parent == null) break;
+            dir = parent.FullName;
+        }
+        throw new Exception("repository root not found from " + AppDomain.CurrentDomain.BaseDirectory);
+    }
+
+    /// <summary>Reads a repository text file in the legacy 8-bit encoding the .cmd files use.</summary>
+    private static string RepoText(string relativeName)
+    {
+        string path = RepoFile(relativeName);
+        try { return File.ReadAllText(path, Encoding.UTF8); }
+        catch (DecoderFallbackException) { return File.ReadAllText(path, Encoding.Default); }
+    }
+
+    /// <summary>One field of the /api/watch/status JSON (numbers only).</summary>
+    private static long StatusNumber(string json, string key)
+    {
+        return WatchJsonNumber(json, key);
+    }
+
+    private static string JsonFieldValue(string json, string key)
+    {
+        return WatchJsonText(json, key);
+    }
+
+    /// <summary>
+    /// Spec 10.2: the four server/client combinations keep their guarantee boundaries.
+    /// (1) new server + old client: the legacy routes and the legacy heartbeat response stay
+    /// byte-compatible and never grow a v1-only field; (2) new server + new client: the full
+    /// signed v1 wire with the identity fields; (3) old server + new client: an unsigned 404 is
+    /// an untrusted network failure for the shared client validator (never a time/tuple source);
+    /// (4) old server + old client: the legacy KV the old client parses is unchanged.
+    /// </summary>
+    private static void Rollout_FourServerClientCombinationsMatchGuarantees()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("combo-new-server", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // (1) NEW server + OLD client: the v1 routes never divert the legacy dispatch, and the
+            // legacy heartbeat response (the cached flat KV) NEVER carries a v1-only field - an
+            // old Overlay cannot be handed an unknown heartbeatIntervalMs by a global switch.
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/policy", "GET", null),
+                "the legacy policy route diverted to v1");
+            Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/clients/heartbeat", "POST", null),
+                "the legacy heartbeat route diverted to v1");
+            string legacyHead = "POST /api/clients/heartbeat HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: 58\r\nConnection: close\r\n\r\n"
+                + "{\"deviceId\":\"PC-001\",\"hostname\":\"pc-001\",\"username\":\"\"}";
+            byte[] legacyBody = Encoding.UTF8.GetBytes(
+                "{\"deviceId\":\"PC-001\",\"hostname\":\"pc-001\",\"username\":\"\"}");
+            legacyHead = "POST /api/clients/heartbeat HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + legacyBody.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + "\r\nConnection: close\r\n\r\n";
+            WatchHttpResponse legacyResponse = SendRawHead(harness, legacyHead, legacyBody);
+            Expect(legacyResponse.Aborted || legacyResponse.Status == 0,
+                "a legacy heartbeat (no watchVersion claim) entered the v1 service: " + legacyResponse.StatusLine);
+            byte[] cachedConfig = (byte[])PublisherProgramField("_cachedConfigBytes");
+            string cachedConfigText = cachedConfig == null ? "" : Encoding.UTF8.GetString(cachedConfig);
+            Expect(cachedConfigText.IndexOf("heartbeatIntervalMs", StringComparison.Ordinal) < 0,
+                "the legacy heartbeat response grew a v1-only field");
+
+            // (2) NEW server + NEW client: the full signed 200 with the complete identity block
+            // (spec 7.1) plus the authenticated heartbeat.
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            Expect(changed.BodyText.IndexOf("\"remoteEndpointIp\":\"127.0.0.1\"", StringComparison.Ordinal) >= 0,
+                "the v1 200 did not carry the observed socket remote endpoint");
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchTestRequest beat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat);
+            WatchHttpResponse ack = harness.SendPost(beat, "127.0.0.1");
+            WatchAssertSigned(ack, WatchHeartbeatPathText, beat, secret, 204);
+        }
+
+        // (3) OLD server + NEW client and (4) OLD server + OLD client: a raw pre-Watch server
+        // (no v1 routes) answering the old wire. The new client's shared validator classifies
+        // the unsigned 404 as an UNTRUSTED network failure (no time, no tuple), and the old
+        // client keeps consuming the legacy KV.
+        byte[] oldBody = Encoding.UTF8.GetBytes("template=x\r\nwatermark_enabled=1\r\n");
+        TcpListener oldServer = new TcpListener(IPAddress.Loopback, 0);
+        oldServer.Start();
+        int oldPort = ((IPEndPoint)oldServer.LocalEndpoint).Port;
+        Thread oldServe = new Thread(delegate(object state)
+        {
+            while (true)
+            {
+                Socket socket;
+                try { socket = oldServer.AcceptSocket(); }
+                catch (Exception) { return; }
+                ThreadPool.QueueUserWorkItem(delegate(object s)
+                {
+                    Socket sock = (Socket)s;
+                    try
+                    {
+                        byte[] buffer = new byte[4096];
+                        int read = sock.Receive(buffer);
+                        string headText = Encoding.UTF8.GetString(buffer, 0, read);
+                        string path = headText.Length > 0 ? headText.Split(' ').Length > 1
+                            ? headText.Split(' ')[1] : "" : "";
+                        if (path.IndexOf("/api/policy", StringComparison.Ordinal) == 0
+                            && path.IndexOf("watchVersion", StringComparison.Ordinal) < 0)
+                        {
+                            // (4) the old server keeps serving the legacy KV the old client parses.
+                            byte[] policy = Encoding.UTF8.GetBytes(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                                + oldBody.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                + "\r\nConnection: close\r\n\r\n");
+                            sock.Send(policy);
+                            sock.Send(oldBody);
+                        }
+                        else
+                        {
+                            // (3) the old server has no v1 route: a plain unsigned 404.
+                            byte[] notFound = Encoding.UTF8.GetBytes(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            sock.Send(notFound);
+                        }
+                    }
+                    catch (Exception) { }
+                    try { sock.Close(); } catch (Exception) { }
+                }, socket);
+            }
+        });
+        oldServe.IsBackground = true;
+        oldServe.Start();
+        try
+        {
+            // (3) the client-side classification of the old server's 404: Unsigned, never a time source.
+            WatchV1Attempt attempt = new WatchV1Attempt(
+                Hex32(0x510001), Hex32(0x520001), 1L, Hex32(0x530001), 1L);
+            WatchV1TransportCall call = new WatchV1TransportCall();
+            call.Method = "GET";
+            call.Path = "/api/policy/watch";
+            call.DeviceId = "PC-001";
+            call.Hostname = "pc-001";
+            call.TimeoutMs = 28000;
+            call.AppliedTuple = new WatchV1Tuple();
+            WatchV1CompletionKind kind;
+            string reason;
+            Dictionary<string, string> noHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            WatchV1ValidatedResponse validated = new WatchV1ResponseValidator("key-001", secret)
+                .TryValidate(attempt, call, 404, "text/plain",
+                    delegate(string name) { string value; return noHeaders.TryGetValue(name, out value) ? value : null; },
+                    new byte[0], out kind, out reason);
+            Expect(kind == WatchV1CompletionKind.Unsigned && validated == null,
+                "an old server's unsigned 404 was not classified as an untrusted network failure: "
+                + kind + " " + reason);
+
+            // (4) the old server's legacy policy KV survives byte-identical for the old client.
+            using (TcpClient probe = new TcpClient())
+            {
+                probe.Connect(IPAddress.Loopback, oldPort);
+                byte[] get = Encoding.UTF8.GetBytes("GET /api/policy HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+                probe.GetStream().Write(get, 0, get.Length);
+                byte[] received = new byte[4096];
+                int total = 0;
+                while (total < received.Length)
+                {
+                    int n = probe.GetStream().Read(received, total, received.Length - total);
+                    if (n <= 0) break;
+                    total += n;
+                    string partial = Encoding.UTF8.GetString(received, 0, total);
+                    if (partial.IndexOf("watermark_enabled=1", StringComparison.Ordinal) >= 0) break;
+                }
+                string legacy200 = Encoding.UTF8.GetString(received, 0, total);
+                Expect(legacy200.StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                    "the old server did not answer the legacy policy route");
+                Expect(legacy200.IndexOf("template=x", StringComparison.Ordinal) >= 0
+                    && legacy200.IndexOf("watermark_enabled=1", StringComparison.Ordinal) >= 0,
+                    "the legacy KV the old client parses changed shape");
+            }
+        }
+        finally
+        {
+            try { oldServer.Stop(); } catch (Exception) { }
+        }
+        EvidenceServerTests.Pass("Rollout_FourServerClientCombinationsMatchGuarantees");
+    }
+
+    /// <summary>
+    /// A PARTIAL bundle (a v1-capable Service with old Guard/Overlay, or an all-old client)
+    /// must never be counted as a single-cache Watch bundle: the ops view counts only devices
+    /// with an ACCEPTED authenticated report claiming the policyWatchV1 capability, and the two
+    /// namespaces never overwrite each other.
+    /// </summary>
+    private static void Rollout_PartialBundleDoesNotClaimSingleCache()
+    {
+        byte[] secret = WatchSecret();
+        byte[] secret2 = DeviceSecretOf(2);
+        using (WatchHttpHarness harness = new WatchHttpHarness("partial-bundle", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret), SeedOf("PC-002", "key-002", secret2)))
+        {
+            // PC-001: an ALL-OLD client - only legacy heartbeats (the production legacy path).
+            RecordLegacyHeartbeatFor("PC-001");
+
+            // PC-002: a FULL bundle - bind, then an authenticated converged heartbeat.
+            WatchTestRequest bind = harness.NextRequest("PC-002", "key-002", secret2);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret2, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchTestRequest beat = NextHeartbeatRequestFor(harness, secret2, "PC-002", "key-002", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 60000);
+            WatchHttpFreshIds(beat);
+            WatchHttpResponse ack = harness.SendPost(beat, "127.0.0.1");
+            WatchAssertSigned(ack, WatchHeartbeatPathText, beat, secret2, 204);
+            WatchV1HeartbeatDiagnostic diag = harness.Service.HeartbeatDiagnostics("PC-002");
+            Expect(diag != null && diag.Converged, "the full-bundle device did not converge");
+
+            string status = NetGuard.Server.Program.WatchV1StatusJson();
+            Expect(StatusNumber(status, "watchBundles") == 1,
+                "the ops view counted a legacy-only device as a Watch bundle: " + status);
+            Expect(StatusNumber(status, "v1ReportedDevices") == 1,
+                "the ops view counted a report that never arrived: " + status);
+
+            // A legacy heartbeat from PC-002 keeps BOTH namespaces isolated: the v1 applied
+            // high-water and the converged state never move (spec 9.1), and the legacy
+            // ClientInfo keeps its own namespace untouched by the v1 report.
+            RecordLegacyHeartbeatFor("PC-002");
+            WatchV1HeartbeatDiagnostic afterLegacy = harness.Service.HeartbeatDiagnostics("PC-002");
+            Expect(afterLegacy.AppliedRev == diag.AppliedRev && afterLegacy.Converged && afterLegacy.AppliedPolicyId == policyId,
+                "a legacy heartbeat reset the v1 applied namespace");
+            string statusAfter = NetGuard.Server.Program.WatchV1StatusJson();
+            Expect(StatusNumber(statusAfter, "watchBundles") == 1,
+                "a legacy heartbeat changed the Watch bundle count: " + statusAfter);
+            EvidenceServerTests.Pass("Rollout_PartialBundleDoesNotClaimSingleCache");
+        }
+    }
+
+    /// <summary>
+    /// /api/version.features declares EXACTLY the three v1 capabilities while the v1 service is
+    /// open and nothing while it is closed; /api/watch/status is admin-only (never public, and
+    /// never a device-HMAC route - a device key cannot read the fleet state).
+    /// </summary>
+    private static void Rollout_VersionFeaturesDeclareExactV1Capabilities()
+    {
+        byte[] secret = WatchSecret();
+        Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/version.features", "GET", null),
+            "/api/version.features must stay on the legacy public route (it is capability discovery)");
+        Expect(!NetGuard.Server.Program.WatchV1IsHttpRoute("/api/watch/status", "GET", null),
+            "/api/watch/status diverted to the device-HMAC v1 routes");
+        using (WatchHttpHarness harness = new WatchHttpHarness("features", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            string json = NetGuard.Server.Program.WatchV1FeaturesJson();
+            Expect(!string.IsNullOrEmpty(json), "the features JSON was empty while the v1 service was open");
+            Expect(json.IndexOf("\"policyWatchV1\":true", StringComparison.Ordinal) >= 0
+                && json.IndexOf("\"policyVersionV1\":true", StringComparison.Ordinal) >= 0
+                && json.IndexOf("\"effectiveHashSha256\":true", StringComparison.Ordinal) >= 0,
+                "the features JSON did not declare all three v1 capabilities: " + json);
+            // EXACT declaration: the legacy /api/version feature list must stay separate and no
+            // fourth v1 capability may appear.
+            Expect(json.IndexOf("\"targetedPolicy\"", StringComparison.Ordinal) < 0,
+                "the v1 capability route leaked the legacy feature list: " + json);
+            Expect(json.IndexOf("fleetSearch", StringComparison.Ordinal) < 0,
+                "the v1 capability route leaked the legacy feature list: " + json);
+            Expect(json.IndexOf("deviceId", StringComparison.Ordinal) < 0,
+                "the features JSON carries device data");
+        }
+        // With the v1 service CLOSED (the publisher failed at startup), the same route declares
+        // every capability false - never a stale claim.
+        NetGuard.Server.Program.WatchV1SetHttpServiceForTests(null);
+        string closed = NetGuard.Server.Program.WatchV1FeaturesJson();
+        Expect(closed.IndexOf("\"policyWatchV1\":false", StringComparison.Ordinal) >= 0
+            && closed.IndexOf("\"policyVersionV1\":false", StringComparison.Ordinal) >= 0
+            && closed.IndexOf("\"effectiveHashSha256\":false", StringComparison.Ordinal) >= 0,
+            "the closed v1 service still declared capabilities: " + closed);
+        // /api/watch/status is NOT a public endpoint: only an admin session may read it.
+        bool statusPublic = (bool)PublisherInvokeProgram("IsPublicEndpoint",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "/api/watch/status", "GET" });
+        Expect(!statusPublic, "/api/watch/status is reachable without an admin session");
+        bool featuresPublic = (bool)PublisherInvokeProgram("IsPublicEndpoint",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "/api/version.features", "GET" });
+        Expect(featuresPublic, "/api/version.features is not public capability discovery");
+        EvidenceServerTests.Pass("Rollout_VersionFeaturesDeclareExactV1Capabilities");
+    }
+
+    /// <summary>
+    /// heartbeatV1Enabled is negotiated PER DEVICE (Task 12 gate 2): with the switch on but no
+    /// device enabled, every 200/204 omits heartbeatIntervalMs; enabling one device adds the
+    /// field ONLY to that device's 200s/acks - a pre-Task-12 client never sees an unknown field.
+    /// </summary>
+    private static void Rollout_HeartbeatFieldIsPerDeviceNotGlobal()
+    {
+        byte[] secret = WatchSecret();
+        byte[] secret2 = DeviceSecretOf(2);
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-perdevice", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret), SeedOf("PC-002", "key-002", secret2)))
+        {
+            harness.Service.SetHeartbeatV1Enabled(true);
+            harness.Service.SetHeartbeatV1IntervalMs(60000);
+            Expect(harness.Service.HeartbeatV1Enabled, "the global heartbeat gate did not turn on");
+            Expect(!harness.Service.HeartbeatV1DeviceEnabled("PC-001")
+                && !harness.Service.HeartbeatV1DeviceEnabled("PC-002"),
+                "a device was enabled by default (the default must omit the field for ALL devices)");
+
+            // Bind both devices at their current tuples.
+            string policyId1; long rev1; string hash1;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId1, out rev1, out hash1);
+            string policyId2; long rev2; string hash2;
+            BindTuple(harness, "PC-002", "key-002", secret2, out policyId2, out rev2, out hash2);
+
+            // NO device enabled: both heartbeats answer the signed 204 and no field appears.
+            WatchTestRequest beat1 = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId1, rev1, hash1, 5, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat1);
+            WatchHttpResponse ack1 = harness.SendPost(beat1, "127.0.0.1");
+            WatchAssertSigned(ack1, WatchHeartbeatPathText, beat1, secret, 204);
+            Expect(ack1.Body.Length == 0, "a not-enabled device received the 200 ack body");
+            WatchTestRequest beat2 = NextHeartbeatRequestFor(harness, secret2, "PC-002", "key-002", 1,
+                policyId2, rev2, hash2, 5, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat2);
+            WatchHttpResponse ack2 = harness.SendPost(beat2, "127.0.0.1");
+            WatchAssertSigned(ack2, WatchHeartbeatPathText, beat2, secret2, 204);
+            Expect(ack2.Body.Length == 0, "a not-enabled device received the 200 ack body");
+
+            // Enable ONE device (the canary batch): only PC-002 sees heartbeatIntervalMs.
+            harness.Service.SetHeartbeatV1Devices(new string[] { "PC-002" });
+            Expect(harness.Service.HeartbeatV1DeviceEnabled("PC-002"), "the enabled device was not enabled");
+            Expect(!harness.Service.HeartbeatV1DeviceEnabled("PC-001"), "the enabled set leaked to another device");
+
+            WatchTestRequest beat2b = NextHeartbeatRequestFor(harness, secret2, "PC-002", "key-002", 1,
+                policyId2, rev2, hash2, 6, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat2b);
+            WatchHttpResponse ack2b = harness.SendPost(beat2b, "127.0.0.1");
+            WatchAssertSigned(ack2b, WatchHeartbeatPathText, beat2b, secret2, 200);
+            Expect(WatchJsonNumber(ack2b.BodyText, "heartbeatIntervalMs") == 60000,
+                "the enabled device's ack did not carry the negotiated interval");
+
+            WatchTestRequest beat1b = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId1, rev1, hash1, 6, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat1b);
+            WatchHttpResponse ack1b = harness.SendPost(beat1b, "127.0.0.1");
+            WatchAssertSigned(ack1b, WatchHeartbeatPathText, beat1b, secret, 204);
+            Expect(ack1b.Body.Length == 0,
+                "a device outside the canary batch received a field its client build never negotiated");
+
+            // The full-snapshot 200 is per-device as well: PC-002 carries the interval, PC-001 omits it.
+            WatchTestRequest full2 = SendFullPolicyProbeRequest(harness, secret2, "PC-002", policyId2, rev2, hash2);
+            WatchHttpResponse full2Response = harness.Send(full2);
+            WatchAssertSigned(full2Response, "/api/policy", full2, secret2, 200);
+            Expect(full2Response.BodyText.IndexOf("\"heartbeatIntervalMs\":60000", StringComparison.Ordinal) >= 0,
+                "the enabled device's full-snapshot 200 did not carry the negotiated interval");
+            WatchTestRequest full1 = SendFullPolicyProbeRequest(harness, secret, "PC-001", policyId1, rev1, hash1);
+            WatchHttpResponse full1Response = harness.Send(full1);
+            WatchAssertSigned(full1Response, "/api/policy", full1, secret, 200);
+            Expect(full1Response.BodyText.IndexOf("heartbeatIntervalMs", StringComparison.Ordinal) < 0,
+                "a device outside the canary batch received the negotiated interval on its 200");
+
+            // Emptying the batch removes it again (never a global append).
+            harness.Service.SetHeartbeatV1Devices(new string[0]);
+            WatchTestRequest beat2c = NextHeartbeatRequestFor(harness, secret2, "PC-002", "key-002", 1,
+                policyId2, rev2, hash2, 7, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat2c);
+            WatchHttpResponse ack2c = harness.SendPost(beat2c, "127.0.0.1");
+            WatchAssertSigned(ack2c, WatchHeartbeatPathText, beat2c, secret2, 204);
+            Expect(ack2c.Body.Length == 0, "clearing the canary batch did not remove the field");
+            EvidenceServerTests.Pass("Rollout_HeartbeatFieldIsPerDeviceNotGlobal");
+        }
+    }
+
+    private static void BindTuple(WatchHttpHarness harness, string deviceId, string keyId, byte[] secret,
+        out string policyId, out long rev, out string hash)
+    {
+        WatchTestRequest bind = harness.NextRequest(deviceId, keyId, secret);
+        WatchHttpFreshIds(bind);
+        WatchHttpResponse changed = harness.Send(bind);
+        WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+        policyId = WatchJsonText(changed.BodyText, "policyId");
+        rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+        hash = WatchJsonText(changed.BodyText, "effectiveHash");
+    }
+
+    /// <summary>One authenticated heartbeat POST for an arbitrary (deviceId, keyId, secret) triple.</summary>
+    private static WatchTestRequest NextHeartbeatRequestFor(WatchHttpHarness harness, byte[] secret,
+        string deviceId, string keyId, long generation, string policyId, long appliedRev, string appliedHash,
+        long cacheSeq, string identityState, string policyProtocol, long intervalMs)
+    {
+        WatchTestRequest request = harness.NextRequest(deviceId, keyId, secret);
+        request.Method = "POST";
+        request.Path = WatchHeartbeatPathText;
+        request.IdentityGeneration = generation;
+        request.PolicyId = policyId;
+        request.EffectiveRev = appliedRev;
+        request.EffectiveHash = appliedHash;
+        request.TimeoutMs = null;
+        request.RefreshBody = delegate(WatchTestRequest r)
+        {
+            r.Body = WatchHeartbeatBody(r.DeviceId, r.Hostname, r.Username, r.SessionId, r.LogonId,
+                r.IdentityGeneration, policyId, appliedRev, appliedHash, policyProtocol, cacheSeq,
+                identityState, WatchIdentityHashText, "policyWatchV1", intervalMs,
+                r.ClientWatchId, r.RequestId, r.RequestSeq);
+        };
+        request.RefreshBody(request);
+        return request;
+    }
+
+    private static WatchTestRequest SendFullPolicyProbeRequest(WatchHttpHarness harness, byte[] secret,
+        string deviceId, string policyId, long rev, string hash)
+    {
+        WatchTestRequest request = harness.NextRequest(deviceId, "key-00" + deviceId.Substring(deviceId.Length - 1), secret);
+        WatchHttpFreshIds(request);
+        request.Path = "/api/policy";
+        request.PolicyId = policyId;
+        request.EffectiveRev = rev;
+        request.EffectiveHash = hash;
+        return request;
+    }
+
+    /// <summary>Records one legacy (unsigned) heartbeat through the production legacy path.</summary>
+    private static void RecordLegacyHeartbeatFor(string deviceId)
+    {
+        // no mac: the legacy registry key is the deviceId itself (the v1-only merge de-dup key)
+        string json = "{\"deviceId\":\"" + deviceId + "\",\"hostname\":\"" + deviceId.ToLowerInvariant()
+            + "\",\"ip\":\"10.66.0.1\",\"username\":\"legacy.user\","
+            + "\"status\":\"online\",\"appliedRev\":3,\"policyId\":\"pol-default-01\"}";
+        Type endpointIdentity = typeof(NetGuard.Server.Program).GetNestedType("EndpointIdentity",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Expect(endpointIdentity != null, "the legacy EndpointIdentity type was not found");
+        PublisherInvokeProgram("RecordClientHeartbeat",
+            new Type[] { typeof(string), endpointIdentity },
+            new object[] { json, null });
+    }
+
+    /// <summary>
+    /// Task 12 gate 4: a v1-ONLY device (no legacy ClientInfo) appears in the fleet list, the
+    /// summary and the group summary through a READ-ONLY merged view: its v1 tuple rides a
+    /// clearly-namespaced watch field set, the legacy appliedRev/appliedHash/policySynced of
+    /// every legacy device stays untouched, and no legacy-subset count stands for the fleet.
+    /// </summary>
+    private static void Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("v1-only-fleet", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-V1", "key-001", secret)))
+        {
+            // Isolate the legacy registry: this test counts EXACTLY its own devices.
+            object savedRegistry = Activator.CreateInstance(PublisherProgramField("_clientRegistry").GetType(),
+                new object[] { PublisherProgramField("_clientRegistry") });
+            try
+            {
+                PublisherSetProgramField("_clientRegistry", new Dictionary<string, NetGuard.Server.ClientInfo>());
+                long realNowUnixMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                harness.Wall.Ms = realNowUnixMs;
+                string policyId; long rev; string hash;
+                BindTuple(harness, "PC-V1", "key-001", secret, out policyId, out rev, out hash);
+                WatchTestRequest beat = NextHeartbeatRequest(harness, secret, "PC-V1", 1,
+                    policyId, rev, hash, 5, "ready", "watch-v1", 60000);
+                WatchHttpFreshIds(beat);
+                WatchAssertSigned(harness.SendPost(beat, "127.0.0.1"), WatchHeartbeatPathText, beat, secret, 204);
+
+                // The v1-only device has NO legacy ClientInfo: the merged view must not fabricate one.
+                Dictionary<string, NetGuard.Server.ClientInfo> registry =
+                    (Dictionary<string, NetGuard.Server.ClientInfo>)PublisherProgramField("_clientRegistry");
+                bool v1OnlyInLegacyRegistry = false;
+                try
+                {
+                    foreach (KeyValuePair<string, NetGuard.Server.ClientInfo> entry in registry)
+                        if (entry.Key == "PC-V1") v1OnlyInLegacyRegistry = true;
+                }
+                catch (Exception) { }
+                Expect(!v1OnlyInLegacyRegistry, "the v1 namespace fabricated a legacy ClientInfo row");
+
+                // A legacy device for contrast (the groups definition must exist BEFORE the
+                // heartbeat: the group is resolved at ingest time).
+                PublisherInvokeProgram("SaveGroupsText", new Type[] { typeof(string) }, new object[] {
+                    "v1-wing|ip|10.66.0.|#2456e6|Task 14 fixture group\n" });
+                RecordLegacyHeartbeatFor("PC-LG");
+                NetGuard.Server.ClientInfo legacy = null;
+                registry.TryGetValue("PC-LG", out legacy);
+                Expect(legacy != null && legacy.AppliedRev == 3, "the legacy heartbeat did not register");
+
+                // Fleet list: BOTH devices appear; the v1-only row carries the v1 tuple in its own
+                // namespace and keeps the legacy fields at their no-legacy-state defaults.
+                string list = (string)PublisherInvokeProgram("BuildClientsJson",
+                    new Type[] { typeof(int) }, new object[] { 0 });
+                Expect(list.IndexOf("\"deviceId\":\"PC-V1\"", StringComparison.Ordinal) >= 0,
+                    "the v1-only device is missing from the fleet list");
+                Expect(list.IndexOf("\"deviceId\":\"PC-LG\"", StringComparison.Ordinal) >= 0,
+                    "the legacy device is missing from the fleet list");
+                int v1At = list.IndexOf("\"deviceId\":\"PC-V1\"", StringComparison.Ordinal);
+                string v1Row = list.Substring(v1At);
+                int v1RowEnd = v1Row.IndexOf("{\"deviceId\":", 3, StringComparison.Ordinal);
+                if (v1RowEnd > 0) v1Row = v1Row.Substring(0, v1RowEnd);
+                Expect(v1Row.IndexOf("\"watchPolicyId\":\"" + policyId + "\"", StringComparison.Ordinal) >= 0,
+                    "the v1-only row did not carry its v1 policy id in the watch namespace: " + v1Row);
+                Expect(WatchJsonNumber(v1Row, "watchAppliedRev") == rev,
+                    "the v1-only row did not carry its v1 applied rev in the watch namespace: " + v1Row);
+                Expect(v1Row.IndexOf("\"watchAppliedHash\":\"" + hash + "\"", StringComparison.Ordinal) >= 0,
+                    "the v1-only row did not carry its v1 applied hash in the watch namespace: " + v1Row);
+                Expect(v1Row.IndexOf("\"watchBundle\":true", StringComparison.Ordinal) >= 0,
+                    "the v1-only row was not marked as a Watch bundle row");
+                Expect(WatchDeviceNumber(list, "PC-V1", "appliedRev") == 0,
+                    "the v1 namespace wrote the legacy appliedRev of a device with no legacy state");
+                Expect(WatchDeviceNumber(list, "PC-LG", "appliedRev") == 3,
+                    "the merged view moved the legacy device's appliedRev");
+                // The v1-only row's online state follows the v1 report window.
+                Expect(WatchStatusOfDevice(list, "PC-V1") == "online",
+                    "the v1-only device with a fresh v1 report is not online");
+
+                // Summary: BOTH devices are counted (a legacy-subset count must not stand for the fleet).
+                int total, online, compliant;
+                NetGuard.Server.Program.CountFleetStatus(out total, out online, out compliant);
+                Expect(total == 2, "the summary total excluded the v1-only device: " + total);
+                Expect(online == 2, "the summary online count excluded a reported device: " + online);
+                Expect(compliant == 2, "the summary compliant count is wrong: " + compliant);
+
+                // Groups: the v1-only device resolves through the same group rules (the v1-only
+                // row's own group comes from its binding IP/hostname at view time); the legacy
+                // device was grouped at ingest. Both land in the SAME group.
+                string groups = (string)PublisherInvokeProgram("GroupsJson", new Type[0], new object[0]);
+                int groupAt = groups.IndexOf("\"name\":\"v1-wing\"", StringComparison.Ordinal);
+                Expect(groupAt >= 0, "the fixture group is missing from the group summary");
+                string groupRow = groups.Substring(groupAt);
+                int groupEnd = groupRow.IndexOf("},", 3, StringComparison.Ordinal);
+                if (groupEnd > 0) groupRow = groupRow.Substring(0, groupEnd + 1);
+                Expect(WatchJsonNumber(groupRow, "total") == 1 && WatchJsonNumber(groupRow, "online") == 1,
+                    "the legacy device was not counted in its group: " + groupRow);
+                // The ungrouped bucket holds exactly the v1-only device (its 127.0.0.1 binding
+                // matches no fixture group; the legacy device is NOT double counted).
+                string ungrouped = groups.Substring(groups.IndexOf("\"ungrouped\":", StringComparison.Ordinal));
+                Expect(WatchJsonNumber(ungrouped, "total") == 1 && WatchJsonNumber(ungrouped, "online") == 1,
+                    "the ungrouped bucket miscounted with the v1-only merge: " + ungrouped);
+                // Cleanup: restore the empty groups definition for later tests.
+                PublisherInvokeProgram("SaveGroupsText", new Type[] { typeof(string) }, new object[] { "" });
+            }
+            finally
+            {
+                PublisherSetProgramField("_clientRegistry", savedRegistry);
+            }
+            EvidenceServerTests.Pass("Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups");
+        }
+    }
+
+    /// <summary>
+    /// Task 12 gate 1: the tuple_204 applied-tuple equality rule belongs to /api/policy/watch
+    /// ONLY. The signed heartbeat 204 is an ACK: a pending device (empty applied tuple) or a
+    /// device whose applied tuple lags the current tuple must still verify - never a protocol
+    /// error (and no 30 s failure cadence).
+    /// </summary>
+    private static void Heartbeat_Pending204DoesNotRequireAppliedTuple()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-204-ack", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            // Publish a NEW policy so current != the bound tuple (an applied-lag heartbeat).
+            harness.GlobalFlat = PublisherGlobalFlat("{\"opacity\":120}");
+            harness.Publisher.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/hb-ack-lag"), harness.Definitions());
+            string currentPolicyId; long currentRev; string currentHash;
+            CurrentTupleOf(harness, "PC-001", out currentPolicyId, out currentRev, out currentHash);
+            Expect(currentRev != rev, "the new publish did not move the current tuple");
+
+            // (a) A PENDING device (the empty applied tuple) beats: the 204 ack carries the
+            // CURRENT tuple and the client-side validation ACCEPTS it.
+            WatchTestRequest pendingBeat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                "", 0, "", 5, "identity-pending", "watch-v1", 5000);
+            WatchHttpFreshIds(pendingBeat);
+            WatchHttpResponse pendingAck = harness.SendPost(pendingBeat, "127.0.0.1");
+            WatchAssertSigned(pendingAck, WatchHeartbeatPathText, pendingBeat, secret, 204);
+            Expect(pendingAck.Body.Length == 0, "the pending heartbeat 204 carried a body");
+            ValidateClientAck(pendingBeat, pendingAck, secret, currentPolicyId, currentRev, currentHash, 204,
+                "the pending heartbeat 204 ack did not validate as an ACK");
+
+            // (b) An APPLIED-LAG ready device: its applied tuple is the OLD one; the ack still
+            // carries the CURRENT tuple and validates.
+            WatchTestRequest lagBeat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 6, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(lagBeat);
+            WatchHttpResponse lagAck = harness.SendPost(lagBeat, "127.0.0.1");
+            WatchAssertSigned(lagAck, WatchHeartbeatPathText, lagBeat, secret, 204);
+            ValidateClientAck(lagBeat, lagAck, secret, currentPolicyId, currentRev, currentHash, 204,
+                "the applied-lag heartbeat 204 ack did not validate as an ACK");
+
+            // (c) Contrast: the WATCH 204 keeps the strict applied-tuple equality - a fabricated
+            // 204 whose tuple differs from the request's applied tuple is a protocol error.
+            WatchV1Attempt attempt = new WatchV1Attempt(
+                Hex32(0x610001), Hex32(0x620001), 9L, Hex32(0x630001), 1L);
+            WatchV1TransportCall watchCall = new WatchV1TransportCall();
+            watchCall.Method = "GET";
+            watchCall.Path = "/api/policy/watch";
+            watchCall.DeviceId = "PC-001";
+            watchCall.Hostname = "pc-001";
+            watchCall.TimeoutMs = 28000;
+            watchCall.AppliedTuple.PolicyId = policyId;
+            watchCall.AppliedTuple.EffectiveRev = rev;
+            watchCall.AppliedTuple.EffectiveHash = hash;
+            Dictionary<string, string> headers = SignedAckHeaders(attempt, 204, currentPolicyId,
+                currentRev, currentHash, "", 0);
+            headers["X-NetGuard-Signature"] = BuildSignedAckWire(attempt, watchCall, 204, currentPolicyId,
+                currentRev, currentHash, "", 0);
+            WatchV1CompletionKind kind;
+            string reason;
+            WatchV1ValidatedResponse rejected = new WatchV1ResponseValidator("key-001", secret)
+                .TryValidate(attempt, watchCall, 204, null,
+                    delegate(string name) { string value; return headers.TryGetValue(name, out value) ? value : null; },
+                    new byte[0], out kind, out reason);
+            Expect(kind == WatchV1CompletionKind.InvalidResponse && reason == "tuple_204",
+                "a watch 204 with a mismatched tuple was not rejected: kind=" + kind + " reason=" + reason);
+            EvidenceServerTests.Pass("Heartbeat_Pending204DoesNotRequireAppliedTuple");
+        }
+    }
+
+    /// <summary>Reads the device's CURRENT tuple from the publisher (without binding a pending).</summary>
+    private static void CurrentTupleOf(WatchHttpHarness harness, string deviceId,
+        out string policyId, out long rev, out string hash)
+    {
+        WatchV1EffectiveTuple current = harness.Publisher.LookupEffective(deviceId);
+        Expect(current != null, "the publisher lost the device tuple");
+        policyId = current.PolicyId;
+        rev = current.EffectiveRev;
+        hash = current.EffectiveHash;
+    }
+
+    /// <summary>
+    /// Validates one heartbeat 204 the way the production client transport does: the response
+    /// must verify as a ValidResponse ACK for its attempt even though the reported applied tuple
+    /// is empty or lagging (Task 12 gate 1: the tuple_204 rule is watch-path-only).
+    /// </summary>
+    private static void ValidateClientAck(WatchTestRequest request, WatchHttpResponse response, byte[] secret,
+        string currentPolicyId, long currentRev, string currentHash, int expectedStatus, string failureMessage)
+    {
+        WatchV1Attempt attempt = new WatchV1Attempt(
+            request.RequestId, request.Nonce, request.RequestSeq, request.ClientWatchId, request.IdentityGeneration);
+        WatchV1TransportCall call = new WatchV1TransportCall();
+        call.Method = "POST";
+        call.Path = WatchHeartbeatPathText;
+        call.DeviceId = request.DeviceId;
+        call.Hostname = request.Hostname;
+        call.Username = request.Username;
+        call.SessionId = request.SessionId;
+        call.LogonId = request.LogonId;
+        call.IdentityGeneration = request.IdentityGeneration;
+        call.AppliedTuple.PolicyId = request.PolicyId ?? "";
+        call.AppliedTuple.EffectiveRev = request.EffectiveRev;
+        call.AppliedTuple.EffectiveHash = request.EffectiveHash ?? "";
+        WatchV1CompletionKind kind;
+        string reason;
+        WatchV1ValidatedResponse validated = new WatchV1ResponseValidator(request.KeyId, secret)
+            .TryValidate(attempt, call, expectedStatus, null,
+                delegate(string name)
+                {
+                    string value;
+                    return response.Headers.TryGetValue(name, out value) ? value : null;
+                },
+                response.Body, out kind, out reason);
+        Expect(kind == WatchV1CompletionKind.ValidResponse && validated != null,
+            failureMessage + ": kind=" + kind + " reason=" + reason);
+    }
+
+    /// <summary>The signed echo headers of a fabricated response (the helper for the wire-level negative paths).</summary>
+    private static Dictionary<string, string> SignedAckHeaders(WatchV1Attempt attempt, int status,
+        string policyId, long rev, string hash, string errorCode, long retryAfterMs)
+    {
+        string serverTime = WatchV1Time.FormatTimestampUnixMs(BaseWatchTime() + 8000);
+        Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        headers["X-NetGuard-Request-Id"] = attempt.Id;
+        headers["X-NetGuard-Nonce"] = attempt.Nonce;
+        headers["X-NetGuard-Client-Watch-Id"] = attempt.ClientWatchId;
+        headers["X-NetGuard-Identity-Generation"] = attempt.IdentityGeneration.ToString(
+            System.Globalization.CultureInfo.InvariantCulture);
+        headers["X-NetGuard-Server-Time"] = serverTime;
+        headers["X-NetGuard-Policy-Id"] = policyId;
+        headers["X-NetGuard-Effective-Rev"] = rev.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        headers["X-NetGuard-Effective-Hash"] = hash;
+        return headers;
+    }
+
+    /// <summary>Builds a fully signed response wire for the fabricated negative paths.</summary>
+    private static string BuildSignedAckWire(WatchV1Attempt attempt, WatchV1TransportCall call, int status,
+        string policyId, long rev, string hash, string errorCode, long retryAfterMs)
+    {
+        string serverTime = WatchV1Time.FormatTimestampUnixMs(BaseWatchTime() + 8000);
+        WatchV1Response canonical = new WatchV1Response();
+        canonical.Status = status;
+        canonical.Path = call.Path;
+        canonical.RequestId = attempt.Id;
+        canonical.Nonce = attempt.Nonce;
+        canonical.ClientWatchId = attempt.ClientWatchId;
+        canonical.IdentityGeneration = attempt.IdentityGeneration;
+        canonical.ServerTimeUtc = serverTime;
+        canonical.Tuple.PolicyId = policyId;
+        canonical.Tuple.EffectiveRev = rev;
+        canonical.Tuple.EffectiveHash = hash;
+        canonical.ErrorCode = errorCode;
+        canonical.RetryAfterMs = retryAfterMs;
+        canonical.Body = new byte[0];
+        return WatchV1Crypto.HmacBase64(WatchSecret(), WatchV1Canonical.ResponseBytes(canonical));
+    }
+
+    /// <summary>
+    /// Task 12 gate 3: the REPORTED heartbeatIntervalMs is clamped into 15000..120000 BEFORE it
+    /// enters the report state / the online-window computation - a provisioned client cannot
+    /// stretch its own online window; the correction is observable.
+    /// </summary>
+    private static void Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-clamp", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            WatchV1HeartbeatCounters before = harness.Service.HeartbeatCounters();
+
+            // A malicious reported interval far above the ceiling clamps to 120000 ms.
+            WatchTestRequest huge = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 999999999);
+            WatchHttpFreshIds(huge);
+            WatchAssertSigned(harness.SendPost(huge, "127.0.0.1"), WatchHeartbeatPathText, huge, secret, 204);
+            WatchV1HeartbeatDiagnostic hugeDiag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(hugeDiag.HeartbeatIntervalMs == 120000,
+                "a 999999999 ms report did not clamp to 120000: " + hugeDiag.HeartbeatIntervalMs);
+            Expect(NetGuard.Server.Program.OnlineTimeoutMs(hugeDiag.HeartbeatIntervalMs) <= 396000,
+                "the clamped interval still stretched the online window");
+
+            // A below-floor report clamps to 15000 ms.
+            WatchTestRequest tiny = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 6, "ready", "watch-v1", 1);
+            WatchHttpFreshIds(tiny);
+            WatchAssertSigned(harness.SendPost(tiny, "127.0.0.1"), WatchHeartbeatPathText, tiny, secret, 204);
+            WatchV1HeartbeatDiagnostic tinyDiag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(tinyDiag.HeartbeatIntervalMs == 15000,
+                "a 1 ms report did not clamp to 15000: " + tinyDiag.HeartbeatIntervalMs);
+
+            // A legal in-range value passes through unchanged.
+            WatchTestRequest legal = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 7, "ready", "watch-v1", 45000);
+            WatchHttpFreshIds(legal);
+            WatchAssertSigned(harness.SendPost(legal, "127.0.0.1"), WatchHeartbeatPathText, legal, secret, 204);
+            WatchV1HeartbeatDiagnostic legalDiag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(legalDiag.HeartbeatIntervalMs == 45000,
+                "a legal 45000 ms report was changed: " + legalDiag.HeartbeatIntervalMs);
+
+            // The clamp corrections are observable (a low-cardinality counter).
+            Expect(harness.Service.HeartbeatIntervalCorrections() >= 2,
+                "the out-of-range reports were not recorded as clamp corrections");
+            EvidenceServerTests.Pass("Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout");
+        }
+    }
+
+    /// <summary>
+    /// The PUBLIC package (ConfigBaked / install.cmd) carries NO device secret: the secret is
+    /// provisioned out-of-band, and both the installer source and the baked config are locked
+    /// against embedded credentials; the server-side provisioning path enforces the >= 256-bit
+    /// secret and the dedicated HKLM subkey value names.
+    /// </summary>
+    private static void Provisioning_DoesNotEmbedDeviceSecretInPublicPackage()
+    {
+        // (a) The shared baked config never grows a credential field.
+        string configBaked = RepoText("ConfigBaked.cs");
+        Expect(configBaked.IndexOf("WatchDeviceSecret", StringComparison.Ordinal) < 0,
+            "ConfigBaked.cs embeds a Watch device secret field");
+        Expect(configBaked.IndexOf("WatchV1Credentials", StringComparison.Ordinal) < 0,
+            "ConfigBaked.cs carries a device credential reference");
+
+        // (b) The installer provisions ONLY through the out-of-band environment values, into the
+        // dedicated subkey; no line ever writes a credential value into the root key, and no
+        // literal device secret is baked into the script.
+        string install = RepoText("templates\\install.cmd");
+        Expect(install.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0,
+            "install.cmd does not create the WatchV1Credentials subkey");
+        Expect(install.IndexOf("%NG_WATCH_DEVICE_SECRET%", StringComparison.Ordinal) >= 0,
+            "install.cmd does not provision the device secret from the out-of-band environment value");
+        string[] installLines = install.Split('\n');
+        for (int i = 0; i < installLines.Length; i++)
+        {
+            string line = installLines[i].Trim('\r');
+            if (line.IndexOf("WatchDeviceId", StringComparison.Ordinal) >= 0
+                || line.IndexOf("WatchKeyId", StringComparison.Ordinal) >= 0
+                || line.IndexOf("WatchDeviceSecret", StringComparison.Ordinal) >= 0)
+            {
+                Expect(line.IndexOf("WatchV1Credentials", StringComparison.Ordinal) >= 0,
+                    "install.cmd wrote a credential value outside the WatchV1Credentials subkey: " + line);
+                Expect(line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "a credential line is not a registry write: " + line);
+            }
+        }
+
+        // (c) The server-side provisioning path enforces the >= 256-bit secret.
+        byte[] tooShort = ParseHex("000102030405060708090a0b0c0d0e0f");
+        using (WatchHttpHarness harness = new WatchHttpHarness("provision-size", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs))
+        {
+            string error;
+            Expect(!harness.Store.Provision("PC-NEW", "key-001", tooShort, out error),
+                "a 128-bit device secret was accepted");
+            Expect(!string.IsNullOrEmpty(error), "the short-secret rejection carried no error");
+
+            byte[] secret = WatchSecret();
+            Expect(harness.Store.Provision("PC-NEW", "key-001", secret, out error),
+                "a 256-bit device secret was refused: " + error);
+            WatchTestRequest bind = harness.NextRequest("PC-NEW", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+        }
+        EvidenceServerTests.Pass("Provisioning_DoesNotEmbedDeviceSecretInPublicPackage");
+    }
+
+    /// <summary>
+    /// A LOST identity generation (a local reinstall) can only be restored through the durable
+    /// one-time approval at a HIGHER generation: a plain Watch never lowers the server fence,
+    /// and the durable ledger survives the restart with the trusted TTL clock, the observable
+    /// cap and the mutation-failure release (the three Task 11 fix-round glitches).
+    /// </summary>
+    private static void Provisioning_ReRegistrationRestoresLostGenerationSafely()
+    {
+        byte[] secret = WatchSecret();
+        byte[] secret2 = DeviceSecretOf(2);
+        using (WatchHttpHarness harness = new WatchHttpHarness("rereg", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret), SeedOf("PC-002", "key-002", secret2)))
+        {
+            // Bind at generation 7.
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            bind.IdentityGeneration = 7;
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchV1DeviceIdentity binding = harness.Publisher.LookupBinding("PC-001");
+            Expect(binding != null && binding.IdentityGeneration == 7,
+                "the bind did not fence generation 7");
+
+            // (a) A REINSTALLED client (generation lost, back to 1) cannot reset the server fence.
+            WatchTestRequest reinstall = harness.NextRequest("PC-001", "key-001", secret);
+            reinstall.IdentityGeneration = 1;
+            WatchHttpFreshIds(reinstall);
+            WatchHttpResponse stale = harness.Send(reinstall);
+            WatchAssertSigned(stale, "/api/policy/watch", reinstall, secret, 409);
+            Expect(stale.BodyText.IndexOf("stale_identity", StringComparison.Ordinal) >= 0,
+                "the lost-generation watch was not rejected as stale_identity");
+            WatchV1DeviceIdentity afterStale = harness.Publisher.LookupBinding("PC-001");
+            Expect(afterStale.IdentityGeneration == 7,
+                "a plain watch lowered the server identity fence");
+            WatchV1EffectiveTuple tupleAfterStale = harness.Publisher.LookupEffective("PC-001");
+            Expect(tupleAfterStale != null && tupleAfterStale.EffectiveRev == rev,
+                "a plain watch moved the tuple revision");
+
+            // (b) The restore goes ONLY through the durable one-time approval at a HIGHER generation.
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 300000);
+            Expect(approval != null, "the re-registration approval was not issued");
+            Expect(approval.ExpiresAtUnixMs > harness.Wall.UtcNowUnixMs,
+                "the approval was issued already expired");
+            WatchTestRequest rebind = NextRebindRequest(harness, secret, "PC-001", 8, "", 0, "");
+            WatchHttpFreshIds(rebind);
+            WatchHttpResponse rebindResponse = harness.SendPost(rebind, "127.0.0.1");
+            WatchAssertSigned(rebindResponse, WatchRebindPathText, rebind, secret, 200);
+            WatchV1DeviceIdentity afterRebind = harness.Publisher.LookupBinding("PC-001");
+            Expect(afterRebind.IdentityGeneration == 8,
+                "the approval-gated re-registration did not move the fence to generation 8");
+            Expect(afterRebind.IdentityGeneration >= 7 && WatchJsonNumber(rebindResponse.BodyText, "effectiveRev") >= rev,
+                "the re-registration lowered a server high-water");
+
+            // (c) The durable ledger across a restart: the approvals, the counters and the TTL basis survive.
+            WatchV1RebindApprovalLedger ledger = harness.Service.RebindApprovals;
+            WatchV1RebindApproval second = harness.Service.IssueRebindApproval("PC-002", "10.7.0.0/24", 300000);
+            Expect(second != null, "the second approval was not issued");
+            WatchV1RebindApprovalLedger restartedLedger = new WatchV1RebindApprovalLedger(
+                harness.RebindLedgerRoot, harness.Wall, null,
+                delegate(string deviceId) { return harness.Store.AuthHighWaterUnixMs(deviceId); });
+            Expect(restartedLedger.IsUsable, "the restarted ledger did not recover its durable state");
+            long consumedBefore = restartedLedger.ConsumedCount;
+            Expect(consumedBefore >= 1, "the restarted ledger lost the durable consumption counters");
+            string reason;
+            WatchV1RebindReservation reservation = restartedLedger.TryReserve("PC-002", "10.7.0.9", out reason);
+            Expect(reservation != null, "the restarted ledger lost the outstanding approval: " + reason);
+            Expect(restartedLedger.Commit(reservation), "the restarted ledger could not commit the reservation");
+            Expect(restartedLedger.ConsumedCount == consumedBefore + 1,
+                "the commit did not advance the durable consumption counter");
+
+            // (d)/(e)/(f): the ledger glitch matrix on a DEDICATED root (no other live ledger
+            // instance touches it): trusted TTL clock, observable cap, mutation-failure release.
+            string glitchRoot = Path.Combine(harness.Root, "glitch-ledger");
+            Func<string, long> noTrust = delegate(string deviceId) { return 0; };
+
+            // (d) The trusted TTL clock: an approval expired before the restart stays refused
+            // after the restart (the expired record is not even carried across), and a
+            // wall-clock rollback after the restart cannot revive it (the reserve that saw
+            // the later time persisted the ledger's time high-water).
+            WatchV1RebindApprovalLedger glitchA = new WatchV1RebindApprovalLedger(glitchRoot, harness.Wall, null, noTrust);
+            WatchV1RebindApproval expiring = glitchA.Issue("PC-002", "10.7.0.0/24", 60000);
+            Expect(expiring != null, "the expiring approval was not issued");
+            harness.Wall.Ms += 61000;   // the window passes
+            WatchV1RebindApprovalLedger agedLedger = new WatchV1RebindApprovalLedger(glitchRoot, harness.Wall, null, noTrust);
+            Expect(agedLedger.IsUsable, "the aged ledger did not recover");
+            string agedReason;
+            Expect(agedLedger.TryReserve("PC-002", "10.7.0.9", out agedReason) == null,
+                "an approval that expired before the restart was revived");
+            Expect(agedReason == "expired" || agedReason == "missing",
+                "the expired refusal carried the wrong reason: " + agedReason);
+            harness.Wall.Ms -= 61000;   // a wall-clock rollback
+            WatchV1RebindApprovalLedger rolledLedger = new WatchV1RebindApprovalLedger(glitchRoot, harness.Wall, null, noTrust);
+            string rolledReason;
+            Expect(rolledLedger.TryReserve("PC-002", "10.7.0.9", out rolledReason) == null,
+                "a wall-clock rollback revived the expired approval");
+            Expect(rolledReason == "expired" || rolledReason == "missing",
+                "the rolled-clock refusal carried the wrong reason: " + rolledReason);
+
+            // (e) The observable cap: the 9th outstanding approval is REJECTED, never silently evicted.
+            WatchV1RebindApprovalLedger glitchB = new WatchV1RebindApprovalLedger(glitchRoot, harness.Wall, null, noTrust);
+            for (int i = 0; i < WatchV1RebindApprovalLedger.MaxOutstandingPerDevice; i++)
+            {
+                WatchV1RebindApproval issued = glitchB.Issue("PC-CAP", "10.7.0.0/24", 300000);
+                Expect(issued != null, "the outstanding approval " + i + " was not issued");
+            }
+            long capRejectionsBefore = glitchB.CapRejections;
+            Expect(glitchB.Issue("PC-CAP", "10.7.0.0/24", 300000) == null,
+                "the 9th outstanding approval was silently accepted");
+            Expect(glitchB.CapRejections == capRejectionsBefore + 1,
+                "the cap rejection was not observable");
+
+            // (f) The mutation-failure release: a reserved approval released after a failed
+            // mutation is NOT consumed (no silent burn) and stays usable for the retry.
+            WatchV1RebindApprovalLedger glitchC = new WatchV1RebindApprovalLedger(glitchRoot, harness.Wall, null, noTrust);
+            WatchV1RebindApproval releaseApproval = glitchC.Issue("PC-REL", "10.7.0.77", 300000);
+            Expect(releaseApproval != null, "the release approval was not issued");
+            long releasesBefore = glitchC.MutationReleases;
+            string releaseReason;
+            WatchV1RebindReservation reserved = glitchC.TryReserve("PC-REL", "10.7.0.77", out releaseReason);
+            Expect(reserved != null, "the release reservation failed: " + releaseReason);
+            glitchC.Release(reserved, "mutation-failed");
+            Expect(glitchC.MutationReleases == releasesBefore + 1,
+                "the mutation-failure release was not observable");
+            Expect(glitchC.ConsumedCount == 0,
+                "the released approval was consumed by the failed mutation");
+            string reReason;
+            WatchV1RebindReservation reReserved = glitchC.TryReserve("PC-REL", "10.7.0.77", out reReason);
+            Expect(reReserved != null, "the released approval was burnt by the failed mutation: " + reReason);
+            Expect(glitchC.Commit(reReserved), "the released approval could not be committed on the retry");
+            EvidenceServerTests.Pass("Provisioning_ReRegistrationRestoresLostGenerationSafely");
         }
     }
 }

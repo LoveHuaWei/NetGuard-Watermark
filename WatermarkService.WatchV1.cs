@@ -367,57 +367,101 @@ namespace NetGuard.Service
         }
     }
 
+/// <summary>
+/// Read-only provisioned device credentials from the dedicated
+/// HKLM\SOFTWARE\NetGuard\WatchV1Credentials SUBKEY. Task 14 provisioning
+/// creates that subkey with an ACL that allows SYSTEM/Administrators
+/// READ/WRITE ONLY - normal users cannot read the secret (unlike the root
+/// key HKLM\SOFTWARE\NetGuard, whose PolicyCache Guard/Overlay must keep
+/// reading as normal users). The provider reads EXACTLY the value names
+/// WatchDeviceId / WatchKeyId / WatchDeviceSecret (hex REG_SZ, >= 32 bytes
+/// = 256 bits) and NEVER creates or writes any of them; the non-secret
+/// WatchV1Identity record stays in the root key. Task 15 verifies on-site
+/// that a normal user cannot read the secret.
+/// TryRead() returns null exactly when the device is not provisioned. A
+/// partial or malformed credential (missing keyId, invalid hex, secret
+/// under 256 bits) reads as missing (fail closed), never as a weaker
+/// usable secret.
+///
+/// The read goes through IWatchV1CredentialSubkeyReader so the pure
+/// missing/partial/malformed rules are testable WITHOUT touching HKLM; the
+/// production reader opens the subkey READ-ONLY (never CreateSubKey, never
+/// SetValue - the interface has no write at all).
+/// </summary>
+public interface IWatchV1CredentialSubkeyReader
+{
     /// <summary>
-    /// Read-only provisioned device credentials from the dedicated
-    /// HKLM\SOFTWARE\NetGuard\WatchV1Credentials SUBKEY. Task 14 provisioning
-    /// creates that subkey with an ACL that allows SYSTEM/Administrators
-    /// READ/WRITE ONLY - normal users cannot read the secret (unlike the root
-    /// key HKLM\SOFTWARE\NetGuard, whose PolicyCache Guard/Overlay must keep
-    /// reading as normal users). The provider reads EXACTLY the value names
-    /// WatchDeviceId / WatchKeyId / WatchDeviceSecret (hex REG_SZ, >= 32 bytes
-    /// = 256 bits) and NEVER creates or writes any of them; the non-secret
-    /// WatchV1Identity record stays in the root key. Task 15 verifies on-site
-    /// that a normal user cannot read the secret.
-    /// TryRead() returns null exactly when the device is not provisioned. A
-    /// partial or malformed credential (missing keyId, invalid hex, secret
-    /// under 256 bits) reads as missing (fail closed), never as a weaker
-    /// usable secret.
+    /// Reads ONE value's raw REG_SZ text from the EXACT dedicated subkey. Returns false when
+    /// the subkey does not exist (NeedsProvisioning); a missing value yields false + null text.
     /// </summary>
-    public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
-    {
-        public const string CredentialSubKeyName = "WatchV1Credentials";
-        public const string DeviceIdValueName = "WatchDeviceId";
-        public const string KeyIdValueName = "WatchKeyId";
-        public const string DeviceSecretValueName = "WatchDeviceSecret";
-        public const int MinSecretBytes = 32;   // at least 256 bits
+    bool TryReadValue(string valueName, out string text);
+}
 
-        public WatchV1Credential TryRead()
+/// <summary>
+/// The production registry reader: opens HKLM\SOFTWARE\NetGuard\WatchV1Credentials READ-ONLY
+/// and resolves the exact value names. Never creates or writes keys or values.
+/// </summary>
+public sealed class WatchV1RegistryCredentialSubkeyReader : IWatchV1CredentialSubkeyReader
+{
+    public bool TryReadValue(string valueName, out string text)
+    {
+        text = null;
+        using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+            NgStorage.RegistryKeyPath + "\\" + WatchV1CredentialProvider.CredentialSubKeyName, false))
         {
-            try
-            {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
-                    NgStorage.RegistryKeyPath + "\\" + CredentialSubKeyName, false))
-                {
-                    if (key == null) return null;   // subkey not provisioned (Task 14 creates it)
-                    string deviceId = key.GetValue(DeviceIdValueName) as string;
-                    string keyId = key.GetValue(KeyIdValueName) as string;
-                    string secretHex = key.GetValue(DeviceSecretValueName) as string;
-                    if (string.IsNullOrEmpty(deviceId) || string.IsNullOrEmpty(keyId) || string.IsNullOrEmpty(secretHex))
-                        return null;
-                    byte[] secret = ParseHex(secretHex.Trim());
-                    if (secret == null || secret.Length < MinSecretBytes) return null;
-                    WatchV1Credential credential = new WatchV1Credential();
-                    credential.DeviceId = deviceId.Trim();
-                    credential.KeyId = keyId.Trim();
-                    credential.Secret = secret;
-                    return credential;
-                }
-            }
-            catch
-            {
-                return null;
-            }
+            if (key == null) return false;   // subkey not provisioned
+            text = key.GetValue(valueName) as string;
+            return true;
         }
+    }
+}
+
+public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
+{
+    public const string CredentialSubKeyName = "WatchV1Credentials";
+    public const string DeviceIdValueName = "WatchDeviceId";
+    public const string KeyIdValueName = "WatchKeyId";
+    public const string DeviceSecretValueName = "WatchDeviceSecret";
+    public const int MinSecretBytes = 32;   // at least 256 bits
+
+    private readonly IWatchV1CredentialSubkeyReader _reader;
+
+    public WatchV1CredentialProvider()
+        : this(new WatchV1RegistryCredentialSubkeyReader())
+    {
+    }
+
+    /// <summary>Test composition: the reader seam (the pure rules never touch HKLM).</summary>
+    public WatchV1CredentialProvider(IWatchV1CredentialSubkeyReader reader)
+    {
+        _reader = reader ?? new WatchV1RegistryCredentialSubkeyReader();
+    }
+
+    public WatchV1Credential TryRead()
+    {
+        try
+        {
+            string deviceId;
+            string keyId;
+            string secretHex;
+            if (!_reader.TryReadValue(DeviceIdValueName, out deviceId)) return null;   // subkey missing
+            if (!_reader.TryReadValue(KeyIdValueName, out keyId)) return null;
+            if (!_reader.TryReadValue(DeviceSecretValueName, out secretHex)) return null;
+            if (string.IsNullOrEmpty(deviceId) || string.IsNullOrEmpty(keyId) || string.IsNullOrEmpty(secretHex))
+                return null;
+            byte[] secret = ParseHex(secretHex.Trim());
+            if (secret == null || secret.Length < MinSecretBytes) return null;
+            WatchV1Credential credential = new WatchV1Credential();
+            credential.DeviceId = deviceId.Trim();
+            credential.KeyId = keyId.Trim();
+            credential.Secret = secret;
+            return credential;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
         private static byte[] ParseHex(string text)
         {

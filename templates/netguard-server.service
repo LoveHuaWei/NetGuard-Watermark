@@ -16,7 +16,16 @@ WorkingDirectory=/opt/netguard/server
 ExecStart=/bin/sh /opt/netguard/server/start_server.sh
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=30
+# Task 14 (spec 12/14.5): the stop deadline must COVER the bounded shutdown: Watch v1
+# admission stops IMMEDIATELY (unavailable), every parked pending is aborted and released
+# by the registry sweep, in-flight terminal writes are bounded by the 5 s write timeout,
+# and the registry force-closes any stuck write at the latest 35 s after it started -
+# so the whole bounded close needs up to ~35-40 s; TimeoutStopSec=45 covers it with
+# margin (the pre-Task-14 value 30 could SIGKILL a still-draining write).
+TimeoutStopSec=45
+# Spec 14.5/15.8: LimitNOFILE=65536 is ONLY the upper-bound configuration - it is NOT
+# capacity evidence. The 5000-wait fd peak <= 32768 acceptance floor is measured on the
+# target Kylin by Task 15; raising this number never substitutes that measurement.
 LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=true
