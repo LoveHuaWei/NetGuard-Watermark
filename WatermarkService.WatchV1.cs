@@ -1006,8 +1006,9 @@ namespace NetGuard.Service
                 // Task 11 (spec 8.1): raise the per-origin connection capacity BEFORE any transport
                 // runs - the .NET 3.5 default of two connections per host would serialize the
                 // long-polling Watch behind the independent heartbeat (and the later audit upload).
-                // Explicit and local (ONE ServicePoint, never process-global), never unbounded threads.
-                WatchV1ConnectionPolicy.RaiseCapacity(_config.UrlBase, TransportConnectionCapacity);
+                // Explicit and local (ONE ServicePoint, never process-global), never unbounded
+                // threads; a failure is alarmed, never silent (fix round 1 Minor).
+                WatchV1ConnectionPolicy.RaiseCapacity(_config.UrlBase, TransportConnectionCapacity, _log);
                 _log.Info("watch supervisor starting");
                 ObserveIdentityForEngage();
             }
@@ -1412,26 +1413,35 @@ namespace NetGuard.Service
             }
             else
             {
-                // Task 11 (spec 6.1/11.1): the approval-gated rebind is a POST carrying the common
-                // fields (query) and its own body; the applied tuple is the CURRENT local tuple
-                // (empty while endpoint-rebind pending).
+                // Task 11 fix round 1 (C1/spec 6.1/11.1): the approval-gated rebind is a POST
+                // carrying ALL common fields - including the attempt-derived correlation triple -
+                // in the JSON top level; the URL is ONLY the base+path. The body is built by the
+                // transport AFTER the attempt ids are allocated (call.BodyFactory).
                 call.Method = "POST";
                 call.Path = RebindPath;
                 call.TimeoutMs = 0;
-                call.Body = BuildRebindBody(_fence, _applied);
+                WatchV1Identity rebindFence = _fence;
+                WatchV1Tuple rebindApplied = CloneTuple(_applied);
+                call.BodyFactory = delegate(WatchV1Attempt attempt)
+                {
+                    return BuildRebindBody(rebindFence, rebindApplied,
+                        attempt.ClientWatchId, attempt.Id, attempt.RequestSeq);
+                };
             }
             return call;
         }
 
         /// <summary>
-        /// Task 11: the rebind POST body - the common fields minus the correlation triple (the
-        /// transport puts the correlation into the query; the body cannot carry the attempt-derived
-        /// requestId/nonce/requestSeq because they are allocated inside the transport's Begin).
+        /// Task 11 fix round 1 (C1): the rebind POST body - ALL common fields (including the
+        /// attempt-derived correlation triple) in the JSON top level; the applied tuple travels
+        /// under its own same-name fields (the CURRENT local tuple, empty while endpoint-rebind
+        /// pending).
         /// </summary>
-        private static byte[] BuildRebindBody(WatchV1Identity fence, WatchV1Tuple applied)
+        private static byte[] BuildRebindBody(WatchV1Identity fence, WatchV1Tuple applied,
+            string clientWatchId, string requestId, long requestSeq)
         {
             WatchV1Tuple tuple = applied == null ? new WatchV1Tuple() : applied;
-            StringBuilder b = new StringBuilder(320);
+            StringBuilder b = new StringBuilder(384);
             b.Append("{\"watchVersion\":1");
             b.Append(",\"deviceId\":").Append(WatchV1ClientJson.Text(fence.DeviceId));
             b.Append(",\"hostname\":").Append(WatchV1ClientJson.Text(fence.Hostname));
@@ -1442,6 +1452,9 @@ namespace NetGuard.Service
             b.Append(",\"policyId\":").Append(WatchV1ClientJson.Text(tuple.PolicyId));
             b.Append(",\"effectiveRev\":").Append(tuple.EffectiveRev.ToString(CultureInfo.InvariantCulture));
             b.Append(",\"effectiveHash\":").Append(WatchV1ClientJson.Text(tuple.EffectiveHash));
+            b.Append(",\"clientWatchId\":").Append(WatchV1ClientJson.Text(clientWatchId));
+            b.Append(",\"requestId\":").Append(WatchV1ClientJson.Text(requestId));
+            b.Append(",\"requestSeq\":").Append(requestSeq.ToString(CultureInfo.InvariantCulture));
             b.Append('}');
             return Encoding.UTF8.GetBytes(b.ToString());
         }
@@ -2325,30 +2338,48 @@ namespace NetGuard.Service
     /// Watch + heartbeat + audit would queue and deadlock against the 2-connection limit.
     /// RaiseCapacity lifts ONE ServicePoint (the server origin) to minCapacity and NEVER lowers an
     /// existing higher limit; it is local and explicit (never ServicePointManager.DefaultConnectionLimit,
-    /// never an unbounded thread pool) and never throws - a malformed URL is silently ignored
-    /// (the supervisor logs the capacity raise at Start; a failure keeps the default, it can only
-    /// slow the transports down, never break them).
+    /// never an unbounded thread pool). A failure is NEVER silent (fix round 1 Minor): it raises the
+    /// alarm log hook naming the two-connection default that stays in effect, so the queueing risk
+    /// is visible instead of silently reverting to 2 connections.
     /// </summary>
     internal static class WatchV1ConnectionPolicy
     {
         /// <summary>watch 1 + heartbeat 1 + audit 1 + one spare for overlap during rotation.</summary>
         public const int DefaultCapacity = 4;
 
-        internal static void RaiseCapacity(string urlBase, int minCapacity)
+        internal static void RaiseCapacity(string urlBase, int minCapacity, IWatchV1SupervisorLog log)
         {
             if (minCapacity <= 0) return;
             try
             {
                 Uri uri = new Uri(urlBase);
                 ServicePoint point = ServicePointManager.FindServicePoint(uri);
-                if (point != null && point.ConnectionLimit < minCapacity)
+                if (point != null)
                 {
-                    point.ConnectionLimit = minCapacity;
+                    if (point.ConnectionLimit < minCapacity)
+                    {
+                        point.ConnectionLimit = minCapacity;
+                        if (log != null)
+                        {
+                            log.Info("watch connection capacity raised to "
+                                + minCapacity.ToString(CultureInfo.InvariantCulture)
+                                + " for the server origin");
+                        }
+                    }
+                    return;
+                }
+                if (log != null)
+                {
+                    log.Alarm("watch connection capacity unavailable for the server origin; the .NET 3.5 two-connection-per-host default stays in effect");
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // A malformed URL or an unavailable ServicePointManager keeps the platform default.
+                if (log != null)
+                {
+                    log.Alarm("watch connection capacity raise failed (" + ex.GetType().Name
+                        + "); the .NET 3.5 two-connection-per-host default stays in effect");
+                }
             }
         }
     }
@@ -2597,6 +2628,7 @@ namespace NetGuard.Service
             string appliedHash = ready ? cache.EffectiveHash : "";
             string policyProtocol = ready && string.Equals(cache.Source, ProtocolLegacy, StringComparison.Ordinal)
                 ? ProtocolLegacy : ProtocolWatchV1;
+            string identityState = IdentityStateText(cache.State);
             long intervalMs;
             lock (_gate) { intervalMs = _intervalBaseMs; }
             WatchV1TransportCall call = new WatchV1TransportCall();
@@ -2614,22 +2646,28 @@ namespace NetGuard.Service
             call.AppliedTuple.EffectiveRev = appliedRev;
             call.AppliedTuple.EffectiveHash = appliedHash;
             call.TimeoutMs = 0;
-            call.Body = BuildHeartbeatBody(fence, cache, policyId, appliedRev, appliedHash,
-                policyProtocol, IdentityStateText(cache.State), intervalMs);
+            // Fix round 1 (C1/spec 6.1): the POST body is built AFTER the attempt ids are
+            // allocated - ALL common fields, including the correlation triple, live in the JSON
+            // top level and the URL is ONLY the base+path.
+            call.BodyFactory = delegate(WatchV1Attempt attempt)
+            {
+                return BuildHeartbeatBody(fence, cache, policyId, appliedRev, appliedHash,
+                    policyProtocol, identityState, intervalMs,
+                    attempt.ClientWatchId, attempt.Id, attempt.RequestSeq);
+            };
             return call;
         }
 
         /// <summary>
-        /// The heartbeat POST body (spec 9.1): the report fields - the common correlation fields
-        /// travel in the query (the transport's uniform URL; the attempt-derived
-        /// requestId/nonce/requestSeq are allocated inside the transport's Begin and cannot be
-        /// pre-built into the body).
+        /// The heartbeat POST body (spec 9.1, fix round 1 C1): ALL common fields - including the
+        /// attempt-derived correlation triple - in the JSON top level; the report fields
+        /// materialize the canonical tuple from policyId/appliedRev/appliedHash.
         /// </summary>
         private static byte[] BuildHeartbeatBody(WatchV1Identity fence, WatchV1CacheSnapshot cache,
             string policyId, long appliedRev, string appliedHash, string policyProtocol,
-            string identityState, long intervalMs)
+            string identityState, long intervalMs, string clientWatchId, string requestId, long requestSeq)
         {
-            StringBuilder b = new StringBuilder(512);
+            StringBuilder b = new StringBuilder(576);
             b.Append("{\"watchVersion\":1");
             b.Append(",\"deviceId\":").Append(WatchV1ClientJson.Text(fence.DeviceId));
             b.Append(",\"hostname\":").Append(WatchV1ClientJson.Text(fence.Hostname));
@@ -2646,6 +2684,9 @@ namespace NetGuard.Service
             b.Append(",\"identityHash\":").Append(WatchV1ClientJson.Text(cache.IdentityHash));
             b.Append(",\"agentCapabilities\":").Append(WatchV1ClientJson.Text(CapabilityPolicyWatchV1));
             b.Append(",\"heartbeatIntervalMs\":").Append(intervalMs.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"clientWatchId\":").Append(WatchV1ClientJson.Text(clientWatchId));
+            b.Append(",\"requestId\":").Append(WatchV1ClientJson.Text(requestId));
+            b.Append(",\"requestSeq\":").Append(requestSeq.ToString(CultureInfo.InvariantCulture));
             b.Append('}');
             return Encoding.UTF8.GetBytes(b.ToString());
         }

@@ -67,9 +67,11 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_AppliedFieldsMapExactlyToEffectiveTuple", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_AppliedFieldsMapExactlyToEffectiveTuple", Heartbeat_AppliedFieldsMapExactlyToEffectiveTuple); }));
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_OlderGenerationCacheSeqOrUnsignedCannotOverwrite", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_OlderGenerationCacheSeqOrUnsignedCannotOverwrite", Heartbeat_OlderGenerationCacheSeqOrUnsignedCannotOverwrite); }));
         tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_PendingIsOnlineButNotConverged", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_PendingIsOnlineButNotConverged", Heartbeat_PendingIsOnlineButNotConverged); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_PostWireCarriesCommonFieldsInBodyAndEmptyQuery", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_PostWireCarriesCommonFieldsInBodyAndEmptyQuery", Heartbeat_PostWireCarriesCommonFieldsInBodyAndEmptyQuery); }));
         tests.Add(new EvidenceServerTests.TestEntry("Rebind_RequiresHigherGenerationAndOneTimeApproval", "WatchV1Heartbeat", delegate { HttpNamed("Rebind_RequiresHigherGenerationAndOneTimeApproval", Rebind_RequiresHigherGenerationAndOneTimeApproval); }));
         tests.Add(new EvidenceServerTests.TestEntry("Rebind_UsesSocketRemoteEndpointNotSelfReportedIp", "WatchV1Heartbeat", delegate { HttpNamed("Rebind_UsesSocketRemoteEndpointNotSelfReportedIp", Rebind_UsesSocketRemoteEndpointNotSelfReportedIp); }));
         tests.Add(new EvidenceServerTests.TestEntry("Revoke_CancelsPendingAndStopsClientPolicyRequests", "WatchV1Heartbeat", delegate { HttpNamed("Revoke_CancelsPendingAndStopsClientPolicyRequests", Revoke_CancelsPendingAndStopsClientPolicyRequests); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Revoke_RevokingBeforeTombstoneBlocksNew200Writes", "WatchV1Heartbeat", delegate { HttpNamed("Revoke_RevokingBeforeTombstoneBlocksNew200Writes", Revoke_RevokingBeforeTombstoneBlocksNew200Writes); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -3756,6 +3758,11 @@ internal static class WatchV1ServerTests
         public bool IncludeSignatureHeader = true;
         public byte[] Body = null;   // Task 11: the POST body (null = empty GET body)
         public readonly Dictionary<string, string> ExtraHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+        /// <summary>
+        /// Fix round 1 (C1): the POST body carries the attempt-derived correlation triple, so it
+        /// must be rebuilt whenever the request ids change (WatchHttpFreshIds); null for GETs.
+        /// </summary>
+        public Action<WatchTestRequest> RefreshBody = null;
 
         public WatchV1Request Materialize(FakeWatchClock wall)
         {
@@ -4033,11 +4040,11 @@ internal static class WatchV1ServerTests
             }
         }
 
-        /// <summary>Task 11: the POST request line + headers; the body bytes follow separately.</summary>
+        /// <summary>Task 11 fix round 1 (spec 6.1): the POST request line + headers; the URL carries
+        /// ONLY the path (all common fields live in the JSON top level), the body bytes follow separately.</summary>
         public string BuildPostHead(WatchTestRequest request, string ip, byte[] body)
         {
-            string query = request.BuildQuery();
-            string uri = request.Path + (query.Length > 0 ? "?" + query : "");
+            string uri = request.Path;
             string hostValue = ip.IndexOf(':') >= 0 ? "[" + ip + "]" : ip;
             StringBuilder head = new StringBuilder();
             head.Append("POST ").Append(uri).Append(" HTTP/1.1\r\n");
@@ -4079,6 +4086,9 @@ internal static class WatchV1ServerTests
         request.Nonce = Hex32(0x920000 + (int)WatchHttpFreshCounter);
         request.RequestSeq = WatchHttpFreshCounter;
         request.ClientWatchId = Hex32(0x00030000 + (int)(WatchHttpFreshCounter / 100) + 1);
+        // Fix round 1 (C1): a POST body carries the correlation triple, so it must be rebuilt
+        // after fresh ids are assigned.
+        if (request.RefreshBody != null) request.RefreshBody(request);
     }
 
     private static string WatchHttpKvLine(string kv, string key)
@@ -5482,12 +5492,17 @@ internal static class WatchV1ServerTests
         return text.ToString();
     }
 
-    /// <summary>The Task 11 heartbeat JSON body exactly as the Service reporter builds it (spec 9.1).</summary>
+    /// <summary>
+    /// The Task 11 heartbeat JSON body exactly as the Service reporter builds it (spec 6.1/9.1):
+    /// ALL common fields - including the attempt-derived correlation triple - live in the JSON
+    /// top level; the URL carries no query.
+    /// </summary>
     private static byte[] WatchHeartbeatBody(string deviceId, string hostname, string username, long sessionId,
         long logonId, long generation, string policyId, long appliedRev, string appliedHash, string policyProtocol,
-        long cacheSeq, string identityState, string identityHash, string capabilities, long intervalMs)
+        long cacheSeq, string identityState, string identityHash, string capabilities, long intervalMs,
+        string clientWatchId, string requestId, long requestSeq)
     {
-        StringBuilder b = new StringBuilder(512);
+        StringBuilder b = new StringBuilder(576);
         b.Append("{\"watchVersion\":1");
         b.Append(",\"deviceId\":").Append(WatchJsonEscape(deviceId));
         b.Append(",\"hostname\":").Append(WatchJsonEscape(hostname));
@@ -5504,15 +5519,22 @@ internal static class WatchV1ServerTests
         b.Append(",\"identityHash\":").Append(WatchJsonEscape(identityHash));
         b.Append(",\"agentCapabilities\":").Append(WatchJsonEscape(capabilities));
         b.Append(",\"heartbeatIntervalMs\":").Append(intervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        b.Append(",\"clientWatchId\":").Append(WatchJsonEscape(clientWatchId));
+        b.Append(",\"requestId\":").Append(WatchJsonEscape(requestId));
+        b.Append(",\"requestSeq\":").Append(requestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
         b.Append('}');
         return Encoding.UTF8.GetBytes(b.ToString());
     }
 
-    /// <summary>The Task 11 rebind JSON body: the common fields minus the correlation triple.</summary>
+    /// <summary>
+    /// The Task 11 rebind JSON body: ALL common fields in the JSON top level (the tuple under its
+    /// own same-name fields, the correlation triple included), no query.
+    /// </summary>
     private static byte[] WatchRebindBody(string deviceId, string hostname, string username, long sessionId,
-        long logonId, long generation, string policyId, long effectiveRev, string effectiveHash)
+        long logonId, long generation, string policyId, long effectiveRev, string effectiveHash,
+        string clientWatchId, string requestId, long requestSeq)
     {
-        StringBuilder b = new StringBuilder(320);
+        StringBuilder b = new StringBuilder(384);
         b.Append("{\"watchVersion\":1");
         b.Append(",\"deviceId\":").Append(WatchJsonEscape(deviceId));
         b.Append(",\"hostname\":").Append(WatchJsonEscape(hostname));
@@ -5523,11 +5545,15 @@ internal static class WatchV1ServerTests
         b.Append(",\"policyId\":").Append(WatchJsonEscape(policyId));
         b.Append(",\"effectiveRev\":").Append(effectiveRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
         b.Append(",\"effectiveHash\":").Append(WatchJsonEscape(effectiveHash));
+        b.Append(",\"clientWatchId\":").Append(WatchJsonEscape(clientWatchId));
+        b.Append(",\"requestId\":").Append(WatchJsonEscape(requestId));
+        b.Append(",\"requestSeq\":").Append(requestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
         b.Append('}');
         return Encoding.UTF8.GetBytes(b.ToString());
     }
 
-    /// <summary>One authenticated heartbeat request: the query carries the common fields, the body the report.</summary>
+    /// <summary>One authenticated heartbeat request: ALL common fields live in the body (no query).
+    /// The body is rebuilt through RefreshBody whenever the request ids change (fix round 1 C1).</summary>
     private static WatchTestRequest NextHeartbeatRequest(WatchHttpHarness harness, byte[] secret, string deviceId,
         long generation, string policyId, long appliedRev, string appliedHash, long cacheSeq,
         string identityState, string policyProtocol, long intervalMs)
@@ -5540,13 +5566,19 @@ internal static class WatchV1ServerTests
         request.EffectiveRev = appliedRev;
         request.EffectiveHash = appliedHash;
         request.TimeoutMs = null;
-        request.Body = WatchHeartbeatBody(request.DeviceId, request.Hostname, request.Username,
-            request.SessionId, request.LogonId, generation, policyId, appliedRev, appliedHash,
-            policyProtocol, cacheSeq, identityState, WatchIdentityHashText, "policyWatchV1", intervalMs);
+        request.RefreshBody = delegate(WatchTestRequest r)
+        {
+            r.Body = WatchHeartbeatBody(r.DeviceId, r.Hostname, r.Username, r.SessionId, r.LogonId,
+                r.IdentityGeneration, policyId, appliedRev, appliedHash, policyProtocol, cacheSeq,
+                identityState, WatchIdentityHashText, "policyWatchV1", intervalMs,
+                r.ClientWatchId, r.RequestId, r.RequestSeq);
+        };
+        request.RefreshBody(request);
         return request;
     }
 
-    /// <summary>One authenticated rebind request at the given generation with the given applied tuple.</summary>
+    /// <summary>One authenticated rebind request at the given generation with the given applied tuple.
+    /// The body is rebuilt through RefreshBody whenever the request ids change (fix round 1 C1).</summary>
     private static WatchTestRequest NextRebindRequest(WatchHttpHarness harness, byte[] secret, string deviceId,
         long generation, string policyId, long appliedRev, string appliedHash)
     {
@@ -5558,8 +5590,13 @@ internal static class WatchV1ServerTests
         request.EffectiveRev = appliedRev;
         request.EffectiveHash = appliedHash;
         request.TimeoutMs = null;
-        request.Body = WatchRebindBody(request.DeviceId, request.Hostname, request.Username,
-            request.SessionId, request.LogonId, generation, policyId, appliedRev, appliedHash);
+        request.RefreshBody = delegate(WatchTestRequest r)
+        {
+            r.Body = WatchRebindBody(r.DeviceId, r.Hostname, r.Username, r.SessionId, r.LogonId,
+                r.IdentityGeneration, policyId, appliedRev, appliedHash,
+                r.ClientWatchId, r.RequestId, r.RequestSeq);
+        };
+        request.RefreshBody(request);
         return request;
     }
 
@@ -5704,12 +5741,13 @@ internal static class WatchV1ServerTests
             WatchV1HeartbeatDiagnostic afterBad = harness.Service.HeartbeatDiagnostics("PC-001");
             Expect(afterBad.AppliedCacheSeq == 5, "an invalid-signature heartbeat changed the applied state");
 
-            // A LEGACY-protocol ready report (cacheSeq 9): the legacy pair never enters the v1
-            // report (the Task 8 wire rules pin a legacy cache's watch_ tuple EMPTY), so the empty
-            // tuple is the only legal form - accepted as diagnostics only, it can never update the
-            // watch-v1 applied state (禁止混用).
+            // A LEGACY-protocol READY report with a LEGAL legacy pair (fix round 1 I1): the legacy
+            // policyId/int32 rev/16-char UPPERCASE FNV hash (or the empty tuple - the Task 8 wire
+            // rules pin a legacy cache's watch_ tuple EMPTY) is accepted as diagnostics only; it can
+            // never update the watch-v1 applied state, and a SHA-256 hash NEVER mixes into the
+            // legacy namespace (禁止混用).
             WatchTestRequest legacyProtocol = NextHeartbeatRequest(harness, secret, "PC-001", 3,
-                "", 0, "", 9, "ready", "legacy", 5000);
+                "pol-legacy-01", 99, "ABCD1234ABCD1234", 9, "ready", "legacy", 5000);
             WatchHttpFreshIds(legacyProtocol);
             WatchAssertSigned(harness.SendPost(legacyProtocol, "127.0.0.1"), WatchHeartbeatPathText, legacyProtocol, secret, 204);
             WatchV1HeartbeatDiagnostic afterLegacyProtocol = harness.Service.HeartbeatDiagnostics("PC-001");
@@ -5718,6 +5756,27 @@ internal static class WatchV1ServerTests
                 && afterLegacyProtocol.AppliedCacheSeq == 5,
                 "a legacy-protocol report updated the watch-v1 applied tuple");
             Expect(!afterLegacyProtocol.Converged, "a legacy-protocol report was counted as converged");
+            WatchV1HeartbeatCounters legacyPairCounters = harness.Service.HeartbeatCounters();
+            Expect(legacyPairCounters.ReportsAccepted == 3, "the legal legacy pair report was not accepted");
+
+            // The legacy EMPTY tuple stays legal (a legacy-marked ready cache carries it).
+            WatchTestRequest legacyEmpty = NextHeartbeatRequest(harness, secret, "PC-001", 3,
+                "", 0, "", 10, "ready", "legacy", 5000);
+            WatchHttpFreshIds(legacyEmpty);
+            WatchAssertSigned(harness.SendPost(legacyEmpty, "127.0.0.1"), WatchHeartbeatPathText, legacyEmpty, secret, 204);
+            WatchV1HeartbeatDiagnostic afterLegacyEmpty = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(afterLegacyEmpty.AppliedPolicyId == policyId && afterLegacyEmpty.AppliedRev == rev
+                && afterLegacyEmpty.AppliedCacheSeq == 5,
+                "a legacy empty-tuple report updated the watch-v1 applied tuple");
+
+            // A SHA-256 hash inside a LEGACY report is rejected (never mixed into the legacy namespace).
+            WatchTestRequest legacySha = NextHeartbeatRequest(harness, secret, "PC-001", 3,
+                "pol-legacy-01", 99, "sha256:" + new string('e', 64), 11, "ready", "legacy", 5000);
+            WatchHttpFreshIds(legacySha);
+            WatchHttpResponse legacyShaResponse = harness.SendPost(legacySha, "127.0.0.1");
+            WatchAssertSigned(legacyShaResponse, WatchHeartbeatPathText, legacySha, secret, 400);
+            Expect(legacyShaResponse.BodyText.Contains("bad_request"),
+                "a SHA-256 hash inside a legacy-protocol report was accepted");
             EvidenceServerTests.Pass("Heartbeat_OlderGenerationCacheSeqOrUnsignedCannotOverwrite");
         }
     }
@@ -6122,5 +6181,231 @@ internal static class WatchV1ServerTests
         WatchAssertSigned(response, path, request, secret, 403);
         Expect(response.BodyText.Contains("device_revoked"),
             "a post-revocation request did not receive device_revoked on " + path);
+    }
+
+    private static void Heartbeat_PostWireCarriesCommonFieldsInBodyAndEmptyQuery()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-postwire", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Bind + converge: the first watch allocates the effective tuple.
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            // The SPEC-LITERAL POST (fix round 1 C1): ALL common fields - including the
+            // attempt-derived clientWatchId/requestId/requestSeq - live in the JSON top level and
+            // the URL carries ONLY the path (an empty query). One round trip proves the whole
+            // chain: the server re-materializes the canonical from the BODY (HMAC verifies), the
+            // durable admission accepts the nonce/requestId, the fence accepts, and the report
+            // state records the report.
+            WatchTestRequest specLiteral = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 7, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(specLiteral);
+            WatchHttpResponse ack = harness.SendPost(specLiteral, "127.0.0.1");
+            WatchAssertSigned(ack, WatchHeartbeatPathText, specLiteral, secret, 204);
+            WatchV1HeartbeatDiagnostic diag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(diag != null && diag.AppliedCacheSeq == 7 && diag.AppliedRev == rev,
+                "the spec-literal POST heartbeat (common fields in the body, empty query) was not accepted end to end");
+            Expect(diag.Converged, "the spec-literal POST report did not converge the device");
+
+            // The OLD pre-fix wire shape (common fields in the QUERY, no correlation triple in the
+            // body) is REJECTED: no dual protocol.
+            WatchTestRequest oldShape = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 8, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(oldShape);
+            string oldQuery = oldShape.BuildQuery();
+            byte[] oldBody = Encoding.UTF8.GetBytes(
+                "{\"watchVersion\":1,\"deviceId\":\"PC-001\",\"appliedRev\":" +
+                rev.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}");
+            string oldHead = "POST " + WatchHeartbeatPathText + "?" + oldQuery + " HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "X-NetGuard-Key-Id: " + oldShape.KeyId + "\r\n"
+                + "X-NetGuard-Timestamp: " + WatchHttpTimestamp(harness.Wall) + "\r\n"
+                + "X-NetGuard-Nonce: " + oldShape.Nonce + "\r\n"
+                + "X-NetGuard-Signature: " + oldShape.Signature(harness.Wall) + "\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + oldBody.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\r\n"
+                + "Connection: close\r\n\r\n";
+            WatchHttpResponse oldResponse = SendRawHead(harness, oldHead, oldBody);
+            Expect(!oldResponse.Aborted && oldResponse.Status == 400,
+                "the old query-carried POST shape was not rejected: " + oldResponse.StatusLine);
+            string oldSignature;
+            Expect(oldResponse.Headers.TryGetValue("X-NetGuard-Signature", out oldSignature),
+                "the old query-carried POST shape's 400 is not signed (the key resolved through the body deviceId)");
+            Expect(oldResponse.BodyText.Contains("bad_request"),
+                "the old query-carried POST shape was not rejected with bad_request");
+
+            // An empty query but a body MISSING the correlation triple is rejected too.
+            WatchTestRequest noCorrelation = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 9, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(noCorrelation);
+            byte[] partialBodyBytes = Encoding.UTF8.GetBytes(
+                "{\"watchVersion\":1,\"deviceId\":\"PC-001\",\"hostname\":\"pc-001\",\"username\":\"\","
+                + "\"sessionId\":0,\"logonId\":0,\"identityGeneration\":1,\"policyId\":\"" + policyId
+                + "\",\"appliedRev\":" + rev.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + ",\"appliedHash\":\"" + hash + "\",\"policyProtocol\":\"watch-v1\",\"cacheSeq\":9,"
+                + "\"identityState\":\"ready\",\"identityHash\":\"" + new string('a', 64)
+                + "\",\"agentCapabilities\":\"policyWatchV1\",\"heartbeatIntervalMs\":5000}");
+            string partialHead = "POST " + WatchHeartbeatPathText + " HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "X-NetGuard-Key-Id: " + noCorrelation.KeyId + "\r\n"
+                + "X-NetGuard-Timestamp: " + WatchHttpTimestamp(harness.Wall) + "\r\n"
+                + "X-NetGuard-Nonce: " + noCorrelation.Nonce + "\r\n"
+                + "X-NetGuard-Signature: " + noCorrelation.Signature(harness.Wall) + "\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + partialBodyBytes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\r\n"
+                + "Connection: close\r\n\r\n";
+            WatchHttpResponse partialResponse = SendRawHead(harness, partialHead, partialBodyBytes);
+            Expect(!partialResponse.Aborted && partialResponse.Status == 400,
+                "a POST body without the correlation triple was not rejected: " + partialResponse.StatusLine);
+            string partialSignature;
+            Expect(partialResponse.Headers.TryGetValue("X-NetGuard-Signature", out partialSignature),
+                "the correlation-less POST body's 400 is not signed (the key resolved through the lenient body deviceId)");
+            Expect(partialResponse.BodyText.Contains("bad_request"),
+                "a POST body without the correlation triple was accepted");
+            WatchV1HeartbeatCounters wireCounters = harness.Service.HeartbeatCounters();
+            Expect(wireCounters.ReportsAccepted == 1,
+                "a rejected POST shape changed the accepted report count");
+            EvidenceServerTests.Pass("Heartbeat_PostWireCarriesCommonFieldsInBodyAndEmptyQuery");
+        }
+    }
+
+    private static void Revoke_RevokingBeforeTombstoneBlocksNew200Writes()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("revoking-window", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Bind + converge, then park a current-tuple watch on a held socket.
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+            WatchTestRequest parked = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(parked);
+            parked.PolicyId = policyId;
+            parked.EffectiveRev = rev;
+            parked.EffectiveHash = hash;
+            WatchSocketClient parkedSocket = harness.Connect("127.0.0.1");
+            parkedSocket.Send(harness.BuildHead(parked, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the current-tuple watch did not park");
+
+            // The revocation STARTS but the durable tombstone has NOT committed (fix round 1 I3):
+            // the per-device revoking flag is up. From this moment no new 200/204 write may start.
+            Expect(harness.Registry.BeginRevoke("PC-001"),
+                "BeginRevoke did not raise the revoking flag");
+            Expect(!harness.Registry.BeginRevoke("PC-001"),
+                "a second concurrent revocation was admitted");
+
+            // A real POLICY mutation commits and would normally drain the pending with a 200:
+            // the revoking window HOLDS the pending (no 200 write starts).
+            harness.GlobalFlat = PublisherGlobalFlat("{\"isBold\":true}");
+            harness.Publisher.Publish(
+                new WatchV1Mutation(WatchV1MutationKind.GlobalUpdate, "test/revoking-window"), harness.Definitions());
+            harness.Registry.AdvanceClock();
+            harness.Registry.AdvanceClock();
+            Expect(harness.Registry.PendingCount == 1,
+                "the revoking window released the parked pending");
+            Expect(harness.Registry.Metrics().UpdateCompletions == 0,
+                "the revoking window started a new 200 write for the draining mutation");
+            WatchV1RegistryMetrics heldMetrics = harness.Registry.Metrics();
+            Expect(heldMetrics.ImmediateChanged == 1 && heldMetrics.TimeoutCompletions == 0,
+                "the revoking window changed the pending bookkeeping");
+
+            // The pending's own deadline passes: still held (the revoke cancel owns its terminal).
+            harness.Mono.Ms += 30001;
+            harness.Registry.AdvanceClock();
+            Expect(harness.Registry.PendingCount == 1,
+                "the revoking window completed the parked pending at its deadline");
+            Expect(harness.Registry.Metrics().TimeoutCompletions == 0,
+                "the revoking window wrote a 204 at the pending's deadline");
+
+            // Every NEW policy request during the window: the signed 503 maintenance - never
+            // parked, never a 200 (the admission-level device_revoked only owns requests AFTER
+            // the durable tombstone commits).
+            WatchTestRequest watch = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(watch);
+            watch.PolicyId = policyId;
+            watch.EffectiveRev = rev;
+            watch.EffectiveHash = hash;
+            WatchResponseMaintenance(watch, harness.Send(watch), "/api/policy/watch", secret);
+            WatchTestRequest version = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(version);
+            version.Path = "/api/policy/version";
+            version.PolicyId = policyId;
+            version.EffectiveRev = rev;
+            version.EffectiveHash = hash;
+            WatchResponseMaintenance(version, harness.Send(version), "/api/policy/version", secret);
+            WatchTestRequest full = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(full);
+            full.Path = "/api/policy";
+            full.PolicyId = policyId;
+            full.EffectiveRev = rev;
+            full.EffectiveHash = hash;
+            WatchResponseMaintenance(full, harness.Send(full), "/api/policy", secret);
+            WatchTestRequest beat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 5000);
+            WatchHttpFreshIds(beat);
+            WatchResponseMaintenance(beat, harness.SendPost(beat, "127.0.0.1"), WatchHeartbeatPathText, secret);
+            WatchTestRequest rebind = NextRebindRequest(harness, secret, "PC-001", 2, policyId, rev, hash);
+            WatchHttpFreshIds(rebind);
+            WatchResponseMaintenance(rebind, harness.SendPost(rebind, "127.0.0.1"), WatchRebindPathText, secret);
+            Expect(harness.Registry.PendingCount == 1,
+                "a revoking-window request parked a new pending");
+            WatchV1HeartbeatCounters windowCounters = harness.Service.HeartbeatCounters();
+            Expect(windowCounters.ReportsAccepted == 0,
+                "a revoking-window heartbeat reached the report state");
+
+            // EndRevoke ends the window (the composed RevokeDevice order: BeginRevoke ->
+            // tombstone -> cancel -> EndRevoke; the flag is raised/cleared around the tombstone):
+            // the held pending is released - its own deadline already passed and the drain window
+            // was consumed while it was held, so the deadline sweep completes it with its 200.
+            harness.Registry.EndRevoke("PC-001");
+            harness.Registry.AdvanceClock();
+            Expect(harness.Registry.PendingCount == 0,
+                "the held pending was not released after the revoking window ended");
+            Expect(harness.Registry.Metrics().TimeoutCompletions == 1,
+                "the released pending did not complete at its deadline sweep");
+            WatchHttpResponse drained = parkedSocket.ReadResponse();
+            WatchAssertSigned(drained, "/api/policy/watch", parked, secret, 200);
+            parkedSocket.Dispose();
+
+            // The composed revocation: the full RevokeDevice flow (flag -> tombstone -> cancel ->
+            // clear) still ends with the signed 403 through the pending's own writer.
+            WatchTestRequest second = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(second);
+            second.PolicyId = WatchJsonText(drained.BodyText, "policyId");
+            second.EffectiveRev = WatchJsonNumber(drained.BodyText, "effectiveRev");
+            second.EffectiveHash = WatchJsonText(drained.BodyText, "effectiveHash");
+            WatchSocketClient secondSocket = harness.Connect("127.0.0.1");
+            secondSocket.Send(harness.BuildHead(second, "127.0.0.1"));
+            Expect(WatchPollUntil(delegate { return harness.Registry.PendingCount == 1; }, 10000),
+                "the post-window watch did not park");
+            string revokeError;
+            Expect(harness.Service.RevokeDevice("PC-001", out revokeError) && revokeError.Length == 0,
+                "the composed revocation failed: " + revokeError);
+            WatchResponsePostRevoked(second, secondSocket.ReadResponse(), "/api/policy/watch", secret);
+            secondSocket.Dispose();
+            EvidenceServerTests.Pass("Revoke_RevokingBeforeTombstoneBlocksNew200Writes");
+        }
+    }
+
+    /// <summary>Asserts a revoking-window request answered with the signed 503 maintenance.</summary>
+    private static void WatchResponseMaintenance(WatchTestRequest request, WatchHttpResponse response,
+        string path, byte[] secret)
+    {
+        WatchAssertSigned(response, path, request, secret, 503);
+        Expect(response.BodyText.Contains("maintenance"),
+            "a revoking-window request did not receive maintenance on " + path);
     }
 }

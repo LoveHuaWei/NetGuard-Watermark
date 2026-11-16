@@ -80,6 +80,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests", "Heartbeat", Heartbeat_DeviceRevokedStopsReporterAndPolicyRequests));
         tests.Add(new TestEntry("Heartbeat_RebindFlowUnlocksEndpointChange", "Heartbeat", Heartbeat_RebindFlowUnlocksEndpointChange));
         tests.Add(new TestEntry("Heartbeat_RebindRefusalHoldsPendingBaseline", "Heartbeat", Heartbeat_RebindRefusalHoldsPendingBaseline));
+        tests.Add(new TestEntry("Heartbeat_ProcessIdentitySharedAcrossChannels", "Heartbeat", Heartbeat_ProcessIdentitySharedAcrossChannels));
         tests.Add(new TestEntry("Heartbeat_ConnectionPolicyRaisesServicePointCapacity", "Heartbeat", Heartbeat_ConnectionPolicyRaisesServicePointCapacity));
         return tests;
     }
@@ -2841,13 +2842,22 @@ internal static class WatchV1ClientTests
         private readonly RecordingWire _wire;
         private readonly ScriptWall _wall;
         private readonly WatchV1TimeRecovery _time;
+        private readonly WatchV1ProcessIdentity _process;
         internal readonly List<RecordingTransport> Transports = new List<RecordingTransport>();
 
         internal SupervisorTransportFactory(RecordingWire wire, ScriptWall wall, WatchV1TimeRecovery time)
+            : this(wire, wall, time, null)
+        {
+        }
+
+        /// <summary>Fix round 1 (I2): every transport of the process shares ONE process identity.</summary>
+        internal SupervisorTransportFactory(RecordingWire wire, ScriptWall wall, WatchV1TimeRecovery time,
+            WatchV1ProcessIdentity process)
         {
             _wire = wire;
             _wall = wall;
             _time = time;
+            _process = process;
         }
 
         internal RecordingTransport LastTransport { get { return Transports[Transports.Count - 1]; } }
@@ -2855,7 +2865,7 @@ internal static class WatchV1ClientTests
         public IWatchV1Transport Create(WatchV1Credential credential)
         {
             RecordingTransport transport = new RecordingTransport(
-                new WatchV1ApmTransport(_wire, credential.KeyId, credential.Secret, _wall, _time));
+                new WatchV1ApmTransport(_wire, credential.KeyId, credential.Secret, _wall, _time, _process));
             Transports.Add(transport);
             return transport;
         }
@@ -2874,6 +2884,8 @@ internal static class WatchV1ClientTests
         internal readonly ScriptUptime Uptime = new ScriptUptime();
         internal readonly ScriptedWire Wire;
         internal readonly WatchV1TimeRecovery Time;
+        /// <summary>Fix round 1 (I2): the ONE process identity every transport of this fixture shares.</summary>
+        internal readonly WatchV1ProcessIdentity Process = new WatchV1ProcessIdentity();
         internal readonly SettableIdentitySource IdentitySource = new SettableIdentitySource();
         internal readonly MemoryIdentityStore IdentityStore = new MemoryIdentityStore();
         internal readonly MemoryPolicyCacheStore CacheStore = new MemoryPolicyCacheStore();
@@ -2903,7 +2915,7 @@ internal static class WatchV1ClientTests
             credential.KeyId = "key-001";
             credential.Secret = Secret();
             Credentials.Current = credential;
-            TransportFactory = new SupervisorTransportFactory(wire, Wall, Time);
+            TransportFactory = new SupervisorTransportFactory(wire, Wall, Time, Process);
             SchedulerFactory = new ScriptSchedulerFactory(Uptime);
             WatchV1SupervisorConfig config = new WatchV1SupervisorConfig();
             config.UrlBase = "http://127.254.1.7:8788";
@@ -3765,9 +3777,11 @@ internal static class WatchV1ClientTests
         string requestEvent = fx.Events[fx.Events.Count - 1];
         Expect(baselineEvent.StartsWith("cache-save:", StringComparison.Ordinal),
             "the forced advance did not write the baseline before the request: " + baselineEvent);
+        // Fix round 1 (C1): the POST common fields moved from the URL into the JSON body, so the
+        // event URL names the rebind endpoint and the generation is asserted from the body below.
         Expect(requestEvent.StartsWith("request:", StringComparison.Ordinal)
-            && requestEvent.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
-            "the forced advance request did not carry the increased generation: " + requestEvent);
+            && requestEvent.IndexOf("/api/devices/rebind", StringComparison.Ordinal) >= 0,
+            "the forced advance request did not ride the rebind endpoint: " + requestEvent);
         WatchV1CacheSnapshot pending = VerifiedCache(fx);
         Expect(pending.State == WatchV1CacheState.IdentityPending && pending.IdentityGeneration == 6,
             "the forced advance did not write the generation-6 pending baseline");
@@ -3775,6 +3789,9 @@ internal static class WatchV1ClientTests
         // the new identity converges ready (Task 11: the post-advance request rides the POST
         // rebind op; its scripted request stream delivers the body before the response)
         fx.Wire.Requests[requestsBefore].DeliverStream();
+        string rebindBody = Encoding.UTF8.GetString(fx.Wire.Requests[requestsBefore].WrittenBody);
+        Expect(WatchBodyNumber(rebindBody, "identityGeneration") == 6,
+            "the forced advance rebind body did not carry the increased generation");
         fx.Wire.Requests[requestsBefore].Complete(
             Signed200(AttemptOf(fx, requestsBefore), CallOf(fx, requestsBefore), TransportWallBase + 90000, "pol-rebind-01", 43));
         Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching,
@@ -4053,7 +4070,9 @@ internal static class WatchV1ClientTests
             Fx = NewSupervisorFixture();
             RecordingWire wire = new RecordingWire(Fx.Events);
             Wire = wire.Inner;
-            TransportFactory = new SupervisorTransportFactory(wire, Fx.Wall, Fx.Time);
+            // Fix round 1 (I2): the reporter's transport shares the SUPERVISOR'S process identity -
+            // one clientWatchId and one globally increasing requestSeq for the whole process.
+            TransportFactory = new SupervisorTransportFactory(wire, Fx.Wall, Fx.Time, Fx.Process);
             SchedulerFactory = new ScriptSchedulerFactory(Fx.Uptime);
             Reporter = new WatchV1HeartbeatReporter(Fx.Supervisor,
                 "http://127.254.1.7:8788", TransportFactory, Fx.Credentials, Fx.CacheReader,
@@ -4149,18 +4168,25 @@ internal static class WatchV1ClientTests
         ScriptedRequest beat = rfx.Wire.Requests[0];
         Expect(string.Equals(beat.Method, "POST", StringComparison.Ordinal),
             "the heartbeat request is not a POST: " + beat.Method);
-        Expect(beat.Url.IndexOf("/api/clients/heartbeat?", StringComparison.Ordinal) >= 0,
-            "the heartbeat request URL is not the heartbeat endpoint: " + beat.Url);
-        Expect(beat.Url.IndexOf("deviceId=PC-001", StringComparison.Ordinal) >= 0,
-            "the heartbeat URL lost the common correlation fields");
-        Expect(beat.Url.IndexOf("identityGeneration=5", StringComparison.Ordinal) >= 0,
-            "the heartbeat URL lost the fence generation");
+        // Fix round 1 (C1/spec 6.1): a POST carries ALL common fields in the JSON top level -
+        // the URL is ONLY the base + path (no query), the body carries the correlation triple.
+        Expect(string.Equals(beat.Url, "http://127.254.1.7:8788/api/clients/heartbeat",
+                StringComparison.Ordinal),
+            "the heartbeat POST URL is not the bare endpoint path: " + beat.Url);
         Expect(beat.ContentTypeValue == "application/json; charset=utf-8",
             "the heartbeat POST lost its JSON content type");
         beat.DeliverStream();   // the scripted request stream: the transport writes the body on close
 
-        // the body maps the VERIFIED ready cache tuple exactly (spec 9.1)
+        // the body maps the VERIFIED ready cache tuple exactly (spec 9.1) and carries the
+        // attempt-derived correlation fields the transport allocated for this beat
+        WatchV1Attempt beatAttempt = rfx.Transport.Attempts[0];
         string bodyText = Encoding.UTF8.GetString(beat.WrittenBody);
+        Expect(WatchBodyText(bodyText, "clientWatchId") == beatAttempt.ClientWatchId,
+            "the heartbeat body lost the process clientWatchId");
+        Expect(WatchBodyText(bodyText, "requestId") == beatAttempt.Id,
+            "the heartbeat body lost the attempt requestId");
+        Expect(WatchBodyNumber(bodyText, "requestSeq") == beatAttempt.RequestSeq,
+            "the heartbeat body lost the attempt requestSeq");
         Expect(WatchBodyText(bodyText, "policyId") == "pol-ready-01",
             "the heartbeat policyId is not the ready cache policyId");
         Expect(WatchBodyNumber(bodyText, "appliedRev") == 41,
@@ -4190,7 +4216,6 @@ internal static class WatchV1ClientTests
             "the heartbeat body lost the identity fields");
 
         // the signed 204 ack: the next round is armed with the LEGACY interval (no negotiation yet)
-        WatchV1Attempt beatAttempt = rfx.Transport.Attempts[0];
         WatchV1TransportCall beatCall = rfx.Transport.Calls[0];
         beat.Complete(Signed204(beatAttempt, beatCall, TransportWallBase + 1000));
         Expect(rfx.Scheduler.Armed, "the successful heartbeat did not arm the next round");
@@ -4199,12 +4224,13 @@ internal static class WatchV1ClientTests
             && roundDelay <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
             "the next heartbeat round is not the legacy 4500..6000 ms interval: " + roundDelay);
 
-        // the reporter rides an INDEPENDENT transport instance with its own correlation
+        // the reporter rides an INDEPENDENT transport instance (its own in-flight attempt) but
+        // SHARES the process identity (fix round 1 I2): one clientWatchId for the whole process.
         Expect(fx.TransportFactory.Transports.Count == 1 && rfx.TransportFactory.Transports.Count == 1,
             "the reporter did not build its own transport instance");
-        Expect(!string.Equals(rfx.Transport.Correlation.ClientWatchId,
+        Expect(string.Equals(rfx.Transport.Correlation.ClientWatchId,
             fx.Transport.Correlation.ClientWatchId, StringComparison.Ordinal),
-            "the reporter shared the supervisor's clientWatchId");
+            "the heartbeat channel did not share the process clientWatchId with the policy channel");
         Expect(fx.Wire.Requests.Count == 2,
             "the heartbeat round disturbed the supervisor's policy cycle");
         Console.WriteLine("PASS Heartbeat_InitialReadyHeartbeatWithin2Seconds");
@@ -4333,14 +4359,20 @@ internal static class WatchV1ClientTests
         ScriptedRequest rebind = fx.Wire.Requests[2];
         Expect(string.Equals(rebind.Method, "POST", StringComparison.Ordinal),
             "the endpoint rebind retry was not a POST: " + rebind.Method);
-        Expect(rebind.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
-            "the endpoint rebind retry is not the rebind endpoint: " + rebind.Url);
-        Expect(rebind.Url.IndexOf("identityGeneration=6", StringComparison.Ordinal) >= 0,
-            "the rebind URL lost the advanced generation");
-        Expect(rebind.Url.IndexOf("&effectiveRev=0&", StringComparison.Ordinal) >= 0,
-            "the rebind URL did not carry the empty pending tuple");
+        // Fix round 1 (C1/spec 6.1): a POST carries ALL common fields in the JSON body - the URL
+        // is ONLY the base + path.
+        Expect(string.Equals(rebind.Url, "http://127.254.1.7:8788/api/devices/rebind",
+                StringComparison.Ordinal),
+            "the rebind POST URL is not the bare endpoint path: " + rebind.Url);
         rebind.DeliverStream();   // the scripted request stream: the transport writes the body on close
         string rebindBody = Encoding.UTF8.GetString(rebind.WrittenBody);
+        WatchV1Attempt rebindAttempt = AttemptOf(fx, 2);
+        Expect(WatchBodyText(rebindBody, "clientWatchId") == rebindAttempt.ClientWatchId,
+            "the rebind body lost the process clientWatchId");
+        Expect(WatchBodyText(rebindBody, "requestId") == rebindAttempt.Id,
+            "the rebind body lost the attempt requestId");
+        Expect(WatchBodyNumber(rebindBody, "requestSeq") == rebindAttempt.RequestSeq,
+            "the rebind body lost the attempt requestSeq");
         Expect(WatchBodyNumber(rebindBody, "identityGeneration") == 6,
             "the rebind body lost the advanced generation");
         Expect(WatchBodyNumber(rebindBody, "effectiveRev") == 0 && WatchBodyText(rebindBody, "policyId") == ""
@@ -4382,8 +4414,9 @@ internal static class WatchV1ClientTests
             409, "endpoint_rebind_required", TransportWallBase + 1000, 0));
         Expect(fx.Wire.Requests.Count == 3, "the endpoint rebind did not start the rebind operation");
         ScriptedRequest rebind = fx.Wire.Requests[2];
-        Expect(rebind.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
-            "the endpoint rebind retry was not the rebind endpoint");
+        Expect(string.Equals(rebind.Url, "http://127.254.1.7:8788/api/devices/rebind",
+                StringComparison.Ordinal),
+            "the endpoint rebind retry was not the bare rebind endpoint path: " + rebind.Url);
         rebind.DeliverStream();
         rebind.Complete(SignedError(AttemptOf(fx, 2), CallOf(fx, 2),
             403, "endpoint_forbidden", TransportWallBase + 2000, 0));
@@ -4407,7 +4440,8 @@ internal static class WatchV1ClientTests
         FireScheduler(fx);
         Expect(fx.Wire.Requests.Count == 4, "the refused rebind did not schedule its retry");
         ScriptedRequest retry = fx.Wire.Requests[3];
-        Expect(retry.Url.IndexOf("/api/devices/rebind?", StringComparison.Ordinal) >= 0,
+        Expect(string.Equals(retry.Url, "http://127.254.1.7:8788/api/devices/rebind",
+                StringComparison.Ordinal),
             "the refused rebind retried through a non-rebind endpoint: " + retry.Url);
         // refuse again: still pending, still the SafeBaseline, still bounded
         retry.DeliverStream();
@@ -4426,6 +4460,65 @@ internal static class WatchV1ClientTests
         Console.WriteLine("PASS Heartbeat_RebindRefusalHoldsPendingBaseline");
     }
 
+    private static void Heartbeat_ProcessIdentitySharedAcrossChannels()
+    {
+        ReporterFixture rfx = new ReporterFixture();
+        SupervisorFixture fx = rfx.Fx;
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        // the policy channel begins its watch (attempt seq 1), the heartbeat channel arms at engage
+        Expect(fx.Transport.Attempts[0].RequestSeq == 1, "the policy watch did not take requestSeq 1");
+
+        // the heartbeat beat (attempt seq 2): BOTH in flight simultaneously
+        FireReporterScheduler(rfx);
+        Expect(rfx.Transport.Attempts[0].RequestSeq == 2,
+            "the heartbeat beat did not take the next globally increasing requestSeq: "
+            + rfx.Transport.Attempts[0].RequestSeq);
+        Expect(fx.Wire.Requests.Count == 1 && rfx.Wire.Requests.Count == 1,
+            "the two channels did not hold one in-flight operation each");
+
+        // ONE process identity: both channels share the clientWatchId (fix round 1 I2 - a second
+        // per-transport id would make the independent heartbeat look like a foreign owner at the
+        // server's owner fencing).
+        Expect(string.Equals(rfx.Transport.Correlation.ClientWatchId,
+            fx.Transport.Correlation.ClientWatchId, StringComparison.Ordinal),
+            "the heartbeat channel did not share the process clientWatchId");
+
+        // the supervisor's pending flow aborts ITS OWN watch; the independent heartbeat is untouched
+        fx.IdentitySource.Current = SupIdentity("user-b", 1, 200, 5);
+        fx.Uptime.Ms += 1000;
+        fx.Supervisor.OnIdentityChanged();
+        Expect(fx.Wire.Requests[0].Aborts == 1, "the pending flow did not abort its own watch");
+        Expect(rfx.Wire.Requests[0].Aborts == 0,
+            "the policy channel aborted the independent heartbeat's in-flight beat");
+        Expect(fx.Transport.Attempts[1].RequestSeq == 3,
+            "the new-identity watch did not take the next global requestSeq");
+
+        // the heartbeat's next round does not abort the policy channel either: the beat completes,
+        // the next beat draws the NEXT global seq and both channels keep their own in-flight state
+        rfx.Wire.Requests[0].DeliverStream();
+        rfx.Wire.Requests[0].Complete(Signed204(rfx.Transport.Attempts[0], rfx.Transport.Calls[0],
+            TransportWallBase + 1000));
+        FireReporterScheduler(rfx);
+        Expect(rfx.Transport.Attempts[1].RequestSeq == 4,
+            "the second heartbeat beat did not take the next global requestSeq: "
+            + rfx.Transport.Attempts[1].RequestSeq);
+        Expect(fx.Wire.Requests[0].Aborts == 1 && rfx.Wire.Requests[0].Aborts == 0,
+            "the heartbeat channel aborted a policy-channel operation");
+        // every attempt of the whole process drew a distinct, strictly increasing sequence:
+        // watch 1, beat 2, watch 3 (the new-identity request), beat 4
+        Expect(fx.Transport.Attempts.Count == 2 && rfx.Transport.Attempts.Count == 2,
+            "the two channels did not draw exactly two attempts each");
+        for (int i = 0; i < fx.Transport.Attempts.Count; i++)
+        {
+            Expect(fx.Transport.Attempts[i].RequestSeq == i * 2 + 1,
+                "a policy attempt drew a non-global sequence: " + fx.Transport.Attempts[i].RequestSeq);
+            Expect(rfx.Transport.Attempts[i].RequestSeq == i * 2 + 2,
+                "a heartbeat attempt drew a non-global sequence: " + rfx.Transport.Attempts[i].RequestSeq);
+        }
+        Console.WriteLine("PASS Heartbeat_ProcessIdentitySharedAcrossChannels");
+    }
+
     private static void Heartbeat_ConnectionPolicyRaisesServicePointCapacity()
     {
         // The .NET 3.5 default is TWO connections per host: with the long-polling Watch plus the
@@ -4433,17 +4526,24 @@ internal static class WatchV1ClientTests
         // limit. The explicit per-origin policy lifts ONE ServicePoint and never lowers it.
         Uri origin = new Uri("http://127.0.0.1:8788");
         ServicePoint point = ServicePointManager.FindServicePoint(origin);
-        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788", WatchV1ConnectionPolicy.DefaultCapacity);
+        RecordingLog policyLog = new RecordingLog();
+        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788",
+            WatchV1ConnectionPolicy.DefaultCapacity, policyLog);
         Expect(point.ConnectionLimit >= WatchV1ConnectionPolicy.DefaultCapacity,
             "the connection policy did not lift the ServicePoint capacity to "
             + WatchV1ConnectionPolicy.DefaultCapacity + ": " + point.ConnectionLimit);
-        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788", 2);
+        WatchV1ConnectionPolicy.RaiseCapacity("http://127.0.0.1:8788", 2, policyLog);
         Expect(point.ConnectionLimit >= WatchV1ConnectionPolicy.DefaultCapacity,
             "the connection policy lowered an existing higher limit");
-        WatchV1ConnectionPolicy.RaiseCapacity("not-a-url", WatchV1ConnectionPolicy.DefaultCapacity);
-        WatchV1ConnectionPolicy.RaiseCapacity(null, WatchV1ConnectionPolicy.DefaultCapacity);
 
-        // the supervisor's Start wires the same policy for its own origin
+        // a failure is NEVER silent (fix round 1 Minor): the alarm names the two-connection default
+        WatchV1ConnectionPolicy.RaiseCapacity("not-a-url", WatchV1ConnectionPolicy.DefaultCapacity, policyLog);
+        WatchV1ConnectionPolicy.RaiseCapacity(null, WatchV1ConnectionPolicy.DefaultCapacity, policyLog);
+        Expect(policyLog.Alarms.Count >= 1,
+            "a connection policy failure was not alarmed (the .NET 3.5 two-connection default would stay in effect silently)");
+
+        // the supervisor's Start wires the same policy for its own origin (the raise itself is
+        // logged only when it actually raises - an earlier fixture in the process may have done it)
         SupervisorFixture fx = NewSupervisorFixture();
         SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
         fx.Supervisor.Start();

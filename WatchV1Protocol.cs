@@ -865,26 +865,74 @@ public sealed class WatchV1Attempt
 }
 
 /// <summary>
-/// The per-process request correlation (spec 5.1): ONE clientWatchId per
-/// Service process, requestSeq advancing by one per HTTP attempt (starting at
-/// 1), and a FRESH requestId + nonce per attempt. IsCurrent is the single
-/// authority deciding whether a response may change any state: only a response
-/// whose requestId AND nonce match the CURRENT attempt is current - everything
-/// else (superseded attempts) is a stale drop, whatever the status code.
-/// Thread-safe (completions arrive on wire and timer threads).
+/// The process-level Watch v1 identity (spec 5.1/8.1): ONE clientWatchId and ONE globally
+/// increasing requestSeq shared by EVERY transport of the process - the supervisor's policy
+/// channel and the independent heartbeat channel must never look like two processes, or the
+/// server's single-device owner fencing would reject them against each other (fix round 1 I2).
+/// requestId/nonce stay per-attempt. Each transport keeps its own in-flight state; only the
+/// identity is shared. Thread-safe.
+/// </summary>
+public sealed class WatchV1ProcessIdentity
+{
+    private readonly object _gate = new object();
+    private readonly string _clientWatchId;
+    private long _requestSeq;
+
+    public WatchV1ProcessIdentity()
+    {
+        _clientWatchId = WatchV1RandomIds.NewHex32();
+    }
+
+    /// <summary>A fixed identity (tests); the request sequence still starts at 1.</summary>
+    public WatchV1ProcessIdentity(string clientWatchId)
+    {
+        if (string.IsNullOrEmpty(clientWatchId))
+            throw new ArgumentException("clientWatchId is required", "clientWatchId");
+        _clientWatchId = clientWatchId;
+    }
+
+    public string ClientWatchId { get { return _clientWatchId; } }
+
+    /// <summary>The next globally unique, strictly increasing requestSeq of the process.</summary>
+    public long NextRequestSeq()
+    {
+        lock (_gate)
+        {
+            _requestSeq = _requestSeq + 1;
+            return _requestSeq;
+        }
+    }
+}
+
+/// <summary>
+/// The per-process request correlation (spec 5.1): ONE clientWatchId per Service process and a
+/// globally increasing requestSeq, and a FRESH requestId + nonce per attempt. IsCurrent is the
+/// single authority deciding whether a response may change any state: only a response whose
+/// requestId AND nonce match the CURRENT attempt is current - everything else (superseded
+/// attempts) is a stale drop, whatever the status code. Thread-safe (completions arrive on wire
+/// and timer threads).
 /// </summary>
 public sealed class WatchV1Correlation
 {
     private readonly object _gate = new object();
     private readonly string _clientWatchId;
+    private readonly WatchV1ProcessIdentity _process;   // null: a local sequence (one transport)
     private long _requestSeq;
     private WatchV1Attempt _current;
 
     public WatchV1Correlation(string clientWatchId)
+        : this(clientWatchId, null)
+    {
+    }
+
+    /// <summary>Fix round 1 (I2): share ONE process identity - the clientWatchId comes from it
+    /// and every Begin draws the next GLOBAL requestSeq from it.</summary>
+    public WatchV1Correlation(string clientWatchId, WatchV1ProcessIdentity process)
     {
         if (string.IsNullOrEmpty(clientWatchId))
             throw new ArgumentException("clientWatchId is required", "clientWatchId");
         _clientWatchId = clientWatchId;
+        _process = process;
     }
 
     public string ClientWatchId { get { return _clientWatchId; } }
@@ -908,15 +956,15 @@ public sealed class WatchV1Correlation
     }
 
     /// <summary>
-    /// Allocates the next attempt: requestSeq + 1 and a fresh requestId/nonce.
-    /// The previous attempt stops being current immediately; a response for it
-    /// can only ever be a stale drop.
+    /// Allocates the next attempt: a fresh requestId/nonce and the next requestSeq - the global
+    /// process sequence when a process identity is shared, the local one otherwise. The previous
+    /// attempt stops being current immediately; a response for it can only ever be a stale drop.
     /// </summary>
     public WatchV1Attempt Begin(long identityGeneration)
     {
         lock (_gate)
         {
-            _requestSeq = _requestSeq + 1;
+            _requestSeq = _process != null ? _process.NextRequestSeq() : _requestSeq + 1;
             WatchV1Attempt attempt = new WatchV1Attempt(
                 WatchV1RandomIds.NewHex32(), WatchV1RandomIds.NewHex32(),
                 _requestSeq, _clientWatchId, identityGeneration);
@@ -969,6 +1017,14 @@ public sealed class WatchV1TransportCall
     public WatchV1Tuple AppliedTuple { get; set; }
     public int TimeoutMs { get; set; }
     public byte[] Body { get; set; }
+    /// <summary>
+    /// Fix round 1 (C1/spec 6.1): the POST body factory - invoked AFTER the attempt ids are
+    /// allocated, because the spec POST body carries ALL common fields (including the
+    /// attempt-derived clientWatchId/requestId/requestSeq) in the JSON top level and the URL
+    /// carries ONLY the base+path. The factory must be pure and deterministic; a throw
+    /// propagates to the Begin caller before any wire request exists. GET calls never set it.
+    /// </summary>
+    public Func<WatchV1Attempt, byte[]> BodyFactory { get; set; }
 }
 
 public delegate void WatchV1TransportCallback(WatchV1AttemptCompletion completion);
@@ -2561,6 +2617,19 @@ public sealed class WatchV1ApmTransport : IWatchV1Transport
 
     public WatchV1ApmTransport(IWatchV1HttpWire wire, string keyId, byte[] deviceSecret,
         IWatchV1WallClock wallClock, WatchV1TimeRecovery timeRecovery)
+        : this(wire, keyId, deviceSecret, wallClock, timeRecovery, null)
+    {
+    }
+
+    /// <summary>
+    /// Fix round 1 (I2): share ONE process identity - the clientWatchId comes from it and every
+    /// Begin draws the next GLOBAL requestSeq from it; each transport keeps its own single
+    /// in-flight attempt and its own AbortCurrent (the channels never abort each other). A null
+    /// identity keeps the per-transport identity (the dormant production wiring until the
+    /// factory threads the process identity).
+    /// </summary>
+    public WatchV1ApmTransport(IWatchV1HttpWire wire, string keyId, byte[] deviceSecret,
+        IWatchV1WallClock wallClock, WatchV1TimeRecovery timeRecovery, WatchV1ProcessIdentity processIdentity)
     {
         if (wire == null) throw new ArgumentNullException("wire");
         if (string.IsNullOrEmpty(keyId)) throw new ArgumentException("keyId is required", "keyId");
@@ -2573,9 +2642,11 @@ public sealed class WatchV1ApmTransport : IWatchV1Transport
         _wall = wallClock;
         _time = timeRecovery;
         _validator = new WatchV1ResponseValidator(keyId, deviceSecret);
-        // ONE clientWatchId per Service process (one transport per process);
-        // requestSeq starts at 1 and advances by one per HTTP attempt.
-        Correlation = new WatchV1Correlation(WatchV1RandomIds.NewHex32());
+        // ONE clientWatchId per Service process (spec 8.1): with a shared process identity every
+        // transport of the process carries it; without one the transport keeps its own (legacy).
+        Correlation = processIdentity != null
+            ? new WatchV1Correlation(processIdentity.ClientWatchId, processIdentity)
+            : new WatchV1Correlation(WatchV1RandomIds.NewHex32());
     }
 
     public WatchV1Correlation Correlation { get; private set; }
@@ -2601,6 +2672,14 @@ public sealed class WatchV1ApmTransport : IWatchV1Transport
         AbortState(previous);
 
         string timestamp = WatchV1Timestamp.FormatUnixMs(_time.TrustedUnixMs(_wall.UtcNowUnixMs));
+        // Fix round 1 (C1/spec 6.1): the POST body is built AFTER the attempt ids exist - all
+        // common fields (including clientWatchId/requestId/requestSeq) live in the JSON top level.
+        if (call.BodyFactory != null)
+        {
+            call.Body = call.BodyFactory(attempt);
+            if (call.Body == null) call.Body = new byte[0];
+        }
+        ValidateBody(call);
         string url = BuildUrl(call, attempt);
         long totalTimeoutMs = call.TimeoutMs + TimeoutOverheadMs;
         WatchV1Request protocol = BuildProtocolRequest(call, attempt, timestamp);
@@ -2824,6 +2903,14 @@ public sealed class WatchV1ApmTransport : IWatchV1Transport
         {
             throw new ArgumentException("only the watch endpoint carries timeoutMs (materialized as 0)", "call");
         }
+    }
+
+    /// <summary>
+    /// Fix round 1 (C1): the body rules run AFTER the POST body factory - the factory needs the
+    /// attempt ids allocated inside Begin, so a POST body can only be validated once built.
+    /// </summary>
+    private static void ValidateBody(WatchV1TransportCall call)
+    {
         if (call.Body == null) call.Body = new byte[0];
         if (call.Method == "GET" && call.Body.Length > 0)
             throw new ArgumentException("a GET body must be empty", "call");
@@ -2865,6 +2952,16 @@ public sealed class WatchV1ApmTransport : IWatchV1Transport
 
     private static string BuildUrl(WatchV1TransportCall call, WatchV1Attempt attempt)
     {
+        if (string.Equals(call.Method, "POST", StringComparison.Ordinal))
+        {
+            // Fix round 1 (C1/spec 6.1): a POST carries ALL common fields in the JSON body -
+            // the URL is ONLY the base + path (an empty query; the old query-carried shape is
+            // rejected by the server, there is no dual protocol).
+            string postUrl = call.UrlBase + call.Path;
+            if (postUrl.Length > MaxUriBytes)
+                throw new ArgumentException("the Watch URI exceeds " + MaxUriBytes + " bytes", "call");
+            return postUrl;
+        }
         WatchV1Tuple applied = call.AppliedTuple ?? new WatchV1Tuple();
         StringBuilder b = new StringBuilder(256);
         b.Append(call.UrlBase).Append(call.Path).Append('?');

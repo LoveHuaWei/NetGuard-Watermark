@@ -491,6 +491,7 @@ Expected: 无并发策略请求、无 tight loop、无旧回调改写，pending 
 
 **Files:**
 - Modify: `WatermarkServer.cs`, `WatermarkServer.WatchV1Store.cs`, `WatermarkService.WatchV1.cs`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`
+- Fix round 1 authorization (review 96f764c): additionally modify `WatchV1Protocol.cs` (the POST body factory + the shared `WatchV1ProcessIdentity`, C1/I2) and `WatermarkServer.WatchV1Registry.cs` (the per-device revoking flag, I3). Recorded here so the reviewer can verify no other file left its task's scope.
 
 **Interfaces:**
 - Consumes: Tasks 2、4、6、9、10。
@@ -617,6 +618,8 @@ Expected: 缺少安全配发、混合模式误用或控制台尚无只读状态�
 - [ ] **Step 3: 实现配发和分阶段开关**
 
 设备 secret 至少 256 bit。Task 14 必须创建专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials` 并把该子键 ACL 设为仅 SYSTEM/Administrators 可读写（普通用户不可读——不得硬化根键 `HKLM\SOFTWARE\NetGuard`，Guard/Overlay 普通用户仍需读取 PolicyCache），向该子键写入精确值名 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`（hex REG_SZ ≥ 32 字节）；`WatchV1CredentialProvider`（Task 7）只从该子键只读这些精确值名，永不创建/写入默认 secret。非 secret 的 `WatchV1Identity` 身份记录仍存根键。公共 ConfigBaked/安装包不含设备 secret。实现 `/api/version.features` 的精确能力声明、re-registration 审批、每设备 Legacy 回退且 revision 不回降；已建立 v1 信任后，无签名 404/401 或伪造能力缺失不得降级。`/api/watch/status` 只接受管理员认证，设备 HMAC 不得读取全网状态。补齐 pending/oldest age/scheduler lag、publish/fallback/replay/heartbeat/audit 和资源指标，metrics label 不含 deviceId/username。控制台只读展示 tuple/状态，按钮不得触发未保存策略 mutation。systemd 停止时限覆盖停止 admission＋有界关闭，不把 LimitNOFILE 当容量证据。
+
+Task 11 fix round 1 追加门槛（`/api/devices/rebind` 一次性登记批准）——Task 14 必须把内存审批台账（`WatchV1RebindApprovals`）换成 durable ledger 并处理三类毛刺，未完成前不得声明 re-registration 安全：1) **TTL 时钟**——批准的 `ExpiresAtUnixMs` 必须用与 Task 2 replay admission 相同的持久化可信时钟口径签发与判定，服务器重启后过窗批准必须已经过期，不得依赖进程内 wall clock 差；2) **上限驱逐**——当前内存台账每设备至多 8 条未消耗批准且 `RemoveAt(0)` 静默驱逐最旧者，durable 版本必须改为可观测的拒绝或显式管理员驱逐记录，静默驱逐不得继续；3) **mutate 失败烧批准**——一次性 `TryConsume` 在消耗（标记 consumed）之后、rebind mutation（发布器 R 分配）之前失败时，批准已被烧掉但绑定未变：durable 版本必须把消耗与 mutation 提交绑定为同一原子边界（先 mutation 后原子消耗），或对失败路径显式归还/告警，不得静默烧批准。另外重启后整个 ledger 消失当前是 fail-closed（所有 rebind 被拒直至重新签发）——durable 化时这是可接受的保守方向，但 Task 14 必须在文档与运维视图中把它说清楚。
 
 - [ ] **Step 4: 运行 GREEN、控制台和旧二进制验证**
 

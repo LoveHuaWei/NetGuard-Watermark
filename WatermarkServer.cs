@@ -8562,18 +8562,20 @@ namespace NetGuard.Server
             "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
             "identityGeneration", "policyId", "effectiveRev", "effectiveHash",
             "clientWatchId", "requestId", "requestSeq" };
-        // Task 11 (spec 6.1/9.1): the heartbeat POST body carries the report fields - the common
-        // correlation fields travel in the query (the transport's uniform URL), the heartbeat
-        // materializes policyId/effectiveRev/effectiveHash from policyId/appliedRev/appliedHash.
+        // Task 11 fix round 1 (C1/spec 6.1): a POST carries ALL common fields - including the
+        // attempt-derived correlation triple - in the JSON top level; the URL is ONLY the
+        // base+path and a non-empty query is rejected (no dual protocol). The heartbeat body
+        // materializes the canonical policyId/effectiveRev/effectiveHash from its
+        // policyId/appliedRev/appliedHash; the rebind body carries the tuple under its own names.
         private static readonly string[] HeartbeatBodyFields = new string[] {
             "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
             "identityGeneration", "policyId", "appliedRev", "appliedHash", "policyProtocol",
-            "cacheSeq", "identityState", "identityHash", "agentCapabilities", "heartbeatIntervalMs" };
-        // Task 11 (spec 6.1/11.1): the rebind POST body carries the common fields under their own
-        // names (no applied* materialization) - the correlation triple stays in the query.
+            "cacheSeq", "identityState", "identityHash", "agentCapabilities", "heartbeatIntervalMs",
+            "clientWatchId", "requestId", "requestSeq" };
         private static readonly string[] RebindBodyFields = new string[] {
             "watchVersion", "deviceId", "hostname", "username", "sessionId", "logonId",
-            "identityGeneration", "policyId", "effectiveRev", "effectiveHash" };
+            "identityGeneration", "policyId", "effectiveRev", "effectiveHash",
+            "clientWatchId", "requestId", "requestSeq" };
         private const string ProtocolWatchV1 = "watch-v1";
         private const string ProtocolLegacy = "legacy";
         private const string StateReady = "ready";
@@ -8629,14 +8631,30 @@ namespace NetGuard.Server
         }
 
         /// <summary>
-        /// Revoke a device: the durable tombstone is committed first (Task 2), then every
-        /// pending of the device is cancelled with the signed 403 device_revoked through its
-        /// own writer (spec 5.3). Task 11 wires this to the admin route.
+        /// Revoke a device (fix round 1 I3, spec 5.3: 吊销先于新 200 写回). The order is fixed:
+        /// 1. registry.BeginRevoke raises the per-device REVOKING flag - from that moment no new
+        ///    200/204 write may start for the device (new registrations are rejected 503
+        ///    maintenance, parked pendings are held, the direct endpoints answer maintenance);
+        /// 2. the durable tombstone commits (Task 2);
+        /// 3. every pending of the device is cancelled with the signed 403 device_revoked through
+        ///    its own writer;
+        /// 4. EndRevoke clears the flag - the admission-level device_revoked owns every later
+        ///    request. A FAILED tombstone KEEPS the flag set (conservative: the device stays
+        ///    closed until the process restarts); a concurrent duplicate revoke fails closed.
         /// </summary>
         public bool RevokeDevice(string deviceId, out string error)
         {
-            if (!_store.Revoke(deviceId, out error)) return false;
+            if (!_registry.BeginRevoke(deviceId))
+            {
+                error = "unavailable";   // another revocation is already in flight for the device
+                return false;
+            }
+            if (!_store.Revoke(deviceId, out error))
+            {
+                return false;   // the revoking flag STAYS SET: fail closed
+            }
             _registry.CancelDeviceRevoked(deviceId);
+            _registry.EndRevoke(deviceId);
             return true;
         }
 
@@ -8776,6 +8794,14 @@ namespace NetGuard.Server
             if (_store.IsRevoked(v1.DeviceId))
             {
                 WriteTerminal(writer, _responses.BuildError(v1, 403, "device_revoked", 0L));
+                return;
+            }
+
+            // Task 11 fix round 1 (I3): the REVOKING window - no new 200/204 write may start while
+            // the durable tombstone is committing.
+            if (_registry.IsRevoking(v1.DeviceId))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 503, "maintenance", 1000L));
                 return;
             }
 
@@ -8919,27 +8945,35 @@ namespace NetGuard.Server
         /// strict JSON body. The body's report fields must agree with the query's tuple values.
         /// Returns null on success or the error code.
         /// </summary>
+        /// <summary>
+        /// Task 11 fix round 1 (C1/spec 6.1): strict POST transport/schema validation. A POST
+        /// carries ALL common fields - including the attempt-derived correlation triple - in the
+        /// JSON top level; the URL is ONLY the base+path and a NON-EMPTY QUERY IS REJECTED (the
+        /// old query-carried shape is gone, there is no dual protocol). The heartbeat body
+        /// materializes the canonical policyId/effectiveRev/effectiveHash from its
+        /// policyId/appliedRev/appliedHash; the rebind body carries the tuple under its own names.
+        /// Returns null on success or the error code.
+        /// </summary>
         private string ParsePostRequest(HttpListenerRequest request, WatchV1Request v1,
             bool isHeartbeat, out ParsedHeartbeat parsed)
         {
             parsed = null;
-            string query;
-            try { query = request.Url != null ? request.Url.Query : null; }
-            catch (Exception) { return "bad_request"; }
-            if (query == null) query = "";
-            // A best-effort single-decoded identity so a rejected request still resolves the
-            // signing key and echoes its correlation fields (spec 6.3), identical to the GET path.
+            // A best-effort single-decoded identity FROM THE BODY so a rejected request still
+            // resolves the signing key and echoes its correlation fields (spec 6.3) - this runs
+            // BEFORE the query check so even the rejected old query-carried shape gets its
+            // signed 400.
+            string bodyText = Encoding.UTF8.GetString(v1.Body);
             v1.KeyId = Header(request, "X-NetGuard-Key-Id");
             if (v1.KeyId != null && !WatchV1Ids.ValidIdentifier(v1.KeyId)) v1.KeyId = null;
-            string lenientDevice = LenientQueryValue(query, "deviceId");
+            string lenientDevice = LenientBodyValue(bodyText, "deviceId");
             if (lenientDevice != null && WatchV1Ids.ValidIdentifier(lenientDevice)) v1.DeviceId = lenientDevice;
-            string lenientRequest = LenientQueryValue(query, "requestId");
+            string lenientRequest = LenientBodyValue(bodyText, "requestId");
             if (lenientRequest != null && WatchV1Ids.ValidHex32(lenientRequest)) v1.RequestId = lenientRequest;
-            string lenientWatch = LenientQueryValue(query, "clientWatchId");
+            string lenientWatch = LenientBodyValue(bodyText, "clientWatchId");
             if (lenientWatch != null && WatchV1Ids.ValidHex32(lenientWatch)) v1.ClientWatchId = lenientWatch;
             string lenientNonce = Header(request, "X-NetGuard-Nonce");
             if (lenientNonce != null && WatchV1Ids.ValidHex32(lenientNonce)) v1.Nonce = lenientNonce;
-            string lenientGeneration = LenientQueryValue(query, "identityGeneration");
+            string lenientGeneration = LenientBodyValue(bodyText, "identityGeneration");
             if (lenientGeneration != null)
             {
                 try
@@ -8949,54 +8983,15 @@ namespace NetGuard.Server
                 }
                 catch (Exception) { }
             }
+            string query;
+            try { query = request.Url != null ? request.Url.Query : null; }
+            catch (Exception) { return "bad_request"; }
+            if (query != null && query.Length > 0) return "bad_request";
             // Transport bounds (spec 6.1): URI <= 4096 bytes, POST body <= 64 KiB, JSON content type.
             if (UriByteLength(request) > MaxUriBytes) return "too_large";
             if (v1.Body.Length == 0) return "bad_request";
             if (v1.Body.Length > MaxPostBodyBytes) return "too_large";
             if (!IsPostJsonContentType(request.ContentType)) return "bad_request";
-            IDictionary<string, string> values;
-            try
-            {
-                values = WatchV1StrictJson.ParseQuery(query, FixedPolicyQueryFields);
-            }
-            catch (Exception)
-            {
-                return "bad_request";
-            }
-            try
-            {
-                if (WatchV1StrictJson.Int64(Value(values, "watchVersion")) != 1L) return "bad_request";
-                v1.WatchVersion = 1;
-                v1.DeviceId = Value(values, "deviceId");
-                if (!WatchV1Ids.ValidIdentifier(v1.DeviceId)) return "bad_request";
-                v1.Hostname = Value(values, "hostname");
-                if (!ValidText(v1.Hostname, 256)) return "bad_request";
-                v1.Username = Value(values, "username");
-                if (!ValidText(v1.Username, 256)) return "bad_request";
-                v1.SessionId = WatchV1StrictJson.Int64(Value(values, "sessionId"));
-                if (v1.SessionId < 0L) return "bad_request";
-                v1.LogonId = WatchV1StrictJson.Int64(Value(values, "logonId"));
-                if (v1.LogonId < 0L) return "bad_request";
-                v1.IdentityGeneration = WatchV1StrictJson.Int64(Value(values, "identityGeneration"));
-                if (v1.IdentityGeneration < 1L) return "bad_request";
-                v1.Tuple.PolicyId = Value(values, "policyId");
-                if (!ValidPolicyId(v1.Tuple.PolicyId)) return "bad_request";
-                v1.Tuple.EffectiveRev = WatchV1StrictJson.Int64(Value(values, "effectiveRev"));
-                if (v1.Tuple.EffectiveRev < 0L) return "bad_request";
-                v1.Tuple.EffectiveHash = Value(values, "effectiveHash");
-                if (!ValidEffectiveHash(v1.Tuple.EffectiveHash)) return "bad_request";
-                v1.TimeoutMs = 0;
-                v1.ClientWatchId = Value(values, "clientWatchId");
-                if (!WatchV1Ids.ValidHex32(v1.ClientWatchId)) return "bad_request";
-                v1.RequestId = Value(values, "requestId");
-                if (!WatchV1Ids.ValidHex32(v1.RequestId)) return "bad_request";
-                v1.RequestSeq = WatchV1StrictJson.Int64(Value(values, "requestSeq"));
-                if (v1.RequestSeq < 1L) return "bad_request";
-            }
-            catch (Exception)
-            {
-                return "bad_request";
-            }
             // Authentication headers (spec 6.1).
             string keyId = Header(request, "X-NetGuard-Key-Id");
             if (keyId == null || !WatchV1Ids.ValidIdentifier(keyId)) return "bad_request";
@@ -9011,7 +9006,7 @@ namespace NetGuard.Server
             v1.Nonce = nonce;
             string signature = Header(request, "X-NetGuard-Signature");
             if (signature == null || signature.Trim().Length == 0) return "bad_request";
-            // The strict body schema.
+            // The strict body schema: ALL common and endpoint fields from the JSON top level.
             IDictionary<string, object> bodyValues;
             try
             {
@@ -9025,29 +9020,61 @@ namespace NetGuard.Server
             try
             {
                 if (!BodyInt64Equals(bodyValues, "watchVersion", 1L)) return "bad_request";
-                if (!SameBodyText(bodyValues, "deviceId", v1.DeviceId)) return "bad_request";
-                if (!SameBodyText(bodyValues, "hostname", v1.Hostname)) return "bad_request";
-                if (!SameBodyText(bodyValues, "username", v1.Username)) return "bad_request";
-                if (!BodyInt64Equals(bodyValues, "sessionId", v1.SessionId)) return "bad_request";
-                if (!BodyInt64Equals(bodyValues, "logonId", v1.LogonId)) return "bad_request";
-                if (!BodyInt64Equals(bodyValues, "identityGeneration", v1.IdentityGeneration)) return "bad_request";
+                v1.WatchVersion = 1;
+                string parsedDeviceId = BodyTextOf(bodyValues, "deviceId");
+                if (!WatchV1Ids.ValidIdentifier(parsedDeviceId)) return "bad_request";
+                v1.DeviceId = parsedDeviceId;
+                string parsedHostname = BodyTextOf(bodyValues, "hostname");
+                if (!ValidText(parsedHostname, 256)) return "bad_request";
+                v1.Hostname = parsedHostname;
+                string parsedUsername = BodyTextOf(bodyValues, "username");
+                if (!ValidText(parsedUsername, 256)) return "bad_request";
+                v1.Username = parsedUsername;
+                long sessionIdValue;
+                if (!TryBodyInt64Of(bodyValues, "sessionId", 0L, out sessionIdValue)) return "bad_request";
+                v1.SessionId = sessionIdValue;
+                long logonIdValue;
+                if (!TryBodyInt64Of(bodyValues, "logonId", 0L, out logonIdValue)) return "bad_request";
+                v1.LogonId = logonIdValue;
+                long generationValue;
+                if (!TryBodyInt64Of(bodyValues, "identityGeneration", 1L, out generationValue)) return "bad_request";
+                v1.IdentityGeneration = generationValue;
+                v1.TimeoutMs = 0;
+                string parsedClientWatchId = BodyTextOf(bodyValues, "clientWatchId");
+                if (!WatchV1Ids.ValidHex32(parsedClientWatchId)) return "bad_request";
+                v1.ClientWatchId = parsedClientWatchId;
+                string parsedRequestId = BodyTextOf(bodyValues, "requestId");
+                if (!WatchV1Ids.ValidHex32(parsedRequestId)) return "bad_request";
+                v1.RequestId = parsedRequestId;
+                long requestSeqValue;
+                if (!TryBodyInt64Of(bodyValues, "requestSeq", 1L, out requestSeqValue)) return "bad_request";
+                v1.RequestSeq = requestSeqValue;
+                string parsedPolicyId = BodyTextOf(bodyValues, "policyId");
+                if (!ValidPolicyId(parsedPolicyId)) return "bad_request";
+                v1.Tuple.PolicyId = parsedPolicyId;
                 if (!isHeartbeat)
                 {
-                    // The rebind body carries the common fields under their own names.
-                    if (!SameBodyText(bodyValues, "policyId", v1.Tuple.PolicyId)) return "bad_request";
-                    if (!BodyInt64Equals(bodyValues, "effectiveRev", v1.Tuple.EffectiveRev)) return "bad_request";
-                    if (!SameBodyText(bodyValues, "effectiveHash", v1.Tuple.EffectiveHash)) return "bad_request";
+                    // The rebind body carries the tuple under its own same-name fields.
+                    long effectiveRevValue;
+                    if (!TryBodyInt64Of(bodyValues, "effectiveRev", 0L, out effectiveRevValue)) return "bad_request";
+                    v1.Tuple.EffectiveRev = effectiveRevValue;
+                    string parsedEffectiveHash = BodyTextOf(bodyValues, "effectiveHash");
+                    if (!ValidEffectiveHash(parsedEffectiveHash)) return "bad_request";
+                    v1.Tuple.EffectiveHash = parsedEffectiveHash;
                     return null;
                 }
-                // The heartbeat report (spec 9.1): policyId/appliedRev/appliedHash materialize the
-                // canonical tuple and must agree with the query's tuple values.
+                // The heartbeat report (spec 9.1): the canonical policyId/effectiveRev/effectiveHash
+                // materialize from the body's policyId/appliedRev/appliedHash.
                 ParsedHeartbeat report = new ParsedHeartbeat();
-                if (!SameBodyText(bodyValues, "policyId", v1.Tuple.PolicyId)) return "bad_request";
-                report.PolicyId = v1.Tuple.PolicyId;
-                if (!BodyInt64Equals(bodyValues, "appliedRev", v1.Tuple.EffectiveRev)) return "bad_request";
-                report.AppliedRev = v1.Tuple.EffectiveRev;
-                if (!SameBodyText(bodyValues, "appliedHash", v1.Tuple.EffectiveHash)) return "bad_request";
-                report.AppliedHash = v1.Tuple.EffectiveHash;
+                report.PolicyId = parsedPolicyId;
+                long appliedRevValue;
+                if (!TryBodyInt64Of(bodyValues, "appliedRev", 0L, out appliedRevValue)) return "bad_request";
+                v1.Tuple.EffectiveRev = appliedRevValue;
+                report.AppliedRev = appliedRevValue;
+                string parsedAppliedHash = BodyTextOf(bodyValues, "appliedHash");
+                if (parsedAppliedHash == null) return "bad_request";
+                report.AppliedHash = parsedAppliedHash;
+                v1.Tuple.EffectiveHash = parsedAppliedHash;
                 object protocol;
                 if (!bodyValues.TryGetValue("policyProtocol", out protocol) || !(protocol is string)) return "bad_request";
                 report.PolicyProtocol = (string)protocol;
@@ -9076,19 +9103,33 @@ namespace NetGuard.Server
                 if (!bodyValues.TryGetValue("agentCapabilities", out capabilities) || !(capabilities is string)) return "bad_request";
                 report.AgentCapabilities = (string)capabilities;
                 if (!ValidCapabilities(report.AgentCapabilities)) return "bad_request";
-                // The ready/pending tuple rules (spec 9.1): the protocol decides the hash namespace
-                // (禁止混用). A watch-v1 READY report carries the exact applied tuple; pending and
-                // revoked carry 0/empty. A legacy-protocol report never carries the legacy pair in
-                // the v1 report (the Task 8 wire rules pin a legacy cache's watch_ tuple EMPTY), so
-                // only the empty tuple is legal - the legacy pair lives outside the v1 namespace.
+                // The ready/pending tuple rules (spec 9.1, fix round 1 I1): the protocol decides
+                // the hash namespace (禁止混用). A watch-v1 READY report carries the exact applied
+                // sha256 tuple; pending and revoked carry 0/empty. A LEGACY READY report carries
+                // either the EMPTY v1 tuple (the Task 8 wire rules pin a legacy cache's watch_
+                // tuple empty) or a LEGAL legacy pair (a legacy policyId, an int32 rev, an empty
+                // or 16-char UPPERCASE FNV hash) - diagnostics only, never the v1 applied state;
+                // a SHA-256 hash NEVER mixes into the legacy namespace.
                 if (report.PolicyProtocol == ProtocolWatchV1 && report.IdentityState == StateReady)
                 {
                     if (report.PolicyId.Length == 0 || report.AppliedRev < 1L || report.AppliedHash.Length != 71
                         || !ValidEffectiveHash(report.AppliedHash)) return "bad_request";
                 }
-                else
+                else if (report.IdentityState != StateReady)
                 {
                     if (report.PolicyId.Length != 0 || report.AppliedRev != 0L || report.AppliedHash.Length != 0) return "bad_request";
+                }
+                else if (report.PolicyProtocol == ProtocolLegacy)
+                {
+                    bool emptyTuple = report.PolicyId.Length == 0 && report.AppliedRev == 0L
+                        && report.AppliedHash.Length == 0;
+                    bool legacyPair = report.PolicyId.Length > 0 && report.AppliedRev >= 1L
+                        && report.AppliedRev <= int.MaxValue && IsValidLegacyAppliedHash(report.AppliedHash);
+                    if (!emptyTuple && !legacyPair) return "bad_request";
+                }
+                else
+                {
+                    return "bad_request";
                 }
                 parsed = report;
                 return null;
@@ -9099,11 +9140,29 @@ namespace NetGuard.Server
             }
         }
 
-        private static bool SameBodyText(IDictionary<string, object> bodyValues, string key, string queryValue)
+        /// <summary>A strict JSON body string field (typed string, never a number or bool).</summary>
+        private static string BodyTextOf(IDictionary<string, object> bodyValues, string key)
         {
             object value;
-            if (!bodyValues.TryGetValue(key, out value) || !(value is string)) return false;
-            return string.Equals((string)value, queryValue == null ? "" : queryValue, StringComparison.Ordinal);
+            if (!bodyValues.TryGetValue(key, out value) || !(value is string)) return null;
+            return (string)value;
+        }
+
+        /// <summary>
+        /// Fix round 1 (I1): the legal legacy applied-hash form - empty or the 16-char UPPERCASE
+        /// FNV X16 pair the legacy ComputePolicyHash produces; a SHA-256 form never matches.
+        /// </summary>
+        private static bool IsValidLegacyAppliedHash(string value)
+        {
+            if (value == null) return false;
+            if (value.Length == 0) return true;
+            if (value.Length != 16) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+            }
+            return true;
         }
 
         /// <summary>A strict JSON body integer: typed long (never a string), exactly the expected value.</summary>
@@ -9268,6 +9327,15 @@ namespace NetGuard.Server
             if (_store.IsRevoked(v1.DeviceId))
             {
                 WriteTerminal(writer, _responses.BuildError(v1, 403, "device_revoked", 0L));
+                return;
+            }
+
+            // Task 11 fix round 1 (I3): the REVOKING window - BeginRevoke went up but the durable
+            // tombstone has not committed: every endpoint answers the signed 503 maintenance, no
+            // new 200/204 write may start for the device.
+            if (_registry.IsRevoking(v1.DeviceId))
+            {
+                WriteTerminal(writer, _responses.BuildError(v1, 503, "maintenance", 1000L));
                 return;
             }
 
@@ -9550,6 +9618,44 @@ namespace NetGuard.Server
                     return value != null && value.Length <= 128 ? value : null;
                 }
                 return null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Best-effort lenient JSON value extraction FROM A POST BODY for signing a rejected
+        /// request's error (spec 6.3): first occurrence only, never used for business processing
+        /// (the strict body parse decides everything after it).
+        /// </summary>
+        private static string LenientBodyValue(string json, string key)
+        {
+            try
+            {
+                if (json == null || json.Length == 0) return null;
+                int index = json.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+                if (index < 0) return null;
+                index += key.Length + 3;
+                while (index < json.Length && (json[index] == ' ' || json[index] == '\t')) index++;
+                if (index >= json.Length) return null;
+                if (json[index] == '"')
+                {
+                    index++;
+                    int end = json.IndexOf('"', index);
+                    if (end < 0) return null;
+                    string text = json.Substring(index, end - index);
+                    return text.Length <= 128 ? text : null;
+                }
+                int stop = index;
+                while (stop < json.Length && json[stop] != ',' && json[stop] != '}'
+                    && json[stop] != '\n' && json[stop] != '\r' && json[stop] != ' ')
+                {
+                    stop++;
+                }
+                string raw = json.Substring(index, stop - index).Trim();
+                return raw.Length <= 128 ? raw : null;
             }
             catch (Exception)
             {

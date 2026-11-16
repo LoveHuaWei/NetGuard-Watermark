@@ -593,6 +593,18 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
         long now, RegisterDecision decision, List<PendingWrite> writes)
     {
         DeviceState device = GetDeviceState(request.DeviceId);
+        if (device.Revoking)
+        {
+            // Fix round 1 (I3): the revocation has started but the durable tombstone has not
+            // committed - no new 200 registration may start (the revoke cancel owns the device).
+            // A signed 503 maintenance: signing device_revoked before the durable commit would
+            // make the client write a revoked baseline for a revocation that may still fail.
+            decision.RejectStatus = 503;
+            decision.RejectCode = "maintenance";
+            decision.RejectRetryAfterMs = MaintenanceRetryAfterMs;
+            _rejectedMaintenance++;
+            return;
+        }
         WatchV1PendingContext old = device.Pending;
 
         WatchV1PendingContext replaced = null;
@@ -849,6 +861,58 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
     }
 
     /// <summary>
+    /// True while the device's revocation has STARTED but the durable tombstone has not committed
+    /// (fix round 1 I3): RevokeDevice raises this flag FIRST; from that moment no new 200/204
+    /// write may START for the device - every new TryRegister is rejected (503 maintenance) and
+    /// every parked pending is HELD (the revoke cancel owns its terminal). The direct version and
+    /// full-policy endpoints answer the same way through the HTTP service.
+    /// </summary>
+    public bool IsRevoking(string deviceId)
+    {
+        if (deviceId == null) return false;
+        lock (_sync)
+        {
+            DeviceState device;
+            if (!_devices.TryGetValue(deviceId, out device) || device == null) return false;
+            return device.Revoking;
+        }
+    }
+
+    /// <summary>
+    /// Raise the per-device REVOKING flag (fix round 1 I3, spec 5.3: 吊销先于新 200 写回). Returns
+    /// true when this call raised it; false when another revocation is already in flight for the
+    /// device. A FAILED durable tombstone KEEPS the flag set - conservative: the device stays
+    /// closed until the process restarts (the flag is in-memory) or an explicit EndRevoke.
+    /// </summary>
+    public bool BeginRevoke(string deviceId)
+    {
+        if (deviceId == null) throw new ArgumentNullException("deviceId");
+        lock (_sync)
+        {
+            DeviceState device = GetDeviceState(deviceId);
+            if (device.Revoking) return false;
+            device.Revoking = true;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// End the revoking window: after the durable tombstone committed and the pending was
+    /// cancelled with the signed 403 device_revoked, the flag clears and the admission-level
+    /// device_revoked owns every later request.
+    /// </summary>
+    public void EndRevoke(string deviceId)
+    {
+        if (deviceId == null) throw new ArgumentNullException("deviceId");
+        lock (_sync)
+        {
+            DeviceState device;
+            if (!_devices.TryGetValue(deviceId, out device) || device == null) return;
+            device.Revoking = false;
+        }
+    }
+
+    /// <summary>
     /// One scheduler cycle: fire the expired deadlines, drain the publisher
     /// notifications, force-close terminals stuck past the 35 s bound, evict
     /// stale device states, and record the scheduler lag. Called by the
@@ -911,6 +975,9 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
         for (int i = _pendings.Count - 1; i >= 0; i--)
         {
             WatchV1PendingContext pending = _pendings[i];
+            // Fix round 1 (I3): a revoking device's pending is HELD - no new 200/204 write may
+            // start; the revoke cancel delivers the signed 403 through the pending's own writer.
+            if (IsRevokingLocked(pending.DeviceId)) continue;
             WatchV1EffectiveTuple current = _publisher.LookupEffective(pending.DeviceId);
             if (current == null || !TupleDiffers(current, pending.ObservedTuple)) continue;
             if (!pending.TryBeginCompleting()) continue;
@@ -930,6 +997,9 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
         for (int i = _pendings.Count - 1; i >= 0; i--)
         {
             WatchV1PendingContext pending = _pendings[i];
+            // Fix round 1 (I3): a revoking device's pending is HELD past its own deadline - no
+            // 200/204 write may start while the durable tombstone is committing.
+            if (IsRevokingLocked(pending.DeviceId)) continue;
             if (now < pending.DeadlineMonotonicMs) continue;
             if (!pending.TryBeginCompleting()) continue;
             pending.SetTerminal(WatchV1WatchTerminal.Timeout);
@@ -1132,6 +1202,14 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
         return device;
     }
 
+    /// <summary>The revoking check under _sync (fix round 1 I3).</summary>
+    private bool IsRevokingLocked(string deviceId)
+    {
+        DeviceState device;
+        if (!_devices.TryGetValue(deviceId, out device) || device == null) return false;
+        return device.Revoking;
+    }
+
     private bool WithinReplacementQuotaLocked(DeviceState device, long now)
     {
         PruneReplacementWindowLocked(device, now);
@@ -1213,6 +1291,7 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
     private sealed class DeviceState
     {
         public WatchV1PendingContext Pending;
+        public bool Revoking;   // fix round 1 I3: the revocation started, the tombstone has not committed
         public readonly List<long> AbnormalReplacements = new List<long>();
     }
 
