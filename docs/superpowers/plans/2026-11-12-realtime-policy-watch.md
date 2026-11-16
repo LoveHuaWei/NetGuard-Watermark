@@ -524,7 +524,7 @@ Expected: online 与 converged 分离，旧报告不降低 applied 高水位，�
 ### Task 12: Independent Audit Scheduling and Heartbeat Rollout Gate
 
 **Files:**
-- Modify: `WatermarkOverlay.cs`, `WatermarkServer.cs`, `WatermarkService.WatchV1.cs`, `templates/netguard-server.service`, `tests/WatermarkRenderingTests.cs`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`
+- Modify: `WatermarkOverlay.cs`, `WatermarkServer.cs`, `WatermarkService.WatchV1.cs`, `WatchV1Protocol.cs`, `templates/netguard-server.service`, `tests/WatermarkRenderingTests.cs`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`
 
 **Interfaces:**
 - Consumes: Task 11 Service heartbeat 与现有 Overlay audit queue。
@@ -532,7 +532,7 @@ Expected: online 与 converged 分离，旧报告不降低 applied 高水位，�
 
 - [ ] **Step 1: 写解耦与开关失败测试**
 
-加入 `Audit_HeartbeatFailureDoesNotFreezeUpload`、`Audit_UploadFailureDoesNotBlockHeartbeat`、`Heartbeat_FieldOmittedUntilFeatureEnabled`、`Heartbeat_MissingAfterNegotiationRetainsInterval`、`Heartbeat_OnlineTimeoutIsConsistentForListAndSummary`。
+加入 `Audit_HeartbeatFailureDoesNotFreezeUpload`、`Audit_UploadFailureDoesNotBlockHeartbeat`、`Heartbeat_FieldOmittedUntilFeatureEnabled`、`Heartbeat_EnabledUsesSignedMetadataAckWithInterval`、`Heartbeat_MissingAfterNegotiationRetainsInterval`、`Heartbeat_OnlineTimeoutIsConsistentForListAndSummary`。
 
 ```csharp
 Expect(auditFlushCount > 0);
@@ -549,7 +549,7 @@ Expected: 心跳失败阻止 audit flush 或字段提前出现。
 
 - [ ] **Step 3: 实现独立审计与分阶段心跳**
 
-审计队列非空最多 5 秒触发，批量阈值可立即触发，失败 5～300 秒独立退避；心跳成功不再隐式 flush。开关开启后才签发电量周期，非法/缺失值按 spec 保留旧值；list/summary/fleet 共用 online timeout helper。
+审计队列非空最多 5 秒触发，批量阈值可立即触发，失败 5～300 秒独立退避；心跳成功不再隐式 flush。开关关闭时认证 heartbeat 继续签名 204 空响应且 Watch 200 省略 `heartbeatIntervalMs`；开关开启且配置合法时，Watch 200 可携带该可选字段，认证 heartbeat 使用仅含协议元数据的签名 200 ack 携带 `heartbeatIntervalMs`，不得返回业务策略。客户端按 heartbeat 路径专用 schema 验证 ack，默认 60000 ms、允许 15000～120000 ms、±10% 抖动；非法/缺失值按 spec 保留旧值，曾协商后字段缺失不回到 legacy。list/summary/fleet 共用 online timeout helper。
 
 - [ ] **Step 4: 运行 GREEN 与旧心跳回归**
 
