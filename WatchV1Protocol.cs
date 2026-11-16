@@ -1089,6 +1089,15 @@ public sealed class WatchV1ValidatedResponse
     public string FlatJson { get; set; }
     public string RemoteEndpointIp { get; set; }
     public string RecomputedEffectiveHash { get; set; }
+    /// <summary>
+    /// Task 12 (spec 9.2): the OPTIONAL negotiated heartbeat interval carried by a signed 200
+    /// (the full-snapshot 200 or the heartbeat ack); 0 = the field is absent (heartbeatV1Enabled
+    /// is off). A present value is a typed long >= 1 - an illegal type or a non-positive value
+    /// invalidates the WHOLE response (a protocol error; the caller keeps its last valid base).
+    /// An out-of-range VALUE stays valid here: the CALLER clamps it to the protocol boundary
+    /// (15000..120000) and records the signed configuration correction.
+    /// </summary>
+    public long HeartbeatIntervalMs { get; set; }
 }
 
 /// <summary>
@@ -1511,6 +1520,41 @@ public sealed class WatchV1HttpWebRequestWire : IWatchV1HttpWire
 }
 
 /// <summary>
+/// The negotiated heartbeat interval protocol (spec 9.2, Task 12). heartbeatV1Enabled
+/// defaults to OFF on the server: while off, the authenticated heartbeat answers the signed
+/// 204 and the Watch 200 omits heartbeatIntervalMs, and clients keep the legacy
+/// U[4500, 6000] ms period. While on, the full-snapshot 200 and the heartbeat ack carry the
+/// negotiated base (default 60000 ms, allowed 15000..120000 ms); the client adopts it,
+/// draws every round at I * U[0.9, 1.1], reports the adopted base, and an out-of-range signed
+/// value is clamped to the boundary (a signed configuration correction); an illegal type or a
+/// non-positive value is a protocol error and the client keeps its last valid base.
+/// </summary>
+public static class WatchV1HeartbeatNegotiation
+{
+    /// <summary>Spec 9.2: the negotiated base default.</summary>
+    public const long DefaultIntervalMs = 60000;
+    /// <summary>Spec 9.2: the negotiated base lower bound.</summary>
+    public const long MinIntervalMs = 15000;
+    /// <summary>Spec 9.2: the negotiated base upper bound.</summary>
+    public const long MaxIntervalMs = 120000;
+    /// <summary>Spec 9.2: every round is drawn at I * U[0.9, 1.1] (default 54..66 s).</summary>
+    public const double RoundJitter = 0.1;
+
+    /// <summary>
+    /// Clamps a signed/configured interval into the protocol range (spec 9.2: 数值越界钳到边界).
+    /// A non-positive value falls back to the 60000 ms default ("unset"), so a corrupt
+    /// configuration can never disable the heartbeat window.
+    /// </summary>
+    public static long ClampIntervalMs(long intervalMs)
+    {
+        if (intervalMs <= 0) return DefaultIntervalMs;
+        if (intervalMs < MinIntervalMs) return MinIntervalMs;
+        if (intervalMs > MaxIntervalMs) return MaxIntervalMs;
+        return intervalMs;
+    }
+}
+
+/// <summary>
 /// The strict NGRSP1 response validator (spec 6.3/7.1). Pure over the raw wire
 /// data so the transport and the tests share one implementation: it verifies
 /// the signature over the canonical response bytes, the echoed correlation
@@ -1579,7 +1623,7 @@ public sealed class WatchV1ResponseValidator
         "watchVersion", "requestId", "nonce", "clientWatchId", "requestSeq", "deviceId",
         "hostname", "username", "sessionId", "logonId", "identityGeneration",
         "remoteEndpointIp", "policyId", "effectiveRev", "effectiveHash",
-        "kv", "flat", "serverTimeUtc"
+        "kv", "flat", "serverTimeUtc", "heartbeatIntervalMs"
     };
     // Spec 6.1: /api/policy/version returns the VersionBody - the ChangedBody
     // field set WITHOUT the kv/flat projections (no snapshot content, so no
@@ -1590,6 +1634,18 @@ public sealed class WatchV1ResponseValidator
         "watchVersion", "requestId", "nonce", "clientWatchId", "requestSeq", "deviceId",
         "hostname", "username", "sessionId", "logonId", "identityGeneration",
         "remoteEndpointIp", "policyId", "effectiveRev", "effectiveHash", "serverTimeUtc"
+    };
+    // Task 12 (spec 9.2): the heartbeatV1Enabled ack - a signed 200 carrying ONLY protocol
+    // metadata (the VersionBody field set) plus the negotiated heartbeatIntervalMs; it never
+    // carries business policy (no kv/flat, so no hash recomputation). The heartbeat path
+    // keeps its OWN schema: the negotiated field rides the full-snapshot 200 and the ack,
+    // never /api/policy/version.
+    private static readonly string[] HeartbeatAckBodyFields = new string[]
+    {
+        "watchVersion", "requestId", "nonce", "clientWatchId", "requestSeq", "deviceId",
+        "hostname", "username", "sessionId", "logonId", "identityGeneration",
+        "remoteEndpointIp", "policyId", "effectiveRev", "effectiveHash", "serverTimeUtc",
+        "heartbeatIntervalMs"
     };
     private static readonly string[] ErrorBodyFields = new string[]
     {
@@ -1617,6 +1673,8 @@ public sealed class WatchV1ResponseValidator
     private const string RetryAfterHeader = "Retry-After";
     /// <summary>The fixed ASCII version path: its 200 is the VersionBody schema (no kv/flat).</summary>
     private const string VersionPath = "/api/policy/version";
+    /// <summary>The fixed ASCII heartbeat path: its enabled 200 is the metadata-only ack schema (Task 12).</summary>
+    private const string HeartbeatPath = "/api/clients/heartbeat";
 
     private static readonly HashSet<string> ModelStrings = BuildSet(ModelStringFields);
     private static readonly HashSet<string> ModelIntegers = BuildSet(ModelIntegerFields);
@@ -1776,7 +1834,9 @@ public sealed class WatchV1ResponseValidator
                 // kv/flat projections) - every check above (signature, echo
                 // headers, schema, correlation, identity, tuple, serverTime)
                 // applies unchanged, but there is no snapshot content and so
-                // no hash recomputation.
+                // no hash recomputation. The negotiated heartbeatIntervalMs
+                // never rides the version schema (Task 12: the field rides
+                // the full-snapshot 200 and the heartbeat ack only).
                 IDictionary<string, object> values;
                 if (!TryParseBody(body, VersionBodyFields, out values, ref invalidReason)) return null;
                 if (!CheckTupleBody(values, attempt, call, policyId, effectiveRev, hashText,
@@ -1784,19 +1844,39 @@ public sealed class WatchV1ResponseValidator
                     return null;
                 validated.RemoteEndpointIp = remoteEndpointIp;
             }
+            else if (string.Equals(call.Path, HeartbeatPath, StringComparison.Ordinal))
+            {
+                // Task 12 (spec 9.2): the heartbeatV1Enabled ack - the metadata-only 200 (the
+                // VersionBody checks plus the optional negotiated heartbeatIntervalMs); no
+                // kv/flat, no hash recomputation, never business policy.
+                IDictionary<string, object> values;
+                if (!TryParseBody(body, HeartbeatAckBodyFields, out values, ref invalidReason)) return null;
+                if (!CheckTupleBody(values, attempt, call, policyId, effectiveRev, hashText,
+                        serverTimeUtc, ref invalidReason, out remoteEndpointIp))
+                    return null;
+                long intervalMs;
+                if (!TryOptionalHeartbeatInterval(values, ref invalidReason, out intervalMs)) return null;
+                validated.RemoteEndpointIp = remoteEndpointIp;
+                validated.HeartbeatIntervalMs = intervalMs;
+            }
             else
             {
                 // The full-snapshot endpoints (watch / full-policy / rebind)
                 // return the complete kv + flat projections of one canonical
                 // model; the client recomputes NGPOL1/SHA-256 from the flat
                 // independently and proves the KV/flat/top-level equivalence.
+                // The optional negotiated heartbeatIntervalMs may ride the 200
+                // while the server switch is on (Task 12).
                 IDictionary<string, object> values;
                 if (!TryParseBody(body, ChangedBodyFields, out values, ref invalidReason)) return null;
-                string kv;
-                string flat;
                 if (!CheckTupleBody(values, attempt, call, policyId, effectiveRev, hashText,
                         serverTimeUtc, ref invalidReason, out remoteEndpointIp))
                     return null;
+                long intervalMs;
+                if (!TryOptionalHeartbeatInterval(values, ref invalidReason, out intervalMs)) return null;
+                validated.HeartbeatIntervalMs = intervalMs;
+                string kv;
+                string flat;
                 kv = RequireString(values, "kv", ref invalidReason);
                 if (kv == null || kv.Length == 0) { invalidReason = "kv_body"; return null; }
                 flat = RequireString(values, "flat", ref invalidReason);
@@ -1977,6 +2057,30 @@ public sealed class WatchV1ResponseValidator
         }
         if (!MatchString(values, "effectiveHash", hashText, ref invalidReason)) return false;
         if (!MatchString(values, "serverTimeUtc", serverTimeUtc, ref invalidReason)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Task 12 (spec 9.2): the optional negotiated heartbeatIntervalMs. An ABSENT field is legal
+    /// (heartbeatV1Enabled is off, or a later response keeps the last negotiated base); a PRESENT
+    /// field must be a typed long >= 1 - an illegal type (a string, a bool, a float) or a
+    /// non-positive value is a PROTOCOL ERROR that invalidates the whole response, so the caller
+    /// keeps its last valid base and records the error. A present out-of-range VALUE stays valid:
+    /// the caller clamps it to the 15000..120000 protocol boundary and records the signed
+    /// configuration correction.
+    /// </summary>
+    private static bool TryOptionalHeartbeatInterval(IDictionary<string, object> values,
+        ref string invalidReason, out long intervalMs)
+    {
+        intervalMs = 0;
+        object boxed;
+        if (!values.TryGetValue("heartbeatIntervalMs", out boxed)) return true;
+        if (!(boxed is long) || (long)boxed < 1L)
+        {
+            invalidReason = "heartbeat_interval_body";
+            return false;
+        }
+        intervalMs = (long)boxed;
         return true;
     }
 

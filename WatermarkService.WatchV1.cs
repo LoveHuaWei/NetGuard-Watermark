@@ -1093,6 +1093,20 @@ namespace NetGuard.Service
         }
 
         /// <summary>
+        /// Task 12 (spec 9.2/7.1): a full-snapshot 200 carrying the optional negotiated
+        /// heartbeatIntervalMs pushes it to the attached reporter (the reporter owns the
+        /// adoption/clamp state). Runs UNDER the supervisor gate: the reporter's hook only takes
+        /// its own gate and never calls back (no lock cycle can form). intervalMs &lt;= 0 means the
+        /// response carried no field (the server switch is off) - nothing to push.
+        /// </summary>
+        private void PushHeartbeatIntervalLocked(long intervalMs)
+        {
+            WatchV1HeartbeatReporter reporter = _heartbeatReporter;
+            if (reporter == null || intervalMs <= 0) return;
+            reporter.OnNegotiatedIntervalMs(intervalMs);
+        }
+
+        /// <summary>
         /// The session-change entry (logon/logoff/unlock/RDP connect/disconnect
         /// all land here): re-resolves the identity and enters the pending flow ONLY
         /// when the normalized identity actually changed - a same-identity unlock
@@ -1577,6 +1591,11 @@ namespace NetGuard.Service
 
         private void Handle200(InFlightOp op, WatchV1ValidatedResponse response)
         {
+            // Task 12 (spec 9.2/7.1): the full-snapshot 200s (watch/rebind/full-policy) may carry
+            // the optional negotiated heartbeatIntervalMs while the server switch is on - push
+            // it to the attached reporter (the version 200 schema never carries it, so a version
+            // response has HeartbeatIntervalMs == 0 and pushes nothing).
+            PushHeartbeatIntervalLocked(response.HeartbeatIntervalMs);
             if (op.OpKind == OpVersion)
             {
                 if (SameTuple(response.Tuple, op.Call.AppliedTuple))
@@ -2448,7 +2467,9 @@ namespace NetGuard.Service
         private bool _engaged;
         private WatchV1SupervisorState _supervisorState;
         private long _intervalBaseMs;                 // the currently adopted base period
+        private bool _intervalNegotiated;             // Task 12 (spec 9.2): a valid interval was adopted
         private int _consecFailures;
+        private long _protocolErrors;                 // Task 12: invalid responses seen by the beat channel
         private WatchV1Credential _credential;
         private IWatchV1Transport _transport;
         private long _beatsStarted;
@@ -2497,6 +2518,20 @@ namespace NetGuard.Service
         /// <summary>The client's currently adopted base interval (the value the next beat reports).</summary>
         public long ReportedIntervalMs { get { lock (_gate) { return _intervalBaseMs; } } }
 
+        /// <summary>
+        /// Task 12 (spec 9.2): true once a VALID signed heartbeatIntervalMs has been adopted (from
+        /// the heartbeat ack or a full-snapshot 200). While false the rounds keep the legacy
+        /// U[4500, 6000] ms draw; once true a MISSING field retains the last valid base (不回 legacy).
+        /// </summary>
+        public bool IntervalNegotiated { get { lock (_gate) { return _intervalNegotiated; } } }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): invalid beat responses seen since the reporter armed - an illegal
+        /// heartbeatIntervalMs type or a non-positive value invalidates the whole response, so
+        /// the count IS the recorded protocol error for the negotiation field (low-cardinality).
+        /// </summary>
+        public long ProtocolErrors { get { lock (_gate) { return _protocolErrors; } } }
+
         /// <summary>The independent failure chain since the last valid response.</summary>
         public int ConsecutiveFailures { get { lock (_gate) { return _consecFailures; } } }
 
@@ -2528,8 +2563,41 @@ namespace NetGuard.Service
                 if (_started) return;
                 _started = true;
                 _consecFailures = 0;
-                _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
+                // Task 12 (spec 9.2): a Watch 200 may have negotiated the interval BEFORE the
+                // engage push armed the startup beat - the negotiated base is sticky and the
+                // startup beat reports it; only a never-negotiated reporter draws legacy.
+                if (!_intervalNegotiated)
+                {
+                    _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
+                }
                 _scheduler.Arm(Uniform(StartupWindowMinMs, StartupWindowMaxMs));
+            }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): adopt a negotiated base interval. The value arrives signed (the
+        /// heartbeat ack 200 or a full-snapshot 200), so an out-of-range VALUE is trusted after
+        /// clamping to the 15000..120000 protocol boundary (the clamp is recorded as a signed
+        /// configuration correction); a non-positive value never reaches here (the validator
+        /// rejects it - a protocol error that keeps the last valid base). The base becomes the
+        /// value the next beat reports and the anchor of every round's I * U[0.9, 1.1] draw.
+        /// Called by the supervisor's 200 push hook UNDER the supervisor gate: this hook only
+        /// takes its own gate and never calls back (no lock cycle can form). A STOPPED reporter
+        /// ignores it (terminal).
+        /// </summary>
+        public void OnNegotiatedIntervalMs(long intervalMs)
+        {
+            lock (_gate)
+            {
+                if (_stopped) return;
+                long clamped = WatchV1HeartbeatNegotiation.ClampIntervalMs(intervalMs);
+                if (clamped != intervalMs)
+                {
+                    _log.Info("watch heartbeat interval clamped to " + clamped.ToString(CultureInfo.InvariantCulture)
+                        + " ms (signed value " + intervalMs.ToString(CultureInfo.InvariantCulture) + " ms)");
+                }
+                _intervalBaseMs = clamped;
+                _intervalNegotiated = true;
             }
         }
 
@@ -2732,6 +2800,13 @@ namespace NetGuard.Service
                     HandleUnsigned(completion);
                     return;
                 case WatchV1CompletionKind.InvalidResponse:
+                    // Task 12 (spec 9.2): the invalid beat response IS the recorded protocol
+                    // error (an illegal heartbeatIntervalMs type or a non-positive value
+                    // invalidates the whole response; the adopted base stays at the last
+                    // valid value - 记协议错误).
+                    lock (_gate) { _protocolErrors++; }
+                    _log.Info("watch heartbeat protocol error: "
+                        + (completion.InvalidReason == null ? "<null>" : completion.InvalidReason));
                     ScheduleFailureBackoff(-1);
                     return;
                 case WatchV1CompletionKind.ValidResponse:
@@ -2749,10 +2824,26 @@ namespace NetGuard.Service
                 return;
             }
             string code = response.ErrorCode == null ? "" : response.ErrorCode;
+            if (response.Status == 200)
+            {
+                // Task 12 (spec 9.2): the heartbeatV1Enabled ack - the metadata-only signed 200
+                // validated by the dedicated heartbeat-path schema. A present heartbeatIntervalMs
+                // is adopted (clamped + recorded); a MISSING field retains the last valid base -
+                // once negotiated the reporter NEVER returns to the legacy draw (不回 legacy).
+                if (response.HeartbeatIntervalMs > 0)
+                {
+                    OnNegotiatedIntervalMs(response.HeartbeatIntervalMs);
+                }
+                ScheduleSuccessRound();
+                return;
+            }
             if (response.Status == 204)
             {
-                // The signed ack: draw the next legacy base and arm the next round. The response
-                // tuple (the server's current) is diagnostics only - never a policy fetch trigger.
+                // The disabled-switch ack: draw the next legacy base and arm the next round. The
+                // response tuple (the server's current) is diagnostics only - never a policy fetch
+                // trigger. (A negotiated base survives the disabled switch: a full bundle never
+                // sees the 204 while its server has the switch on, but a rolled-back server
+                // keeps the last adopted base rather than re-entering the legacy draw.)
                 ScheduleSuccessRound();
                 return;
             }
@@ -2856,9 +2947,31 @@ namespace NetGuard.Service
             {
                 if (_stopped || !_started) return;
                 _consecFailures = 0;
-                _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
-                _scheduler.Arm(_intervalBaseMs);
+                long delay;
+                if (_intervalNegotiated)
+                {
+                    // Task 12 (spec 9.2): every round is drawn independently at
+                    // I * U[0.9, 1.1] around the negotiated base (default 54..66 s).
+                    delay = NegotiatedRoundDelay(_intervalBaseMs);
+                }
+                else
+                {
+                    // heartbeatV1Enabled off / never negotiated: the legacy 4500..6000 ms draw.
+                    _intervalBaseMs = Uniform(LegacyIntervalMinMs, LegacyIntervalMaxMs);
+                    delay = _intervalBaseMs;
+                }
+                _scheduler.Arm(delay);
             }
+        }
+
+        /// <summary>Task 12 (spec 9.2): the independent per-round draw I * U[0.9, 1.1].</summary>
+        private long NegotiatedRoundDelay(long baseIntervalMs)
+        {
+            long delay = (long)Math.Round(baseIntervalMs
+                * (1.0 - WatchV1HeartbeatNegotiation.RoundJitter
+                    + (2.0 * WatchV1HeartbeatNegotiation.RoundJitter) * NextUnit()));
+            if (delay < 1) delay = 1;
+            return delay;
         }
 
         private void ScheduleRetry(long fixedDelayMs)

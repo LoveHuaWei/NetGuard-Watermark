@@ -9,6 +9,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using NetGuard.Watermark;
 
 internal static class WatermarkRenderingTests
@@ -72,6 +73,8 @@ internal static class WatermarkRenderingTests
         new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState),
         new TestEntry("Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw", Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw),
         new TestEntry("Budget_OneHundredTopologyContentCyclesHaveNoRetainedGrowth", Budget_OneHundredTopologyContentCyclesHaveNoRetainedGrowth),
+        new TestEntry("Audit_HeartbeatFailureDoesNotFreezeUpload", Audit_HeartbeatFailureDoesNotFreezeUpload),
+        new TestEntry("Audit_UploadFailureDoesNotBlockHeartbeat", Audit_UploadFailureDoesNotBlockHeartbeat),
         new TestEntry("Regression_AllCorrectedAcceptanceCasesRemainGreen", Regression_AllCorrectedAcceptanceCasesRemainGreen)
     };
 
@@ -2594,6 +2597,200 @@ internal static class WatermarkRenderingTests
         AssertBitmapDisposed(sampler.Bitmaps[0], "sampler bitmap survived worker cleanup");
         Assert(factory.LiveBitmapCount == 0 && presenter.LiveHBitmapCount == 0 &&
             presenter.LiveDcCount == 0, "100-cycle cleanup retained bitmap/DC/HBITMAP resources");
+    }
+
+    // ============== Task 12 (spec 9.3): independent audit upload scheduling ==============
+
+    /// <summary>
+    /// Creates an empty temp audit directory with one sealed non-legacy segment holding the
+    /// given lines (the Guard's segment file protocol: audit_queue.&lt;ticks&gt;.&lt;seq&gt;.jsonl).
+    /// A sealed whole segment below the 2 MiB read bound uploads in the first round without any
+    /// batching delay (达到批量阈值可立即触发).
+    /// </summary>
+    private static string CreateAuditTempDir(params string[] eventLines)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ng-render-audit-"
+            + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        if (eventLines != null && eventLines.Length > 0)
+        {
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < eventLines.Length; i++)
+            {
+                text.Append(eventLines[i]).Append("\r\n");
+            }
+            File.WriteAllText(Path.Combine(dir, "audit_queue.6388000000000000001.001.jsonl"),
+                text.ToString(), new UTF8Encoding(false));
+        }
+        return dir;
+    }
+
+    /// <summary>A rendering-test form with the audit upload injection seams armed.</summary>
+    private static WatermarkForm CreateAuditTestForm(string auditDir)
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 800));
+        WatermarkForm form = CreateComposeForm(OneMonitorTopology(key),
+            new FakeFrameSurfaceFactory(), new FakeLayeredFramePresenter(), false, false);
+        form.AuditDirOverride = auditDir;
+        return form;
+    }
+
+    private static void Audit_HeartbeatFailureDoesNotFreezeUpload()
+    {
+        string segmentPath;
+        string dir = CreateAuditTempDir(
+            "{\"deviceId\":\"PC-001\",\"username\":\"user-a\",\"type\":\"screenshot_attempt\",\"detail\":\"k\"}",
+            "{\"deviceId\":\"PC-001\",\"username\":\"user-a\",\"type\":\"clipboard_write\",\"detail\":\"img\"}");
+        segmentPath = Path.Combine(dir, "audit_queue.6388000000000000001.001.jsonl");
+        try
+        {
+            WatermarkForm form = CreateAuditTestForm(dir);
+            try
+            {
+                int auditPosts = 0;
+                int heartbeatFailures = 0;
+                form.AuditPostOverride = delegate(string json)
+                {
+                    auditPosts++;
+                    Assert(json != null && json.Length > 0 && json[0] == '[' && json.IndexOf("screenshot_attempt") > 0,
+                        "the audit upload did not carry the queued event batch: " + json);
+                    return true;
+                };
+                form.HeartbeatPostOverride = delegate(string json)
+                {
+                    heartbeatFailures++;
+                    return null;    // the heartbeat transport fails every round
+                };
+
+                // Two failing heartbeat rounds: the first fails and arms the heartbeat channel's
+                // OWN 5..300 s backoff (the second round inside the window skips without posting).
+                Assert(!form.RunHeartbeatRound(), "a failing heartbeat round reported success");
+                Assert(heartbeatFailures == 1, "the first heartbeat round did not fail: " + heartbeatFailures);
+                DateTime heartbeatNextTry = (DateTime)GetPrivateField(form, "_hbNextTry");
+                Assert(heartbeatNextTry > DateTime.Now,
+                    "the failing heartbeat did not enter its own backoff window");
+                Assert(!form.RunHeartbeatRound(), "a heartbeat round inside the backoff window reported success");
+                Assert(heartbeatFailures == 1,
+                    "a heartbeat round inside the backoff window still posted: " + heartbeatFailures);
+                // out of the backoff window: the next round fails again on its own ladder
+                SetPrivateField(form, "_hbNextTry", DateTime.MinValue);
+                Assert(!form.RunHeartbeatRound(), "the post-backoff heartbeat round reported success");
+                Assert(heartbeatFailures == 2, "the second failing heartbeat round did not fail: " + heartbeatFailures);
+
+                // The audit scheduler runs its OWN rounds while the heartbeat channel is down:
+                // the queue non-empty trigger fires (spec 9.3: 心跳失败不冻结审计).
+                form.AuditUploadTick();
+                Assert(auditPosts > 0,
+                    "the audit upload never fired while the heartbeat channel kept failing");
+                Assert(heartbeatFailures == 2,
+                    "the audit upload round disturbed the heartbeat channel");
+                Assert((DateTime)GetPrivateField(form, "_hbNextTry") > DateTime.Now,
+                    "the audit upload round armed the heartbeat backoff");
+                Assert(!File.Exists(segmentPath),
+                    "the uploaded audit segment was not removed after the 2xx round");
+                DateTime auditNextTry = (DateTime)GetPrivateField(form, "_auditNextTry");
+                Assert(auditNextTry == DateTime.MinValue,
+                    "a successful audit round left the audit backoff armed");
+
+                // The queue is empty now: the next round posts nothing and arms no backoff.
+                form.AuditUploadTick();
+                Assert(auditPosts == 1, "an empty audit queue triggered another upload");
+            }
+            finally
+            {
+                form.Dispose();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void Audit_UploadFailureDoesNotBlockHeartbeat()
+    {
+        string segmentPath;
+        string dir = CreateAuditTempDir(
+            "{\"deviceId\":\"PC-001\",\"username\":\"user-a\",\"type\":\"screenshot_attempt\",\"detail\":\"k\"}");
+        segmentPath = Path.Combine(dir, "audit_queue.6388000000000000001.001.jsonl");
+        try
+        {
+            WatermarkForm form = CreateAuditTestForm(dir);
+            try
+            {
+                int auditPosts = 0;
+                int heartbeatSuccesses = 0;
+                ManualResetEvent auditPostStarted = new ManualResetEvent(false);
+                ManualResetEvent releaseAuditPost = new ManualResetEvent(false);
+                form.AuditPostOverride = delegate(string json)
+                {
+                    auditPosts++;
+                    auditPostStarted.Set();
+                    releaseAuditPost.WaitOne(10000);    // the upload hangs mid-round
+                    return false;                       // and then fails
+                };
+                form.HeartbeatPostOverride = delegate(string json)
+                {
+                    heartbeatSuccesses++;
+                    return "{}";
+                };
+
+                // The in-flight audit round BLOCKS mid-upload on its own thread (exactly the
+                // single in-flight round the production loop runs).
+                Thread auditRound = new Thread(delegate() { form.AuditUploadTick(); });
+                auditRound.IsBackground = true;
+                auditRound.Start();
+                Assert(auditPostStarted.WaitOne(10000), "the audit round never started its upload");
+
+                // While the audit POST is blocked, the heartbeat rounds complete untouched
+                // (spec 9.3: 心跳成功不隐式 flush, audit 失败不阻塞 heartbeat).
+                Assert(form.RunHeartbeatRound(), "a blocked audit upload froze the heartbeat round");
+                Assert(form.RunHeartbeatRound(), "the second heartbeat round was blocked by the audit upload");
+                Assert(heartbeatSuccesses == 2, "the heartbeat rounds did not both succeed: " + heartbeatSuccesses);
+                Assert((DateTime)GetPrivateField(form, "_hbNextTry") == DateTime.MinValue,
+                    "the audit upload failure armed the heartbeat backoff");
+
+                releaseAuditPost.Set();
+                auditRound.Join(10000);
+                Assert(auditPosts == 1, "the audit round did not complete exactly one upload attempt");
+                Assert(File.Exists(segmentPath),
+                    "the failed audit round removed the segment (events would be lost)");
+                DateTime auditNextTry = (DateTime)GetPrivateField(form, "_auditNextTry");
+                Assert(auditNextTry > DateTime.Now,
+                    "the failed audit upload did not enter its own 5..300 s backoff window");
+
+                // The independent audit backoff freezes the AUDIT channel only: a fresh
+                // audit tick inside the backoff window posts nothing, the heartbeat still runs.
+                int postsBeforeBackoffTick = auditPosts;
+                form.AuditUploadTick();
+                Assert(auditPosts == postsBeforeBackoffTick,
+                    "the audit channel ignored its own backoff window");
+                Assert(form.RunHeartbeatRound(), "the audit backoff window blocked the heartbeat");
+
+                // 心跳成功不隐式 flush (spec 9.3): out of the audit backoff window, a fresh
+                // queued segment + a SUCCESS heartbeat round posts NOTHING - only the audit
+                // scheduler's own round uploads the batch.
+                SetPrivateField(form, "_auditNextTry", DateTime.MinValue);
+                SetPrivateField(form, "_auditBackoffSec", 0);
+                File.WriteAllText(Path.Combine(dir, "audit_queue.6388000000000000002.001.jsonl"),
+                    "{\"deviceId\":\"PC-001\",\"username\":\"user-a\",\"type\":\"clipboard_write\",\"detail\":\"img\"}\r\n",
+                    new UTF8Encoding(false));
+                Assert(form.RunHeartbeatRound(), "the post-backoff heartbeat round did not succeed");
+                Assert(auditPosts == postsBeforeBackoffTick,
+                    "a successful heartbeat round implicitly flushed the audit queue: " + auditPosts);
+                form.AuditUploadTick();
+                Assert(auditPosts == postsBeforeBackoffTick + 1,
+                    "the audit scheduler round did not upload the fresh segment: " + auditPosts);
+            }
+            finally
+            {
+                form.Dispose();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 
     private static void Regression_AllCorrectedAcceptanceCasesRemainGreen()

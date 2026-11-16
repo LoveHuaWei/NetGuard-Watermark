@@ -82,6 +82,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Heartbeat_RebindRefusalHoldsPendingBaseline", "Heartbeat", Heartbeat_RebindRefusalHoldsPendingBaseline));
         tests.Add(new TestEntry("Heartbeat_ProcessIdentitySharedAcrossChannels", "Heartbeat", Heartbeat_ProcessIdentitySharedAcrossChannels));
         tests.Add(new TestEntry("Heartbeat_ConnectionPolicyRaisesServicePointCapacity", "Heartbeat", Heartbeat_ConnectionPolicyRaisesServicePointCapacity));
+        tests.Add(new TestEntry("Heartbeat_MissingAfterNegotiationRetainsInterval", "Heartbeat", Heartbeat_MissingAfterNegotiationRetainsInterval));
         return tests;
     }
 
@@ -4552,6 +4553,213 @@ internal static class WatchV1ClientTests
             "the supervisor start did not raise the connection capacity for its own origin: "
             + supervisorPoint.ConnectionLimit);
         Console.WriteLine("PASS Heartbeat_ConnectionPolicyRaisesServicePointCapacity");
+    }
+
+    // ── Task 12 (spec 9.2): heartbeatV1Enabled 周期协商 ──────────────────────────
+
+    /// <summary>
+    /// The enabled heartbeat ack 200 body: the VersionBody field set plus the optional negotiated
+    /// heartbeatIntervalMs (spec 9.2) - ONLY protocol metadata, never business policy.
+    /// intervalMs &gt; 0 carries the value; intervalRawText carries an ILLEGAL typed value
+    /// (a protocol error); both zero/null omits the field entirely.
+    /// </summary>
+    private static byte[] BuildHeartbeatAckBody(WatchV1Attempt attempt, WatchV1TransportCall call,
+        string serverTimeUtc, long intervalMs, string intervalRawText)
+    {
+        StringBuilder b = new StringBuilder(360);
+        b.Append("{\"watchVersion\":1");
+        b.Append(",\"requestId\":").Append(JsonText(attempt.Id));
+        b.Append(",\"nonce\":").Append(JsonText(attempt.Nonce));
+        b.Append(",\"clientWatchId\":").Append(JsonText(attempt.ClientWatchId));
+        b.Append(",\"requestSeq\":").Append(attempt.RequestSeq.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"deviceId\":").Append(JsonText(call.DeviceId));
+        b.Append(",\"hostname\":").Append(JsonText(call.Hostname));
+        b.Append(",\"username\":").Append(JsonText(call.Username));
+        b.Append(",\"sessionId\":").Append(call.SessionId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"logonId\":").Append(call.LogonId.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"identityGeneration\":").Append(call.IdentityGeneration.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"remoteEndpointIp\":").Append(JsonText("127.0.0.1"));
+        b.Append(",\"policyId\":").Append(JsonText("pol-ready-01"));
+        b.Append(",\"effectiveRev\":").Append(41.ToString(CultureInfo.InvariantCulture));
+        b.Append(",\"effectiveHash\":").Append(JsonText(ModelHashFor("pol-ready-01")));
+        if (intervalRawText != null)
+        {
+            b.Append(",\"heartbeatIntervalMs\":").Append(intervalRawText);
+        }
+        else if (intervalMs > 0)
+        {
+            b.Append(",\"heartbeatIntervalMs\":").Append(intervalMs.ToString(CultureInfo.InvariantCulture));
+        }
+        b.Append(",\"serverTimeUtc\":").Append(JsonText(serverTimeUtc));
+        b.Append('}');
+        return Bytes(b.ToString());
+    }
+
+    /// <summary>A signed enabled heartbeat ack 200 (the current server tuple echoed as the ack tuple).</summary>
+    private static ScriptedWebResponse HeartbeatAck200(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, long intervalMs)
+    {
+        return HeartbeatAck200Raw(attempt, call, serverTimeMs, intervalMs, null);
+    }
+
+    private static ScriptedWebResponse HeartbeatAck200Raw(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, long intervalMs, string intervalRawText)
+    {
+        byte[] body = BuildHeartbeatAckBody(attempt, call, Ts(serverTimeMs), intervalMs, intervalRawText);
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs),
+            "pol-ready-01", 41, ModelHashFor("pol-ready-01"), "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
+    /// <summary>A full-snapshot 200 (the ChangedBody shape) carrying the optional negotiated
+    /// heartbeatIntervalMs the enabled server appends to the Watch/rebind/full-policy 200.</summary>
+    private static ScriptedWebResponse Signed200WithInterval(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev, long intervalMs)
+    {
+        string hash = ModelHashFor(policyId);
+        byte[] changed = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash,
+            BuildKvText(policyId, rev, hash), BuildFlatJson(policyId, rev, hash), "10.1.2.3");
+        string json = Encoding.UTF8.GetString(changed);
+        json = json.Substring(0, json.Length - 1) + ",\"heartbeatIntervalMs\":"
+            + intervalMs.ToString(CultureInfo.InvariantCulture) + "}";
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
+            Bytes(json), "application/json; charset=utf-8", false);
+    }
+
+    private static bool LogContains(RecordingLog log, string needle)
+    {
+        lock (log.Infos)
+        {
+            for (int i = 0; i < log.Infos.Count; i++)
+            {
+                if (log.Infos[i].IndexOf(needle, StringComparison.Ordinal) >= 0) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void Heartbeat_MissingAfterNegotiationRetainsInterval()
+    {
+        ReporterFixture rfx = new ReporterFixture();
+        SupervisorFixture fx = rfx.Fx;
+        SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+        fx.Supervisor.Start();
+        Expect(rfx.Reporter.Running, "the reporter did not start when the supervisor engaged");
+
+        // 1. PRE-NEGOTIATION: an ack with an ILLEGAL interval type (a non-number) is a protocol
+        //    error - the whole response is invalid, the reporter keeps the LEGACY base and backs
+        //    off (spec 9.2: 非法类型保持 legacy 并记录协议错误).
+        FireReporterScheduler(rfx);
+        ScriptedRequest badBeat = rfx.Wire.Requests[0];
+        badBeat.DeliverStream();
+        string badBody = Encoding.UTF8.GetString(badBeat.WrittenBody);
+        long legacyBase = WatchBodyNumber(badBody, "heartbeatIntervalMs");
+        Expect(legacyBase >= WatchV1HeartbeatReporter.LegacyIntervalMinMs
+            && legacyBase <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
+            "the pre-negotiation beat did not report the legacy base: " + legacyBase);
+        badBeat.Complete(HeartbeatAck200Raw(rfx.Transport.Attempts[0], rfx.Transport.Calls[0],
+            TransportWallBase + 1000, 0, "\"NaN\""));
+        Expect(rfx.Reporter.ProtocolErrors == 1,
+            "the illegal-typed interval ack was not recorded as a protocol error");
+        Expect(LogContains(fx.Log, "watch heartbeat protocol error"),
+            "the illegal-typed interval ack was not logged as a protocol error");
+        Expect(!rfx.Reporter.IntervalNegotiated,
+            "an illegal-typed interval value negotiated an interval");
+        long afterBad = rfx.Reporter.ReportedIntervalMs;
+        Expect(afterBad >= WatchV1HeartbeatReporter.LegacyIntervalMinMs
+            && afterBad <= WatchV1HeartbeatReporter.LegacyIntervalMaxMs,
+            "the illegal-typed interval ack left the legacy base: " + afterBad);
+        long badBackoff = rfx.Scheduler.CurrentDelay;
+        Expect(badBackoff >= 800 && badBackoff <= 1200,
+            "the protocol-error backoff is not the first ladder step: " + badBackoff);
+
+        // 2. The supervisor's Watch 200 carries the negotiated 60000 ms: the push adopts it
+        //    (spec 9.2: 开关开启且值合法采用配置值), the base becomes 60000 ms.
+        fx.Wire.Requests[0].Complete(Signed200WithInterval(AttemptOf(fx, 0), CallOf(fx, 0),
+            TransportWallBase, "pol-ready-01", 41, 60000));
+        Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching, "the watch 200 did not converge ready");
+        Expect(rfx.Reporter.IntervalNegotiated,
+            "the Watch 200 carrying heartbeatIntervalMs did not negotiate the interval");
+        Expect(rfx.Reporter.ReportedIntervalMs == 60000,
+            "the negotiated base is not 60000 ms: " + rfx.Reporter.ReportedIntervalMs);
+
+        // 3. The next beat reports the negotiated base; a MISSING field in the ack retains it
+        //    (spec 9.2: 曾协商后字段缺失保留最后有效周期, 不回到 legacy).
+        FireReporterScheduler(rfx);
+        ScriptedRequest beat = rfx.Wire.Requests[1];
+        beat.DeliverStream();
+        string beatBody = Encoding.UTF8.GetString(beat.WrittenBody);
+        Expect(WatchBodyText(beatBody, "identityState") == "ready",
+            "the post-negotiation beat did not report the converged state");
+        Expect(WatchBodyNumber(beatBody, "heartbeatIntervalMs") == 60000,
+            "the beat did not report the negotiated 60000 ms base");
+        beat.Complete(HeartbeatAck200(rfx.Transport.Attempts[1], rfx.Transport.Calls[1],
+            TransportWallBase + 2000, 0));
+        Expect(rfx.Reporter.ReportedIntervalMs == 60000,
+            "a missing interval field after negotiation changed the base: " + rfx.Reporter.ReportedIntervalMs);
+        long missingRound = rfx.Scheduler.CurrentDelay;
+        Expect(missingRound >= 54000 && missingRound <= 66000,
+            "the retained 60000 ms base did not arm the 54..66 s round: " + missingRound);
+
+        // 4. Out-of-range values CLAMP to the protocol boundary and the signed configuration
+        //    correction is recorded (spec 9.2: 数值越界钳到 15000/120000).
+        FireReporterScheduler(rfx);
+        ScriptedRequest highBeat = rfx.Wire.Requests[2];
+        highBeat.DeliverStream();
+        Expect(WatchBodyNumber(Encoding.UTF8.GetString(highBeat.WrittenBody), "heartbeatIntervalMs") == 60000,
+            "the beat before the out-of-range ack did not report the negotiated base");
+        highBeat.Complete(HeartbeatAck200(rfx.Transport.Attempts[2], rfx.Transport.Calls[2],
+            TransportWallBase + 3000, 130000));
+        Expect(rfx.Reporter.ReportedIntervalMs == 120000,
+            "an above-range interval was not clamped to 120000 ms: " + rfx.Reporter.ReportedIntervalMs);
+        Expect(LogContains(fx.Log, "clamped"),
+            "the out-of-range interval clamp was not recorded as a signed configuration correction");
+        long highRound = rfx.Scheduler.CurrentDelay;
+        Expect(highRound >= 108000 && highRound <= 132000,
+            "the clamped 120000 ms base did not arm the 108..132 s round: " + highRound);
+
+        // 5. A later MISSING field retains the CLAMPED base (never back to legacy).
+        FireReporterScheduler(rfx);
+        ScriptedRequest retainedBeat = rfx.Wire.Requests[3];
+        retainedBeat.DeliverStream();
+        retainedBeat.Complete(HeartbeatAck200(rfx.Transport.Attempts[3], rfx.Transport.Calls[3],
+            TransportWallBase + 4000, 0));
+        Expect(rfx.Reporter.ReportedIntervalMs == 120000,
+            "a missing field after the clamp did not retain the clamped base: " + rfx.Reporter.ReportedIntervalMs);
+        long retainedRound = rfx.Scheduler.CurrentDelay;
+        Expect(retainedRound >= 108000 && retainedRound <= 132000,
+            "the retained clamped base did not stay in the 108..132 s round: " + retainedRound);
+
+        // 6. A below-range value clamps to 15000 ms; a valid in-range value is adopted verbatim.
+        FireReporterScheduler(rfx);
+        ScriptedRequest lowBeat = rfx.Wire.Requests[4];
+        lowBeat.DeliverStream();
+        lowBeat.Complete(HeartbeatAck200(rfx.Transport.Attempts[4], rfx.Transport.Calls[4],
+            TransportWallBase + 5000, 5000));
+        Expect(rfx.Reporter.ReportedIntervalMs == 15000,
+            "a below-range interval was not clamped to 15000 ms: " + rfx.Reporter.ReportedIntervalMs);
+        FireReporterScheduler(rfx);
+        ScriptedRequest exactBeat = rfx.Wire.Requests[5];
+        exactBeat.DeliverStream();
+        exactBeat.Complete(HeartbeatAck200(rfx.Transport.Attempts[5], rfx.Transport.Calls[5],
+            TransportWallBase + 6000, 30000));
+        Expect(rfx.Reporter.ReportedIntervalMs == 30000,
+            "an in-range interval was not adopted verbatim: " + rfx.Reporter.ReportedIntervalMs);
+        Expect(rfx.Reporter.ProtocolErrors == 1,
+            "the negotiation rounds changed the protocol error count");
+
+        // 7. An illegal-typed value AFTER negotiation keeps the LAST VALID base (not legacy).
+        FireReporterScheduler(rfx);
+        ScriptedRequest lateBadBeat = rfx.Wire.Requests[6];
+        lateBadBeat.DeliverStream();
+        lateBadBeat.Complete(HeartbeatAck200Raw(rfx.Transport.Attempts[6], rfx.Transport.Calls[6],
+            TransportWallBase + 7000, 0, "\"NaN\""));
+        Expect(rfx.Reporter.ProtocolErrors == 2,
+            "the late illegal-typed ack was not recorded as a protocol error");
+        Expect(rfx.Reporter.ReportedIntervalMs == 30000,
+            "an illegal-typed value after negotiation did not keep the last valid base: "
+            + rfx.Reporter.ReportedIntervalMs);
+        Console.WriteLine("PASS Heartbeat_MissingAfterNegotiationRetainsInterval");
     }
 
     private static WatchV1Request WatchDefault()

@@ -1646,6 +1646,23 @@ namespace NetGuard.Watermark
         private DateTime _hbNextTry = DateTime.MinValue;
         private int _auditBackoffSec = 0;   // 0=当前 5s, 失败翻倍到 300s
         private DateTime _auditNextTry = DateTime.MinValue;
+
+        // ── Task 12 (spec 9.3): 审计上传独立调度 + 测试注入缝 ──────────────────────
+        // 审计上传拥有独立 queue signal/scheduler/单在途/退避, 与心跳完全解耦:
+        // 心跳成功不再隐式 flush (RunHeartbeatRound 绝不触碰审计), 心跳失败不冻结审计,
+        // 审计失败不阻塞心跳。审计队列在 audit\ 目录 (Guard 进程追加段文件), 跨进程没有
+        // 内存信号可拿, ≤AuditQueuePollMs 的目录轮询就是 queue signal (队列非空最多 5 秒
+        // 触发); 一个封口且 ≤512KB/≤1000 事件的段即一个完整批次, 在同一轮立即上传
+        // (达到批量阈值可立即触发), 失败按本通道自己的 5→300s 指数退避。
+        private int _auditUploadInFlight = 0;               // 单在途 (loop 线程与测试线程互斥)
+        private volatile bool _auditUploadRunning = false;  // AuditUploadLoop 退出标志
+        private AutoResetEvent _auditUploadSignal = null;   // queue signal: 立即唤醒轮询线程
+        private Thread _auditUploadThread = null;           // 有且仅有一个后台调度线程
+        internal const int AuditQueuePollMs = 5000;         // 队列非空触发上界 (spec 9.3)
+        // 测试注入缝 (生产永远为 null: 走真实 HttpWebRequest 与安装目录)。
+        internal Func<string, string> HeartbeatPostOverride = null;   // json → 响应文本; null=失败
+        internal Func<string, bool> AuditPostOverride = null;        // json 数组 → 2xx?
+        internal string AuditDirOverride = null;                      // 审计目录覆盖
         // FIX-B B-1: 全屏帧缓冲复用 + 周期位图(tile)缓存 + 渲染签名短路
         private Bitmap _frameBitmap = null;              // 全屏 ARGB 帧缓冲, 尺寸变化才重建
         private Bitmap _periodBitmap = null;             // 一个周期的平铺位图 (spacingX × 2*spacingY, 可能含超采样)
@@ -2010,6 +2027,11 @@ namespace NetGuard.Watermark
                 AsyncSyncWithServer();
             };
             _heartbeatTimer.Start();
+
+            // 7b. Task 12 (spec 9.3): 审计上传独立调度线程 —— 有且仅有一个后台线程,
+            //     不挂在心跳成功上 (心跳失败不冻结审计, 审计失败不阻塞心跳),
+            //     队列非空最多 AuditQueuePollMs 触发一次, 失败按 5→300s 指数退避。
+            StartAuditUploadScheduler();
 
             // FIX-C: 500ms UI 心跳; 只做 Interlocked, 几乎零开销
             _uiBeatTimer = new System.Windows.Forms.Timer();
@@ -2897,73 +2919,102 @@ namespace NetGuard.Watermark
 
         private void AsyncSyncWithServer()
         {
+            // FIX OVL-05 (契约 C10-HTTP): 在途互斥, 上一发未回时本轮直接跳过,
+            // 避免服务端卡顿时每 4.5~6 秒堆一个阻塞线程。Task 12 (spec 9.3): 心跳成功
+            // 不再隐式 flush 审计 - 审计上传有自己独立的 queue signal/scheduler/单在途/
+            // 退避 (AuditUploadLoop), 心跳线程绝不等待任何审计 POST。
             ThreadPool.QueueUserWorkItem(delegate(object state)
             {
-                // FIX OVL-05 (契约 C10-HTTP): 在途互斥, 上一发未回时本轮直接跳过,
-                // 避免服务端卡顿时每 4.5~6 秒堆一个阻塞线程。
-                if (Interlocked.Exchange(ref _hbInFlight, 1) == 1) return;
+                RunHeartbeatRound();
+            });
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.3): one heartbeat round - the transport POST, the response parse and
+        /// this channel's OWN 5..300 s failure backoff (FIX OVL-05). Returns true only for a 2xx
+        /// round. Runs on a pool thread in production (AsyncSyncWithServer) and directly in tests;
+        /// the audit upload NEVER runs inside this round (审计与心跳互不阻塞).
+        /// </summary>
+        internal bool RunHeartbeatRound()
+        {
+            if (Interlocked.Exchange(ref _hbInFlight, 1) == 1) return false;
+            try
+            {
+                if (DateTime.Now < _hbNextTry) return false;   // FIX OVL-05: 退避中
+                string respText = null;
                 try
                 {
-                    // FIX OVL-05: 指数退避 5s→300s, 服务端故障期不再每 5 秒轰一次
-                    if (DateTime.Now < _hbNextTry) return;
-                    try
-                    {
-                        string url = string.Format("http://{0}:{1}/api/clients/heartbeat", _serverIp, _serverPort);
-                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-                        req.Method = "POST";
-                        req.ContentType = "application/json; charset=utf-8";
-                        req.Timeout = 2000;
-                        // FIX OVL-05 (契约 C10-HTTP): 纯内网强制直连 (否则 IE 代理/WPAD 会让
-                        // 内网请求失败或极慢); 响应体读取单独限时, 否则服务端卡住时阻塞 300 秒。
-                        req.Proxy = null;
-                        req.ReadWriteTimeout = 3000;
-                        req.KeepAlive = false;
-
-                        // v2.7: 心跳扩展 —— 回报已应用策略版本/指纹/截图策略, 服务端据此计算"策略达标率";
-                        //        防篡改复活拉起时附带 tamperEvent 告警
-                        // v3.0.2: _policyTamper 死分支移除 (v2.15 文件策略退役后从不置位);
-                        // tamperEvent 仅保留"被守护复活拉起"这一真实告警
-                        string tamperNote = _respawned ? "guard-respawn" : "";
-                        string tamperPart = tamperNote.Length > 0 ? ",\"tamperEvent\":true,\"tamperNote\":\"" + tamperNote + "\"" : "";
-                        // FIX OVL-03 (契约 C4): 末尾追加 wdaEffective, 让服务端知道 block 是否真生效
-                        string jsonBody = string.Format(
-                            "{{\"deviceId\":\"{0}\",\"hostname\":\"{1}\",\"ip\":\"{2}\",\"mac\":\"{3}\",\"username\":\"{4}\",\"status\":\"online\",\"os\":\"Windows\",\"osVersion\":\"{5}\",\"agentVersion\":\"3.0\",\"appliedRev\":{6},\"appliedHash\":\"{7}\",\"screenshotPolicy\":\"{8}\"{9},\"wdaEffective\":{10}}}",
-                            JsonEsc(Environment.MachineName), JsonEsc(Environment.MachineName), JsonEsc(GetLocalIP()), JsonEsc(GetLocalMac()), JsonEsc(Environment.UserName),
-                            JsonEsc(Environment.OSVersion.VersionString), _appliedRev, JsonEsc(_appliedHash), _screenshotPolicy, tamperPart,
-                            _wdaEffective ? "true" : "false");
-                        byte[] data = Encoding.UTF8.GetBytes(jsonBody);
-                        req.ContentLength = data.Length;
-                        using (Stream stream = req.GetRequestStream())
-                        {
-                            stream.Write(data, 0, data.Length);
-                        }
-
-                        using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
-                        using (StreamReader reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
-                        {
-                            // FIX OVL-05: 非 2xx 视为失败 (进入退避), 不应用响应体
-                            int code = (int)res.StatusCode;
-                            if (code < 200 || code >= 300) throw new WebException("heartbeat http status " + code);
-                            string respText = reader.ReadToEnd();
-                            ParseServerConfigResponse(respText);
-                            FlushAuditQueue();
-                            if (_respawned) _respawned = false;
-                        }
-                        _hbBackoffSec = 0;              // 成功复位退避
-                        _hbNextTry = DateTime.MinValue;
-                    }
-                    catch
-                    {
-                        // 纯内网脱机容灾：网络不通时不影响本地水印守护
-                        _hbBackoffSec = Math.Min(300, (_hbBackoffSec <= 0 ? 5 : _hbBackoffSec * 2));
-                        _hbNextTry = DateTime.Now.AddSeconds(_hbBackoffSec);
-                    }
+                    // v2.7: 心跳扩展 —— 回报已应用策略版本/指纹/截图策略, 服务端据此计算"策略达标率";
+                    //        防篡改复活拉起时附带 tamperEvent 告警
+                    // v3.0.2: _policyTamper 死分支移除 (v2.15 文件策略退役后从不置位);
+                    // tamperEvent 仅保留"被守护复活拉起"这一真实告警
+                    string tamperNote = _respawned ? "guard-respawn" : "";
+                    string tamperPart = tamperNote.Length > 0 ? ",\"tamperEvent\":true,\"tamperNote\":\"" + tamperNote + "\"" : "";
+                    // FIX OVL-03 (契约 C4): 末尾追加 wdaEffective, 让服务端知道 block 是否真生效
+                    string jsonBody = string.Format(
+                        "{{\"deviceId\":\"{0}\",\"hostname\":\"{1}\",\"ip\":\"{2}\",\"mac\":\"{3}\",\"username\":\"{4}\",\"status\":\"online\",\"os\":\"Windows\",\"osVersion\":\"{5}\",\"agentVersion\":\"3.0\",\"appliedRev\":{6},\"appliedHash\":\"{7}\",\"screenshotPolicy\":\"{8}\"{9},\"wdaEffective\":{10}}}",
+                        JsonEsc(Environment.MachineName), JsonEsc(Environment.MachineName), JsonEsc(GetLocalIP()), JsonEsc(GetLocalMac()), JsonEsc(Environment.UserName),
+                        JsonEsc(Environment.OSVersion.VersionString), _appliedRev, JsonEsc(_appliedHash), _screenshotPolicy, tamperPart,
+                        _wdaEffective ? "true" : "false");
+                    respText = PostHeartbeat(jsonBody);
+                    if (respText != null) ParseServerConfigResponse(respText);
+                    if (respText != null && _respawned) _respawned = false;
                 }
-                finally
+                catch
                 {
-                    Interlocked.Exchange(ref _hbInFlight, 0);
+                    // 纯内网脱机容灾：网络不通时不影响本地水印守护
+                    respText = null;
                 }
-            });
+                if (respText == null)
+                {
+                    _hbBackoffSec = Math.Min(300, (_hbBackoffSec <= 0 ? 5 : _hbBackoffSec * 2));
+                    _hbNextTry = DateTime.Now.AddSeconds(_hbBackoffSec);
+                    return false;
+                }
+                _hbBackoffSec = 0;              // 成功复位退避
+                _hbNextTry = DateTime.MinValue;
+                return true;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _hbInFlight, 0);
+            }
+        }
+
+        /// <summary>
+        /// FIX OVL-05: POST 一次心跳并读取响应体; 只有 HTTP 2xx 返回响应文本, 其余 (含异常) 返回 null。
+        /// Task 12: HeartbeatPostOverride 是测试注入缝 (生产为 null, 走真实 HttpWebRequest)。
+        /// </summary>
+        private string PostHeartbeat(string jsonBody)
+        {
+            if (HeartbeatPostOverride != null)
+            {
+                return HeartbeatPostOverride(jsonBody);
+            }
+            string url = string.Format("http://{0}:{1}/api/clients/heartbeat", _serverIp, _serverPort);
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.ContentType = "application/json; charset=utf-8";
+            req.Timeout = 2000;
+            // FIX OVL-05 (契约 C10-HTTP): 纯内网强制直连 (否则 IE 代理/WPAD 会让
+            // 内网请求失败或极慢); 响应体读取单独限时, 否则服务端卡住时阻塞 300 秒。
+            req.Proxy = null;
+            req.ReadWriteTimeout = 3000;
+            req.KeepAlive = false;
+            byte[] data = Encoding.UTF8.GetBytes(jsonBody);
+            req.ContentLength = data.Length;
+            using (Stream stream = req.GetRequestStream())
+            {
+                stream.Write(data, 0, data.Length);
+            }
+            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+            using (StreamReader reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+            {
+                // FIX OVL-05: 非 2xx 视为失败 (进入退避), 不应用响应体
+                int code = (int)res.StatusCode;
+                if (code < 200 || code >= 300) throw new WebException("heartbeat http status " + code);
+                return reader.ReadToEnd();
+            }
         }
 
         /// <summary>
@@ -3555,9 +3606,14 @@ namespace NetGuard.Watermark
             }
         }
 
-        /// <summary>FIX OVL-05: POST 一批审计事件; 只有 HTTP 2xx 返回 true。</summary>
+        /// <summary>FIX OVL-05: POST 一批审计事件; 只有 HTTP 2xx 返回 true。
+        /// Task 12: AuditPostOverride 是测试注入缝 (生产为 null, 走真实 HttpWebRequest)。</summary>
         private bool PostAuditEvents(string jsonArray)
         {
+            if (AuditPostOverride != null)
+            {
+                return AuditPostOverride(jsonArray);
+            }
             string url = string.Format("http://{0}:{1}/api/audit/events", _serverIp, _serverPort);
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
@@ -3583,13 +3639,15 @@ namespace NetGuard.Watermark
         /// <summary>
         /// FIX OVL-06 (契约 C1): 审计事件分段上传。避免旧实现 .sending 改名残留导致
         /// "审计事件永久静默停止上传"的死锁, 也避免整文件无上限重发打爆服务端。
+        /// Task 12 (spec 9.3): 由 AuditUploadTick 在独立调度线程调用 (不再挂在心跳成功上);
+        /// 语义不变 —— 批次/删除/回写/退避与 FIX OVL-06 完全一致, 不改变证据内容。
         /// </summary>
         private void FlushAuditQueue()
         {
             try
             {
                 if (DateTime.Now < _auditNextTry) return;              // FIX OVL-06: 退避中
-                string dir = AuditDirPath();
+                string dir = AuditDirOverride != null ? AuditDirOverride : AuditDirPath();
                 if (dir.Length == 0 || !Directory.Exists(dir)) return;
                 string legacyPath = string.IsNullOrEmpty(_auditQueuePath)
                     ? Path.Combine(dir, "audit_queue.jsonl") : _auditQueuePath;
@@ -3755,6 +3813,72 @@ namespace NetGuard.Watermark
                 }
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.3): 审计上传的独立 queue signal/scheduler/单在途/退避。
+        /// SignalAuditQueue 唤醒调度线程立即检查队列 (进程内未来的审计生产者与测试用);
+        /// 跨进程的 Guard 追加段文件没有内存信号, ≤AuditQueuePollMs 的轮询就是触发上界。
+        /// </summary>
+        internal void SignalAuditQueue()
+        {
+            AutoResetEvent signal = _auditUploadSignal;
+            if (signal != null)
+            {
+                try { signal.Set(); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.3): 一个审计调度轮。队列探测即目录段枚举 (FlushAuditQueue 内部),
+        /// 单在途互斥保证同一时刻最多一个上传轮; 退避窗口内本轮直接空转。测试直接驱动
+        /// 本方法 (确定性), 生产由 AuditUploadLoop 在唯一后台线程上按 ≤AuditQueuePollMs 轮询。
+        /// 返回 true 表示本轮真正执行了一次上传尝试 (含"队列空"的空轮), false 表示在途互斥跳过。
+        /// </summary>
+        internal bool AuditUploadTick()
+        {
+            if (Interlocked.Exchange(ref _auditUploadInFlight, 1) == 1) return false;   // 单在途
+            try
+            {
+                FlushAuditQueue();
+                return true;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _auditUploadInFlight, 0);
+            }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.3): 审计上传调度线程 —— 有且仅有一个后台线程 (不是无界线程池)。
+        /// 每轮先尝试一次上传 (启动时积压段立即被看到), 然后 ≤AuditQueuePollMs 等待 queue
+        /// signal; 心跳线程/心跳失败与本循环完全无关 (审计与心跳可并行, 互不冻结)。
+        /// </summary>
+        private void AuditUploadLoop()
+        {
+            while (_auditUploadRunning)
+            {
+                try { AuditUploadTick(); } catch { }
+                AutoResetEvent signal = _auditUploadSignal;
+                if (signal == null || !_auditUploadRunning) break;
+                try { signal.WaitOne(AuditQueuePollMs); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.3): 启动独立审计上传调度线程 (生产 WatermarkForm() 构造里, 心跳
+        /// 定时器之后调用; 幂等)。IsBackground=true: 进程退出不被审计上传拖住。
+        /// </summary>
+        private void StartAuditUploadScheduler()
+        {
+            if (_auditUploadThread != null) return;
+            _auditUploadSignal = new AutoResetEvent(false);
+            _auditUploadRunning = true;
+            Thread loop = new Thread(AuditUploadLoop);
+            loop.IsBackground = true;
+            loop.Name = "audit-upload";
+            _auditUploadThread = loop;
+            try { loop.Start(); } catch { _auditUploadThread = null; _auditUploadRunning = false; }
         }
 
         private string ReplaceVariable(string template, string varName, string realValue)

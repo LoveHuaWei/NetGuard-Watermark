@@ -3134,23 +3134,10 @@ namespace NetGuard.Server
                 // 5b. v2.7 策略状态摘要 (控制台头部 / 策略达标率)
                 else if (path == "/api/summary" && request.HttpMethod == "GET")
                 {
-                    int total = 0, online = 0, compliant = 0;
-                    _registryLock.EnterReadLock();
-                    try
-                    {
-                        foreach (ClientInfo c in _clientRegistry.Values)
-                        {
-                            total++;
-                            double idle = (DateTime.Now - c.LastHeartbeat).TotalSeconds;
-                            bool live = idle < 60;
-                            if (live) online++;
-                            if (live && (ExpectedRevOf(c) <= 0 || (c.AppliedRev >= ExpectedRevOf(c)))) compliant++;
-                        }
-                    }
-                    finally
-                    {
-                        _registryLock.ExitReadLock();
-                    }
+                    // Task 12 (spec 9.2): the summary counts ride the SAME per-device online
+                    // helper as the fleet list and the group summary (CountFleetStatus).
+                    int total, online, compliant;
+                    CountFleetStatus(out total, out online, out compliant);
                     StringBuilder sum = new StringBuilder();
                     sum.Append("{\"success\":true");
                     sum.Append(",\"policyRev\":").Append(_policyRev);
@@ -4736,8 +4723,9 @@ namespace NetGuard.Server
                     {
                         if (!string.Equals(string.IsNullOrEmpty(c.Group) ? "" : c.Group, g.Name, StringComparison.Ordinal)) continue;
                         total++;
-                        double idle = (DateTime.Now - c.LastHeartbeat).TotalSeconds;
-                        if (idle < 60) online++;
+                        // Task 12 (spec 9.2): the same unified per-device online decision as the
+                        // fleet list and /api/summary (never a per-view window).
+                        if (IsClientOnlineNow(c)) online++;
                         if (ExpectedRevOf(c) > 0 && c.AppliedRev < ExpectedRevOf(c)) lag++;
                     }
                     if (gi > 0) sb.Append(",");
@@ -4754,7 +4742,7 @@ namespace NetGuard.Server
                 {
                     if (!string.IsNullOrEmpty(c.Group)) continue;
                     uTotal++;
-                    if ((DateTime.Now - c.LastHeartbeat).TotalSeconds < 60) uOnline++;
+                    if (IsClientOnlineNow(c)) uOnline++;
                     if (ExpectedRevOf(c) > 0 && c.AppliedRev < ExpectedRevOf(c)) uLag++;
                 }
                 sb.Append("],\"ungrouped\":{\"total\":").Append(uTotal).Append(",\"online\":").Append(uOnline).Append(",\"lag\":").Append(uLag).Append("}}");
@@ -6396,16 +6384,56 @@ namespace NetGuard.Server
                     new WatchV1SystemClock(), new WatchV1StopwatchClock(),
                     WatchV1HttpResponseWriter.DefaultWriteTimeoutMs);
                 _watchV1HttpService = service;
+                // Task 12 (spec 9.2/12): heartbeatV1Enabled 默认关闭 - 生产由
+                // NG_HEARTBEAT_V1_ENABLED=1 显式开启 (spec 12 阶段 5, 全 fleet 完整新 bundle 后);
+                // NG_HEARTBEAT_V1_INTERVAL_MS 默认 60000, 允许 15000..120000, 越界钳到边界。
+                long configuredIntervalMs = ReadHeartbeatV1IntervalMs();
+                long storedIntervalMs = service.SetHeartbeatV1IntervalMs(configuredIntervalMs);
+                bool heartbeatV1Enabled = ReadHeartbeatV1Enabled();
+                if (heartbeatV1Enabled) service.SetHeartbeatV1Enabled(true);
+                if (storedIntervalMs != configuredIntervalMs)
+                {
+                    NgWarn("WATCHV1", "Watch 心跳协商周期配置越界, 已钳到协议边界", new string[] {
+                        "configured=" + configuredIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        "clamped=" + storedIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                }
                 NgInfo("WATCHV1", "Watch v1 HTTP 端点已就绪", new string[] {
                     "generation=" + _watchPolicyPublisher.Generation.Value,
                     "writeTimeoutMs=5000",
-                    "admission=unknown-key-until-provisioning" });
+                    "admission=unknown-key-until-provisioning",
+                    "heartbeatV1Enabled=" + (heartbeatV1Enabled ? "true" : "false") });
             }
             catch (Exception ex)
             {
                 _watchV1HttpService = null;
                 NgError("WATCHV1", "Watch v1 HTTP 端点初始化失败", ex, new string[] { "admission=closed" });
             }
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): NG_HEARTBEAT_V1_ENABLED - 默认关闭 (空/任何非 "1"/"true" 值都
+        /// 保持关闭, 绝不猜开)。仅在 spec 12 阶段 5 (该批次全 fleet 完整新 bundle) 显式置 1。
+        /// </summary>
+        private static bool ReadHeartbeatV1Enabled()
+        {
+            string raw = null;
+            try { raw = Environment.GetEnvironmentVariable("NG_HEARTBEAT_V1_ENABLED"); } catch { }
+            if (string.IsNullOrEmpty(raw)) return false;
+            string value = raw.Trim();
+            return value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): NG_HEARTBEAT_V1_INTERVAL_MS - 默认 60000; 非数字/负数回退默认,
+        /// 越界值由 SetHeartbeatV1IntervalMs 钳到 15000/120000 并记录修正。
+        /// </summary>
+        private static long ReadHeartbeatV1IntervalMs()
+        {
+            string raw = null;
+            try { raw = Environment.GetEnvironmentVariable("NG_HEARTBEAT_V1_INTERVAL_MS"); } catch { }
+            long value;
+            if (!long.TryParse(raw, out value)) return WatchV1HeartbeatNegotiation.DefaultIntervalMs;
+            return value;
         }
 
         private static string JsonQuote(string value)
@@ -7718,6 +7746,73 @@ namespace NetGuard.Server
             return 0;
         }
 
+        // ── Task 12 (spec 9.2): 统一 per-device online 判定 ─────────────────────────
+        // fleet list (/api/clients)、分组 summary (GroupsJson) 与统计 (/api/summary) 共用
+        // 同一 helper: legacy 心跳窗口固定 60 s, v1 认证心跳报告窗口随协商基础周期放大为
+        // onlineTimeoutMs = max(60000, 3.3 * I)。online 与 applied/converged 是两个独立状态:
+        // v1 心跳只维持 online, 绝不写 legacy ClientInfo 的 appliedRev/appliedHash, legacy 心跳
+        // 也进不了 v1 的 applied 高水位 (Task 11 的命名空间隔离不变)。
+
+        /// <summary>
+        /// Task 12 (spec 9.2): onlineTimeoutMs = max(60000, 3.3 * intervalMs) - I = 15/60/120 s
+        /// 分别 60/198/396 s, legacy (4500..6000 ms) 同样是 60 s。intervalMs 非正时保持 60 s
+        /// (从未协商过的设备), 绝不允许一个坏值把窗口清零。
+        /// </summary>
+        internal static long OnlineTimeoutMs(long intervalMs)
+        {
+            if (intervalMs <= 0) return 60000L;
+            long scaled = (long)Math.Round(3.3 * intervalMs);
+            return scaled > 60000L ? scaled : 60000L;
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the unified per-device online decision. The LEGACY heartbeat
+        /// window stays the fixed 60 s (the legacy overlay heartbeat never stops flowing while a
+        /// device runs an old Overlay); the authenticated v1 heartbeat report window scales with
+        /// the device's LAST REPORTED adopted base interval. Either source keeps the device
+        /// online; neither source ever touches the other namespace's applied/converged state.
+        /// </summary>
+        internal static bool IsClientOnlineNow(ClientInfo client)
+        {
+            if (client == null) return false;
+            DateTime now = DateTime.Now;
+            // legacy namespace: the fixed 60 s window (spec 9.2: legacy 也 60 秒).
+            if ((now - client.LastHeartbeat).TotalMilliseconds < 60000.0) return true;
+            // v1 namespace: the authenticated heartbeat report scales the window with the
+            // negotiated base (onlineTimeoutMs), never touching applied/converged.
+            WatchV1HttpService service = _watchV1HttpService;
+            if (service == null) return false;
+            WatchV1HeartbeatDiagnostic diag = service.HeartbeatDiagnostics(client.DeviceId);
+            if (diag == null) return false;
+            return ToUnixMs(now) - diag.LastReportUnixMs < OnlineTimeoutMs(diag.HeartbeatIntervalMs);
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the /api/summary counts over the SAME per-device helper as the
+        /// fleet list and the group summary (total / online / policyCompliant).
+        /// </summary>
+        internal static void CountFleetStatus(out int total, out int online, out int compliant)
+        {
+            total = 0;
+            online = 0;
+            compliant = 0;
+            _registryLock.EnterReadLock();
+            try
+            {
+                foreach (ClientInfo c in _clientRegistry.Values)
+                {
+                    total++;
+                    bool live = IsClientOnlineNow(c);
+                    if (live) online++;
+                    if (live && (ExpectedRevOf(c) <= 0 || c.AppliedRev >= ExpectedRevOf(c))) compliant++;
+                }
+            }
+            finally
+            {
+                _registryLock.ExitReadLock();
+            }
+        }
+
         private static string BuildClientsJson(int limit)
         {
             StringBuilder sb = new StringBuilder();
@@ -7737,8 +7832,9 @@ namespace NetGuard.Server
                     first = false;
                     emitted++;
 
-                    double idleSeconds = (DateTime.Now - kvp.LastHeartbeat).TotalSeconds;
-                    bool isLive = idleSeconds < 60;
+                    // Task 12 (spec 9.2): the unified per-device online decision (legacy 60 s window
+                    // OR the v1 report window scaled with the negotiated base interval).
+                    bool isLive = IsClientOnlineNow(kvp);
                     string status = isLive ? (string.IsNullOrEmpty(kvp.Status) ? "online" : kvp.Status) : (kvp.Status == "uninstalled" ? "uninstalled" : "offline"); // v2.16k
 
                     // Escape strings defensively (they were sanitized on ingest, double-check on output)
@@ -7810,8 +7906,8 @@ namespace NetGuard.Server
                 foreach (ClientInfo kvp in _clientRegistry.Values)
                 {
                     totalCount++;
-                    double idle = (DateTime.Now - kvp.LastHeartbeat).TotalSeconds;
-                    bool live = idle < 60;
+                    // Task 12 (spec 9.2): the same unified per-device online decision.
+                    bool live = IsClientOnlineNow(kvp);
                     string st = live ? (string.IsNullOrEmpty(kvp.Status) ? "online" : kvp.Status) : (kvp.Status == "uninstalled" ? "uninstalled" : "offline"); // v2.16k
                     if (st == "online") onlineCount++;
                     if (st == "tampered" || st == "warning") alertCount++;
@@ -8270,6 +8366,10 @@ namespace NetGuard.Server
         private readonly IWatchV1Clock _wallClock;
         private long _failedBodies;
         private long _oversizeBodies;
+        // Task 12 (spec 9.2): the negotiated heartbeat interval carried by the full-snapshot 200
+        // and the heartbeat ack while heartbeatV1Enabled is on; 0 = omit (the switch is off).
+        // long writes stay atomic through Interlocked (C# 3 / .NET 3.5 and net8 share this file).
+        private long _heartbeatIntervalMs;
 
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
@@ -8289,6 +8389,16 @@ namespace NetGuard.Server
 
         /// <summary>200 responses refused because the combined wire body exceeded 4 MiB (low-cardinality).</summary>
         public long OversizeBodies { get { return Interlocked.Read(ref _oversizeBodies); } }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the negotiated interval carried by the 200s. 0 omits the optional
+        /// field everywhere (heartbeatV1Enabled off); a positive value is written verbatim into the
+        /// signed bodies (the caller has already clamped it into 15000..120000).
+        /// </summary>
+        internal void SetHeartbeatIntervalMs(long intervalMs)
+        {
+            Interlocked.Exchange(ref _heartbeatIntervalMs, intervalMs);
+        }
 
         public WatchV1Response BuildChanged(WatchV1Request request, WatchV1EffectiveTuple current)
         {
@@ -8310,7 +8420,8 @@ namespace NetGuard.Server
                     Interlocked.Increment(ref _failedBodies);
                     return ErrorOf(request, 500, "unavailable", 0L);
                 }
-                byte[] body = ChangedBody(request, current, identity, snapshot, ServerTimeOf());
+                byte[] body = ChangedBody(request, current, identity, snapshot, ServerTimeOf(),
+                    Interlocked.Read(ref _heartbeatIntervalMs));
                 if (body.Length > EffectivePolicyV1Projector.MaxResponseBytes)
                 {
                     // Spec 6.1/7.1: the combined wire body (KV + flat + envelope), not the two
@@ -8337,6 +8448,26 @@ namespace NetGuard.Server
             WatchV1Response response = BaseOf(request, 204);
             response.Tuple = TupleOf(current);
             response.Body = new byte[0];
+            return response;
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the heartbeatV1Enabled ack - a signed 200 carrying ONLY protocol
+        /// metadata (the VersionBody field set) plus the negotiated heartbeatIntervalMs. Never
+        /// business policy: no kv/flat projections, no hash recomputation. The current tuple rides
+        /// the signed headers and the body exactly like the disabled-path 204.
+        /// </summary>
+        public WatchV1Response BuildHeartbeatAck(WatchV1Request request, WatchV1EffectiveTuple current)
+        {
+            if (request == null) throw new ArgumentNullException("request");
+            if (current == null) return ErrorOf(request, 503, "unavailable", 0L);
+            WatchV1DeviceIdentity identity = _fence.Current(request.DeviceId);
+            if (identity == null) return ErrorOf(request, 500, "unavailable", 0L);
+            long intervalMs = Interlocked.Read(ref _heartbeatIntervalMs);
+            if (intervalMs <= 0) return BuildUnchanged(request, current);
+            WatchV1Response response = BaseOf(request, 200);
+            response.Tuple = TupleOf(current);
+            response.Body = HeartbeatAckBody(request, current, identity, response.ServerTimeUtc, intervalMs);
             return response;
         }
 
@@ -8438,10 +8569,14 @@ namespace NetGuard.Server
         /// <summary>
         /// The complete 200 body (spec 7.1): the correlation values, the full identity with
         /// the server-observed remote endpoint IP, the top-level tuple, and the full KV and
-        /// flat projections of the same immutable snapshot.
+        /// flat projections of the same immutable snapshot. The optional negotiated
+        /// heartbeatIntervalMs (Task 12/spec 9.2) rides the signed body ONLY while
+        /// heartbeatIntervalMs &gt; 0 (the switch is on); the body hash inside NGRSP1
+        /// protects it exactly like every other field.
         /// </summary>
         private static byte[] ChangedBody(WatchV1Request request, WatchV1EffectiveTuple current,
-            WatchV1DeviceIdentity identity, EffectivePolicyV1Snapshot snapshot, string serverTimeUtc)
+            WatchV1DeviceIdentity identity, EffectivePolicyV1Snapshot snapshot, string serverTimeUtc,
+            long heartbeatIntervalMs)
         {
             StringBuilder text = new StringBuilder(256 + snapshot.FlatJson.Length + snapshot.Kv.Length);
             text.Append("{\"watchVersion\":1");
@@ -8461,6 +8596,43 @@ namespace NetGuard.Server
             text.Append(",\"effectiveHash\":").Append(JsonString(current.EffectiveHash));
             text.Append(",\"kv\":").Append(JsonString(snapshot.Kv));
             text.Append(",\"flat\":").Append(JsonString(snapshot.FlatJson));
+            if (heartbeatIntervalMs > 0)
+            {
+                text.Append(",\"heartbeatIntervalMs\":").Append(heartbeatIntervalMs
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            text.Append(",\"serverTimeUtc\":").Append(JsonString(serverTimeUtc));
+            text.Append('}');
+            return StrictUtf8.GetBytes(text.ToString());
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the heartbeatV1Enabled ack body - ONLY protocol metadata: the
+        /// VersionBody field set (correlation, identity, the server-observed endpoint, the
+        /// current tuple, the server time) plus the negotiated heartbeatIntervalMs. Never
+        /// business policy - no kv/flat projections.
+        /// </summary>
+        private static byte[] HeartbeatAckBody(WatchV1Request request, WatchV1EffectiveTuple current,
+            WatchV1DeviceIdentity identity, string serverTimeUtc, long heartbeatIntervalMs)
+        {
+            StringBuilder text = new StringBuilder(384);
+            text.Append("{\"watchVersion\":1");
+            text.Append(",\"requestId\":").Append(JsonString(request.RequestId));
+            text.Append(",\"nonce\":").Append(JsonString(request.Nonce));
+            text.Append(",\"clientWatchId\":").Append(JsonString(request.ClientWatchId));
+            text.Append(",\"requestSeq\":").Append(request.RequestSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"deviceId\":").Append(JsonString(identity.DeviceId));
+            text.Append(",\"hostname\":").Append(JsonString(identity.Hostname));
+            text.Append(",\"username\":").Append(JsonString(identity.Username));
+            text.Append(",\"sessionId\":").Append(identity.SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"logonId\":").Append(identity.LogonId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"identityGeneration\":").Append(identity.IdentityGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"remoteEndpointIp\":").Append(JsonString(identity.Ip));
+            text.Append(",\"policyId\":").Append(JsonString(current.PolicyId));
+            text.Append(",\"effectiveRev\":").Append(current.EffectiveRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            text.Append(",\"effectiveHash\":").Append(JsonString(current.EffectiveHash));
+            text.Append(",\"heartbeatIntervalMs\":").Append(heartbeatIntervalMs
+                .ToString(System.Globalization.CultureInfo.InvariantCulture));
             text.Append(",\"serverTimeUtc\":").Append(JsonString(serverTimeUtc));
             text.Append('}');
             return StrictUtf8.GetBytes(text.ToString());
@@ -8594,6 +8766,11 @@ namespace NetGuard.Server
         private readonly WatchV1HeartbeatReports _reports = new WatchV1HeartbeatReports();
         private readonly WatchV1RebindApprovals _approvals = new WatchV1RebindApprovals();
         private int _shutdown;
+        // Task 12 (spec 9.2): heartbeatV1Enabled 默认关闭 - while off the heartbeat answers the
+        // signed 204 and every 200 omits heartbeatIntervalMs. The interval is pre-clamped into
+        // the 15000..120000 protocol range before it is stored.
+        private int _heartbeatV1Enabled;
+        private long _heartbeatV1IntervalMs = WatchV1HeartbeatNegotiation.DefaultIntervalMs;
 
         public WatchV1HttpService(WatchV1Publisher publisher, WatchV1CredentialStore store,
             WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock,
@@ -8618,6 +8795,42 @@ namespace NetGuard.Server
         public WatchV1IdentityFence Fence { get { return _fence; } }
 
         public bool IsShutdown { get { return Thread.VolatileRead(ref _shutdown) != 0; } }
+
+        /// <summary>Task 12 (spec 9.2): heartbeatV1Enabled - OFF by default (a rollout gate).</summary>
+        public bool HeartbeatV1Enabled { get { return Thread.VolatileRead(ref _heartbeatV1Enabled) != 0; } }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the configured negotiated base interval (already clamped into
+        /// 15000..120000, default 60000). Meaningful only while HeartbeatV1Enabled is on.
+        /// </summary>
+        public long HeartbeatV1IntervalMs { get { return Interlocked.Read(ref _heartbeatV1IntervalMs); } }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): set the configured negotiated base interval. A non-positive or
+        /// out-of-range value is clamped into 15000..120000 (a non-positive value falls back to
+        /// the 60000 default); the CLAMPED value is stored and returned so the caller can record
+        /// the signed configuration correction. Changing the value while enabled takes effect on
+        /// every LATER response (in-flight writers keep their already-rendered bytes).
+        /// </summary>
+        public long SetHeartbeatV1IntervalMs(long intervalMs)
+        {
+            long clamped = WatchV1HeartbeatNegotiation.ClampIntervalMs(intervalMs);
+            Interlocked.Exchange(ref _heartbeatV1IntervalMs, clamped);
+            if (HeartbeatV1Enabled) _responses.SetHeartbeatIntervalMs(clamped);
+            return clamped;
+        }
+
+        /// <summary>
+        /// Task 12 (spec 9.2): the rollout gate. OFF: the authenticated heartbeat answers the
+        /// signed 204 (empty body) and every 200 omits heartbeatIntervalMs - old clients are
+        /// byte-identical with the pre-gate wire. ON: the heartbeat answers the metadata-only
+        /// signed 200 ack and the full-snapshot 200s carry the configured interval.
+        /// </summary>
+        public void SetHeartbeatV1Enabled(bool enabled)
+        {
+            Interlocked.Exchange(ref _heartbeatV1Enabled, enabled ? 1 : 0);
+            _responses.SetHeartbeatIntervalMs(enabled ? HeartbeatV1IntervalMs : 0);
+        }
 
         /// <summary>
         /// Stop v1 admission immediately, then the bounded drain: every parked pending is
@@ -8826,8 +9039,11 @@ namespace NetGuard.Server
 
         /// <summary>
         /// The authenticated heartbeat (spec 9.1): update the per-device report state under the
-        /// identityGeneration/cacheSeq fencing and answer the signed 204 ack carrying the current
-        /// tuple headers (no business policy - heartbeatIntervalMs is Task 12's gate).
+        /// identityGeneration/cacheSeq fencing, then answer the ack. While heartbeatV1Enabled is
+        /// OFF (the default, Task 12's rollout gate) the ack is the signed 204 carrying the
+        /// current tuple headers with an empty body; while ON it is the metadata-only signed 200
+        /// ack carrying the negotiated heartbeatIntervalMs (never business policy - the client
+        /// validates it with the dedicated heartbeat-path schema).
         /// </summary>
         private void HandleHeartbeat(WatchV1Request v1, ParsedHeartbeat parsed,
             WatchV1HttpResponseWriter writer, string remoteIp)
@@ -8839,7 +9055,9 @@ namespace NetGuard.Server
                 return;
             }
             _reports.ApplyReport(v1.DeviceId, v1.IdentityGeneration, parsed, _wallClock.UtcNowUnixMs);
-            WriteTerminal(writer, _responses.BuildUnchanged(v1, current));
+            WriteTerminal(writer, HeartbeatV1Enabled
+                ? _responses.BuildHeartbeatAck(v1, current)
+                : _responses.BuildUnchanged(v1, current));
         }
 
         /// <summary>

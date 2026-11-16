@@ -72,6 +72,10 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Rebind_UsesSocketRemoteEndpointNotSelfReportedIp", "WatchV1Heartbeat", delegate { HttpNamed("Rebind_UsesSocketRemoteEndpointNotSelfReportedIp", Rebind_UsesSocketRemoteEndpointNotSelfReportedIp); }));
         tests.Add(new EvidenceServerTests.TestEntry("Revoke_CancelsPendingAndStopsClientPolicyRequests", "WatchV1Heartbeat", delegate { HttpNamed("Revoke_CancelsPendingAndStopsClientPolicyRequests", Revoke_CancelsPendingAndStopsClientPolicyRequests); }));
         tests.Add(new EvidenceServerTests.TestEntry("Revoke_RevokingBeforeTombstoneBlocksNew200Writes", "WatchV1Heartbeat", delegate { HttpNamed("Revoke_RevokingBeforeTombstoneBlocksNew200Writes", Revoke_RevokingBeforeTombstoneBlocksNew200Writes); }));
+        // Task 12 (Watch v1): independent audit upload scheduling + heartbeatV1Enabled interval negotiation.
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_FieldOmittedUntilFeatureEnabled", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_FieldOmittedUntilFeatureEnabled", Heartbeat_FieldOmittedUntilFeatureEnabled); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_EnabledUsesSignedMetadataAckWithInterval", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_EnabledUsesSignedMetadataAckWithInterval", Heartbeat_EnabledUsesSignedMetadataAckWithInterval); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary", "WatchV1Heartbeat", delegate { HttpNamed("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary", Heartbeat_OnlineTimeoutIsConsistentForListAndSummary); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -6407,5 +6411,302 @@ internal static class WatchV1ServerTests
         WatchAssertSigned(response, path, request, secret, 503);
         Expect(response.BodyText.Contains("maintenance"),
             "a revoking-window request did not receive maintenance on " + path);
+    }
+
+    // ── Task 12 (spec 9.2): heartbeatV1Enabled 分阶段协商 ─────────────────────────
+
+    /// <summary>
+    /// The full-policy direct endpoint answers a fresh 200 (BuildChanged) immediately - the
+    /// quickest probe for whether the optional negotiated heartbeatIntervalMs rides the 200.
+    /// </summary>
+    private static WatchHttpResponse SendFullPolicyProbe(WatchHttpHarness harness, byte[] secret,
+        string deviceId, string policyId, long rev, string hash)
+    {
+        WatchTestRequest full = harness.NextRequest(deviceId, "key-001", secret);
+        WatchHttpFreshIds(full);
+        full.Path = "/api/policy";
+        full.PolicyId = policyId;
+        full.EffectiveRev = rev;
+        full.EffectiveHash = hash;
+        WatchHttpResponse response = harness.Send(full);
+        WatchAssertSigned(response, "/api/policy", full, secret, 200);
+        return response;
+    }
+
+    private static void Heartbeat_FieldOmittedUntilFeatureEnabled()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-gate", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            // DEFAULT OFF: neither the full-snapshot 200 nor the heartbeat ack carries the field.
+            Expect(!harness.Service.HeartbeatV1Enabled, "heartbeatV1Enabled defaults to off");
+            WatchHttpResponse off = SendFullPolicyProbe(harness, secret, "PC-001", policyId, rev, hash);
+            Expect(off.BodyText.IndexOf("heartbeatIntervalMs", StringComparison.Ordinal) < 0,
+                "the full-snapshot 200 carried heartbeatIntervalMs while heartbeatV1Enabled is off");
+            WatchTestRequest offBeat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 5250);
+            WatchHttpFreshIds(offBeat);
+            WatchHttpResponse offAck = harness.SendPost(offBeat, "127.0.0.1");
+            WatchAssertSigned(offAck, WatchHeartbeatPathText, offBeat, secret, 204);
+            Expect(offAck.Body.Length == 0, "the disabled heartbeat ack carried a body");
+
+            // ENABLED (default 60000 ms): the full-snapshot 200 carries the negotiated field...
+            harness.Service.SetHeartbeatV1Enabled(true);
+            Expect(harness.Service.HeartbeatV1Enabled && harness.Service.HeartbeatV1IntervalMs == 60000,
+                "enabling heartbeatV1Enabled did not adopt the 60000 ms default interval");
+            WatchHttpResponse on = SendFullPolicyProbe(harness, secret, "PC-001", policyId, rev, hash);
+            Expect(on.BodyText.IndexOf("\"heartbeatIntervalMs\":60000", StringComparison.Ordinal) >= 0,
+                "the enabled full-snapshot 200 did not carry the negotiated 60000 ms interval");
+
+            // ...and the authenticated heartbeat answers the metadata-only signed 200 ack.
+            WatchTestRequest onBeat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 6, "ready", "watch-v1", 60000);
+            WatchHttpFreshIds(onBeat);
+            WatchHttpResponse onAck = harness.SendPost(onBeat, "127.0.0.1");
+            WatchAssertSigned(onAck, WatchHeartbeatPathText, onBeat, secret, 200);
+            Expect(WatchJsonText(onAck.BodyText, "kv") == null && WatchJsonText(onAck.BodyText, "flat") == null,
+                "the enabled heartbeat ack carried business policy content");
+            Expect(WatchJsonNumber(onAck.BodyText, "heartbeatIntervalMs") == 60000,
+                "the enabled heartbeat ack did not carry the negotiated 60000 ms interval");
+
+            // DISABLED AGAIN: the field disappears, the ack returns to the signed 204.
+            harness.Service.SetHeartbeatV1Enabled(false);
+            WatchHttpResponse offAgain = SendFullPolicyProbe(harness, secret, "PC-001", policyId, rev, hash);
+            Expect(offAgain.BodyText.IndexOf("heartbeatIntervalMs", StringComparison.Ordinal) < 0,
+                "the full-snapshot 200 carried heartbeatIntervalMs after heartbeatV1Enabled was disabled");
+            WatchTestRequest offBeat2 = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 7, "ready", "watch-v1", 5250);
+            WatchHttpFreshIds(offBeat2);
+            WatchHttpResponse offAck2 = harness.SendPost(offBeat2, "127.0.0.1");
+            WatchAssertSigned(offAck2, WatchHeartbeatPathText, offBeat2, secret, 204);
+            Expect(offAck2.Body.Length == 0, "the re-disabled heartbeat ack carried a body");
+            EvidenceServerTests.Pass("Heartbeat_FieldOmittedUntilFeatureEnabled");
+        }
+    }
+
+    private static void Heartbeat_EnabledUsesSignedMetadataAckWithInterval()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-ack", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            // The configured interval is clamped to the protocol range and the correction is
+            // returned (the production wiring logs it; the client also clamps signed values).
+            harness.Service.SetHeartbeatV1Enabled(true);
+            Expect(harness.Service.SetHeartbeatV1IntervalMs(45000) == 45000,
+                "an in-range configured interval was not adopted verbatim");
+            Expect(harness.Service.SetHeartbeatV1IntervalMs(5000) == 15000,
+                "a below-range configured interval was not clamped to 15000 ms");
+            Expect(harness.Service.HeartbeatV1IntervalMs == 15000, "the clamped interval was not stored");
+            Expect(harness.Service.SetHeartbeatV1IntervalMs(999999) == 120000,
+                "an above-range configured interval was not clamped to 120000 ms");
+            Expect(harness.Service.SetHeartbeatV1IntervalMs(0) == 60000,
+                "an unset configured interval did not fall back to the 60000 ms default");
+
+            // The signed 200 ack: ONLY protocol metadata (the VersionBody field set) plus the
+            // negotiated interval; the signature covers the body bytes (bodySha256).
+            WatchTestRequest beat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 60000);
+            WatchHttpFreshIds(beat);
+            WatchHttpResponse ack = harness.SendPost(beat, "127.0.0.1");
+            WatchAssertSigned(ack, WatchHeartbeatPathText, beat, secret, 200);
+            Expect(WatchJsonText(ack.BodyText, "kv") == null && WatchJsonText(ack.BodyText, "flat") == null,
+                "the enabled heartbeat ack carried business policy content");
+            Expect(WatchJsonText(ack.BodyText, "requestId") == beat.RequestId
+                && WatchJsonText(ack.BodyText, "policyId") == policyId
+                && WatchJsonNumber(ack.BodyText, "effectiveRev") == rev
+                && WatchJsonText(ack.BodyText, "effectiveHash") == hash,
+                "the enabled heartbeat ack lost the protocol correlation/tuple metadata");
+            Expect(WatchHeader(ack, "X-NetGuard-Policy-Id") == policyId
+                && WatchV1StrictJson.Int64(WatchHeader(ack, "X-NetGuard-Effective-Rev")) == rev
+                && WatchHeader(ack, "X-NetGuard-Effective-Hash") == hash,
+                "the enabled heartbeat ack tuple headers do not echo the current tuple");
+            Expect(WatchJsonNumber(ack.BodyText, "heartbeatIntervalMs") == 60000,
+                "the enabled heartbeat ack did not carry the negotiated interval");
+
+            // The applied/converged semantics are unchanged by the negotiation (spec 9.1).
+            WatchV1HeartbeatDiagnostic diag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(diag != null && diag.AppliedRev == rev && diag.Converged
+                && diag.HeartbeatIntervalMs == 60000,
+                "the enabled heartbeat ack changed the applied/converged diagnostics");
+
+            // The full-snapshot 200 carries the same configured value.
+            WatchHttpResponse full = SendFullPolicyProbe(harness, secret, "PC-001", policyId, rev, hash);
+            Expect(full.BodyText.IndexOf("\"heartbeatIntervalMs\":60000", StringComparison.Ordinal) >= 0,
+                "the enabled full-snapshot 200 did not carry the configured 60000 ms interval");
+            // The VERSION 200 stays strict: the negotiated field never rides /api/policy/version.
+            WatchTestRequest version = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(version);
+            version.Path = "/api/policy/version";
+            version.PolicyId = policyId;
+            version.EffectiveRev = rev;
+            version.EffectiveHash = hash;
+            WatchHttpResponse versionResponse = harness.Send(version);
+            WatchAssertSigned(versionResponse, "/api/policy/version", version, secret, 200);
+            Expect(versionResponse.BodyText.IndexOf("heartbeatIntervalMs", StringComparison.Ordinal) < 0,
+                "the version 200 carried the negotiated interval (the version schema must stay strict)");
+            EvidenceServerTests.Pass("Heartbeat_EnabledUsesSignedMetadataAckWithInterval");
+        }
+    }
+
+    /// <summary>The status text of one device's entry in the fleet list JSON.</summary>
+    private static string WatchStatusOfDevice(string listJson, string deviceId)
+    {
+        int deviceAt = listJson.IndexOf("\"deviceId\":\"" + deviceId + "\"", StringComparison.Ordinal);
+        Expect(deviceAt >= 0, "the fleet list did not include " + deviceId);
+        int statusAt = listJson.IndexOf("\"status\":\"", deviceAt, StringComparison.Ordinal);
+        Expect(statusAt > deviceAt, "the fleet list entry for " + deviceId + " lost its status");
+        int start = statusAt + "\"status\":\"".Length;
+        int end = listJson.IndexOf('"', start);
+        return listJson.Substring(start, end - start);
+    }
+
+    /// <summary>One number field of one device's entry in the fleet list JSON.</summary>
+    private static long WatchDeviceNumber(string listJson, string deviceId, string key)
+    {
+        int deviceAt = listJson.IndexOf("\"deviceId\":\"" + deviceId + "\"", StringComparison.Ordinal);
+        Expect(deviceAt >= 0, "the fleet list did not include " + deviceId);
+        int keyAt = listJson.IndexOf("\"" + key + "\":", deviceAt, StringComparison.Ordinal);
+        Expect(keyAt > deviceAt, "the fleet list entry for " + deviceId + " lost " + key);
+        return WatchJsonNumber(listJson.Substring(deviceAt), key);
+    }
+
+    private static void Heartbeat_OnlineTimeoutIsConsistentForListAndSummary()
+    {
+        // Spec 9.2: onlineTimeoutMs = max(60000, 3.3 * I) - 15/60/120 s -> 60/198/396 s;
+        // the legacy 4500..6000 ms base also times out at 60 s.
+        Expect(NetGuard.Server.Program.OnlineTimeoutMs(15000) == 60000, "OnlineTimeoutMs(15000) != 60000");
+        Expect(NetGuard.Server.Program.OnlineTimeoutMs(4500) == 60000, "OnlineTimeoutMs(4500) != 60000");
+        Expect(NetGuard.Server.Program.OnlineTimeoutMs(60000) == 198000, "OnlineTimeoutMs(60000) != 198000");
+        Expect(NetGuard.Server.Program.OnlineTimeoutMs(120000) == 396000, "OnlineTimeoutMs(120000) != 396000");
+        Expect(NetGuard.Server.Program.OnlineTimeoutMs(0) == 60000, "OnlineTimeoutMs(0) must stay 60000");
+
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("hb-online", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            // The v1 report rides the REAL clock (the fleet views compare against DateTime.Now).
+            long realNowUnixMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+            harness.Wall.Ms = realNowUnixMs;
+            WatchTestRequest beat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                policyId, rev, hash, 5, "ready", "watch-v1", 60000);
+            WatchHttpFreshIds(beat);
+            WatchHttpResponse ack = harness.SendPost(beat, "127.0.0.1");
+            WatchAssertSigned(ack, WatchHeartbeatPathText, beat, secret, 204);
+            WatchV1HeartbeatDiagnostic diag = harness.Service.HeartbeatDiagnostics("PC-001");
+            Expect(diag != null && diag.HeartbeatIntervalMs == 60000,
+                "the v1 report did not record the negotiated 60000 ms base");
+
+            // Drive the REAL fleet views over a crafted registry: PC-001 (stale legacy heartbeat,
+            // fresh v1 report), PC-STALE (stale legacy heartbeat, no v1), PC-LIVE (fresh legacy).
+            // The process keeps _groups empty (no test defines groups), so every crafted device
+            // lands in the GroupsJson ungrouped bucket.
+            object savedRegistry = Activator.CreateInstance(PublisherProgramField("_clientRegistry").GetType(),
+                new object[] { PublisherProgramField("_clientRegistry") });
+            try
+            {
+                PublisherSetProgramField("_clientRegistry", new Dictionary<string, NetGuard.Server.ClientInfo>());
+                DateTime now = DateTime.Now;
+                Dictionary<string, NetGuard.Server.ClientInfo> registry =
+                    (Dictionary<string, NetGuard.Server.ClientInfo>)PublisherProgramField("_clientRegistry");
+                registry["PC-001"] = new NetGuard.Server.ClientInfo();
+                registry["PC-001"].DeviceId = "PC-001";
+                registry["PC-001"].Status = "online";
+                registry["PC-001"].LastHeartbeat = now.AddSeconds(-100);    // legacy-stale
+                registry["PC-001"].AppliedRev = 3;                          // the LEGACY applied value
+                registry["PC-001"].ExpectedRev = 0;
+                registry["PC-STALE"] = new NetGuard.Server.ClientInfo();
+                registry["PC-STALE"].DeviceId = "PC-STALE";
+                registry["PC-STALE"].Status = "online";
+                registry["PC-STALE"].LastHeartbeat = now.AddSeconds(-100); // legacy-stale, no v1
+                registry["PC-STALE"].AppliedRev = 3;
+                registry["PC-STALE"].ExpectedRev = 0;
+                registry["PC-LIVE"] = new NetGuard.Server.ClientInfo();
+                registry["PC-LIVE"].DeviceId = "PC-LIVE";
+                registry["PC-LIVE"].Status = "online";
+                registry["PC-LIVE"].LastHeartbeat = now.AddSeconds(-5);    // legacy-live
+                registry["PC-LIVE"].AppliedRev = 3;
+                registry["PC-LIVE"].ExpectedRev = 0;
+
+                // All three views share ONE per-device helper: the v1 report at ~now keeps PC-001
+                // online inside the 198 s window despite its stale legacy heartbeat.
+                string list = (string)PublisherInvokeProgram("BuildClientsJson",
+                    new Type[] { typeof(int) }, new object[] { 0 });
+                Expect(WatchStatusOfDevice(list, "PC-001") == "online",
+                    "the fleet list ignored the fresh v1 report (the 198 s window) for PC-001");
+                Expect(WatchStatusOfDevice(list, "PC-STALE") == "offline",
+                    "the fleet list kept a legacy-stale device with no v1 report online");
+                Expect(WatchStatusOfDevice(list, "PC-LIVE") == "online",
+                    "the fleet list dropped a legacy-live device");
+                Expect(WatchJsonNumber(list, "onlineGuarded") == 2,
+                    "the fleet list online count is not 2 (PC-001 + PC-LIVE): " + list);
+
+                int total, online, compliant;
+                NetGuard.Server.Program.CountFleetStatus(out total, out online, out compliant);
+                Expect(total == 3 && online == 2 && compliant == 2,
+                    "the summary online count diverged from the fleet list: total=" + total
+                    + " online=" + online + " compliant=" + compliant);
+
+                string groups = (string)PublisherInvokeProgram("GroupsJson", new Type[0], new object[0]);
+                Expect(WatchJsonNumber(groups, "total") == 3 && WatchJsonNumber(groups, "online") == 2,
+                    "the group summary online count diverged from the fleet list: " + groups);
+
+                // The v1 applied tuple NEVER overwrote the legacy namespace (spec 9.1 isolation):
+                // the list keeps the LEGACY appliedRev, the v1 diagnostics keep the v1 tuple.
+                Expect(WatchDeviceNumber(list, "PC-001", "appliedRev") == 3,
+                    "the v1 report overwrote the legacy appliedRev in the fleet list");
+                Expect(diag.AppliedRev == rev && diag.AppliedPolicyId == policyId,
+                    "the v1 applied tuple diverged from the v1 report");
+
+                // Age the v1 report past its 198 s window: PC-001 goes offline in EVERY view.
+                harness.Wall.Ms = realNowUnixMs - 200000;
+                WatchTestRequest staleBeat = NextHeartbeatRequest(harness, secret, "PC-001", 1,
+                    policyId, rev, hash, 6, "ready", "watch-v1", 60000);
+                WatchHttpFreshIds(staleBeat);
+                WatchAssertSigned(harness.SendPost(staleBeat, "127.0.0.1"), WatchHeartbeatPathText, staleBeat, secret, 204);
+                string agedList = (string)PublisherInvokeProgram("BuildClientsJson",
+                    new Type[] { typeof(int) }, new object[] { 0 });
+                Expect(WatchStatusOfDevice(agedList, "PC-001") == "offline",
+                    "the fleet list kept PC-001 online past the 198 s negotiated window");
+                Expect(WatchStatusOfDevice(agedList, "PC-LIVE") == "online",
+                    "aging the v1 clock dropped the legacy-live device");
+                int agedTotal, agedOnline, agedCompliant;
+                NetGuard.Server.Program.CountFleetStatus(out agedTotal, out agedOnline, out agedCompliant);
+                Expect(agedOnline == 1, "the summary kept PC-001 online past the negotiated window");
+                string agedGroups = (string)PublisherInvokeProgram("GroupsJson", new Type[0], new object[0]);
+                Expect(WatchJsonNumber(agedGroups, "online") == 1,
+                    "the group summary kept PC-001 online past the negotiated window");
+            }
+            finally
+            {
+                PublisherSetProgramField("_clientRegistry", savedRegistry);
+            }
+            EvidenceServerTests.Pass("Heartbeat_OnlineTimeoutIsConsistentForListAndSummary");
+        }
     }
 }

@@ -34,6 +34,14 @@ Environment=LC_ALL=C.UTF-8
 # 无效值回退默认值; NG_EVIDENCE_DAYS=0 仅禁用按天清理, 配额仍然有效。
 #Environment=NG_EVIDENCE_MAX_MB=20480
 #Environment=NG_EVIDENCE_DAYS=90
+# Task 12 (spec 9.2): Watch 心跳周期协商开关 heartbeatV1Enabled 默认关闭。
+# 保持注释状态 = 关闭: 认证心跳保持签名 204 空响应, Watch 200 省略 heartbeatIntervalMs,
+# 客户端保持 legacy 4500~6000ms 随机周期。仅在 fleet 该批次全部运行完整新 bundle
+# (spec 12 阶段 5, 分批 canary 之后) 才按批次取消注释开启:
+#Environment=NG_HEARTBEAT_V1_ENABLED=1
+# 协商基础周期默认 60000ms, 允许 15000~120000, 越界钳到边界并记录修正;
+# 客户端每轮实际间隔为 基础周期 × U[0.9, 1.1] (默认 54~66 秒)。
+#Environment=NG_HEARTBEAT_V1_INTERVAL_MS=60000
 
 [Install]
 WantedBy=multi-user.target
