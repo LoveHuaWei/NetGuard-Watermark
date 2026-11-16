@@ -602,7 +602,7 @@ Expected: Watch 模式无独立策略 HTTP，legacy 模式行为不变，R 43 �
 ### Task 14: Provisioning, Mixed-Version Rollout, and Operations Views
 
 **Files:**
-- Modify: `install.cmd`, `WatermarkService.WatchV1.cs`, `WatermarkServer.cs`, `console/index.html`, `templates/netguard-server.service`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`, `tests/ConsolePolicyPreviewTests.js`, `tests/server_smoke.sh`
+- Modify: `install.cmd`, `WatermarkService.WatchV1.cs`, `WatermarkServer.cs`, `WatchV1Protocol.cs`, `console/index.html`, `templates/netguard-server.service`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`, `tests/ConsolePolicyPreviewTests.js`, `tests/server_smoke.sh`
 
 **Interfaces:**
 - Consumes: Tasks 1～13 全部功能开关、tuple 和指标。
@@ -610,7 +610,7 @@ Expected: Watch 模式无独立策略 HTTP，legacy 模式行为不变，R 43 �
 
 - [ ] **Step 1: 写兼容矩阵与 provisioning 失败测试**
 
-加入 `Rollout_FourServerClientCombinationsMatchGuarantees`、`Rollout_PartialBundleDoesNotClaimSingleCache`、`Rollout_VersionFeaturesDeclareExactV1Capabilities`、`Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy`、`Provisioning_DoesNotEmbedDeviceSecretInPublicPackage`、`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey`、`Provisioning_ReRegistrationRestoresLostGenerationSafely`、`Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges`。`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey` 必须锁定：设备凭证只读自专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials`（`WatchV1CredentialProvider.CredentialSubKeyName`），值名精确为 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`，缺子键/缺值/部分值一律 TryRead 返回 null（NeedsProvisioning），且不得写根键 `HKLM\SOFTWARE\NetGuard` 下任何凭证值；根键的 `WatchV1Identity` 身份记录不受影响。
+加入 `Rollout_FourServerClientCombinationsMatchGuarantees`、`Rollout_PartialBundleDoesNotClaimSingleCache`、`Rollout_VersionFeaturesDeclareExactV1Capabilities`、`Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy`、`Rollout_HeartbeatFieldIsPerDeviceNotGlobal`、`Rollout_V1OnlyDeviceAppearsInListSummaryAndGroups`、`Heartbeat_Pending204DoesNotRequireAppliedTuple`、`Heartbeat_ReportedIntervalIsClampedBeforeOnlineTimeout`、`Provisioning_DoesNotEmbedDeviceSecretInPublicPackage`、`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey`、`Provisioning_ReRegistrationRestoresLostGenerationSafely`、`Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges`。`Provisioning_CredentialsStayInHardenedSubkeyNotRootKey` 必须锁定：设备凭证只读自专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials`（`WatchV1CredentialProvider.CredentialSubKeyName`），值名精确为 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`，缺子键/缺值/部分值一律 TryRead 返回 null（NeedsProvisioning），且不得写根键 `HKLM\SOFTWARE\NetGuard` 下任何凭证值；根键的 `WatchV1Identity` 身份记录不受影响。
 
 - [ ] **Step 2: 运行 RED**
 
@@ -622,6 +622,8 @@ Expected: 缺少安全配发、混合模式误用或控制台尚无只读状态�
 设备 secret 至少 256 bit。Task 14 必须创建专用子键 `HKLM\SOFTWARE\NetGuard\WatchV1Credentials` 并把该子键 ACL 设为仅 SYSTEM/Administrators 可读写（普通用户不可读——不得硬化根键 `HKLM\SOFTWARE\NetGuard`，Guard/Overlay 普通用户仍需读取 PolicyCache），向该子键写入精确值名 `WatchDeviceId`/`WatchKeyId`/`WatchDeviceSecret`（hex REG_SZ ≥ 32 字节）；`WatchV1CredentialProvider`（Task 7）只从该子键只读这些精确值名，永不创建/写入默认 secret。非 secret 的 `WatchV1Identity` 身份记录仍存根键。公共 ConfigBaked/安装包不含设备 secret。实现 `/api/version.features` 的精确能力声明、re-registration 审批、每设备 Legacy 回退且 revision 不回降；已建立 v1 信任后，无签名 404/401 或伪造能力缺失不得降级。`/api/watch/status` 只接受管理员认证，设备 HMAC 不得读取全网状态。补齐 pending/oldest age/scheduler lag、publish/fallback/replay/heartbeat/audit 和资源指标，metrics label 不含 deviceId/username。控制台只读展示 tuple/状态，按钮不得触发未保存策略 mutation。systemd 停止时限覆盖停止 admission＋有界关闭，不把 LimitNOFILE 当容量证据。
 
 Task 11 fix round 1 追加门槛（`/api/devices/rebind` 一次性登记批准）——Task 14 必须把内存审批台账（`WatchV1RebindApprovals`）换成 durable ledger 并处理三类毛刺，未完成前不得声明 re-registration 安全：1) **TTL 时钟**——批准的 `ExpiresAtUnixMs` 必须用与 Task 2 replay admission 相同的持久化可信时钟口径签发与判定，服务器重启后过窗批准必须已经过期，不得依赖进程内 wall clock 差；2) **上限驱逐**——当前内存台账每设备至多 8 条未消耗批准且 `RemoveAt(0)` 静默驱逐最旧者，durable 版本必须改为可观测的拒绝或显式管理员驱逐记录，静默驱逐不得继续；3) **mutate 失败烧批准**——一次性 `TryConsume` 在消耗（标记 consumed）之后、rebind mutation（发布器 R 分配）之前失败时，批准已被烧掉但绑定未变：durable 版本必须把消耗与 mutation 提交绑定为同一原子边界（先 mutation 后原子消耗），或对失败路径显式归还/告警，不得静默烧批准。另外重启后整个 ledger 消失当前是 fail-closed（所有 rebind 被拒直至重新签发）——durable 化时这是可接受的保守方向，但 Task 14 必须在文档与运维视图中把它说清楚。
+
+Task 12 复审追加的 provisioned-fleet 上线硬门槛（全部必须在配发/canary 前通过，不能仅作备注）：1) **204 分路径**——`tuple_204` 的 applied-tuple 相等规则只适用于 `/api/policy/watch`，`/api/clients/heartbeat` 的签名 204 是 ack，pending 或 applied 落后于 current 时也必须可验证通过，不得刷协议错误或 30 秒拍频；2) **按设备协商**——`heartbeatV1Enabled` 不得用服务器全局开关向 pre-Task-12 客户端的 Watch/full-policy 200 追加未知字段，必须以 per-device capability/批准决定哪些设备收到 `heartbeatIntervalMs`，支持分批 canary，默认对全部设备省略；3) **上报间隔钳制**——入库/在线窗口计算前把 `heartbeatIntervalMs` 钳到 15000～120000 ms（非法值回默认并记录），恶意 provisioned 客户端不能获得任意长 online 窗口；4) **v1-only 行合并**——没有 legacy ClientInfo 的设备必须出现在 list/summary/groups，以只读合并视图或明确的 v1 命名空间写入实现，但 v1 绝不能改写 legacy `appliedRev/appliedHash/policySynced`，且不得以只含 legacy 子集的计数冒充 fleet 完整计数。上述四项均需真实测试，provisioned fleet 在开关关状态上线前不得跳过。
 
 - [ ] **Step 4: 运行 GREEN、控制台和旧二进制验证**
 
