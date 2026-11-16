@@ -677,6 +677,7 @@ Task 4 评审裁定（fix round 1）追加的必测场景——5000 台首次认
 Task 14 fix round 1 追加的现场硬门槛（不得以 fake/源码扫描替代；未实测不得勾选）：
 
 - **实机各执行一次 `install.cmd /provision-watch` 与 `/downgrade-watch`**：目标 Windows 现场按脚本流程完整跑通一次配发（secret 校验 → 子键创建 + regini ACL 硬化 → secret 写入 → 双 protocol-2 marker 确认 → 置 `WatchV1BundleEnabled` → 整组重启）与一次降级（清开关 → 删除双 marker → 整组重启回 Legacy），记录退出码、`/api/watch/status` 与三组件通道证据；regini 失败与非法 secret 必须以退出码 13 fail-closed（不写 secret、不置开关、不重启）。
+- **管理员受限 endpoint/CIDR 现场验证（Task 14 final fix wave）**：通过 `POST /api/watch/endpoint-rules` 为一台实机配置受限 CIDR（管理员会话），实测该设备 DHCP/NAT 换到 CIDR 内地址后 Watch/heartbeat 直接 rebind 且不消耗一次性批准；换到 CIDR 外地址仍 403 并走一次性批准；规则持久化跨服务重启保持。
 - **旧 server + 完整新 bundle 的生产回退路径**：当前生产 `AllowLegacyInitial=false`（Task 14 维持默认关闭），服务端回滚到 pre-Watch 版本前必须先执行 `/downgrade-watch`；若未来开放受控 allowLegacy 首次迁移，必须另有独立管理员开关与验收流程，不得只存在于测试 fixture。
 - **旧二进制实机兼容运行**：Task 14 已用 hash 标识归档旧 Guard/Overlay（sha1 8bb76529…/a0fbc6bb…），但受本任务禁止写 HKLM 约束未做 protocol-2 wire 的物理运行；本步在受控机器写入 protocol-2 wire 实测旧二进制忽略新 `watch_username`/`watch_session_id` 行、验签并只应用业务 KV，不崩溃。
 

@@ -3090,6 +3090,39 @@ namespace NetGuard.Server
                     response.ContentLength64 = hok.Length;
                     response.OutputStream.Write(hok, 0, hok.Length);
                 }
+                // Final fix wave (spec 5.1 rule 3 / 11.1): the ADMIN-configured restricted
+                // endpoint rules per device (fixed IPs or IPv4 CIDRs) - a DHCP/NAT address change
+                // inside the configured range rebinds WITHOUT a one-time approval; outside the
+                // range stays endpoint_forbidden. Only an admin session can ever set the rules;
+                // a normal authenticated Watch/heartbeat/rebind can NEVER expand them, and the
+                // rules persist in the data tree.
+                else if (path == "/api/watch/endpoint-rules" && request.HttpMethod == "POST")
+                {
+                    string rbody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 64 * 1024) : "";
+                    if (rbody == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!IsValidJsonObject(rbody)) { ReplyError(context, 400, "invalid json"); return; }
+                    WatchV1HttpService rulesService = _watchV1HttpService;
+                    if (rulesService == null)
+                    {
+                        ReplyError(context, 503, "watch v1 unavailable");
+                        return;
+                    }
+                    string rulesDevice = ExtractJsonString(rbody, "deviceId");
+                    List<string> rulesList = ParseHeartbeatV1Devices(ExtractJsonString(rbody, "allowedEndpoints"));
+                    if (!rulesService.SetEndpointRules(rulesDevice, rulesList.ToArray()))
+                    {
+                        NgWarn("WATCHV1", "Watch endpoint 规则更新被拒绝 (非法规则或不可用存储)", new string[] {
+                            "operator=" + CurrentAdminUser(request) });   // never the device id or rules
+                        ReplyError(context, 400, "invalid endpoint rule (a fixed IP or an IPv4 CIDR a.b.c.d/len, len 0..32)");
+                        return;
+                    }
+                    NgInfo("WATCHV1", "Watch endpoint 受限范围已更新", new string[] {
+                        "count=" + rulesList.Count, "operator=" + CurrentAdminUser(request) });
+                    byte[] rok = Encoding.UTF8.GetBytes("{\"success\":true,\"count\":" + rulesList.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = rok.Length;
+                    response.OutputStream.Write(rok, 0, rok.Length);
+                }
                 // v2.8: 定向策略清单 (控制台展示范围/命中/版本)
                 else if (path == "/api/targeted" && request.HttpMethod == "GET")
                 {
@@ -6527,11 +6560,21 @@ namespace NetGuard.Server
                 WatchV1RebindApprovalLedger rebindLedger = new WatchV1RebindApprovalLedger(
                     DataPath("watch-rebind-approvals"), new WatchV1SystemClock(), null,
                     delegate(string deviceId) { return store.AuthHighWaterUnixMs(deviceId); });
+                // Final fix wave: the admin-configured restricted endpoint rules (spec 5.1 rule 3),
+                // persisted at watch-endpoint-rules in the data tree; unset devices keep the
+                // conservative fallback (only a one-time approval expands the binding).
+                WatchV1EndpointRuleStore endpointRules = new WatchV1EndpointRuleStore(
+                    DataPath("watch-endpoint-rules"), null);
                 WatchV1HttpService service = new WatchV1HttpService(_watchPolicyPublisher, store,
                     new WatchV1DefinitionsProvider(BuildWatchDefinitions),
                     new WatchV1SystemClock(), new WatchV1StopwatchClock(),
-                    WatchV1HttpResponseWriter.DefaultWriteTimeoutMs, rebindLedger);
+                    WatchV1HttpResponseWriter.DefaultWriteTimeoutMs, rebindLedger, endpointRules);
                 _watchV1HttpService = service;
+                if (!endpointRules.IsUsable)
+                {
+                    NgWarn("WATCHV1", "Watch endpoint 规则持久化状态不可用, 已按保守回退 (全部对端变化走一次性审批)", new string[] {
+                        "endpointRules=usable-false" });
+                }
                 if (!rebindLedger.IsUsable)
                 {
                     NgWarn("WATCHV1", "Watch re-registration 审批台账持久化状态不可用, 全部 rebind 已拒绝直至恢复", new string[] {
@@ -6759,7 +6802,7 @@ namespace NetGuard.Server
             sb.Append(",\"watch\":{");
             if (service == null)
             {
-                sb.Append("\"v1Open\":false");
+                sb.Append("\"v1Open\":false,\"pendingDevices\":0,\"pendingOldestAgeMs\":0");
             }
             else
             {
@@ -6769,6 +6812,9 @@ namespace NetGuard.Server
                     .Append(",\"heartbeatV1IntervalMs\":").Append(service.HeartbeatV1IntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     .Append(",\"heartbeatV1DeviceCount\":").Append(service.HeartbeatV1DeviceCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     .Append(",\"pendingDevices\":").Append(metrics.PendingDevices)
+                    // Final fix wave (spec 13): the age of the OLDEST parked pending - a pending
+                    // leak becomes visible WITHOUT any device detail (0 when no pending at all).
+                    .Append(",\"pendingOldestAgeMs\":").Append(metrics.PendingOldestAgeMs.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     .Append(",\"inFlightWrites\":").Append(metrics.InFlightWrites)
                     .Append(",\"registered\":").Append(metrics.Registered)
                     .Append(",\"immediateChanged\":").Append(metrics.ImmediateChanged)
@@ -9423,6 +9469,8 @@ namespace NetGuard.Server
         // in-memory class into WatermarkServer.WatchV1Store.cs with the trusted TTL clock, the
         // observable cap and the mutation-first commit/release flow).
         private readonly WatchV1RebindApprovalLedger _approvals;
+        // Final fix wave: the admin-configured restricted endpoint rules (null = conservative).
+        private readonly WatchV1EndpointRuleStore _endpointRules;
         private int _shutdown;
         // Task 12 (spec 9.2): heartbeatV1Enabled 默认关闭 - while off the heartbeat answers the
         // signed 204 and every 200 omits heartbeatIntervalMs. The interval is pre-clamped into
@@ -9439,7 +9487,7 @@ namespace NetGuard.Server
         public WatchV1HttpService(WatchV1Publisher publisher, WatchV1CredentialStore store,
             WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock,
             IWatchV1MonotonicClock monotonicClock, long writeTimeoutMs)
-            : this(publisher, store, definitions, wallClock, monotonicClock, writeTimeoutMs, null)
+            : this(publisher, store, definitions, wallClock, monotonicClock, writeTimeoutMs, null, null)
         {
         }
 
@@ -9447,6 +9495,15 @@ namespace NetGuard.Server
             WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock,
             IWatchV1MonotonicClock monotonicClock, long writeTimeoutMs,
             WatchV1RebindApprovalLedger rebindLedger)
+            : this(publisher, store, definitions, wallClock, monotonicClock, writeTimeoutMs, rebindLedger, null)
+        {
+        }
+
+        public WatchV1HttpService(WatchV1Publisher publisher, WatchV1CredentialStore store,
+            WatchV1DefinitionsProvider definitions, IWatchV1Clock wallClock,
+            IWatchV1MonotonicClock monotonicClock, long writeTimeoutMs,
+            WatchV1RebindApprovalLedger rebindLedger,
+            WatchV1EndpointRuleStore endpointRules)
         {
             if (publisher == null) throw new ArgumentNullException("publisher");
             if (store == null) throw new ArgumentNullException("store");
@@ -9467,6 +9524,10 @@ namespace NetGuard.Server
                 : new WatchV1RebindApprovalLedger(
                     Path.Combine(Path.GetTempPath(), "netguard-watch-v1-rebind-throwaway-" + Guid.NewGuid().ToString("N")),
                     wallClock, null, null);
+            // Final fix wave: the admin-configured restricted endpoint rules (null = the
+            // conservative fallback: every observed peer change stays endpoint_forbidden and
+            // only a one-time approval can expand the binding).
+            _endpointRules = endpointRules;
             _responses = new WatchV1SignedResponseSource(_fence, definitions, wallClock);
             // Task 14: the per-device heartbeatV1Enabled resolver - the canary batch alone
             // decides which device sees heartbeatIntervalMs (Task 12 gate 2).
@@ -9581,6 +9642,56 @@ namespace NetGuard.Server
         public bool ProvisionDevice(string deviceId, string keyId, byte[] secret, out string error)
         {
             return _store.Provision(deviceId, keyId, secret, out error);
+        }
+
+        /// <summary>
+        /// Final fix wave (spec 5.1 rule 3 / 11.1): replace ONE device's ADMIN-CONFIGURED
+        /// restricted endpoint rules through the admin route. Only the admin session can ever
+        /// set rules - a normal authenticated Watch/heartbeat/rebind can NEVER expand them. The
+        /// rules persist durably; invalid rules refuse the whole update.
+        /// </summary>
+        public bool SetEndpointRules(string deviceId, string[] allowedEndpoints)
+        {
+            if (_endpointRules == null) return false;   // no rules store wired: fail closed
+            return _endpointRules.Set(deviceId, allowedEndpoints);
+        }
+
+        /// <summary>
+        /// Final fix wave: the device's configured endpoint rules (empty when unset/unwired).
+        /// Read-only accessor for the ops/tests; never expands anything.
+        /// </summary>
+        public string[] EndpointRulesOf(string deviceId)
+        {
+            if (_endpointRules == null) return new string[0];
+            return _endpointRules.Get(deviceId);
+        }
+
+        /// <summary>
+        /// Final fix wave: true when the OBSERVED socket peer falls within the device's EXISTING
+        /// exact binding IP or the admin-configured restricted rules (fixed IP or IPv4 CIDR).
+        /// Only the observed RemoteEndPoint is ever passed here - a self-reported IP or an
+        /// X-Forwarded-For value is never read anywhere on this path (spec 11.1).
+        /// </summary>
+        private bool EndpointRulesCover(WatchV1DeviceIdentity accepted, string deviceId, string observedIp)
+        {
+            if (string.IsNullOrEmpty(observedIp)) return false;
+            // The EXISTING binding's exact IP is always in range (a same-IP rebind is not an
+            // expansion at all).
+            if (accepted != null && string.Equals(accepted.Ip, observedIp, StringComparison.Ordinal)) return true;
+            if (_endpointRules == null) return false;
+            return WatchV1EndpointRule.AnyCovers(_endpointRules.Get(deviceId), observedIp);
+        }
+
+        /// <summary>
+        /// Final fix wave: the binding the endpoint rules are measured against - the fence's
+        /// current accepted binding, falling back to the durable stored binding (the cold-fence
+        /// restart window). Never null-safe by itself: callers handle a null binding.
+        /// </summary>
+        private WatchV1DeviceIdentity AcceptedBindingOf(string deviceId)
+        {
+            WatchV1DeviceIdentity accepted = _fence.Current(deviceId);
+            if (accepted == null) accepted = _publisher.LookupBinding(deviceId);
+            return accepted;
         }
 
         /// <summary>
@@ -9855,6 +9966,12 @@ namespace NetGuard.Server
         /// 1 I2 / Task 14: the consumption commits AFTER the mutation - a FAILED mutation
         /// RELEASES the reservation (observable MutationReleases), never a silently burnt
         /// approval.
+        /// Final fix wave (spec 5.1 rule 3 / final review): (a) an OBSERVED peer inside the
+        /// EXISTING exact IP or the ADMIN-configured restricted rules needs NO one-time approval -
+        /// the rebind proceeds directly (a DHCP/NAT address change inside the admin range is not
+        /// an expansion); (b) the old identity's pending is cancelled FIRST (spec 5.3) with a
+        /// signed 409 stale_identity built from the PENDING'S OWN request/path/correlation
+        /// (never this rebind's) so the pending's client can verify its own cancellation.
         /// </summary>
         private void HandleRebindPost(WatchV1Request v1, WatchV1HttpResponseWriter writer,
             WatchV1DeviceIdentity identity, string remoteIp)
@@ -9866,38 +9983,47 @@ namespace NetGuard.Server
                 WriteTerminal(writer, _responses.BuildError(v1, fenceStatus, fenceError, 0L));
                 return;
             }
-            string consumeReason;
-            WatchV1RebindReservation reservation = _approvals.TryReserve(v1.DeviceId, remoteIp, out consumeReason);
-            if (reservation == null)
+            // An observed peer inside the EXISTING exact IP or the ADMIN-configured restricted
+            // rules needs no one-time approval (the rule check happens BEFORE the mutation, so a
+            // refused request never burns an approval).
+            WatchV1RebindReservation reservation = null;
+            if (!EndpointRulesCover(AcceptedBindingOf(v1.DeviceId), v1.DeviceId, remoteIp))
             {
-                // The approval is missing, expired, consumed, issued for another device, or does
-                // not cover the observed socket peer: fail closed, binding untouched, approval NOT
-                // consumed (the reserve happens BEFORE the mutation).
-                WriteTerminal(writer, _responses.BuildError(v1, 403, "endpoint_forbidden", 0L));
-                return;
+                string consumeReason;
+                reservation = _approvals.TryReserve(v1.DeviceId, remoteIp, out consumeReason);
+                if (reservation == null)
+                {
+                    // The approval is missing, expired, consumed, issued for another device, or does
+                    // not cover the observed socket peer: fail closed, binding untouched, approval NOT
+                    // consumed (the reserve happens BEFORE the mutation).
+                    WriteTerminal(writer, _responses.BuildError(v1, 403, "endpoint_forbidden", 0L));
+                    return;
+                }
             }
+            // Cancel the old identity's pending FIRST (spec 5.3) with the pending's OWN
+            // correlation: the pending's client validates the 409 against its own
+            // requestId/nonce/clientWatchId/path, so it can verify and drop its request instead
+            // of failing its own verification on a rebind-correlated response.
+            _registry.CancelDeviceStale(v1.DeviceId);
             int rebindStatus;
             string rebindError;
             if (!RebindLocked(identity, out rebindStatus, out rebindError))
             {
                 // The mutation failed: RELEASE the reservation explicitly - the approval is NOT
-                // consumed and stays usable for the retry (never a silent burn).
-                _approvals.Release(reservation, rebindError);
+                // consumed and stays usable for the retry (never a silent burn). A rules-covered
+                // rebind has no reservation to release.
+                if (reservation != null) _approvals.Release(reservation, rebindError);
                 WriteTerminal(writer, _responses.BuildError(v1, rebindStatus, rebindError, 0L));
                 return;
             }
             // The mutation committed: consume the reserved approval NOW (the commit may only
             // miss after a crash - an observable CommitMiss in that corner, never a burnt
             // approval on the mutation path).
-            if (!_approvals.Commit(reservation))
+            if (reservation != null && !_approvals.Commit(reservation))
             {
                 NetGuard.Server.Program.WatchV1NoteHttpFault(
                     new InvalidOperationException("rebind approval commit missed after a committed mutation"));
             }
-            // Spec 5.3: an identity rebind must cancel the old identity's pending before the new
-            // identity's requests continue (the rebind allocates no pending of its own; the old
-            // pending's owner receives its terminal and re-resolves on its next attempt).
-            _registry.CancelDevice(v1.DeviceId, _responses.BuildError(v1, 409, "stale_identity", 0L));
             WatchV1EffectiveTuple current = _publisher.LookupEffective(v1.DeviceId);
             WriteTerminal(writer, current == null
                 ? _responses.BuildError(v1, 503, "unavailable", 0L)
@@ -10834,7 +10960,11 @@ namespace NetGuard.Server
                         // Task 11 (spec 5.1 rule 5) never expands the ENDPOINT binding through the
                         // watch/version/full-policy/heartbeat paths: a changed socket peer must go
                         // through the approval-gated /api/devices/rebind registration flow.
-                        if (stored.Ip != identity.Ip)
+                        // Final fix wave: an OBSERVED peer inside the EXISTING exact IP or the
+                        // ADMIN-configured restricted rules is NOT an expansion - the rebind
+                        // mutation rides the request (no one-time approval consumed); outside the
+                        // rules stays endpoint_forbidden (the approval flow owns it).
+                        if (stored.Ip != identity.Ip && !EndpointRulesCover(stored, identity.DeviceId, identity.Ip))
                         {
                             status = 403;
                             errorCode = "endpoint_forbidden";
@@ -10863,8 +10993,16 @@ namespace NetGuard.Server
                     }
                     if (SameIdentityExceptIp(stored, identity))
                     {
-                        // Same generation, same declared identity, different socket
-                        // RemoteEndPoint: no CIDR capability in Task 6, so fail closed.
+                        // Same generation, same declared identity, different observed peer after
+                        // a restart (spec 5.1 rule 3): inside the EXISTING exact IP or the
+                        // ADMIN-configured restricted rules -> the signed 409
+                        // endpoint_rebind_required; outside -> fail closed (final fix wave).
+                        if (EndpointRulesCover(stored, identity.DeviceId, identity.Ip))
+                        {
+                            status = 409;
+                            errorCode = "endpoint_rebind_required";
+                            return false;
+                        }
                         status = 403;
                         errorCode = "endpoint_forbidden";
                         return false;
@@ -10886,7 +11024,10 @@ namespace NetGuard.Server
                     // Task 11 (spec 5.1 rule 5): a changed socket RemoteEndPoint may NOT ride
                     // the higher generation here - the endpoint expansion belongs to the
                     // approval-gated /api/devices/rebind registration flow (普通 Watch 不能扩大绑定).
-                    if (accepted.Ip != identity.Ip)
+                    // Final fix wave: an OBSERVED peer inside the EXISTING exact IP or the
+                    // ADMIN-configured restricted rules is not an expansion - the rebind rides
+                    // the request; outside the rules stays endpoint_forbidden.
+                    if (accepted.Ip != identity.Ip && !EndpointRulesCover(accepted, identity.DeviceId, identity.Ip))
                     {
                         status = 403;
                         errorCode = "endpoint_forbidden";
@@ -10909,8 +11050,17 @@ namespace NetGuard.Server
                 if (SameIdentityExceptIp(accepted, identity))
                 {
                     // Same generation, same declared identity, different socket
-                    // RemoteEndPoint: Task 6 has no CIDR capability, so the endpoint change
-                    // cannot be confirmed within any existing rule - fail closed.
+                    // RemoteEndPoint (spec 5.1 rule 3): an OBSERVED peer inside the EXISTING
+                    // exact IP or the ADMIN-configured restricted rules answers the signed 409
+                    // endpoint_rebind_required (the client advances its generation and rebinds
+                    // WITHOUT a one-time approval); outside the rules the change cannot be
+                    // confirmed within any existing rule - fail closed with endpoint_forbidden.
+                    if (EndpointRulesCover(accepted, identity.DeviceId, identity.Ip))
+                    {
+                        status = 409;
+                        errorCode = "endpoint_rebind_required";
+                        return false;
+                    }
                     status = 403;
                     errorCode = "endpoint_forbidden";
                     return false;

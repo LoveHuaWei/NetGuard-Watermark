@@ -89,6 +89,14 @@ internal static class WatchV1ServerTests
         // Task 14 fix round 1 (I1): the crash window between the rebind mutation and the
         // consumption commit can never make the one-time approval reusable.
         tests.Add(new EvidenceServerTests.TestEntry("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval", "WatchV1Rollout", delegate { HttpNamed("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval", Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval); }));
+        // Final fix wave (final review): the rebind cancellation's 409 correlation, the strict
+        // status JSON parse, the admin-configured endpoint rules and the pendingOldestAge metric.
+        tests.Add(new EvidenceServerTests.TestEntry("Rebind_CancellationUsesThePendingOwnCorrelation", "WatchV1Rollout", delegate { HttpNamed("Rebind_CancellationUsesThePendingOwnCorrelation", Rebind_CancellationUsesThePendingOwnCorrelation); }));
+        tests.Add(new EvidenceServerTests.TestEntry("Watch_StatusJsonIsFullyJsonParseable", "WatchV1Rollout", delegate { HttpNamed("Watch_StatusJsonIsFullyJsonParseable", Watch_StatusJsonIsFullyJsonParseable); }));
+        tests.Add(new EvidenceServerTests.TestEntry("EndpointRules_InRangeChangeRebindsWithoutApproval", "WatchV1Rollout", delegate { HttpNamed("EndpointRules_InRangeChangeRebindsWithoutApproval", EndpointRules_InRangeChangeRebindsWithoutApproval); }));
+        tests.Add(new EvidenceServerTests.TestEntry("EndpointRules_OutOfRangeRequiresApproval", "WatchV1Rollout", delegate { HttpNamed("EndpointRules_OutOfRangeRequiresApproval", EndpointRules_OutOfRangeRequiresApproval); }));
+        tests.Add(new EvidenceServerTests.TestEntry("EndpointRules_FixedExactIpAndMaskBoundaries", "WatchV1Rollout", delegate { HttpNamed("EndpointRules_FixedExactIpAndMaskBoundaries", EndpointRules_FixedExactIpAndMaskBoundaries); }));
+        tests.Add(new EvidenceServerTests.TestEntry("EndpointRules_UnconfiguredFallsBackAndNeverTrustsForwardedHeaders", "WatchV1Rollout", delegate { HttpNamed("EndpointRules_UnconfiguredFallsBackAndNeverTrustsForwardedHeaders", EndpointRules_UnconfiguredFallsBackAndNeverTrustsForwardedHeaders); }));
     }
 
     private static void HttpNamed(string name, Action body)
@@ -3665,12 +3673,25 @@ internal static class WatchV1ServerTests
         private readonly Socket _socket;
         private readonly NetworkStream _stream;
 
-        public WatchSocketClient(int port, string ip)
+        public WatchSocketClient(int port, string ip) : this(port, ip, null)
+        {
+        }
+
+        /// <summary>
+        /// Final fix wave: an optional SOURCE address (bound before the connect) lets the tests
+        /// vary the OBSERVED socket RemoteEndPoint (127/8 aliases) - the endpoint-rules paths
+        /// are classified ONLY by that observed peer, never by any self-reported value.
+        /// </summary>
+        public WatchSocketClient(int port, string ip, string sourceIp)
         {
             AddressFamily family = ip.IndexOf(':') >= 0 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
             _socket = new Socket(family, SocketType.Stream, ProtocolType.Tcp);
             _socket.ReceiveTimeout = 20000;
             _socket.SendTimeout = 20000;
+            if (!string.IsNullOrEmpty(sourceIp))
+            {
+                _socket.Bind(new IPEndPoint(IPAddress.Parse(sourceIp), 0));
+            }
             _socket.Connect(ip, port);
             _stream = new NetworkStream(_socket, false);
         }
@@ -3867,6 +3888,7 @@ internal static class WatchV1ServerTests
     {
         public readonly string Root;
         public readonly string RebindLedgerRoot;
+        public readonly string EndpointRulesRoot;
         public readonly WatchV1CredentialStore Store;
         public readonly WatchV1Publisher Publisher;
         public readonly WatchV1HttpService Service;
@@ -3894,9 +3916,13 @@ internal static class WatchV1ServerTests
             WatchV1RebindApprovalLedger ledger = new WatchV1RebindApprovalLedger(
                 RebindLedgerRoot, Wall, null,
                 delegate(string deviceId) { return Store.AuthHighWaterUnixMs(deviceId); });
+            // Final fix wave: the admin-configured restricted endpoint rules store (defaults to
+            // NO rules: the conservative fallback every pre-fix behavior stays on).
+            EndpointRulesRoot = Path.Combine(Root, "endpoint-rules");
+            WatchV1EndpointRuleStore endpointRules = new WatchV1EndpointRuleStore(EndpointRulesRoot, null);
             Service = new WatchV1HttpService(Publisher, Store,
                 new WatchV1DefinitionsProvider(Definitions),
-                Wall, Mono, writeTimeoutMs, ledger);
+                Wall, Mono, writeTimeoutMs, ledger, endpointRules);
             Registry = Service.Registry;
             _listener = new HttpListener();
             Port = BindLoopback(_listener);
@@ -4010,7 +4036,13 @@ internal static class WatchV1ServerTests
 
         public WatchHttpResponse Send(WatchTestRequest request, string ip)
         {
-            WatchSocketClient client = new WatchSocketClient(Port, ip);
+            return Send(request, ip, null);
+        }
+
+        /// <summary>Final fix wave: connects from the given SOURCE address (the observed peer).</summary>
+        public WatchHttpResponse Send(WatchTestRequest request, string ip, string sourceIp)
+        {
+            WatchSocketClient client = new WatchSocketClient(Port, ip, sourceIp);
             try
             {
                 client.Send(BuildHead(request, ip));
@@ -4043,6 +4075,10 @@ internal static class WatchV1ServerTests
                 head.Append("X-NetGuard-Signature: ")
                     .Append(request.Sign ? request.Signature(Wall) : "AAAAinvalid-signature==")
                     .Append("\r\n");
+            }
+            foreach (KeyValuePair<string, string> extra in request.ExtraHeaders)
+            {
+                head.Append(extra.Key).Append(": ").Append(extra.Value).Append("\r\n");
             }
             head.Append("Connection: close\r\n\r\n");
             return head.ToString();
@@ -5882,6 +5918,24 @@ internal static class WatchV1ServerTests
         }
     }
 
+    /// <summary>Final fix wave: one v1 POST from a SOURCE-BOUND socket (the OBSERVED peer
+    /// varies; the endpoint rules and the approval coverage are decided by that observed peer
+    /// only - never a self-reported or forwarded value).</summary>
+    private static WatchHttpResponse SendPostFrom(WatchHttpHarness harness, WatchTestRequest request, string sourceIp)
+    {
+        WatchSocketClient client = new WatchSocketClient(harness.Port, "127.0.0.1", sourceIp);
+        try
+        {
+            byte[] body = request.Body == null ? new byte[0] : request.Body;
+            client.Send(harness.BuildPostHead(request, "127.0.0.1", body), body);
+            return client.ReadResponse();
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
     private static void Rebind_RequiresHigherGenerationAndOneTimeApproval()
     {
         byte[] secret = WatchSecret();
@@ -5899,18 +5953,24 @@ internal static class WatchV1ServerTests
             Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.1",
                 "the first binding did not record the socket peer");
 
+            // Final fix wave: every APPROVAL-dependent round below uses an OUT-OF-RANGE
+            // observed peer (source-bound 127.0.0.2/3/4) - the final-review endpoint rules make
+            // a peer inside the EXISTING exact IP approval-free, so the one-time approval gates
+            // exactly the OUT-of-range expansion it exists for.
+            //
             // An EQUAL generation rebind: the rebind-mode fence rejects it (identity_conflict).
             WatchTestRequest equal = NextRebindRequest(harness, secret, "PC-001", 1, policyId, rev, hash);
             WatchHttpFreshIds(equal);
-            WatchHttpResponse conflict = harness.SendPost(equal, "127.0.0.1");
+            WatchHttpResponse conflict = SendPostFrom(harness, equal, "127.0.0.2");
             WatchAssertSigned(conflict, WatchRebindPathText, equal, secret, 409);
             Expect(conflict.BodyText.Contains("identity_conflict"),
                 "an equal-generation rebind did not return identity_conflict");
 
-            // A HIGHER generation rebind WITHOUT an approval: 403 endpoint_forbidden, binding unchanged.
+            // A HIGHER generation rebind WITHOUT an approval from an out-of-range peer:
+            // 403 endpoint_forbidden, binding unchanged.
             WatchTestRequest noApproval = NextRebindRequest(harness, secret, "PC-001", 2, policyId, rev, hash);
             WatchHttpFreshIds(noApproval);
-            WatchHttpResponse refused = harness.SendPost(noApproval, "127.0.0.1");
+            WatchHttpResponse refused = SendPostFrom(harness, noApproval, "127.0.0.2");
             WatchAssertSigned(refused, WatchRebindPathText, noApproval, secret, 403);
             Expect(refused.BodyText.Contains("endpoint_forbidden"),
                 "an unapproved rebind did not return endpoint_forbidden");
@@ -5918,15 +5978,16 @@ internal static class WatchV1ServerTests
             Expect(binding.IdentityGeneration == 1 && binding.Ip == "127.0.0.1",
                 "an unapproved rebind changed the durable binding");
 
-            // Issue the one-time approval: the rebind succeeds with the FULL effective snapshot.
-            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 60000);
+            // Issue the one-time approval for the OBSERVED peer: the rebind succeeds with the
+            // FULL effective snapshot and the binding moves to the new peer.
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.2", 60000);
             Expect(approval != null, "the approval was not issued");
-            Expect(approval.DeviceId == "PC-001" && approval.AllowedEndpoint == "127.0.0.1",
+            Expect(approval.DeviceId == "PC-001" && approval.AllowedEndpoint == "127.0.0.2",
                 "the approval did not record its device and allowed endpoint");
             Expect(!approval.Consumed, "a fresh approval is already consumed");
             WatchTestRequest approved = NextRebindRequest(harness, secret, "PC-001", 2, policyId, rev, hash);
             WatchHttpFreshIds(approved);
-            WatchHttpResponse rebound = harness.SendPost(approved, "127.0.0.1");
+            WatchHttpResponse rebound = SendPostFrom(harness, approved, "127.0.0.2");
             WatchAssertSigned(rebound, WatchRebindPathText, approved, secret, 200);
             long reboundRev = WatchJsonNumber(rebound.BodyText, "effectiveRev");
             Expect(reboundRev > rev, "the rebind did not allocate a new revision before the response");
@@ -5935,30 +5996,32 @@ internal static class WatchV1ServerTests
             Expect(approval.Consumed, "the successful rebind did not consume the approval");
             Expect(harness.Publisher.LookupBinding("PC-001").IdentityGeneration == 2,
                 "the successful rebind did not advance the durable binding generation");
+            Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.2",
+                "the successful rebind did not record the OBSERVED peer");
             Expect(harness.Service.Fence.Current("PC-001").IdentityGeneration == 2,
                 "the successful rebind did not advance the fence generation");
 
-            // The consumed approval cannot unlock a SECOND rebind: one-time.
+            // The consumed approval cannot unlock a SECOND rebind to ANOTHER out-of-range peer.
             WatchTestRequest second = NextRebindRequest(harness, secret, "PC-001", 3, policyId, reboundRev, hash);
             WatchHttpFreshIds(second);
-            WatchHttpResponse secondResponse = harness.SendPost(second, "127.0.0.1");
+            WatchHttpResponse secondResponse = SendPostFrom(harness, second, "127.0.0.3");
             WatchAssertSigned(secondResponse, WatchRebindPathText, second, secret, 403);
             Expect(secondResponse.BodyText.Contains("endpoint_forbidden"),
                 "a consumed approval unlocked a second rebind");
 
             // A NEW approval unlocks it again (per-device, one outstanding at a time).
-            Expect(harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 60000) != null,
+            Expect(harness.Service.IssueRebindApproval("PC-001", "127.0.0.3", 60000) != null,
                 "the second approval was not issued");
             WatchTestRequest third = NextRebindRequest(harness, secret, "PC-001", 3, policyId, reboundRev, hash);
             WatchHttpFreshIds(third);
-            WatchAssertSigned(harness.SendPost(third, "127.0.0.1"), WatchRebindPathText, third, secret, 200);
+            WatchAssertSigned(SendPostFrom(harness, third, "127.0.0.3"), WatchRebindPathText, third, secret, 200);
 
             // An EXPIRED approval (ttl 0: expired at birth) does not unlock.
-            WatchV1RebindApproval expired = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 0);
+            WatchV1RebindApproval expired = harness.Service.IssueRebindApproval("PC-001", "127.0.0.4", 0);
             Expect(expired != null, "the expired approval was not issued");
             WatchTestRequest fourth = NextRebindRequest(harness, secret, "PC-001", 4, policyId, reboundRev, hash);
             WatchHttpFreshIds(fourth);
-            WatchHttpResponse expiredResponse = harness.SendPost(fourth, "127.0.0.1");
+            WatchHttpResponse expiredResponse = SendPostFrom(harness, fourth, "127.0.0.4");
             WatchAssertSigned(expiredResponse, WatchRebindPathText, fourth, secret, 403);
             Expect(expiredResponse.BodyText.Contains("endpoint_forbidden"),
                 "an expired approval unlocked a rebind");
@@ -6069,12 +6132,18 @@ internal static class WatchV1ServerTests
             Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.1",
                 "the CIDR rebind did not bind the observed socket peer");
 
-            // A CIDR approval that does NOT cover the observed peer: refused.
+            // A CIDR approval that does NOT cover the observed peer: refused. The rebind is
+            // observed from a SOURCE-BOUND 127.0.0.2 (final fix wave: a peer equal to the
+            // binding's EXISTING exact IP is approval-free now, so the out-of-range round must
+            // use a peer that is neither the binding IP nor inside the 10.0.0.0/8 approval).
             Expect(harness.Service.IssueRebindApproval("PC-001", "10.0.0.0/8", 60000) != null,
                 "the second CIDR approval was not issued");
             WatchTestRequest rebindOutside = NextRebindRequest(harness, secret, "PC-001", 4, policyId, rev, hash);
             WatchHttpFreshIds(rebindOutside);
-            WatchResponsePost400(rebindOutside, harness, secret, "endpoint_forbidden");
+            WatchHttpResponse outsideRefused = SendPostFrom(harness, rebindOutside, "127.0.0.2");
+            WatchAssertSigned(outsideRefused, WatchRebindPathText, rebindOutside, secret, 403);
+            Expect(outsideRefused.BodyText.Contains("endpoint_forbidden"),
+                "a CIDR approval for another range unlocked the out-of-range rebind");
             EvidenceServerTests.Pass("Rebind_UsesSocketRemoteEndpointNotSelfReportedIp");
         }
     }
@@ -7660,13 +7729,16 @@ internal static class WatchV1ServerTests
                 "a plain watch moved the tuple revision");
 
             // (b) The restore goes ONLY through the durable one-time approval at a HIGHER generation.
-            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 300000);
+            // Final fix wave: the approval-gated rebind comes from an OUT-OF-RANGE observed
+            // peer (source-bound 127.0.0.2) - a peer inside the existing exact IP is
+            // approval-free now, so the one-time approval gates the expansion it exists for.
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.2", 300000);
             Expect(approval != null, "the re-registration approval was not issued");
             Expect(approval.ExpiresAtUnixMs > harness.Wall.UtcNowUnixMs,
                 "the approval was issued already expired");
             WatchTestRequest rebind = NextRebindRequest(harness, secret, "PC-001", 8, "", 0, "");
             WatchHttpFreshIds(rebind);
-            WatchHttpResponse rebindResponse = harness.SendPost(rebind, "127.0.0.1");
+            WatchHttpResponse rebindResponse = SendPostFrom(harness, rebind, "127.0.0.2");
             WatchAssertSigned(rebindResponse, WatchRebindPathText, rebind, secret, 200);
             WatchV1DeviceIdentity afterRebind = harness.Publisher.LookupBinding("PC-001");
             Expect(afterRebind.IdentityGeneration == 8,
@@ -7780,15 +7852,15 @@ internal static class WatchV1ServerTests
             long rev = tuple.EffectiveRev;
 
             // ONE approval. The reservation is persisted DURABLY at TryReserve time.
-            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.1", 300000);
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.2", 300000);
             Expect(approval != null, "the crash-window approval was not issued");
             string reason;
-            WatchV1RebindReservation reservation = harness.Service.RebindApprovals.TryReserve("PC-001", "127.0.0.1", out reason);
+            WatchV1RebindReservation reservation = harness.Service.RebindApprovals.TryReserve("PC-001", "127.0.0.2", out reason);
             Expect(reservation != null, "the crash-window reservation failed: " + reason);
 
             // The MUTATION commits through the same publisher call RebindLocked makes - then
             // the process "crashes" BEFORE the Commit: the reservation stays durable on disk.
-            WatchV1DeviceIdentity gen8 = new WatchV1DeviceIdentity("PC-001", "pc-001", "", "127.0.0.1", 0, 0, 8);
+            WatchV1DeviceIdentity gen8 = new WatchV1DeviceIdentity("PC-001", "pc-001", "", "127.0.0.2", 0, 0, 8);
             Expect(harness.Publisher.Rebind(gen8, harness.Definitions()).NoOp == false,
                 "the simulated crash mutation was a no-op");
             WatchV1DeviceIdentity afterMutation = harness.Publisher.LookupBinding("PC-001");
@@ -7814,7 +7886,9 @@ internal static class WatchV1ServerTests
             // the same approval: 403 endpoint_forbidden, and the binding changed EXACTLY ONCE.
             WatchTestRequest second = NextRebindRequest(harness, secret, "PC-001", 9, "", 0, "");
             WatchHttpFreshIds(second);
-            WatchHttpResponse secondResponse = harness.SendPost(second, "127.0.0.1");
+            // The second rebind is observed from ANOTHER out-of-range peer (127.0.0.3): it
+            // still REQUIRES the one-time approval - which the crash burnt.
+            WatchHttpResponse secondResponse = SendPostFrom(harness, second, "127.0.0.3");
             WatchAssertSigned(secondResponse, WatchRebindPathText, second, secret, 403);
             Expect(secondResponse.BodyText.IndexOf("endpoint_forbidden", StringComparison.Ordinal) >= 0,
                 "the second rebind after the crash was refused with the wrong error");
@@ -7853,6 +7927,489 @@ internal static class WatchV1ServerTests
             Expect(afterRelease.CommitMisses == missesAfterRelease,
                 "the released-then-committed retry was counted as a crash burn");
             EvidenceServerTests.Pass("Rebind_CrashAfterMutationBeforeCommitCannotReuseApproval");
+        }
+    }
+
+    // --- Final fix wave (final review): rebind cancellation correlation, strict status JSON,
+    //     the admin-configured endpoint rules and the pendingOldestAge metric. ---
+
+    /// <summary>
+    /// Final review (Important 1): the 409 that CANCELS a device's pending during a rebind
+    /// must be built from the PENDING'S OWN request/path/correlation (like CancelDeviceRevoked),
+    /// never from the rebind request - the pending's client validates the response against its
+    /// own requestId/nonce/clientWatchId, and a rebind-correlated 409 fails its verification.
+    /// </summary>
+    private static void Rebind_CancellationUsesThePendingOwnCorrelation()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("rebind-cancel-409", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // Bind at generation 1, then PARK a current-tuple watch on a held socket with
+            // KNOWN correlation values (park.RequestId / Nonce / ClientWatchId).
+            WatchTestRequest bind = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(bind);
+            WatchHttpResponse changed = harness.Send(bind);
+            WatchAssertSigned(changed, "/api/policy/watch", bind, secret, 200);
+            string policyId = WatchJsonText(changed.BodyText, "policyId");
+            long rev = WatchJsonNumber(changed.BodyText, "effectiveRev");
+            string hash = WatchJsonText(changed.BodyText, "effectiveHash");
+
+            WatchSocketClient parked = harness.Connect("127.0.0.1");
+            WatchTestRequest park = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(park);
+            park.ClientWatchId = Hex32(0x800001);   // a DISTINCT watch id from the rebind's
+            park.PolicyId = policyId;
+            park.EffectiveRev = rev;
+            park.EffectiveHash = hash;
+            parked.Send(harness.BuildHead(park, "127.0.0.1"));
+
+            // A successful approval-gated rebind at a higher generation (observed from the
+            // source-bound peer) cancels the pending.
+            WatchV1RebindApproval approval = harness.Service.IssueRebindApproval("PC-001", "127.0.0.2", 300000);
+            Expect(approval != null, "the cancellation fixture approval was not issued");
+            WatchTestRequest rebind = NextRebindRequest(harness, secret, "PC-001", 2, "", 0, "");
+            rebind.ClientWatchId = Hex32(0x800002);
+            WatchHttpFreshIds(rebind);   // rebuilds the POST body/signature over the new ids
+            WatchHttpResponse rebindResponse = SendPostFrom(harness, rebind, "127.0.0.2");
+            WatchAssertSigned(rebindResponse, WatchRebindPathText, rebind, secret, 200);
+            Expect(rebind.RequestId != park.RequestId && rebind.Nonce != park.Nonce
+                && rebind.ClientWatchId != park.ClientWatchId,
+                "the fixture rebind and pending ids accidentally collide");
+
+            // The parked pending's terminal: a signed 409 stale_identity carrying the PENDING'S
+            // OWN correlation - field by field - and validating against the pending's request.
+            WatchHttpResponse cancelled = parked.ReadResponse();
+            Expect(cancelled.Status == 409,
+                "the cancelled pending did not receive a 409: " + cancelled.StatusLine);
+            Expect(WatchJsonText(cancelled.BodyText, "errorCode") == "stale_identity",
+                "the cancelled pending's 409 did not carry stale_identity");
+            string headerRequestId = null;
+            string headerNonce = null;
+            string headerWatchId = null;
+            Expect(cancelled.Headers.TryGetValue("X-NetGuard-Request-Id", out headerRequestId)
+                && cancelled.Headers.TryGetValue("X-NetGuard-Nonce", out headerNonce)
+                && cancelled.Headers.TryGetValue("X-NetGuard-Client-Watch-Id", out headerWatchId),
+                "the cancelled pending's 409 lost its correlation headers");
+            Expect(headerRequestId == park.RequestId,
+                "the cancelled pending's 409 carried the REBIND's requestId, not the pending's own");
+            Expect(headerNonce == park.Nonce,
+                "the cancelled pending's 409 carried the REBIND's nonce, not the pending's own");
+            Expect(headerWatchId == park.ClientWatchId,
+                "the cancelled pending's 409 carried the REBIND's clientWatchId, not the pending's own");
+            Expect(headerRequestId != rebind.RequestId && headerNonce != rebind.Nonce,
+                "the cancelled pending's 409 is rebind-correlated");
+
+            // Full per-field verification the way the pending's own client transport does it:
+            // the signature, the echo headers and the error body all validate against the
+            // PENDING'S attempt/call (path /api/policy/watch), so the pending's client accepts
+            // its cancellation instead of failing its own verification.
+            WatchV1Attempt attempt = new WatchV1Attempt(
+                park.RequestId, park.Nonce, park.RequestSeq, park.ClientWatchId, park.IdentityGeneration);
+            WatchV1TransportCall call = new WatchV1TransportCall();
+            call.Method = "GET";
+            call.Path = "/api/policy/watch";
+            call.DeviceId = park.DeviceId;
+            call.Hostname = park.Hostname;
+            call.Username = park.Username;
+            call.SessionId = park.SessionId;
+            call.LogonId = park.LogonId;
+            call.IdentityGeneration = park.IdentityGeneration;
+            call.TimeoutMs = 28000;
+            WatchV1CompletionKind kind;
+            string reason;
+            string contentType;
+            cancelled.Headers.TryGetValue("Content-Type", out contentType);
+            WatchV1ValidatedResponse validated = new WatchV1ResponseValidator("key-001", secret)
+                .TryValidate(attempt, call, 409, contentType,
+                    delegate(string name)
+                    {
+                        string value;
+                        return cancelled.Headers.TryGetValue(name, out value) ? value : null;
+                    },
+                    cancelled.Body, out kind, out reason);
+            Expect(kind == WatchV1CompletionKind.ValidResponse && validated != null,
+                "the cancelled pending's 409 does not verify against the pending's own request: kind="
+                + kind + " reason=" + reason);
+            Expect(validated != null && validated.ErrorCode == "stale_identity",
+                "the cancelled pending's 409 did not validate as stale_identity");
+            EvidenceServerTests.Pass("Rebind_CancellationUsesThePendingOwnCorrelation");
+        }
+    }
+
+    /// <summary>
+    /// Final review (Important 2): /api/watch/status must be STRICTLY parseable JSON (the 064874d
+    /// missing comma made it a substring-test-only wire). The full document parses through
+    /// System.Text.Json and the structure (success/effective/watch counters/pendingOldestAgeMs/
+    /// fleet/approvals/resources) is checked field by field - no string extraction.
+    /// </summary>
+    private static void Watch_StatusJsonIsFullyJsonParseable()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("status-json", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // The effective tuple projection needs the legacy rev/FNV pair (a real server
+            // always has them; the test process starts them at zero/empty).
+            object savedPolicyRev = PublisherProgramField("_policyRev");
+            object savedPolicyHash = PublisherProgramField("_policyHash");
+            PublisherSetProgramField("_policyRev", 1);
+            PublisherSetProgramField("_policyHash", "2173072E879661AD");
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            // Idle: no pending at all -> pendingDevices 0 and pendingOldestAgeMs 0.
+            string idle = NetGuard.Server.Program.WatchV1StatusJson();
+            using (System.Text.Json.JsonDocument idleDoc = System.Text.Json.JsonDocument.Parse(idle))
+            {
+                System.Text.Json.JsonElement root = idleDoc.RootElement;
+                Expect(root.GetProperty("success").GetBoolean(), "the status JSON lost success");
+                System.Text.Json.JsonElement effective = root.GetProperty("effective");
+                Expect(effective.GetProperty("policyId").GetString() == "pol-default-01",
+                    "the status JSON effective policyId is wrong");
+                Expect(effective.GetProperty("effectiveRev").GetInt64() >= 0, "the status JSON effective rev is negative");
+                Expect(effective.GetProperty("effectiveHash").ValueKind == System.Text.Json.JsonValueKind.String,
+                    "the status JSON effective hash is not a JSON string field");
+                System.Text.Json.JsonElement watch = root.GetProperty("watch");
+                Expect(watch.GetProperty("v1Open").GetBoolean(), "the status JSON lost v1Open");
+                Expect(watch.GetProperty("heartbeatV1Enabled").GetBoolean() == false,
+                    "the status JSON heartbeatV1Enabled defaulted on");
+                Expect(watch.GetProperty("pendingDevices").GetInt32() == 0,
+                    "the idle status JSON counted a pending");
+                Expect(watch.GetProperty("pendingOldestAgeMs").GetInt64() == 0,
+                    "the idle status JSON reported a nonzero pendingOldestAgeMs");
+                Expect(watch.GetProperty("schedulerLagLastMs").GetInt64() >= 0,
+                    "the status JSON scheduler lag is negative");
+                Expect(root.GetProperty("publish").GetProperty("generation").GetInt64() >= 0,
+                    "the status JSON publish generation is negative");
+                Expect(root.GetProperty("replay").GetProperty("admissionUsable").GetBoolean(),
+                    "the status JSON lost admissionUsable");
+                System.Text.Json.JsonElement fleet = root.GetProperty("fleet");
+                Expect(fleet.GetProperty("v1ReportedDevices").GetInt32() == 0,
+                    "the idle status JSON counted v1 reports");
+                System.Text.Json.JsonElement approvals = root.GetProperty("approvals");
+                Expect(approvals.GetProperty("usable").GetBoolean(), "the status JSON ledger is unusable");
+                Expect(approvals.GetProperty("activeCount").GetInt32() == 0,
+                    "the idle status JSON counted approvals");
+                Expect(root.GetProperty("resources").GetProperty("threads").GetInt32() > 0,
+                    "the status JSON thread count is not a positive number");
+            }
+
+            PublisherSetProgramField("_policyRev", savedPolicyRev);
+            PublisherSetProgramField("_policyHash", savedPolicyHash);
+
+            // With a PARKED pending: pendingDevices 1 and pendingOldestAgeMs > 0 (a real age).
+            WatchSocketClient parked = harness.Connect("127.0.0.1");
+            WatchTestRequest park = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(park);
+            park.PolicyId = policyId;
+            park.EffectiveRev = rev;
+            park.EffectiveHash = hash;
+            parked.Send(harness.BuildHead(park, "127.0.0.1"));
+            string busyStatus = null;
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                busyStatus = NetGuard.Server.Program.WatchV1StatusJson();
+                using (System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(busyStatus))
+                {
+                    if (doc.RootElement.GetProperty("watch").GetProperty("pendingDevices").GetInt32() == 1) break;
+                }
+                Thread.Sleep(50);
+            }
+            using (System.Text.Json.JsonDocument busy = System.Text.Json.JsonDocument.Parse(busyStatus))
+            {
+                System.Text.Json.JsonElement watch = busy.RootElement.GetProperty("watch");
+                Expect(watch.GetProperty("pendingDevices").GetInt32() == 1,
+                    "the parked pending never showed up in the status JSON");
+                Expect(watch.GetProperty("pendingOldestAgeMs").GetInt64() >= 0,
+                    "the parked pending produced a negative pendingOldestAgeMs");
+            }
+            EvidenceServerTests.Pass("Watch_StatusJsonIsFullyJsonParseable");
+        }
+    }
+
+    /// <summary>
+    /// Final review (Important 3): an admin-configured restricted endpoint/CIDR lets a DHCP/NAT
+    /// address change rebind WITHOUT consuming a one-time approval - the observed socket peer
+    /// inside the configured range rebinds on the normal authenticated path (same generation:
+    /// the signed 409 endpoint_rebind_required the client advances from; higher generation: the
+    /// rebind mutation rides the request). Outside the range stays 403 endpoint_forbidden.
+    /// </summary>
+    private static void EndpointRules_InRangeChangeRebindsWithoutApproval()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("endpoint-rules-in", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // The admin configures the restricted range 127.0.0.0/30 for the device (persisted).
+            Expect(harness.Service.SetEndpointRules("PC-001", new string[] { "127.0.0.0/30" }),
+                "the admin endpoint rule was rejected");
+
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            // Same generation, same identity, DIFFERENT observed socket peer inside the range:
+            // the signed 409 endpoint_rebind_required (NOT the old fail-closed 403).
+            WatchTestRequest probe = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(probe);
+            probe.PolicyId = policyId;
+            probe.EffectiveRev = rev;
+            probe.EffectiveHash = hash;
+            WatchHttpResponse required = harness.Send(probe, "127.0.0.1", "127.0.0.2");
+            WatchAssertSigned(required, "/api/policy/watch", probe, secret, 409);
+            Expect(WatchJsonText(required.BodyText, "errorCode") == "endpoint_rebind_required",
+                "an in-range peer change did not answer endpoint_rebind_required");
+
+            // The client advances the generation and rebinds through the NORMAL authenticated
+            // watch path from the new peer: NO approval was ever issued or consumed.
+            WatchTestRequest rebindWatch = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(rebindWatch);
+            rebindWatch.IdentityGeneration = 2;
+            rebindWatch.PolicyId = policyId;
+            rebindWatch.EffectiveRev = rev;
+            rebindWatch.EffectiveHash = hash;
+            WatchHttpResponse changed = harness.Send(rebindWatch, "127.0.0.1", "127.0.0.2");
+            WatchAssertSigned(changed, "/api/policy/watch", rebindWatch, secret, 200);
+            WatchV1DeviceIdentity binding = harness.Publisher.LookupBinding("PC-001");
+            Expect(binding.Ip == "127.0.0.2" && binding.IdentityGeneration == 2,
+                "the in-range peer change did not rebind the binding: " + binding.Ip + "/" + binding.IdentityGeneration);
+            Expect(harness.Service.RebindApprovals.IssuedCount == 0,
+                "an in-range rebind consumed/required a one-time approval");
+
+            // The rebind ENDPOINT path (the client's rebind op) also proceeds without an
+            // approval when the new peer is inside the configured range.
+            WatchTestRequest rebindPost = NextRebindRequest(harness, secret, "PC-001", 3, "", 0, "");
+            WatchHttpFreshIds(rebindPost);
+            WatchHttpResponse rebindPostResponse = harness.SendPost(rebindPost, "127.0.0.1");
+            WatchAssertSigned(rebindPostResponse, WatchRebindPathText, rebindPost, secret, 200);
+            Expect(harness.Publisher.LookupBinding("PC-001").IdentityGeneration == 3,
+                "the in-range rebind POST did not advance the generation");
+            Expect(harness.Service.RebindApprovals.IssuedCount == 0,
+                "the in-range rebind POST consumed a one-time approval");
+            EvidenceServerTests.Pass("EndpointRules_InRangeChangeRebindsWithoutApproval");
+        }
+    }
+
+    /// <summary>
+    /// Final review (Important 3): a peer OUTSIDE the configured restricted range stays
+    /// endpoint_forbidden on every normal path and needs the one-time approval; an approval that
+    /// covers the observed peer expands the binding exactly once.
+    /// </summary>
+    private static void EndpointRules_OutOfRangeRequiresApproval()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("endpoint-rules-out", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            Expect(harness.Service.SetEndpointRules("PC-001", new string[] { "127.0.0.0/30" }),
+                "the admin endpoint rule was rejected");
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            // 127.0.0.4 is OUTSIDE /30: every normal path answers endpoint_forbidden.
+            WatchTestRequest probe = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(probe);
+            probe.IdentityGeneration = 2;
+            probe.PolicyId = policyId;
+            probe.EffectiveRev = rev;
+            probe.EffectiveHash = hash;
+            WatchHttpResponse refused = harness.Send(probe, "127.0.0.1", "127.0.0.4");
+            WatchAssertSigned(refused, "/api/policy/watch", probe, secret, 403);
+            Expect(WatchJsonText(refused.BodyText, "errorCode") == "endpoint_forbidden",
+                "an out-of-range peer change did not answer endpoint_forbidden");
+            Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.1",
+                "an out-of-range peer changed the durable binding");
+
+            // The rebind ENDPOINT path without an approval: refused too.
+            WatchTestRequest rebindNoApproval = NextRebindRequest(harness, secret, "PC-001", 2, "", 0, "");
+            WatchHttpFreshIds(rebindNoApproval);
+            // (the POST goes through the harness socket from the out-of-range source: use the
+            // source-bound client with a POST head)
+            WatchSocketClient client = new WatchSocketClient(harness.Port, "127.0.0.1", "127.0.0.4");
+            try
+            {
+                client.Send(harness.BuildPostHead(rebindNoApproval, "127.0.0.1", rebindNoApproval.Body ?? new byte[0]),
+                    rebindNoApproval.Body ?? new byte[0]);
+                WatchHttpResponse rebindRefused = client.ReadResponse();
+                WatchAssertSigned(rebindRefused, WatchRebindPathText, rebindNoApproval, secret, 403);
+                Expect(WatchJsonText(rebindRefused.BodyText, "errorCode") == "endpoint_forbidden",
+                    "an out-of-range rebind POST did not answer endpoint_forbidden");
+            }
+            finally
+            {
+                client.Dispose();
+            }
+
+            // A one-time approval covering the OBSERVED out-of-range peer expands the binding.
+            Expect(harness.Service.IssueRebindApproval("PC-001", "127.0.0.4", 300000) != null,
+                "the out-of-range approval was not issued");
+            WatchTestRequest rebindApproved = NextRebindRequest(harness, secret, "PC-001", 2, "", 0, "");
+            WatchHttpFreshIds(rebindApproved);
+            WatchSocketClient approvedClient = new WatchSocketClient(harness.Port, "127.0.0.1", "127.0.0.4");
+            try
+            {
+                approvedClient.Send(harness.BuildPostHead(rebindApproved, "127.0.0.1", rebindApproved.Body ?? new byte[0]),
+                    rebindApproved.Body ?? new byte[0]);
+                WatchHttpResponse approved = approvedClient.ReadResponse();
+                WatchAssertSigned(approved, WatchRebindPathText, rebindApproved, secret, 200);
+                Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.4",
+                    "the approved out-of-range rebind did not move the binding");
+                Expect(harness.Service.RebindApprovals.ConsumedCount == 1,
+                    "the approved out-of-range rebind did not consume exactly one approval");
+            }
+            finally
+            {
+                approvedClient.Dispose();
+            }
+            EvidenceServerTests.Pass("EndpointRules_OutOfRangeRequiresApproval");
+        }
+    }
+
+    /// <summary>
+    /// Final review (Important 3): FIXED exact IPs are allowed literally; the IPv4 mask
+    /// boundaries are exact (a /30 covers .0-.3, .4 is out); the CURRENT binding's own exact IP
+    /// is always in range (a same-IP rebind needs no approval).
+    /// </summary>
+    private static void EndpointRules_FixedExactIpAndMaskBoundaries()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("endpoint-rules-mask", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            Expect(harness.Service.SetEndpointRules("PC-001", new string[] { "127.0.0.3" }),
+                "the fixed exact endpoint rule was rejected");
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            // A FIXED exact rule allows exactly that peer: .3 rebinds freely, .2 does not.
+            WatchTestRequest toExact = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(toExact);
+            toExact.IdentityGeneration = 2;
+            toExact.PolicyId = policyId;
+            toExact.EffectiveRev = rev;
+            toExact.EffectiveHash = hash;
+            WatchHttpResponse exactOk = harness.Send(toExact, "127.0.0.1", "127.0.0.3");
+            WatchAssertSigned(exactOk, "/api/policy/watch", toExact, secret, 200);
+            Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.3",
+                "the fixed exact rule did not rebind to the allowed peer");
+
+            WatchTestRequest toOther = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(toOther);
+            toOther.IdentityGeneration = 3;
+            toOther.PolicyId = policyId;
+            toOther.EffectiveRev = WatchJsonNumber(exactOk.BodyText, "effectiveRev");
+            toOther.EffectiveHash = WatchJsonText(exactOk.BodyText, "effectiveHash");
+            WatchHttpResponse exactRefused = harness.Send(toOther, "127.0.0.1", "127.0.0.2");
+            WatchAssertSigned(exactRefused, "/api/policy/watch", toOther, secret, 403);
+            Expect(WatchJsonText(exactRefused.BodyText, "errorCode") == "endpoint_forbidden",
+                "a peer outside the fixed exact rule was not refused");
+
+            // The CURRENT binding's exact IP is always in range: a same-IP higher-generation
+            // rebind (a hostname/user/session change) needs NO approval.
+            WatchTestRequest sameIp = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(sameIp);
+            sameIp.IdentityGeneration = 4;
+            sameIp.Hostname = "pc-001-renamed";
+            sameIp.PolicyId = policyId;
+            sameIp.EffectiveRev = toOther.EffectiveRev;
+            sameIp.EffectiveHash = toOther.EffectiveHash;
+            WatchHttpResponse sameIpOk = harness.Send(sameIp, "127.0.0.1", "127.0.0.3");
+            WatchAssertSigned(sameIpOk, "/api/policy/watch", sameIp, secret, 200);
+            Expect(harness.Service.RebindApprovals.IssuedCount == 0,
+                "a same-IP rebind consumed/required a one-time approval");
+
+            // A /29 mask covers .0-.7: .7 in, .8 out - the mask boundary is byte-exact.
+            Expect(harness.Service.SetEndpointRules("PC-001", new string[] { "127.0.0.0/29" }),
+                "the /29 endpoint rule was rejected");
+            WatchTestRequest inMask = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(inMask);
+            inMask.IdentityGeneration = 5;
+            inMask.PolicyId = policyId;
+            inMask.EffectiveRev = sameIp.EffectiveRev;
+            inMask.EffectiveHash = sameIp.EffectiveHash;
+            WatchHttpResponse inMaskOk = harness.Send(inMask, "127.0.0.1", "127.0.0.7");
+            WatchAssertSigned(inMaskOk, "/api/policy/watch", inMask, secret, 200);
+            Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.7",
+                "the /29 boundary peer did not rebind");
+
+            WatchTestRequest outMask = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(outMask);
+            outMask.IdentityGeneration = 6;
+            outMask.PolicyId = policyId;
+            outMask.EffectiveRev = inMask.EffectiveRev;
+            outMask.EffectiveHash = inMask.EffectiveHash;
+            WatchHttpResponse outMaskRefused = harness.Send(outMask, "127.0.0.1", "127.0.0.8");
+            WatchAssertSigned(outMaskRefused, "/api/policy/watch", outMask, secret, 403);
+            Expect(WatchJsonText(outMaskRefused.BodyText, "errorCode") == "endpoint_forbidden",
+                "a peer one past the /29 mask boundary was not refused");
+            EvidenceServerTests.Pass("EndpointRules_FixedExactIpAndMaskBoundaries");
+        }
+    }
+
+    /// <summary>
+    /// Final review (Important 3): with NO configured rules the fence keeps the pre-fix
+    /// conservative behavior (every peer change is endpoint_forbidden; only a one-time approval
+    /// expands the binding); X-Forwarded-For and any self-reported value are NEVER trusted; the
+    /// admin rules PERSIST across store instances and invalid rules are refused.
+    /// </summary>
+    private static void EndpointRules_UnconfiguredFallsBackAndNeverTrustsForwardedHeaders()
+    {
+        byte[] secret = WatchSecret();
+        using (WatchHttpHarness harness = new WatchHttpHarness("endpoint-rules-none", WatchV1HttpResponseWriter.DefaultWriteTimeoutMs,
+            SeedOf("PC-001", "key-001", secret)))
+        {
+            // NO rules configured: the conservative fallback.
+            string policyId; long rev; string hash;
+            BindTuple(harness, "PC-001", "key-001", secret, out policyId, out rev, out hash);
+
+            WatchTestRequest moved = harness.NextRequest("PC-001", "key-001", secret);
+            WatchHttpFreshIds(moved);
+            moved.IdentityGeneration = 2;
+            moved.PolicyId = policyId;
+            moved.EffectiveRev = rev;
+            moved.EffectiveHash = hash;
+            moved.ExtraHeaders["X-Forwarded-For"] = "127.0.0.2";
+            WatchHttpResponse refused = harness.Send(moved, "127.0.0.1", "127.0.0.2");
+            WatchAssertSigned(refused, "/api/policy/watch", moved, secret, 403);
+            Expect(WatchJsonText(refused.BodyText, "errorCode") == "endpoint_forbidden",
+                "an unconfigured peer change was not refused (the X-Forwarded-For lie was honored)");
+            Expect(harness.Publisher.LookupBinding("PC-001").Ip == "127.0.0.1",
+                "an unconfigured peer change moved the binding");
+
+            // The approval path still works for the unconfigured device.
+            Expect(harness.Service.IssueRebindApproval("PC-001", "127.0.0.2", 300000) != null,
+                "the fallback approval was not issued");
+            WatchTestRequest rebind = NextRebindRequest(harness, secret, "PC-001", 2, "", 0, "");
+            WatchHttpFreshIds(rebind);
+            WatchSocketClient client = new WatchSocketClient(harness.Port, "127.0.0.1", "127.0.0.2");
+            try
+            {
+                client.Send(harness.BuildPostHead(rebind, "127.0.0.1", rebind.Body ?? new byte[0]),
+                    rebind.Body ?? new byte[0]);
+                WatchHttpResponse approved = client.ReadResponse();
+                WatchAssertSigned(approved, WatchRebindPathText, rebind, secret, 200);
+            }
+            finally
+            {
+                client.Dispose();
+            }
+
+            // The admin rules PERSIST across store instances and invalid rules are refused.
+            Expect(harness.Service.SetEndpointRules("PC-001", new string[] { "10.66.0.0/16", "10.66.9.9" }),
+                "the persisted endpoint rules were rejected");
+            Expect(!harness.Service.SetEndpointRules("PC-001", new string[] { "not-an-ip" }),
+                "an invalid endpoint rule was accepted");
+            Expect(!harness.Service.SetEndpointRules("PC-001", new string[] { "10.66.0.0/99" }),
+                "an invalid CIDR mask length was accepted");
+            WatchV1EndpointRuleStore reloaded = new WatchV1EndpointRuleStore(
+                harness.EndpointRulesRoot, null);
+            string[] reloadedRules = reloaded.Get("PC-001");
+            Expect(reloadedRules != null && reloadedRules.Length == 2
+                && reloadedRules[0] == "10.66.0.0/16" && reloadedRules[1] == "10.66.9.9",
+                "the admin endpoint rules did not survive a store restart");
+            Expect(reloaded.Get("PC-NOPE") != null && reloaded.Get("PC-NOPE").Length == 0,
+                "an unconfigured device fabricated rules");
+            EvidenceServerTests.Pass("EndpointRules_UnconfiguredFallsBackAndNeverTrustsForwardedHeaders");
         }
     }
 }

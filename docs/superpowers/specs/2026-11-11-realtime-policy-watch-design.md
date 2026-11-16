@@ -94,10 +94,12 @@
 
 1. generation 低于已保存值：返回签名 409 `stale_identity`，不改绑定、不注册 pending。
 2. generation 相同、规范化声明身份和 RemoteEndPoint 均相同：幂等继续；进程更换 clientWatchId 不改变 revision。
-3. generation 相同、声明身份相同但 RemoteEndPoint 不同：若新对端仍落入既有 CIDR，返回签名 409 `endpoint_rebind_required` 且 body 带观察到的 remoteEndpointIp，不改绑定；固定绑定不匹配则返回 403 `endpoint_forbidden`。
+3. generation 相同、声明身份相同但 RemoteEndPoint 不同：若新对端仍落入**既有精确 IP 或管理员配置的受限 endpoint/CIDR**（仅以 socket RemoteEndPoint 判定，自报 IP 与代理头无效），返回签名 409 `endpoint_rebind_required`（固定错误 body；客户端本地进入 identity-pending 并递增 generation 后重试），不改绑定；固定绑定不匹配则返回 403 `endpoint_forbidden`。
 4. generation 相同但声明身份不同：返回签名 409 `identity_conflict`，禁止旧请求把设备切回另一身份。
-5. generation 更高：仅允许动态 user/session/logon 或现有 endpoint 规则内的变化；执行第 5.3 节 rebind mutation。固定资产绑定扩张必须先走 re-registration。
+5. generation 更高：仅允许动态 user/session/logon 或**既有 endpoint 规则内**（既有精确 IP 或管理员受限 CIDR，同样仅按 socket 对端判定）的变化；执行第 5.3 节 rebind mutation。固定资产绑定扩张（对端超出规则）必须先走 re-registration 的一次性批准。
 6. 本地重装导致 generation 或高水位丢失时，只能通过安全 provisioning 或带单次登记批准的认证 re-registration 重建基线，不能由普通 Watch 重置服务端高水位。
+
+管理员受限 endpoint/CIDR（Task 14 final fix wave 落地）：`POST /api/watch/endpoint-rules`（管理员会话专用）为单设备持久化一组受限规则（固定 IP 或 IPv4 CIDR a.b.c.d/len，每设备 ≤16 条，持久化于数据树 `watch-endpoint-rules`）；只有管理员会话能设置，普通认证 Watch/heartbeat/rebind 永远不能扩大；未配置的设备保持保守回退（一切对端变化 403，仅一次性批准可扩张）；新对端在既有精确 IP 或受限规则内且其他身份字段合法时，普通认证路径直接 rebind 且**不消耗一次性批准**（DHCP/NAT 换地址无需逐次审批）；规则匹配仅用观察到的 socket 对端，自报 CIDR 或 X-Forwarded-For 一律无效。
 
 本地发现 endpoint 变化，或收到与当前请求匹配且签名有效的 `endpoint_rebind_required` 后，Service 先进入 identity-pending、递增并持久化 identityGeneration，再以签名 body 中的 remoteEndpointIp 重试。因此 NAT 对端变化也由客户端 generation fencing，迟到的旧 IP 请求不能来回切换绑定。
 
@@ -125,7 +127,7 @@ canonical content 采用第 6.2 节相同的“字段名 + UTF-8 字节长度 + 
 2. 分配 `R = policyGeneration + 1`。动态身份 rebind、认证 re-registration、hostname/IP/部门等匹配输入变化也分配 R；相同内容不是跳过 R 的理由。
 3. 将 R、定义、设备身份绑定/identityGeneration、每设备 effective tuple、legacy 兼容投影、hash 算法版本和 checksum 原子持久化。
 4. 原子替换内存 generation 和投影索引；清理旧解析缓存。
-5. 唤醒 tuple 变化的 waiter。identity rebind、资产绑定变化和吊销必须先取消旧身份 pending，再允许新身份 admission。
+5. 唤醒 tuple 变化的 waiter。identity rebind、资产绑定变化和吊销必须先取消旧身份 pending，再允许新身份 admission。取消发给 pending 的 409/403 必须以 **pending 自身的 request/path/correlation** 构建签名（与吊销的 `device_revoked` 同构）：pending 的客户端以其自身 requestId/nonce/clientWatchId 验签，携带 rebind 请求关联值的取消响应会让 pending 自身验签失败（Task 14 final fix wave 修复）。
 6. 写管理历史与指标。持久化任一步失败都不发布内存状态、不唤醒客户端，管理请求失败。
 
 | 变更路径 | 发布规则 |

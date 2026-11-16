@@ -309,6 +309,8 @@ public sealed class WatchV1RegisterResult
 public sealed class WatchV1RegistryMetrics
 {
     public int PendingDevices;
+    /// <summary>Final fix wave (spec 13): the age of the OLDEST parked pending (ms; 0 when none).</summary>
+    public long PendingOldestAgeMs;
     public int InFlightWrites;
     public long Registered;
     public long ImmediateChanged;
@@ -442,6 +444,20 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
         lock (_sync)
         {
             metrics.PendingDevices = _pendingDevices;
+            // Final fix wave (spec 13): the age of the OLDEST parked pending (0 when none) - a
+            // pending leak becomes visible in /api/watch/status without any device detail.
+            if (_pendings.Count > 0)
+            {
+                long now = _clock.MonotonicMs;
+                long oldest = 0;
+                for (int i = 0; i < _pendings.Count; i++)
+                {
+                    long age = now - _pendings[i].RegisteredMonotonicMs;
+                    if (age > oldest) oldest = age;
+                }
+                if (oldest < 0) oldest = 0;
+                metrics.PendingOldestAgeMs = oldest;
+            }
             metrics.InFlightWrites = _completing.Count;
             metrics.Registered = _registered;
             metrics.ImmediateChanged = _immediateChanged;
@@ -818,6 +834,40 @@ public sealed class WatchV1Registry : IWatchV1PublishObserver
             _completing.Add(pending);
         }
         WatchV1Response response = _responses.BuildError(pending.Request, 403, "device_revoked", 0L);
+        StartWrite(pending, response);
+        return 1;
+    }
+
+    /// <summary>
+    /// Final fix wave (final review Important 1): cancel the device's pending with a signed 409
+    /// stale_identity built from the PENDING'S OWN request, path and correlation values - exactly
+    /// like CancelDeviceRevoked. The pending's client validates every response against its own
+    /// requestId/nonce/clientWatchId/path, so a rebind-correlated 409 (the old
+    /// CancelDevice(deviceId, BuildError(rebindRequest, ...)) shape) failed the pending's own
+    /// verification; the pending's own correlation makes the cancellation verifiable for it.
+    /// Called by the rebind flow BEFORE the rebind mutation (spec 5.3: the old identity's pending
+    /// is cancelled first), so the pending never completes with a 200 raced through the wake.
+    /// </summary>
+    public int CancelDeviceStale(string deviceId)
+    {
+        if (deviceId == null) throw new ArgumentNullException("deviceId");
+        long now = _clock.MonotonicMs;
+        WatchV1PendingContext pending;
+        lock (_sync)
+        {
+            DeviceState device;
+            if (!_devices.TryGetValue(deviceId, out device) || device == null || device.Pending == null)
+                return 0;
+            pending = device.Pending;
+            if (!pending.TryBeginCompleting())
+                return 0; // lost to update/timeout/replacement/shutdown: nothing to do
+            pending.SetTerminal(WatchV1WatchTerminal.Revoke);
+            RemoveFromIndexLocked(pending);
+            _revokeCompletions++;
+            pending.SetWriteGuardDeadline(now + ForceCloseAfterMs);
+            _completing.Add(pending);
+        }
+        WatchV1Response response = _responses.BuildError(pending.Request, 409, "stale_identity", 0L);
         StartWrite(pending, response);
         return 1;
     }

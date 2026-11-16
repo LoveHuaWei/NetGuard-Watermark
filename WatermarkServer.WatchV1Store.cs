@@ -2089,6 +2089,41 @@ public sealed class WatchV1RebindApprovalLedger
     /// <summary>A fixed IP or an IPv4 CIDR (a.b.c.d/len, len 0..32).</summary>
     private static bool ValidAllowedEndpoint(string allowedEndpoint)
     {
+        return WatchV1EndpointRule.ValidAllowedEndpoint(allowedEndpoint);
+    }
+
+    /// <summary>True when the allowed endpoint (fixed IP or IPv4 CIDR) covers the observed peer.</summary>
+    private static bool EndpointCovers(string allowedEndpoint, string observedIp)
+    {
+        return WatchV1EndpointRule.Covers(allowedEndpoint, observedIp);
+    }
+}
+
+// ============================================================================
+// Task 14 final fix wave: the admin-configured restricted endpoint rules (spec
+// 5.1 rule 3 / 11.1). The CIDR validation and matching logic is EXTRACTED from
+// the rebind approval ledger (one implementation, two consumers): a DHCP/NAT
+// address change inside the ADMIN-configured restricted range rebinds on the
+// normal authenticated path WITHOUT consuming a one-time approval; outside the
+// range stays endpoint_forbidden and needs the approval flow. Only the OBSERVED
+// socket RemoteEndPoint is ever matched - a self-reported IP or X-Forwarded-For
+// is never read. Normal Watch can NEVER expand the rules: they are set only
+// through the admin route and persisted in the data tree.
+//
+// Shared source contract: C# 3 / .NET Framework 3.5 and .NET 8. No
+// Task/async/await, no System.Text.Json, no post-.NET-3.5 APIs.
+// ============================================================================
+
+/// <summary>
+/// One endpoint rule: a fixed IP (exact match) or an IPv4 CIDR (a.b.c.d/len, len 0..32).
+/// The single validation/matching implementation shared by the rebind approval ledger
+/// (one-time expansions) and the admin-configured device endpoint rules.
+/// </summary>
+public static class WatchV1EndpointRule
+{
+    /// <summary>A fixed IP or an IPv4 CIDR (a.b.c.d/len, len 0..32).</summary>
+    public static bool ValidAllowedEndpoint(string allowedEndpoint)
+    {
         if (allowedEndpoint == null || allowedEndpoint.Length == 0 || allowedEndpoint.Length > 64) return false;
         if (allowedEndpoint.IndexOf(' ') >= 0) return false;
         int slash = allowedEndpoint.IndexOf('/');
@@ -2102,9 +2137,10 @@ public sealed class WatchV1RebindApprovalLedger
         return TryParseIPv4(network, out ignore);
     }
 
-    /// <summary>True when the allowed endpoint (fixed IP or IPv4 CIDR) covers the observed peer.</summary>
-    private static bool EndpointCovers(string allowedEndpoint, string observedIp)
+    /// <summary>True when the rule (fixed IP or IPv4 CIDR) covers the observed socket peer.</summary>
+    public static bool Covers(string allowedEndpoint, string observedIp)
     {
+        if (string.IsNullOrEmpty(allowedEndpoint) || string.IsNullOrEmpty(observedIp)) return false;
         if (string.Equals(allowedEndpoint, observedIp, StringComparison.Ordinal)) return true;
         int slash = allowedEndpoint.IndexOf('/');
         if (slash < 0) return false;
@@ -2118,6 +2154,17 @@ public sealed class WatchV1RebindApprovalLedger
         if (length == 0) return true;
         uint mask = length == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> length);
         return (network & mask) == (observed & mask);
+    }
+
+    /// <summary>True when ANY rule covers the observed peer (rules may be null/empty).</summary>
+    public static bool AnyCovers(string[] allowedEndpoints, string observedIp)
+    {
+        if (allowedEndpoints == null || allowedEndpoints.Length == 0) return false;
+        for (int i = 0; i < allowedEndpoints.Length; i++)
+        {
+            if (Covers(allowedEndpoints[i], observedIp)) return true;
+        }
+        return false;
     }
 
     private static bool TryParseIPv4(string text, out uint value)
@@ -2142,5 +2189,148 @@ public sealed class WatchV1RebindApprovalLedger
         }
         value = result;
         return true;
+    }
+}
+
+/// <summary>
+/// The admin-configured per-device restricted endpoint rules (final fix wave): persisted at
+/// &lt;root&gt;\rules.ngepr as one line per device ("E &lt;deviceId&gt; &lt;rule&gt; &lt;rule&gt; ..."),
+/// written atomically (temp + AtomicReplace + directory sync). Devices WITHOUT a configured rule
+/// keep the conservative fallback (every observed peer change is endpoint_forbidden; only a
+/// one-time approval expands the binding). A failed/unloadable store reads as NO rules - never
+/// as permissive. Setting a device with an EMPTY rule set removes its rules.
+/// </summary>
+public sealed class WatchV1EndpointRuleStore
+{
+    private const string RulesFileName = "rules.ngepr";
+    private const string TempSuffix = ".tmp";
+
+    private readonly object _gate = new object();
+    private readonly string _root;
+    private readonly IWatchV1Durability _durability;
+    private readonly Dictionary<string, List<string>> _byDevice =
+        new Dictionary<string, List<string>>(StringComparer.Ordinal);
+    private bool _usable;
+
+    public WatchV1EndpointRuleStore(string rootDirectory, IWatchV1Durability durability)
+    {
+        if (rootDirectory == null || rootDirectory.Length == 0) throw new ArgumentNullException("rootDirectory");
+        _root = rootDirectory;
+        _durability = durability ?? new WatchV1FileDurability();
+        try
+        {
+            _durability.EnsureDirectory(_root);
+            Load();
+            _usable = true;
+        }
+        catch (Exception)
+        {
+            _usable = false;   // reads as NO rules - the conservative fallback
+        }
+    }
+
+    /// <summary>False when the durable state failed to load (reads as no rules - never permissive).</summary>
+    public bool IsUsable { get { lock (_gate) { return _usable; } } }
+
+    /// <summary>The number of devices with configured rules (a low-cardinality ops count).</summary>
+    public int DeviceCount { get { lock (_gate) { return _byDevice.Count; } } }
+
+    /// <summary>
+    /// Replace ONE device's restricted endpoint rules (fixed IPs or IPv4 CIDRs). Every rule is
+    /// validated; ANY invalid rule refuses the whole update (fail closed, nothing persisted).
+    /// An empty rule set removes the device (back to the conservative fallback).
+    /// </summary>
+    public bool Set(string deviceId, string[] allowedEndpoints)
+    {
+        if (!WatchV1Ids.ValidIdentifier(deviceId)) return false;
+        List<string> rules = new List<string>();
+        if (allowedEndpoints != null)
+        {
+            for (int i = 0; i < allowedEndpoints.Length; i++)
+            {
+                string rule = allowedEndpoints[i] == null ? "" : allowedEndpoints[i].Trim();
+                if (rule.Length == 0) continue;
+                if (!WatchV1EndpointRule.ValidAllowedEndpoint(rule)) return false;
+                rules.Add(rule);
+            }
+            if (rules.Count > 16) return false;   // a small per-device bound (admin-configured)
+        }
+        lock (_gate)
+        {
+            if (!_usable) return false;
+            if (rules.Count == 0) _byDevice.Remove(deviceId);
+            else _byDevice[deviceId] = rules;
+            try
+            {
+                PersistLocked();
+                return true;
+            }
+            catch (Exception)
+            {
+                _usable = false;   // the write failed: fail closed for later updates
+                return false;
+            }
+        }
+    }
+
+    /// <summary>The device's configured rules (NEVER null; empty when unset or the store is unusable).</summary>
+    public string[] Get(string deviceId)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return new string[0];
+        lock (_gate)
+        {
+            if (!_usable) return new string[0];
+            List<string> rules;
+            if (!_byDevice.TryGetValue(deviceId, out rules) || rules == null) return new string[0];
+            return rules.ToArray();
+        }
+    }
+
+    private string RulesPath()
+    {
+        return Path.Combine(_root, RulesFileName);
+    }
+
+    private void Load()
+    {
+        string path = RulesPath();
+        if (!File.Exists(path)) return;
+        string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (line.Length == 0) continue;
+            if (line[0] != 'E') throw new FormatException("endpoint rule record is invalid");
+            string[] fields = line.Split(' ');
+            if (fields.Length < 2) throw new FormatException("endpoint rule record fields are invalid");
+            if (!WatchV1Ids.ValidIdentifier(fields[1])) throw new FormatException("endpoint rule deviceId is invalid");
+            List<string> rules = new List<string>(fields.Length - 2);
+            for (int r = 2; r < fields.Length; r++)
+            {
+                if (!WatchV1EndpointRule.ValidAllowedEndpoint(fields[r]))
+                    throw new FormatException("endpoint rule is invalid");
+                rules.Add(fields[r]);
+            }
+            _byDevice[fields[1]] = rules;
+        }
+    }
+
+    /// <summary>ONE atomic full-state write (the rule set is small and admin-rare).</summary>
+    private void PersistLocked()
+    {
+        StringBuilder text = new StringBuilder(256);
+        foreach (KeyValuePair<string, List<string>> pair in _byDevice)
+        {
+            text.Append("E ").Append(pair.Key);
+            for (int i = 0; i < pair.Value.Count; i++)
+            {
+                text.Append(' ').Append(pair.Value[i]);
+            }
+            text.Append('\n');
+        }
+        string tempPath = RulesPath() + TempSuffix;
+        File.WriteAllBytes(tempPath, Encoding.UTF8.GetBytes(text.ToString()));
+        _durability.AtomicReplace(tempPath, RulesPath());
+        _durability.SyncDirectory(_root);
     }
 }
