@@ -306,7 +306,9 @@ HTTP 总超时为 `timeoutMs + 7000 ms`。网络、timeout、5xx、无效签名/
 - `watch_version=1`；
 - `watch_state=ready|identity-pending|revoked`；
 - `watch_policy_id`、`watch_effective_rev`、`watch_effective_hash`；
-- `watch_identity_hash`、`watch_identity_generation`、`watch_cache_seq`、`watch_high_water_rev`；
+- `watch_identity_hash`、`watch_identity_generation`；
+- `watch_username`、`watch_session_id`（Task 14 硬门槛）：明文、本地 HMAC 覆盖，固定位于 `watch_identity_generation` 之后、`watch_cache_seq` 之前；供消费者在本机比较当前用户/会话，writer 的 ready/identity-pending/revoked 三态都必须携带；旧 Guard/Overlay 解析器忽略所有 `watch_` 行，新 reader 严格顺序验签；
+- `watch_cache_seq`、`watch_high_water_rev`；
 - `watch_source=watch|version-poll|rebind|legacy|safe-baseline`。
 
 `watch_identity_hash` 覆盖规范化 device/hostname/user/session/logon 和响应中的 remoteEndpointIp。`cacheSeq` 为本机单调 64 位序号，仅在 ready tuple、状态或身份实际变化时递增；204 和重复写不增加。本地 HMAC 密钥与网络设备密钥分离，ACL 保持 SYSTEM/Administrators 写、普通用户只读。
@@ -315,7 +317,7 @@ HTTP 总超时为 `timeoutMs + 7000 ms`。网络、timeout、5xx、无效签名/
 
 **identity-pending/revoked** 时，不能保留上一用户 KV。Service 写入固定内置 SafeBaseline 的完整 legacy 兼容 KV：水印强制开启、`screenshot_policy=block`、审计和 shot vault 保持开启，其余字段为固定安全默认值；`policy_id=pol-local-safe-baseline`、`policy_rev=0`、`policy_hash` 为空。元数据保留真实 `watch_high_water_rev`、新 identityHash/generation 和对应 watch_state，但 `watch_effective_rev=0`、hash 为空。这样旧 Guard/Overlay 即使忽略所有 `watch_` 行，也只会应用安全基线，不会继承上一用户内容。
 
-新 Guard/Overlay 必须验证本地 HMAC、watch_state、identityHash、cacheSeq 和防回滚；pending/revoked 或身份不匹配时使用同一 SafeBaseline。非活动 session 不修改 HKLM，也不得消费活动用户专属内容。
+新 Guard/Overlay 必须验证本地 HMAC、watch_state、identityHash、cacheSeq 和防回滚，并按 HMAC 覆盖的明文 `watch_username`/`watch_session_id` 与本机规范化的 Environment.UserName/SessionId 比较（Task 14 硬门槛）；pending/revoked、字段缺失或身份不匹配时一律使用同一 SafeBaseline——Service 停机也绝不能让 B 会话应用 A 的 ready KV。`watch_identity_hash` 仍覆盖完整身份/endpoint，消费者不需要重建 remoteEndpointIp。非活动 session 不修改 HKLM，也不得消费活动用户专属内容。
 
 ### 8.4 本机事件与 session 变化
 

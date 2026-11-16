@@ -74,6 +74,12 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Bundle_CacheEventLossRecoversWithinTwoSeconds", "Bundle", Bundle_CacheEventLossRecoversWithinTwoSeconds));
         tests.Add(new TestEntry("Bundle_SharesOneProcessIdentityAcrossPolicyHeartbeatAndAudit", "Bundle",
             Bundle_SharesOneProcessIdentityAcrossPolicyHeartbeatAndAudit));
+        // Task 13 fix round 1 (I1): the capability markers are a BUILD property, not a
+        // mode property - a Legacy start publishes them, so the fresh-bundle activation
+        // order can never circularly wait for Watch mode.
+        tests.Add(new TestEntry("Bundle_PublishesCapabilityMarkerInLegacyMode", "Bundle", Bundle_PublishesCapabilityMarkerInLegacyMode));
+        tests.Add(new TestEntry("Bundle_FreshStartActivationOrderHasNoCircularWait", "Bundle",
+            Bundle_FreshStartActivationOrderHasNoCircularWait));
         return tests;
     }
 
@@ -791,6 +797,162 @@ internal static class WatchV1GuardTests
             };
         }
         return call;
+    }
+
+    // ====== Task 13 fix round 1 (I1): capability markers are mode-independent ======
+
+    /// <summary>
+    /// The shared per-install audit directory the REAL publish paths write into (the test
+    /// process base directory - tests/bin, removed at cleanup).
+    /// </summary>
+    private static string TestAuditDir()
+    {
+        return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audit");
+    }
+
+    /// <summary>Reflection invocation of a private parameterless method (the REAL publish/resolve paths).</summary>
+    private static object Invoke(object target, string name)
+    {
+        Type type = target as Type;
+        object instance = type == null ? target : null;
+        if (type == null) type = target.GetType();
+        MethodInfo method = type.GetMethod(name,
+            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (method == null) throw new MissingMethodException(type.FullName + "." + name);
+        return method.Invoke(instance, null);
+    }
+
+    /// <summary>
+    /// I1: the capability markers are a BUILD property, not a mode property. A Guard/Overlay
+    /// process that starts in LEGACY mode (no v1 wire - a fresh device, an old service, a
+    /// user-mode install) STILL publishes its marker through the REAL production path, so
+    /// publishing a marker never waits for Watch mode and never enables Watch mode by itself.
+    /// </summary>
+    private static void Bundle_PublishesCapabilityMarkerInLegacyMode()
+    {
+        string auditDir = TestAuditDir();
+        try { Directory.Delete(auditDir, true); } catch { }
+        try
+        {
+            // Guard: a Legacy start (no wire) publishes through the REAL Main path order
+            // (resolve -> load -> publish), writing <_appDir>\audit.
+            ResetGuardWatchConsumer();
+            GuardProgram.WatchCacheStoreOverride = new MemoryStore();
+            GuardProgram.ResolveWatchBundleMode();
+            Expect(GuardProgram.WatchBundleMode == WatchV1BundleMode.Legacy,
+                "a no-wire Legacy start resolved a mode other than Legacy");
+            SetField(typeof(GuardProgram), "_appDir", AppDomain.CurrentDomain.BaseDirectory);
+            Invoke(typeof(GuardProgram), "PublishWatchConsumerCapability");
+            Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.GuardComponent),
+                "a Legacy-mode Guard start did not publish its capability marker");
+            GuardProgram.WatchCacheStoreOverride = null;
+
+            // Overlay: the same Legacy start publishes through its REAL ctor path
+            WatermarkForm form = NewOverlayForm();
+            try
+            {
+                form.WatchCacheStoreOverride = new MemoryStore();
+                Invoke(form, "ResolveWatchBundleMode");
+                Expect(form.BundleMode == WatchV1BundleMode.Legacy,
+                    "a no-wire Legacy Overlay start resolved a mode other than Legacy");
+                Invoke(form, "PublishWatchConsumerCapability");
+                Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent),
+                    "a Legacy-mode Overlay start did not publish its capability marker");
+                // publishing a marker never flips the mode by itself (no wire exists yet)
+                Expect(form.BundleMode == WatchV1BundleMode.Legacy,
+                    "publishing the capability marker flipped the bundle mode");
+            }
+            finally
+            {
+                form.Dispose();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(auditDir, true); } catch { }
+        }
+        Console.WriteLine("PASS Bundle_PublishesCapabilityMarkerInLegacyMode");
+    }
+
+    /// <summary>
+    /// I1: the fresh-bundle activation order is acyclic. A FRESH device starts in Legacy
+    /// mode and publishes both markers; only then can the Task 14 enablement flag let the
+    /// Service gate pass (the flag is an INPUT here - the test never writes the production
+    /// HKLM flag); the supervisor's first write is the verified identity-pending wire; the
+    /// NEXT process start resolves Watch over that wire and consumes the baseline, then the
+    /// ready wire. No step ever waits for a later step.
+    /// </summary>
+    private static void Bundle_FreshStartActivationOrderHasNoCircularWait()
+    {
+        string auditDir = TestAuditDir();
+        try { Directory.Delete(auditDir, true); } catch { }
+        try
+        {
+            // (1) FRESH device: no markers and no wire - even with the Task 14 flag
+            // allowed, the Service gate cannot pass yet
+            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                "the Watch gate passed before any consumer ever started");
+
+            // (2) the FIRST Guard/Overlay starts run in LEGACY mode (no wire) and both
+            // publish their markers through the REAL paths - mode-independent
+            ResetGuardWatchConsumer();
+            GuardProgram.WatchCacheStoreOverride = new MemoryStore();
+            GuardProgram.ResolveWatchBundleMode();
+            Expect(GuardProgram.WatchBundleMode == WatchV1BundleMode.Legacy,
+                "the fresh first start did not resolve Legacy mode");
+            SetField(typeof(GuardProgram), "_appDir", AppDomain.CurrentDomain.BaseDirectory);
+            Invoke(typeof(GuardProgram), "PublishWatchConsumerCapability");
+            WatermarkForm form = NewOverlayForm();
+            try
+            {
+                form.WatchCacheStoreOverride = new MemoryStore();
+                Invoke(form, "ResolveWatchBundleMode");
+                Expect(form.BundleMode == WatchV1BundleMode.Legacy,
+                    "the fresh first Overlay start did not resolve Legacy mode");
+                Invoke(form, "PublishWatchConsumerCapability");
+
+                // (3) with the flag allowed (Task 14) the Service gate now passes over the
+                // REALLY published markers - the supervisor starts here and its FIRST write
+                // on the fresh device is the verified identity-pending baseline
+                Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir),
+                    "the Watch gate did not pass after the real Legacy-mode publish + allowed flag");
+                MemoryStore store = new MemoryStore();
+                WritePendingWire(store, Ident("user-a", 1, 100, 5));
+
+                // (4) the NEXT process start resolves Watch over the verified wire and
+                // consumes the pending baseline locally (zero network requests)
+                GuardProgram.WatchCacheStoreOverride = store;
+                GuardProgram.ResolveWatchBundleMode();
+                Expect(GuardProgram.WatchBundleMode == WatchV1BundleMode.Watch,
+                    "the next process start after the wire did not resolve Watch mode");
+                Expect(GuardProgram.RunWatchPolicyTick(),
+                    "the fresh Watch tick did not apply the pending baseline");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "the pending baseline did not apply the SafeBaseline block");
+                form.WatchCacheStoreOverride = store;
+                Invoke(form, "ResolveWatchBundleMode");
+                Expect(form.BundleMode == WatchV1BundleMode.Watch,
+                    "the next Overlay start after the wire did not resolve Watch mode");
+
+                // (5) convergence: the supervisor's ready wire applies to the Watch consumers
+                WriteReadyWire(store, Ident("user-a", 1, 100, 5), "pol-a", 8,
+                    "screenshot_policy=audit\npolicy_rev=8\n");
+                Expect(GuardProgram.RunWatchPolicyTick(),
+                    "the ready wire was not applied after the pending baseline");
+                Expect(GuardScreenshotPolicy() == "audit",
+                    "the ready wire did not replace the SafeBaseline policy");
+            }
+            finally
+            {
+                form.Dispose();
+                GuardProgram.WatchCacheStoreOverride = null;
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(auditDir, true); } catch { }
+        }
+        Console.WriteLine("PASS Bundle_FreshStartActivationOrderHasNoCircularWait");
     }
 
     private static string WatchV1CorrelationSharedId(WatchV1TransportCall call)
