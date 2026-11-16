@@ -159,6 +159,9 @@ namespace NetGuard.Service
             EnsureDataDirs();          // v2.28: 安装目录\data 下的截图/保管库/日志/备份
             ServiceLog.Write("=== NetGuardWatermarkService started (PID " + Process.GetCurrentProcess().Id + ") ===");
             _isRunning = true;
+            // v3.5 Task 13 (spec 10.2): 立即评估一次 full-bundle 门控 (默认 Legacy;
+            // 之后 MaintenanceLoop 的 PolicyPullTick 每 30 秒复查一次)。
+            try { WatchBundleGateTick(); } catch { }
             _workerThread = new Thread(new ThreadStart(WorkerLoop));
             _workerThread.IsBackground = true;
             _workerThread.Start();
@@ -171,9 +174,10 @@ namespace NetGuard.Service
         {
             ServiceLog.Write("=== NetGuardWatermarkService stopping (CLEAN stop) ===");
             _isRunning = false;
-            // v3.5 Task 10 (Watch v1): 默认休眠的 Stop 入口 (supervisor 未 Start 时为空调用);
-            // Task 13 的 bundle 门控开启后, 服务停止必须一并停止 Watch supervisor。
+            // v3.5 Task 10/13 (Watch v1): 默认休眠的 Stop 入口 (supervisor 未 Start 时为空调用);
+            // full-bundle 门控开启时, 服务停止必须一并停止 Watch supervisor 并复位门控闩锁。
             WatchV1ServiceWatch.StopSupervisor();
+            _watchBundleOn = false;
             // v2.18: 用信号 + Join 优雅停机, 不再 Thread.Abort() —— Abort 会把
             // 工作线程从 WaitOne/内核调用中硬撕裂, 注册表句柄/令牌可能停在
             // 不一致状态; 且 .NET 2.0+ 已弃用。工作线程每轮都检查 _isRunning
@@ -190,6 +194,39 @@ namespace NetGuard.Service
         }
 
         private DateTime _lastPolicyPull = DateTime.MinValue;
+
+        // ── v3.5 Task 13 (spec 10.2): the Service-side full-bundle Watch gate ──
+        // One-way latch: once the bundle gate passes, the supervisor owns the
+        // policy network until the service stops (no flapping between pulls);
+        // default Legacy, re-evaluated at most every 30 s.
+        private static bool _watchBundleOn = false;
+        private static DateTime _lastWatchGateEval = DateTime.MinValue;
+
+        /// <summary>
+        /// v3.5 Task 13 (spec 10.2): the full-bundle Watch gate tick. True while the
+        /// Watch bundle owns the policy network (the supervisor runs; the legacy
+        /// 30-second PolicyPullTick stays off). Default Legacy; the gate re-evaluates
+        /// at most every 30 s (both consumer markers only exist after Guard/Overlay
+        /// once ran with the Watch consumer) and latches Watch ON until the service
+        /// stops. NEVER sets the enablement flag itself: Task 14 provisioning owns
+        /// the controlled enablement.
+        /// </summary>
+        private static bool WatchBundleGateTick()
+        {
+            if (_watchBundleOn) return true;
+            if ((DateTime.Now - _lastWatchGateEval).TotalSeconds < 30) return false;
+            _lastWatchGateEval = DateTime.Now;
+            try
+            {
+                if (!WatchV1ServiceBundleGate.EvaluateFromMachine(AppDomain.CurrentDomain.BaseDirectory)) return false;
+            }
+            catch { return false; }
+            // 启动失败不闩锁: 门控 30 秒后重试; 闩锁只在 supervisor 真正运行后生效。
+            if (!WatchV1ServiceWatch.StartSupervisor()) return false;
+            _watchBundleOn = true;
+            ServiceLog.Write("[WatchV1] full-bundle gate passed: supervisor owns the policy network; the legacy 30 s pull is disabled");
+            return true;
+        }
 
         // ── v2.19 截图存证保管库 (SYSTEM 独占) ──
         private DateTime _lastVaultMove = DateTime.MinValue;
@@ -212,11 +249,15 @@ namespace NetGuard.Service
         ///   每 30 秒 GET /api/policy (免认证 KV 文本), 以 HMAC-SHA256 签名后写入
         ///   HKLM\SOFTWARE\NetGuard\PolicyCache (普通用户只读)。
         /// Overlay/Guard 启动与运行期只读注册表, 策略文件彻底退役。
+        /// v3.5 Task 13 (spec 10.2): Watch bundle 模式下本拉取彻底让位 —— Service 的
+        /// Watch supervisor 独占策略网络与 HKLM\SOFTWARE\NetGuard\PolicyCache, 旧 30 秒
+        /// 拉取不再写同一个值 (两条通道并发写同一单值会互相覆盖 cacheSeq/防回滚)。
         /// </summary>
         private void PolicyPullTick()
         {
             try
             {
+                if (WatchBundleGateTick()) return;   // Task 13: Watch bundle owns the policy network exclusively
                 if ((DateTime.Now - _lastPolicyPull).TotalSeconds < 30) return;
                 _lastPolicyPull = DateTime.Now;
 
@@ -2007,45 +2048,12 @@ namespace NetGuard.Service
     }
 
     /// <summary>
-    /// Task 8 (Watch v1): HKLM 签名策略缓存的注册表持久层。
-    /// 与旧 30 秒拉取路径写入同一个单值 HKLM\SOFTWARE\NetGuard\PolicyCache:
-    /// Load 一次只读打开, Save 一次 SetValue 原子写整条 wire (崩溃不可能撕裂),
-    /// 普通用户对 HKLM 只读。Wire 为 LF-only UTF-8 文本, REG_SZ 原样无损存取。
+    /// Task 8 (Watch v1): HKLM 签名策略缓存的注册表持久层 —— Task 13 移动到共享源
+    /// WatermarkClient.PolicyCacheV1.cs (WatchV1RegistryPolicyCacheStore), Guard/
+    /// Overlay 与 Service 共用同一实现; 语义逐字节不变 (单值原子读写, 崩溃不可能
+    /// 撕裂 wire, 普通用户对 HKLM 只读, Fix I2 读失败传播不静默 rebase)。
     /// 真实 HKLM ACL 的现场验证在 Task 15。
-    /// Fix I2: Load 的 null 只表示键/值真的不存在; 读异常向 writer 传播,
-    /// 绝不伪装成"无基线"导致 writer 静默 rebase 而丢失可信高水位。
     /// </summary>
-    public sealed class WatchV1RegistryPolicyCacheStore : IWatchV1PolicyCacheStore
-    {
-        public const string ValueName = "PolicyCache";
-
-        public string Load()
-        {
-            // Fix I2: null 只表示键/值真不存在。读失败 (安全/IO 异常) 与
-            // 非 REG_SZ 的损坏值都向上抛出, 由 writer 失败关闭而不是 rebase。
-            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
-            {
-                if (k == null) return null;
-                object raw = k.GetValue(ValueName);
-                if (raw == null) return null;
-                string text = raw as string;
-                if (text == null)
-                    throw new InvalidOperationException("HKLM\\" + NgStorage.RegistryKeyPath + "\\" + ValueName + " is not a REG_SZ policy cache value");
-                return text;
-            }
-        }
-
-        public void Save(string wire)
-        {
-            if (wire == null) throw new ArgumentNullException("wire");
-            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(NgStorage.RegistryKeyPath))
-            {
-                if (k == null)
-                    throw new InvalidOperationException("cannot open HKLM\\" + NgStorage.RegistryKeyPath + " for writing");
-                k.SetValue(ValueName, wire, Microsoft.Win32.RegistryValueKind.String);
-            }
-        }
-    }
 
     /// <summary>
     /// Task 8 (Watch v1): SYSTEM 服务的签名本地策略缓存接线 —— 本任务默认休眠,
@@ -2103,12 +2111,13 @@ namespace NetGuard.Service
     }
 
     /// <summary>
-    /// v3.5 Task 10 (Watch v1): the DORMANT supervisor wiring. NOTHING in
-    /// OnStart/MaintenanceLoop/OnSessionChange starts the supervisor: the legacy
-    /// 30-second PolicyPullTick keeps exclusively owning HKLM\SOFTWARE\NetGuard
-    /// \PolicyCache until Task 13's full-bundle gate calls
-    /// StartWatchV1Supervisor()/StopWatchV1Supervisor(). Real provisioning
-    /// (Task 14) must exist before that gate can ever turn on.
+    /// v3.5 Task 10/13 (Watch v1): the DORMANT supervisor wiring. NOTHING in
+    /// OnStart/MaintenanceLoop/OnSessionChange starts the supervisor until the
+    /// Task 13 full-bundle gate (WatchV1ServiceBundleGate + WatchBundleGateTick)
+    /// passes: the controlled enablement flag AND BOTH consumer markers. Until
+    /// then the legacy 30-second PolicyPullTick keeps exclusively owning
+    /// HKLM\SOFTWARE\NetGuard\PolicyCache. Real provisioning (Task 14) must
+    /// exist before that gate can ever turn on.
     /// </summary>
     internal static class WatchV1ServiceWatch
     {
@@ -2129,14 +2138,20 @@ namespace NetGuard.Service
         }
 
         /// <summary>
-        /// Builds the supervisor over the production identity source/store, the
-        /// provisioned-credential provider, the signed local cache (with the hint
-        /// event), the real APM transport and the trusted-time recovery. The identity
-        /// source's deviceId comes from the CURRENT provisioned credential ("" while
-        /// unprovisioned - the supervisor never fabricates a v1 request then);
+        /// The full-bundle production composition (spec 5.1/8.1; Task 11 fix round 1 I2):
+        /// exactly ONE WatchV1ProcessIdentity for the whole Service process, threaded
+        /// through the ONE production transport factory into the supervisor (the policy
+        /// channel), the heartbeat reporter and every later authenticated channel (the
+        /// audit upload) - one clientWatchId, one globally increasing requestSeq
+        /// (requestId/nonce stay per attempt), while each channel keeps its OWN single
+        /// in-flight attempt and its OWN AbortCurrent (the channels never abort each
+        /// other). CreateBundle NEVER Start()s anything: no HKLM write happens here,
+        /// so the Task 13 bundle test can drive the REAL construction path.
+        /// The identity source's deviceId comes from the CURRENT provisioned credential
+        /// ("" while unprovisioned - the supervisor never fabricates a v1 request then);
         /// reprovisioning that changes the deviceId is Task 14's flow.
         /// </summary>
-        internal static WatchV1Supervisor CreateSupervisor()
+        internal static WatchV1ServiceBundle CreateBundle()
         {
             string deviceId = "";
             try
@@ -2156,42 +2171,73 @@ namespace NetGuard.Service
             config.WatchTimeoutMs = 28000;   // spec 6.1: the watch long-poll timeout, default 28000
             config.AllowLegacyInitial = false;   // Task 13/14 own the allowLegacy migration decision
             config.ExplicitLegacy = false;      // Task 13's bundle gate owns the explicit legacy mode
+
+            // exactly ONE process identity + ONE production transport factory for the
+            // whole Service process (Task 11 fix round 1 I2 / review N1)
+            WatchV1ProcessIdentity process = new WatchV1ProcessIdentity();
+            WatchV1UptimeClock uptime = new WatchV1UptimeClock();
+            WatchV1TimeRecovery time = new WatchV1TimeRecovery(uptime, new WatchV1RegistryTimeStore());
+            WatchV1ServiceTransportFactory factory =
+                new WatchV1ServiceTransportFactory(new WatchV1UtcWallClock(), time, process);
+
             WatchV1PolicyEvent policyEvent = WatchV1ServicePolicyCache.CreateServicePolicyEvent();
             WatchV1CacheWriter writer = policyEvent != null
                 ? WatchV1ServicePolicyCache.CreateWriter(policyEvent)
                 : WatchV1ServicePolicyCache.CreateWriter();   // no event: consumers poll every 2 s
-            WatchV1UptimeClock uptime = new WatchV1UptimeClock();
-            WatchV1TimeRecovery time = new WatchV1TimeRecovery(uptime, new WatchV1RegistryTimeStore());
-            return new WatchV1Supervisor(
+            IWatchV1CredentialProvider credentials = new WatchV1CredentialProvider();
+            WatchV1ServiceSupervisorLog log = new WatchV1ServiceSupervisorLog();
+
+            WatchV1Supervisor supervisor = new WatchV1Supervisor(
                 config,
                 new WatchV1ConsoleIdentitySource(deviceId),
                 new WatchV1RegistryIdentityStore(),
-                new WatchV1CredentialProvider(),
-                new WatchV1ServiceTransportFactory(new WatchV1UtcWallClock(), time),
+                credentials,
+                factory,
                 writer,
                 WatchV1ServicePolicyCache.CreateReader(),
                 uptime,
                 new WatchV1SystemRandomSource(),
                 new WatchV1TimerSchedulerFactory(),
-                new WatchV1ServiceSupervisorLog());
+                log);
+
+            // the reporter shares the SAME factory/identity and its OWN scheduler;
+            // attached BEFORE Start so the Task 13 gate wires supervisor + reporter
+            // together (the first engaged push arms the startup beat)
+            WatchV1HeartbeatReporter reporter = new WatchV1HeartbeatReporter(
+                supervisor,
+                config.UrlBase,
+                factory,
+                credentials,
+                WatchV1ServicePolicyCache.CreateReader(),
+                uptime,
+                new WatchV1SystemRandomSource(),
+                new WatchV1TimerSchedulerFactory(),
+                log);
+            supervisor.AttachHeartbeatReporter(reporter);
+
+            return new WatchV1ServiceBundle(process, factory, supervisor, reporter);
         }
 
-        /// <summary>The Task 13 full-bundle gate entry: starts the supervisor (idempotent).</summary>
-        internal static void StartSupervisor()
+        /// <summary>The Task 13 full-bundle gate entry: starts the supervisor (idempotent).
+        /// Returns true only when a supervisor is actually running (a Start failure is
+        /// logged here and retried by the gate's next evaluation).</summary>
+        internal static bool StartSupervisor()
         {
             lock (_startGate)
             {
-                if (_supervisor != null) return;
+                if (_supervisor != null) return true;
                 try
                 {
-                    WatchV1Supervisor supervisor = CreateSupervisor();
-                    supervisor.Start();
-                    _supervisor = supervisor;
+                    WatchV1ServiceBundle bundle = CreateBundle();
+                    bundle.Supervisor.Start();
+                    _supervisor = bundle.Supervisor;
                     ServiceLog.Write("[WatchV1] supervisor started (full-bundle gate)");
+                    return true;
                 }
                 catch (Exception ex)
                 {
                     ServiceLog.Write("[WatchV1] supervisor start failed: " + ex.Message);
+                    return false;
                 }
             }
         }
@@ -2211,25 +2257,119 @@ namespace NetGuard.Service
     }
 
     /// <summary>
-    /// v3.5 Task 10 (Watch v1): builds the real .NET 3.5 APM transport for a
+    /// The full-bundle production composition (Task 13): ONE process identity and
+    /// ONE production transport factory threaded through the supervisor (policy),
+    /// the heartbeat reporter and the later audit channel. Internal so the guard
+    /// test bundle can drive the REAL construction path (never a Start).
+    /// </summary>
+    internal sealed class WatchV1ServiceBundle
+    {
+        internal readonly WatchV1ProcessIdentity Process;
+        internal readonly WatchV1ServiceTransportFactory TransportFactory;
+        internal readonly WatchV1Supervisor Supervisor;
+        internal readonly WatchV1HeartbeatReporter HeartbeatReporter;
+
+        internal WatchV1ServiceBundle(WatchV1ProcessIdentity process,
+            WatchV1ServiceTransportFactory transportFactory, WatchV1Supervisor supervisor,
+            WatchV1HeartbeatReporter heartbeatReporter)
+        {
+            if (process == null) throw new ArgumentNullException("process");
+            if (transportFactory == null) throw new ArgumentNullException("transportFactory");
+            if (supervisor == null) throw new ArgumentNullException("supervisor");
+            if (heartbeatReporter == null) throw new ArgumentNullException("heartbeatReporter");
+            Process = process;
+            TransportFactory = transportFactory;
+            Supervisor = supervisor;
+            HeartbeatReporter = heartbeatReporter;
+        }
+    }
+
+    /// <summary>
+    /// v3.5 Task 13 (spec 10.2): the Service-side full-bundle gate. Watch mode
+    /// requires ALL of:
+    ///   1. the controlled enablement flag HKLM\SOFTWARE\NetGuard\
+    ///      WatchV1BundleEnabled == "1" (REG_SZ; SYSTEM/Administrators write;
+    ///      Task 14 provisioning owns setting it - NEVER this code);
+    ///   2. a Watch-consumer Guard capability marker in the shared per-install
+    ///      audit directory;
+    ///   3. a Watch-consumer Overlay marker (this build itself is the
+    ///      Watch-capable Service).
+    /// ANY miss keeps Legacy: the 30-second PolicyPullTick keeps exclusively
+    /// owning the policy network and HKLM\SOFTWARE\NetGuard\PolicyCache, and
+    /// Guard/Overlay keep their old channels (the partial-mix rules of spec 10.2).
+    /// </summary>
+    internal static class WatchV1ServiceBundleGate
+    {
+        public const string EnableValueName = "WatchV1BundleEnabled";
+
+        /// <summary>True only when BOTH consumer markers prove a complete bundle.</summary>
+        public static bool Evaluate(bool enableFlagSet, string auditDir)
+        {
+            if (!enableFlagSet) return false;
+            return WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.GuardComponent)
+                && WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+        }
+
+        /// <summary>Reads the controlled enablement flag (read-only HKLM open; default off).</summary>
+        public static bool IsEnableFlagSet()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(NgStorage.RegistryKeyPath, false))
+                {
+                    if (k == null) return false;
+                    return string.Equals(k.GetValue(EnableValueName) as string, "1", StringComparison.Ordinal);
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>True when the machine's markers + the enable flag allow Watch mode.</summary>
+        public static bool EvaluateFromMachine(string baseDirectory)
+        {
+            string auditDir = null;
+            try
+            {
+                if (!string.IsNullOrEmpty(baseDirectory)) auditDir = Path.Combine(baseDirectory, "audit");
+            }
+            catch (Exception) { auditDir = null; }
+            return Evaluate(IsEnableFlagSet(), auditDir);
+        }
+    }
+
+    /// <summary>
+    /// v3.5 Task 10/13 (Watch v1): builds the real .NET 3.5 APM transport for a
     /// credential. All transports share ONE wall clock and ONE trusted-time
     /// recovery (identity/key rotation never resets the trusted-time high-water).
+    /// Task 13 (Task 11 fix round 1 I2 / review N1): the ONE production
+    /// WatchV1ProcessIdentity of the Service process is threaded through here -
+    /// the supervisor (policy), the heartbeat reporter and the later audit
+    /// channel all create their transports through the SAME factory, so the
+    /// whole Service process carries ONE clientWatchId and ONE globally
+    /// increasing requestSeq while each channel keeps its own single in-flight
+    /// attempt (the server's single-device owner fencing never sees two owners).
     /// </summary>
     internal sealed class WatchV1ServiceTransportFactory : IWatchV1TransportFactory
     {
         private readonly IWatchV1WallClock _wall;
         private readonly WatchV1TimeRecovery _time;
+        private readonly WatchV1ProcessIdentity _process;
 
-        internal WatchV1ServiceTransportFactory(IWatchV1WallClock wall, WatchV1TimeRecovery time)
+        internal WatchV1ServiceTransportFactory(IWatchV1WallClock wall, WatchV1TimeRecovery time,
+            WatchV1ProcessIdentity process)
         {
+            if (wall == null) throw new ArgumentNullException("wall");
+            if (time == null) throw new ArgumentNullException("time");
+            if (process == null) throw new ArgumentNullException("process");
             _wall = wall;
             _time = time;
+            _process = process;
         }
 
         public IWatchV1Transport Create(WatchV1Credential credential)
         {
             return new WatchV1ApmTransport(
-                new WatchV1HttpWebRequestWire(), credential.KeyId, credential.Secret, _wall, _time);
+                new WatchV1HttpWebRequestWire(), credential.KeyId, credential.Secret, _wall, _time, _process);
         }
     }
 

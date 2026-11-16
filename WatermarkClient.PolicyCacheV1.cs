@@ -2,7 +2,11 @@
 // NetGuard Watch v1 signed local policy cache (WatermarkClient.PolicyCacheV1.cs)
 // Task 8 of the realtime policy watch plan: the signed HKLM wire schema, the
 // fixed SafeBaseline, the client-side anti-rollback, cacheSeq, and the local
-// change hint event.
+// change hint event. Task 13 adds the full-bundle consumer gate
+// (WatchV1BundleMode / WatchV1BundleGate), the per-install capability markers
+// (WatchV1ConsumerCapability) and the consumer-side HKLM store
+// (WatchV1RegistryPolicyCacheStore, moved here from WatermarkService.cs so
+// Guard/Overlay compile it without WatermarkService.cs).
 //
 //   WatchV1CacheState          ready | identity-pending | revoked.
 //   WatchV1CacheWriteResult    Written (the wire changed: cacheSeq+1, event
@@ -87,7 +91,8 @@
 //   <business KV lines>
 //   #hmac=<64 lowercase hex>
 //
-// Compiled into WatermarkService.exe and the Watch v1 client test exe
+// Compiled into WatermarkService.exe, WatermarkGuard.exe, WatermarkOverlay.exe
+// and the Watch v1 client/guard test exes
 // (.NET 3.5 / C# 3: no Task/async/await, no System.Text.Json, no HttpClient,
 // no RegistryView, no post-3.5 APIs; System/System.Core only). The real HKLM
 // ACL and the real SYSTEM/normal-user event DACL behaviour are verified
@@ -97,10 +102,12 @@
 
 using System;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 public enum WatchV1CacheState
@@ -857,4 +864,233 @@ public sealed class WatchV1PolicyEvent : IDisposable
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);
+}
+
+// ============================================================================
+// Task 13 (Watch v1): the full-bundle consumer gate (spec 8.3/8.4/10.2).
+//
+//   WatchV1BundleMode           Legacy (the default) | Watch. In Watch mode the
+//                               Service owns the policy network and the
+//                               authenticated heartbeat EXCLUSIVELY; Guard and
+//                               Overlay consume ONLY the signed HKLM cache and
+//                               the local hint event - never their own policy
+//                               HTTP/heartbeat channels.
+//   WatchV1BundleGate           ResolveConsumerMode: a local consumer enters
+//                               Watch mode ONLY over a VERIFIED v1 wire. Only a
+//                               Service whose own bundle gate passed ever
+//                               writes one (watch/version-poll/rebind ready
+//                               writes and the pending/revoked baselines), so
+//                               a verified v1 wire proves the whole bundle -
+//                               controlled enablement flag, Guard marker,
+//                               Overlay marker - was satisfied on the Service
+//                               side. Anything else (an old service's legacy
+//                               wires, a user-mode install with no service, a
+//                               missing or tampered value) stays Legacy and
+//                               keeps the old channels.
+//   WatchV1RegistryPolicyCacheStore  the consumer/Service HKLM persistence for
+//                               the ONE signed wire value (moved here from
+//                               WatermarkService.cs in Task 13 so Guard and
+//                               Overlay compile it without WatermarkService.cs;
+//                               the semantics are byte-identical).
+//   WatchV1ConsumerCapability  the per-install capability markers the Service
+//                               bundle gate reads: a Guard/Overlay build with
+//                               the Watch consumer writes ONE marker file into
+//                               the per-install audit directory (Users-writable,
+//                               created by install.cmd); the Service gate
+//                               requires BOTH markers before it can ever enter
+//                               Watch mode. Old Guard/Overlay builds never
+//                               write them, so a partial bundle stays Legacy.
+// ============================================================================
+
+/// <summary>The full-bundle mode of a local policy consumer (spec 10.2). Default Legacy.</summary>
+public enum WatchV1BundleMode
+{
+    /// <summary>
+    /// The pre-Watch behavior: Guard runs its independent HTTP policy loop, the
+    /// Overlay applies policy through its heartbeat responses, and the legacy
+    /// 30-second Service pull owns HKLM\SOFTWARE\NetGuard\PolicyCache.
+    /// </summary>
+    Legacy = 0,
+
+    /// <summary>
+    /// The Service owns the policy network and the authenticated heartbeat;
+    /// this consumer applies ONLY the verified signed local cache (SafeBaseline
+    /// for identity-pending/revoked and for a non-active session) driven by the
+    /// local hint event plus the fixed 2-second poll - never a network request.
+    /// </summary>
+    Watch = 1
+}
+
+/// <summary>
+/// The consumer-side full-bundle gate (spec 8.3/8.4/10.2). Resolved ONCE at
+/// Guard/Overlay startup; a running process never re-resolves its channels
+/// mid-run (a Service-side rollback keeps the local-only consumption safe: the
+/// tick also consumes legacy wires through the old HMAC verification).
+/// </summary>
+public static class WatchV1BundleGate
+{
+    /// <summary>
+    /// Watch mode ONLY over a VERIFIED v1 wire: the wire's own metadata
+    /// (watch_version=1) plus the local HMAC prove a Watch-capable Service in
+    /// Watch mode wrote it - which proves the Service-side bundle gate (the
+    /// controlled enablement flag AND both consumer markers) had passed. Every
+    /// other local state resolves Legacy and keeps the old channels.
+    /// </summary>
+    public static WatchV1BundleMode ResolveConsumerMode(WatchV1CacheReader reader)
+    {
+        if (reader == null) return WatchV1BundleMode.Legacy;
+        try
+        {
+            WatchV1CacheSnapshot snapshot = reader.ReadVerified();
+            return snapshot != null ? WatchV1BundleMode.Watch : WatchV1BundleMode.Legacy;
+        }
+        catch
+        {
+            return WatchV1BundleMode.Legacy;   // fail closed: a broken cache never enables Watch mode
+        }
+    }
+}
+
+/// <summary>
+/// The ONE signed wire value's HKLM persistence, shared by the Service writer
+/// and the Guard/Overlay consumers (Task 13 moved it here from
+/// WatermarkService.cs so Guard/Overlay compile it without WatermarkService.cs;
+/// the semantics are byte-identical). The path is the literal
+/// SOFTWARE\NetGuard value PolicyCache - exactly where the legacy v2.16 pull
+/// and every old Guard/Overlay already read/write - so a crash can never tear
+/// the wire (ONE single-value read/write) and normal users stay read-only.
+/// </summary>
+public sealed class WatchV1RegistryPolicyCacheStore : IWatchV1PolicyCacheStore
+{
+    public const string ValueName = "PolicyCache";
+
+    public string Load()
+    {
+        // Fix I2 (moved verbatim): null only means the key/value truly does not
+        // exist. A read failure (security/IO) or a non-REG_SZ corrupted value
+        // PROPAGATES - the writer/consumer fails closed instead of silently
+        // rebasing and losing the trusted high-water.
+        using (RegistryKey key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", false))
+        {
+            if (key == null) return null;
+            object raw = key.GetValue(ValueName);
+            if (raw == null) return null;
+            string text = raw as string;
+            if (text == null)
+                throw new InvalidOperationException(
+                    "HKLM\\SOFTWARE\\NetGuard\\" + ValueName + " is not a REG_SZ policy cache value");
+            return text;
+        }
+    }
+
+    public void Save(string wire)
+    {
+        if (wire == null) throw new ArgumentNullException("wire");
+        using (RegistryKey key = Registry.LocalMachine.CreateSubKey("SOFTWARE\\NetGuard"))
+        {
+            if (key == null)
+                throw new InvalidOperationException("cannot open HKLM\\SOFTWARE\\NetGuard for writing");
+            key.SetValue(ValueName, wire, RegistryValueKind.String);
+        }
+    }
+}
+
+/// <summary>
+/// The per-install Watch-consumer capability markers (spec 10.2: the rollout
+/// unit is the DEVICE bundle). A Guard/Overlay build with the Watch consumer
+/// writes ONE marker file into the shared per-install audit directory at
+/// startup (idempotent, best-effort); the Service bundle gate requires BOTH
+/// markers before Watch mode can ever start. The audit directory is the one
+/// install.cmd already grants Users Modify (Guard/Overlay run as normal users
+/// and cannot write HKLM), so no new ACL surface is introduced.
+///
+/// The marker is a compatibility gate, NOT a security boundary: it proves which
+/// consumer BUILDS are installed, never anything about a wire's validity (the
+/// wire stays HMAC-verified regardless), and a missing or deleted marker only
+/// keeps the conservative Legacy mode.
+/// </summary>
+public static class WatchV1ConsumerCapability
+{
+    /// <summary>The capability a Watch-consumer Guard/Overlay build declares (spec 9.1).</summary>
+    public const string Capability = "policyWatchV1";
+
+    /// <summary>The bundle-consumer protocol version carried in every marker.</summary>
+    public const int BundleProtocol = 1;
+
+    public const string GuardComponent = "guard";
+    public const string OverlayComponent = "overlay";
+    public const string GuardMarkerFileName = "watch_v1_guard.cap";
+    public const string OverlayMarkerFileName = "watch_v1_overlay.cap";
+
+    /// <summary>The exact one-line marker text: "policyWatchV1 1 &lt;component&gt;".</summary>
+    public static string MarkerText(string component)
+    {
+        return Capability + " " + BundleProtocol.ToString(CultureInfo.InvariantCulture) + " " + component;
+    }
+
+    /// <summary>The marker file name of a component.</summary>
+    public static string MarkerFileName(string component)
+    {
+        return string.Equals(component, OverlayComponent, StringComparison.Ordinal)
+            ? OverlayMarkerFileName : GuardMarkerFileName;
+    }
+
+    /// <summary>
+    /// True only for the EXACT current marker text (the capability, the bundle
+    /// protocol version and the component all match; trailing CR/LF/space
+    /// from a CRLF write is tolerated). A wrong capability, an older protocol
+    /// version or a wrong component never passes.
+    /// </summary>
+    public static bool IsCapableMarker(string text, string component)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        string normalized = text.TrimEnd('\r', '\n', ' ', '\t');
+        return string.Equals(normalized, MarkerText(component), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Writes the component's marker (idempotent, best-effort: a failure is
+    /// silently ignored - the Service gate just stays Legacy until a later
+    /// startup succeeds). Creates the audit directory when missing.
+    /// </summary>
+    public static void WriteMarker(string auditDir, string component)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(auditDir)) return;
+            if (!Directory.Exists(auditDir)) Directory.CreateDirectory(auditDir);
+            string path = Path.Combine(auditDir, MarkerFileName(component));
+            string want = MarkerText(component) + "\n";
+            try
+            {
+                if (File.Exists(path))
+                {
+                    string current = File.ReadAllText(path, Encoding.UTF8);
+                    if (IsCapableMarker(current, component)) return;   // already published: no rewrite churn
+                }
+            }
+            catch { }
+            File.WriteAllText(path, want, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // best-effort by design: no marker, no Watch mode (conservative)
+        }
+    }
+
+    /// <summary>True when the component's current marker proves a Watch-capable build.</summary>
+    public static bool TryReadMarker(string auditDir, string component)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(auditDir)) return false;
+            string path = Path.Combine(auditDir, MarkerFileName(component));
+            if (!File.Exists(path)) return false;
+            return IsCapableMarker(File.ReadAllText(path, Encoding.UTF8), component);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

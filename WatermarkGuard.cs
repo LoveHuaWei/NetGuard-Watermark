@@ -70,6 +70,110 @@ namespace NetGuard.Guard
         private static DateTime _lastHttpPolicyAt = DateTime.MinValue;
         private static string _appDir = "";
 
+        // ── v3.5 Task 13 (Watch v1): 本地签名缓存消费状态 ──
+        // full-bundle 门控 (spec 10.2), 默认 Legacy: 只有本地存在【验签通过的 v1 wire】
+        // (只有 Service 侧自己的 bundle 门控通过后才可能写出) 才进入 Watch 模式 ——
+        // 此时 Service 独占策略网络与认证心跳, Guard 只消费签名 HKLM 与本机事件,
+        // 绝不启动独立 HTTP 策略拉取 (旧通道整条退役), 也没有 120 秒 HTTP 新鲜优先权。
+        private static WatchV1BundleMode _watchBundleMode = WatchV1BundleMode.Legacy;
+        private static WatchV1CacheReader _watchCacheReader;
+        private static IWatchV1PolicyCacheStore _watchCacheReaderStore;   // 缓存 reader 绑定的持久层实例
+        private static long _watchAppliedCacheSeq = -1;   // 最近一次已应用的 v1 cacheSeq
+        private static string _lastWatchLegacyText = null;  // Watch 模式下最近一次消费的 legacy wire 文本
+        private static volatile bool _httpPolicyLoopStop = false;   // 测试停止栓; 生产永不置位
+        private static int _httpPolicyLoopStarts = 0;
+
+        /// <summary>Task 13: 当前 bundle 模式 (启动时解析一次; 运行期通道决策不再翻转)。</summary>
+        internal static WatchV1BundleMode WatchBundleMode
+        {
+            get { return _watchBundleMode; }
+        }
+
+        /// <summary>Task 13: 策略缓存持久层测试缝 (null = 生产 HKLM 单值)。测试永不写 HKLM。</summary>
+        internal static IWatchV1PolicyCacheStore WatchCacheStoreOverride = null;
+
+        /// <summary>Task 13: 本机提示事件名测试缝 (null = Global\NetGuardPolicyCacheChanged)。</summary>
+        internal static string WatchEventNameOverride = null;
+
+        /// <summary>Task 13: HTTP 策略拉取 URL 测试缝 (null = 生产烘焙服务端)。测试只指向保留测试网段。</summary>
+        internal static string HttpPolicyUrlOverride = null;
+
+        /// <summary>Task 13: 独立 HTTP 策略拉取线程的累计启动次数 (低基数健康指标/测试观测点)。</summary>
+        internal static int HttpPolicyLoopStarts
+        {
+            get { return _httpPolicyLoopStarts; }
+        }
+
+        /// <summary>
+        /// Task 13: 签名缓存验签读取器。本地 HMAC 密钥与 v2.16 旧路径同源派生
+        /// (PolicyHmacKey), 与网络设备密钥严格分离 (spec 11.4)。缓存 reader 绑定
+        /// 当前持久层: 生产 (无测试缝) 只建一次; 测试缝切换持久层时按存储实例重建。
+        /// </summary>
+        private static WatchV1CacheReader WatchCacheReader()
+        {
+            IWatchV1PolicyCacheStore store = WatchCacheStoreOverride != null
+                ? WatchCacheStoreOverride
+                : (_watchCacheReaderStore != null ? _watchCacheReaderStore : new WatchV1RegistryPolicyCacheStore());
+            if (_watchCacheReader == null || !object.ReferenceEquals(_watchCacheReaderStore, store))
+            {
+                _watchCacheReader = new WatchV1CacheReader(store, PolicyHmacKey());
+                _watchCacheReaderStore = store;
+            }
+            return _watchCacheReader;
+        }
+
+        /// <summary>
+        /// Task 13 (spec 10.2): 启动时解析一次 full-bundle 门控。Watch 模式唯一条件是
+        /// 本地存在验签通过的 v1 wire —— 只有 Service 侧 bundle 门控 (受控启用开关 +
+        /// Guard/Overlay 双 capability marker) 通过后它才会写出 v1 wire。其余一切
+        /// (旧服务端的 legacy wire、无服务的用户模式、缺失/篡改值) 一律 Legacy,
+        /// 保留全部旧通道。
+        /// </summary>
+        internal static void ResolveWatchBundleMode()
+        {
+            _watchBundleMode = WatchV1BundleGate.ResolveConsumerMode(WatchCacheReader());
+        }
+
+        /// <summary>
+        /// Task 13: 读取策略缓存 wire (测试缝优先, 生产为 HKLM 单值)。
+        /// </summary>
+        private static string ReadPolicyCacheWire()
+        {
+            if (WatchCacheStoreOverride != null)
+            {
+                try
+                {
+                    string wire = WatchCacheStoreOverride.Load();
+                    return wire == null ? "" : wire;
+                }
+                catch { return ""; }
+            }
+            return ReadHklmPolicyText();
+        }
+
+        /// <summary>Task 13: 本机提示事件名 (生产为 Global\NetGuardPolicyCacheChanged)。internal: 测试事件名一致。</summary>
+        internal static string WatchEventName()
+        {
+            return string.IsNullOrEmpty(WatchEventNameOverride)
+                ? WatchV1PolicyEvent.ProductionName
+                : WatchEventNameOverride;
+        }
+
+        /// <summary>
+        /// Task 13: 发布本 Guard 的 Watch 消费者 capability marker (供 Service 侧
+        /// bundle 门控读取; 旧版 Guard 永远不写, 部分混合永远留在 Legacy)。
+        /// 幂等尽力而为: 写失败只是 Service 侧门控暂时不通过, 保守方向。
+        /// </summary>
+        private static void PublishWatchConsumerCapability()
+        {
+            try
+            {
+                string dir = Path.Combine(_appDir, "audit");
+                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.GuardComponent);
+            }
+            catch { }
+        }
+
         #region Win32 API
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
@@ -304,7 +408,12 @@ namespace NetGuard.Guard
             }
             catch { }
 
+            // v3.5 Task 13 (Watch v1): 先解析 full-bundle 门控再装载策略 —— Watch 模式下
+            // 只消费本地签名缓存 (验签 v1 wire / SafeBaseline), 绝不发网络请求; Legacy
+            // 保持 v2.16 行为不变。随后发布本进程的 capability marker。
+            ResolveWatchBundleMode();
             LoadPolicy();
+            PublishWatchConsumerCapability();
 
             // v2.7c: 审计事件后台落盘线程 (钩子回调只入队, 本线程批量写盘 —— Win7 未响应根因修复)
             Thread auditFlush = new Thread(AuditFlushLoop);
@@ -324,9 +433,9 @@ namespace NetGuard.Guard
             // v2.26: 改为按 deviceId/username 拉取"该终端自己的有效策略"。
             //   TCP 长连在 5000 台规模下会占满服务端线程池, 且只发全网默认配置,
             //   会把定向策略冲掉; 这里改用 HTTP 拉取, 与 Overlay 心跳同源。
-            Thread httpPolicy = new Thread(HttpPolicyLoop);
-            httpPolicy.IsBackground = true;
-            httpPolicy.Start();
+            // v3.5 Task 13 (Watch v1): Watch 模式绝不启动本线程 —— Service 独占策略网络
+            // (spec 10.2), Guard 只消费签名 HKLM 与本机事件。
+            StartHttpPolicyLoop();
 
             // 剪贴板位图防护 (仅 block 策略清空数据; 其余策略绝不碰用户剪贴板)
             // v2.18: 置为 STA —— ScreenVault 经 Clipboard.GetImage() 取证留痕,
@@ -1057,6 +1166,13 @@ namespace NetGuard.Guard
             // 并在 Win7 弹出 "WatermarkGuard.exe 已停止工作" WER 对话框
             try
             {
+                // v3.5 Task 13: Watch 模式只装载本地签名缓存 (验签快照 / SafeBaseline),
+                // 零网络请求; Legacy 模式保持 v2.16 行为 (HKLM 唯一持久层) 不变。
+                if (_watchBundleMode == WatchV1BundleMode.Watch)
+                {
+                    ApplyWatchPolicyInitial();
+                    return;
+                }
                 // v2.16: 策略文件退役 —— 唯一持久层为 HKLM 注册表 (SYSTEM 服务维护)
                 ApplyHklmPolicyCache();
             }
@@ -1068,6 +1184,21 @@ namespace NetGuard.Guard
                         "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] LoadPolicy: " + ex.ToString() + "\r\n", Encoding.UTF8);
                 }
                 catch { }
+            }
+        }
+
+        /// <summary>
+        /// v3.5 Task 13: Watch 模式启动装载 —— 一次验签快照消费。ready 应用业务 KV 并
+        /// 记下 cacheSeq (后续 tick 只消费新 wire); pending/revoked 应用固定 SafeBaseline;
+        /// 验签失败/无 v1 wire 保持默认策略, 由消费循环每 2 秒重试 (零网络请求)。
+        /// </summary>
+        private static void ApplyWatchPolicyInitial()
+        {
+            WatchV1CacheSnapshot snapshot = WatchCacheReader().ReadVerified();
+            if (snapshot != null)
+            {
+                ApplyWatchSnapshot(snapshot);
+                _watchAppliedCacheSeq = snapshot.CacheSeq;
             }
         }
 
@@ -1154,10 +1285,12 @@ namespace NetGuard.Guard
         /// v2.26 Guard 自己的策略拉取: /api/policy 带 deviceId/username,
         /// 服务端按"精确计算机名 > 用户名 > IP > ip: > host:"解析有效策略。
         /// 用户模式下也能拿到定向的 screenshot_policy / shot_vault 设置。
+        /// v3.5 Task 13 (spec 10.2): Watch 模式下本通道整条退役 (HttpPolicyLoopShouldRun
+        /// == false), 只有 Legacy 模式保留旧行为; 线程由 StartHttpPolicyLoop 统一启动。
         /// </summary>
         private static void HttpPolicyLoop()
         {
-            while (true)
+            while (!_httpPolicyLoopStop)
             {
                 try
                 {
@@ -1166,6 +1299,7 @@ namespace NetGuard.Guard
                     string url = "http://" + sip + ":" + sport + "/api/policy?deviceId=" +
                                  Uri.EscapeDataString(Environment.MachineName) +
                                  "&username=" + Uri.EscapeDataString(Environment.UserName);
+                    if (!string.IsNullOrEmpty(HttpPolicyUrlOverride)) url = HttpPolicyUrlOverride;   // 测试缝
                     System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
                     req.Method = "GET";
                     req.Timeout = 5000;
@@ -1186,6 +1320,31 @@ namespace NetGuard.Guard
                 catch { }
                 try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
             }
+        }
+
+        /// <summary>
+        /// v3.5 Task 13 (spec 10.2): 独立 HTTP 策略拉取通道的启动决策。Watch 模式返回
+        /// false —— Service 独占策略网络, Guard 绝不自行拉取, 也不存在"HTTP 策略新鲜
+        /// 120 秒优先于本地缓存"的语义; Legacy 模式保留 v2.26 旧行为。
+        /// </summary>
+        internal static bool HttpPolicyLoopShouldRun()
+        {
+            return _watchBundleMode != WatchV1BundleMode.Watch;
+        }
+
+        /// <summary>
+        /// v3.5 Task 13: Main 的唯一 HTTP 策略拉取启动入口。Watch 模式不创建线程、
+        /// 不发任何请求 (返回 false, HttpPolicyLoopStarts 不变); Legacy 模式启动后台
+        /// 线程并计数。测试通过该入口断言两种模式的通道决策。
+        /// </summary>
+        internal static bool StartHttpPolicyLoop()
+        {
+            if (!HttpPolicyLoopShouldRun()) return false;
+            Thread httpPolicy = new Thread(HttpPolicyLoop);
+            httpPolicy.IsBackground = true;
+            httpPolicy.Start();
+            _httpPolicyLoopStarts++;
+            return true;
         }
 
         // v2.25 工作集回收: Guard 的基线约 30MB (.NET + WinForms/Drawing 程序集),
@@ -1212,6 +1371,13 @@ namespace NetGuard.Guard
 
         private static void PolicyWatchLoop()
         {
+            // v3.5 Task 13 (Watch v1): Watch 模式走本地签名缓存消费循环 (事件提示 + 2 秒轮询,
+            // spec 8.4), 绝不发网络请求; Legacy 模式保持 v2.16/v2.26 行为逐字节不变。
+            if (_watchBundleMode == WatchV1BundleMode.Watch)
+            {
+                WatchCachePollLoop();
+                return;
+            }
             string lastText = null; // v2.16: HKLM 策略文本变化检测
             while (true)
             {
@@ -1237,6 +1403,88 @@ namespace NetGuard.Guard
                 TrimWorkingSetIfLarge(30);   // v2.25: 每 60 秒且占用偏高时归还工作集
                 Thread.Sleep(2000);
             }
+        }
+
+        /// <summary>
+        /// v3.5 Task 13 (spec 8.4): Watch 模式的本地签名缓存消费循环。等待本机提示事件
+        /// (Global\NetGuardPolicyCacheChanged, 只读 SYNCHRONIZE 打开, 消费者绝不 reset),
+        /// WaitOne 超时即 2 秒轮询兜底 —— 事件只是提示, 丢失事件由固定 2 秒轮询补齐,
+        /// 绝不用网络请求补齐; 唤醒后重新读取完整缓存、验签并比较 cacheSeq (spec 8.4)。
+        /// 事件尚不存在 (Service 未启动) 时每次循环重试打开, 期间靠 2 秒轮询工作。
+        /// </summary>
+        private static void WatchCachePollLoop()
+        {
+            WatchV1PolicyEvent hintEvent = null;
+            while (true)
+            {
+                try
+                {
+                    if (hintEvent == null)
+                    {
+                        hintEvent = WatchV1PolicyEvent.TryOpenConsumerEvent(WatchEventName());
+                    }
+                    if (hintEvent != null)
+                    {
+                        hintEvent.WaitOne(WatchV1PolicyEvent.ConsumerPollIntervalMs);   // 提示等待, 2 秒超时兜底
+                    }
+                    else
+                    {
+                        Thread.Sleep(WatchV1PolicyEvent.ConsumerPollIntervalMs);
+                    }
+                    RunWatchPolicyTick();
+                }
+                catch { }
+                TrimWorkingSetIfLarge(30);
+            }
+        }
+
+        /// <summary>
+        /// v3.5 Task 13 (spec 8.3/8.4): Watch 模式的一次本地消费。重新读取完整缓存并验签
+        /// (绝不信任事件内容), 比较 cacheSeq; ready 应用 wire 的业务 KV,
+        /// identity-pending/revoked 应用同一固定 SafeBaseline (上一用户内容绝不残留);
+        /// 任何验签失败一律失败关闭 (保持最后已应用策略)。本地没有 v1 wire 时 (Service 侧
+        /// 回滚到旧版), 沿用旧验签逻辑消费 legacy wire —— 依旧零网络请求。
+        /// 返回 true 表示应用了新的本地缓存内容。internal: guard 测试逐 tick 驱动。
+        /// </summary>
+        internal static bool RunWatchPolicyTick()
+        {
+            if (_watchBundleMode != WatchV1BundleMode.Watch) return false;
+            try
+            {
+                WatchV1CacheSnapshot snapshot = WatchCacheReader().ReadVerified();
+                if (snapshot != null)
+                {
+                    if (snapshot.CacheSeq == _watchAppliedCacheSeq) return false;   // 204/重复写不重放
+                    ApplyWatchSnapshot(snapshot);
+                    _watchAppliedCacheSeq = snapshot.CacheSeq;
+                    return true;
+                }
+                // 没有 v1 wire: 旧服务端的 legacy wire (或空) —— 旧验签消费路径, 依旧零网络
+                string text = ReadPolicyCacheWire();
+                if (string.IsNullOrEmpty(text) || text == _lastWatchLegacyText) return false;
+                _lastWatchLegacyText = text;
+                if (!IsPolicyTextTrusted(text)) return false;
+                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                return true;
+            }
+            catch
+            {
+                return false;   // 消费失败保持最后已应用策略 (失败关闭)
+            }
+        }
+
+        /// <summary>
+        /// v3.5 Task 13 (spec 8.3): 应用一条验签通过的快照。ready 应用完整业务 KV
+        /// (截屏管控策略立即生效 —— 截屏钩子/剪贴板守护循环每轮读取 _screenshotPolicy);
+        /// identity-pending/revoked 应用同一固定 SafeBaseline —— wire 的 KV 块本身即
+        /// 逐字节等于 SafeBaseline (Task 8 冻结契约), 这里仍显式从常量取, 永不信任
+        /// pending/revoked 状态下的 wire 业务内容。
+        /// </summary>
+        private static void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot)
+        {
+            bool ready = snapshot.State == WatchV1CacheState.Ready;
+            string kv = ready ? snapshot.Kv : WatchV1SafeBaseline.KvText;
+            ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
         }
 
         // ════════════════════ 审计事件队列 (overlay 心跳后批量上传服务端) ════════════════════

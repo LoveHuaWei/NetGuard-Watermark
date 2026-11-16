@@ -1663,6 +1663,75 @@ namespace NetGuard.Watermark
         internal Func<string, string> HeartbeatPostOverride = null;   // json → 响应文本; null=失败
         internal Func<string, bool> AuditPostOverride = null;        // json 数组 → 2xx?
         internal string AuditDirOverride = null;                      // 审计目录覆盖
+
+        // ── v3.5 Task 13 (Watch v1): 本地签名缓存消费状态 (spec 8.3/8.4/9.1/10.2) ──
+        // full-bundle 门控默认 Legacy: 只有本地存在【验签通过的 v1 wire】(只有 Service 侧
+        // bundle 门控通过后才写出) 才进入 Watch 模式 —— Service 独占策略网络与认证心跳,
+        // Overlay 不再以心跳应用/覆盖策略, 只由本机 cache/event 驱动 UI 线程重绘;
+        // Task 12 的独立审计上传调度照旧工作, 与策略拉取/心跳互不耦合。
+        private WatchV1BundleMode _bundleMode = WatchV1BundleMode.Legacy;
+        private WatchV1CacheReader _watchCacheReader;
+        private IWatchV1PolicyCacheStore _watchCacheReaderStore;   // 缓存 reader 绑定的持久层实例
+        private long _watchAppliedCacheSeq = -1;       // 最近一次已应用的 v1 cacheSeq
+        private bool _watchAppliedInteractive = true;  // 最近一次应用时的会话活动态
+        private string _lastWatchLegacyText = null;   // Watch 模式下最近一次消费的 legacy wire 文本
+        private Thread _watchCacheThread = null;       // Watch 模式专属: 事件提示 + 2 秒轮询循环
+        private volatile bool _watchCacheLoopRunning = false;
+
+        /// <summary>Task 13: 当前 bundle 模式 (LoadServerConfig 时解析一次; 运行期通道决策不再翻转)。</summary>
+        internal WatchV1BundleMode BundleMode
+        {
+            get { return _bundleMode; }
+            set { _bundleMode = value; }
+        }
+
+        /// <summary>Task 13: 策略缓存持久层测试缝 (null = 生产 HKLM 单值)。测试永不写 HKLM。</summary>
+        internal IWatchV1PolicyCacheStore WatchCacheStoreOverride = null;
+
+        /// <summary>Task 13: 本机提示事件名测试缝 (null = Global\NetGuardPolicyCacheChanged)。</summary>
+        internal string WatchEventNameOverride = null;
+
+        /// <summary>
+        /// Task 13: 签名缓存验签读取器。本地 HMAC 密钥与 v2.15 旧路径同源派生
+        /// (PolicyHmacKey), 与网络设备密钥严格分离 (spec 11.4)。缓存 reader 绑定
+        /// 当前持久层: 生产 (无测试缝) 只建一次; 测试缝切换持久层时按存储实例重建。
+        /// </summary>
+        private WatchV1CacheReader WatchCacheReader()
+        {
+            IWatchV1PolicyCacheStore store = WatchCacheStoreOverride != null
+                ? WatchCacheStoreOverride
+                : (_watchCacheReaderStore != null ? _watchCacheReaderStore : new WatchV1RegistryPolicyCacheStore());
+            if (_watchCacheReader == null || !object.ReferenceEquals(_watchCacheReaderStore, store))
+            {
+                _watchCacheReader = new WatchV1CacheReader(store, PolicyHmacKey());
+                _watchCacheReaderStore = store;
+            }
+            return _watchCacheReader;
+        }
+
+        /// <summary>
+        /// Task 13 (spec 10.2): 启动时解析一次 full-bundle 门控 (验签 v1 wire => Watch,
+        /// 其余一律 Legacy 保留旧通道)。
+        /// </summary>
+        private void ResolveWatchBundleMode()
+        {
+            _bundleMode = WatchV1BundleGate.ResolveConsumerMode(WatchCacheReader());
+        }
+
+        /// <summary>
+        /// Task 13: 发布本 Overlay 的 Watch 消费者 capability marker (供 Service 侧 bundle
+        /// 门控读取; 旧版 Overlay 永远不写)。幂等尽力而为。
+        /// </summary>
+        private void PublishWatchConsumerCapability()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                dir = Path.Combine(dir, "audit");
+                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.OverlayComponent);
+            }
+            catch { }
+        }
         // FIX-B B-1: 全屏帧缓冲复用 + 周期位图(tile)缓存 + 渲染签名短路
         private Bitmap _frameBitmap = null;              // 全屏 ARGB 帧缓冲, 尺寸变化才重建
         private Bitmap _periodBitmap = null;             // 一个周期的平铺位图 (spacingX × 2*spacingY, 可能含超采样)
@@ -1940,6 +2009,12 @@ namespace NetGuard.Watermark
 
             // 4. 读取本地 server_config.txt 配置 + 服务端策略持久化缓存 (断网容灾)
             LoadServerConfig();
+
+            // 4a. v3.5 Task 13 (Watch v1): 发布本 Overlay 的 capability marker; Watch 模式启动
+            //     本地签名缓存消费线程 (事件提示 + 2 秒轮询, 驱动 UI 线程重绘)。Legacy 模式
+            //     不启动该线程 —— 策略继续由心跳响应驱动 (v2.16 行为不变)。
+            PublishWatchConsumerCapability();
+            if (_bundleMode == WatchV1BundleMode.Watch) StartWatchCacheLoop();
 
             // 4b. 由守护看门狗复活拉起时, 首个心跳上报 tamperEvent (服务端控制台告警)
             try
@@ -2422,8 +2497,19 @@ namespace NetGuard.Watermark
                 if (File.Exists(legacySrvCfg)) File.Delete(legacySrvCfg);
             }
             catch { }
-            _lastHklmPolicyText = ReadHklmPolicyText();
-            ApplyHklmPolicyCache();
+            // v3.5 Task 13 (Watch v1): 先解析 full-bundle 门控再装载初始策略 ——
+            // Watch 模式只消费本地签名缓存 (验签快照 / SafeBaseline / 非活动会话冻结基线),
+            // 零网络请求; Legacy 模式保持 v2.16 行为逐字节不变。
+            ResolveWatchBundleMode();
+            if (_bundleMode == WatchV1BundleMode.Watch)
+            {
+                RunWatchCacheTick();   // 初始装载: 验签快照消费 (无新 wire 时为无操作)
+            }
+            else
+            {
+                _lastHklmPolicyText = ReadHklmPolicyText();
+                ApplyHklmPolicyCache();
+            }
         }
 
         /// <summary>
@@ -2957,7 +3043,10 @@ namespace NetGuard.Watermark
                         JsonEsc(Environment.OSVersion.VersionString), _appliedRev, JsonEsc(_appliedHash), _screenshotPolicy, tamperPart,
                         _wdaEffective ? "true" : "false");
                     respText = PostHeartbeat(jsonBody);
-                    if (respText != null) ParseServerConfigResponse(respText);
+                    // v3.5 Task 13 (spec 9.1): Watch 模式心跳只上报在线状态 —— 服务端把
+                    // policyWatchV1 设备的 unsigned/legacy 心跳隔离在兼容命名空间, 响应体
+                    // 绝不能再应用/覆盖本地 Watch cache 策略; 策略只由本机 cache/event 驱动。
+                    if (respText != null && _bundleMode != WatchV1BundleMode.Watch) ParseServerConfigResponse(respText);
                     if (respText != null && _respawned) _respawned = false;
                 }
                 catch
@@ -3863,6 +3952,131 @@ namespace NetGuard.Watermark
                 if (signal == null || !_auditUploadRunning) break;
                 try { signal.WaitOne(AuditQueuePollMs); } catch { }
             }
+        }
+
+        // ══════════ v3.5 Task 13 (Watch v1): 本地签名缓存消费循环 (spec 8.3/8.4) ══════════
+
+        /// <summary>
+        /// Task 13 (spec 8.4): 启动 Watch 模式专属的本地缓存消费线程 (幂等)。事件提示
+        /// (Global\NetGuardPolicyCacheChanged 只读等待, 消费者绝不 reset) + WaitOne 2 秒
+        /// 超时兜底 —— 事件只是提示, 丢失由固定 2 秒轮询补齐, 绝不用网络请求补齐。
+        /// IsBackground=true: 进程退出不被消费线程拖住。
+        /// </summary>
+        private void StartWatchCacheLoop()
+        {
+            if (_watchCacheThread != null) return;
+            _watchCacheLoopRunning = true;
+            Thread loop = new Thread(WatchCacheLoop);
+            loop.IsBackground = true;
+            loop.Name = "watch-cache-consumer";
+            _watchCacheThread = loop;
+            try { loop.Start(); }
+            catch { _watchCacheThread = null; _watchCacheLoopRunning = false; }
+        }
+
+        private void WatchCacheLoop()
+        {
+            WatchV1PolicyEvent hintEvent = null;
+            while (_watchCacheLoopRunning)
+            {
+                try
+                {
+                    if (hintEvent == null)
+                    {
+                        hintEvent = WatchV1PolicyEvent.TryOpenConsumerEvent(WatchEventName());
+                    }
+                    if (hintEvent != null)
+                    {
+                        hintEvent.WaitOne(WatchV1PolicyEvent.ConsumerPollIntervalMs);   // 提示等待, 2 秒超时兜底
+                    }
+                    else
+                    {
+                        Thread.Sleep(WatchV1PolicyEvent.ConsumerPollIntervalMs);
+                    }
+                    RunWatchCacheTick();
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>Task 13: 本机提示事件名 (生产为 Global\NetGuardPolicyCacheChanged)。</summary>
+        private string WatchEventName()
+        {
+            return string.IsNullOrEmpty(WatchEventNameOverride)
+                ? WatchV1PolicyEvent.ProductionName
+                : WatchEventNameOverride;
+        }
+
+        /// <summary>
+        /// Task 13: 读取策略缓存 wire (测试缝优先, 生产为 HKLM 单值)。
+        /// </summary>
+        private string ReadPolicyCacheWire()
+        {
+            if (WatchCacheStoreOverride != null)
+            {
+                try
+                {
+                    string wire = WatchCacheStoreOverride.Load();
+                    return wire == null ? "" : wire;
+                }
+                catch { return ""; }
+            }
+            return ReadHklmPolicyText();
+        }
+
+        /// <summary>
+        /// Task 13 (spec 8.3/8.4): Watch 模式的一次本地消费。唤醒后重新读取完整缓存并验签
+        /// (绝不信任事件内容), 比较 cacheSeq 与会话活动态; ready 且活动会话应用 wire 的业务 KV
+        /// 并封送 UI 线程立即重绘, pending/revoked 或非活动会话应用同一固定 SafeBaseline (上一
+        /// 用户的 badge_pos/emp_id 等绝不残留); 验签失败一律失败关闭 (保持最后已应用内容)。
+        /// 本地没有 v1 wire 时 (Service 侧回滚旧版), 沿用旧验签逻辑消费 legacy wire ——
+        /// 依旧零网络请求。返回 true 表示应用了新的本地缓存内容。
+        /// internal: guard 测试逐 tick 驱动。
+        /// </summary>
+        internal bool RunWatchCacheTick()
+        {
+            if (_bundleMode != WatchV1BundleMode.Watch) return false;
+            try
+            {
+                WatchV1CacheSnapshot snapshot = WatchCacheReader().ReadVerified();
+                if (snapshot != null)
+                {
+                    bool interactive = !_uiSessionLocked;
+                    if (snapshot.CacheSeq == _watchAppliedCacheSeq && interactive == _watchAppliedInteractive)
+                    {
+                        return false;   // 204/重复写不重放; 活动态翻转回来时重新消费
+                    }
+                    ApplyWatchSnapshot(snapshot, interactive);
+                    _watchAppliedCacheSeq = snapshot.CacheSeq;
+                    _watchAppliedInteractive = interactive;
+                    return true;
+                }
+                // 没有 v1 wire: 旧服务端的 legacy wire (或空) —— 旧验签消费路径, 依旧零网络
+                string text = ReadPolicyCacheWire();
+                if (string.IsNullOrEmpty(text) || text == _lastWatchLegacyText) return false;
+                _lastWatchLegacyText = text;
+                if (!IsPolicyTextTrusted(text)) return false;
+                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                return true;
+            }
+            catch
+            {
+                return false;   // 消费失败保持最后已应用内容 (失败关闭)
+            }
+        }
+
+        /// <summary>
+        /// Task 13 (spec 8.3): 应用一条验签通过的快照。ready 且活动会话应用完整业务 KV;
+        /// identity-pending/revoked 应用同一固定 SafeBaseline —— wire 的 KV 块本身即逐字节
+        /// 等于 SafeBaseline (Task 8 冻结契约), 这里仍显式从常量取, 永不信任 pending/revoked
+        /// 状态下的 wire 业务内容; 非活动会话绝不消费活动用户专属内容, 同样冻结 SafeBaseline。
+        /// ApplyPolicyKeyValueLines 内部已封送 UI 线程立即重绘 (RenderDirtyReason.Policy)。
+        /// </summary>
+        private void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot, bool interactive)
+        {
+            bool consumeReady = snapshot.State == WatchV1CacheState.Ready && interactive;
+            string kv = consumeReady ? snapshot.Kv : WatchV1SafeBaseline.KvText;
+            ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
         }
 
         /// <summary>

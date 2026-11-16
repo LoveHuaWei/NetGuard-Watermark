@@ -319,7 +319,7 @@ echo.
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。四条编译命令全部带上。
 echo [*] [1/4] Compiling WatermarkOverlay.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_OVERLAY!" WatermarkOverlay.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkOverlay.exe compilation failed!
@@ -342,7 +342,7 @@ if !errorlevel! neq 0 (
 echo      - [OK] release\client\WatermarkOverlay.exe
 
 echo [*] [2/4] Compiling WatermarkGuard.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_GUARD!" WatermarkGuard.cs ScreenVault.cs StoragePaths.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_GUARD!" WatermarkGuard.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkGuard.exe compilation failed!
