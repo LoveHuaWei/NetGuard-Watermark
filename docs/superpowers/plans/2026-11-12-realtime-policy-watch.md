@@ -575,7 +575,7 @@ Expected: 开关关闭时旧 4.5～6 秒行为不变，审计/心跳故障互不
 
 - [ ] **Step 1: 写消费者和模式失败测试**
 
-为 guard runner 实现与 Command Contract 相同的 suite 过滤和零匹配退出码 2，再加入 `Guard_WatchModeNeverStartsIndependentPolicyHttp`、`Guard_LocalEventAppliesLatestVerifiedCache`、`Overlay_HeartbeatCannotOverwriteWatchCache`、`Overlay_NonActiveSessionUsesSafeBaseline`、`Bundle_PartialOrUserModeKeepsLegacyChannels`、`Bundle_CacheEventLossRecoversWithinTwoSeconds`。
+为 guard runner 实现与 Command Contract 相同的 suite 过滤和零匹配退出码 2，再加入 `Guard_WatchModeNeverStartsIndependentPolicyHttp`、`Guard_LocalEventAppliesLatestVerifiedCache`、`Overlay_HeartbeatCannotOverwriteWatchCache`、`Overlay_NonActiveSessionUsesSafeBaseline`、`Bundle_PartialOrUserModeKeepsLegacyChannels`、`Bundle_CacheEventLossRecoversWithinTwoSeconds`、`Bundle_SharesOneProcessIdentityAcrossPolicyHeartbeatAndAudit`。
 
 - [ ] **Step 2: 运行 RED**
 
@@ -585,6 +585,8 @@ Expected: Guard 120 秒 HTTP 优先权或 Overlay 心跳策略覆盖本地 cache
 - [ ] **Step 3: 接入完整 bundle 门控**
 
 只有 Service/Guard/Overlay 版本与 capability 同时满足才启用 Watch 模式；新路径默认休眠。Watch 模式下 Guard/Overlay 重新读取完整 cache、验签并比较 cacheSeq，Overlay 封送 UI 线程重绘，Guard 立即执行截图策略；局部混合和无 Service 用户模式保留旧通道。
+
+Task 11 fix round 1 追加门槛（进程身份，评审 N1）——生产 bundle 接线时必须创建**恰好一份** `WatchV1ProcessIdentity` 并把它穿过 supervisor、heartbeat reporter 与后续 audit 的**生产 transport 工厂**（`WatermarkService.cs` 的 `WatchV1ServiceTransportFactory` 等）：整个 Service 进程一个 clientWatchId、一条全局递增 requestSeq（`requestId/nonce` 仍每次独立），supervisor 与 heartbeat 各自保持独立单在途、互不 abort——否则服务端单设备 owner fencing 会把独立心跳当成外来的第二个 owner 409 掉。`Bundle_SharesOneProcessIdentityAcrossPolicyHeartbeatAndAudit` 必须驱动**生产工厂**（真实构造路径）断言三个通道共享同一 `clientWatchId`、requestSeq 全局唯一递增、任一通道 Begin/abort 不影响其他通道的在途请求——不得只断言测试 fixture 的 `Fx.Process` 共享。
 
 - [ ] **Step 4: 运行 GREEN 与渲染回归**
 
