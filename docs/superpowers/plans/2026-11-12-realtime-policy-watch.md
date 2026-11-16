@@ -602,7 +602,7 @@ Expected: Watch 模式无独立策略 HTTP，legacy 模式行为不变，R 43 �
 ### Task 14: Provisioning, Mixed-Version Rollout, and Operations Views
 
 **Files:**
-- Modify: `install.cmd`, `WatermarkService.WatchV1.cs`, `WatermarkServer.cs`, `WatchV1Protocol.cs`, `WatermarkClient.PolicyCacheV1.cs`, `WatermarkGuard.cs`, `WatermarkOverlay.cs`, `console/index.html`, `templates/netguard-server.service`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`, `tests/WatchV1GuardTests.cs`, `tests/ConsolePolicyPreviewTests.js`, `tests/server_smoke.sh`, `docs/superpowers/specs/2026-11-11-realtime-policy-watch-design.md`
+- Modify: `install.cmd`, `WatermarkService.WatchV1.cs`, `WatermarkServer.cs`, `WatermarkServer.WatchV1Store.cs`, `WatchV1Protocol.cs`, `WatermarkClient.PolicyCacheV1.cs`, `WatermarkGuard.cs`, `WatermarkOverlay.cs`, `console/index.html`, `templates/netguard-server.service`, `tests/WatchV1ServerTests.cs`, `tests/WatchV1ClientTests.cs`, `tests/WatchV1GuardTests.cs`, `tests/ConsolePolicyPreviewTests.js`, `tests/server_smoke.sh`, `docs/superpowers/specs/2026-11-11-realtime-policy-watch-design.md`
   （Task 13 复审追加：实际 wire 元数据/消费校验归 Task 14——`WatermarkClient.PolicyCacheV1.cs` 的签名缓存 wire 行、`WatermarkGuard.cs`/`WatermarkOverlay.cs` 的消费者身份比较、spec 8.3 的明文身份字段与 spec 文档本身；`tests/WatchV1GuardTests.cs` 承载 Bundle 套件新测试）
 
 **Interfaces:**
