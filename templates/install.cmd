@@ -622,7 +622,7 @@ if not defined NG_WATCH_KEY_ID (
     exit /b 11
 )
 if not defined NG_WATCH_DEVICE_SECRET (
-    echo [X] NG_WATCH_DEVICE_SECRET is not set (hex, at least 32 bytes = 256 bits).
+    echo [X] NG_WATCH_DEVICE_SECRET is not set - hex with at least 64 characters is required
     exit /b 11
 )
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "NG_INSTALL_PATH=%%B"
@@ -640,7 +640,7 @@ rem     only, at least 64 hex chars = 32 bytes = 256 bits. A bad value FAILS CLO
 rem     nothing is written, no flag, no restart. The validator never echoes the secret.
 call :WATCH_VALIDATE_SECRET
 if "!WATCH_SECRET_OK!"=="0" (
-    echo [X] NG_WATCH_DEVICE_SECRET is not valid hex of at least 64 hex chars (256 bits).
+    echo [X] NG_WATCH_DEVICE_SECRET is not valid hex - at least 64 hex characters is required
     echo     No secret was written, WatchV1BundleEnabled was NOT set, nothing was restarted.
     exit /b 13
 )
@@ -676,13 +676,13 @@ if "!WATCH_MARKERS_BAD!"=="1" (
 )
 findstr /c:"policyWatchV1 2 guard" "!WATCH_AUDIT!\watch_v1_guard.cap" >nul 2>&1
 if errorlevel 1 (
-    echo [X] The Guard capability marker does not prove protocol 2 (identity wire).
+    echo [X] The Guard capability marker does not prove protocol 2 - identity wire
     echo     Upgrade Guard to the new build and start it once, then retry.
     exit /b 12
 )
 findstr /c:"policyWatchV1 2 overlay" "!WATCH_AUDIT!\watch_v1_overlay.cap" >nul 2>&1
 if errorlevel 1 (
-    echo [X] The Overlay capability marker does not prove protocol 2 (identity wire).
+    echo [X] The Overlay capability marker does not prove protocol 2 - identity wire
     echo     Upgrade Overlay to the new build and start it once, then retry.
     exit /b 12
 )
