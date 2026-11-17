@@ -89,6 +89,9 @@ internal static class WatchV1GuardTests
             Rollout_EnableRestartsWholeBundle));
         tests.Add(new TestEntry("Rollout_DowngradeInvalidatesConsumerMarkers", "Bundle",
             Rollout_DowngradeInvalidatesConsumerMarkers));
+        // Final close-out (D1/D1b regression lock, e562c1f): install.cmd's in-block echo text.
+        tests.Add(new TestEntry("InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen", "Bundle",
+            InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen));
         return tests;
     }
 
@@ -1490,6 +1493,58 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(auditDir);
         }
         Console.WriteLine("PASS Rollout_DowngradeInvalidatesConsumerMarkers");
+    }
+
+    /// <summary>
+    /// Final close-out (D1/D1b regression lock, fixed in e562c1f): cmd parses a parenthesized
+    /// block's TEXT even when the condition is false, so a RAW unescaped `)` inside an `echo`
+    /// line INSIDE a multi-line block terminates the block early and kills the whole batch chain
+    /// (`此时不应有 。` - the /provision-watch path died on exactly this shape at :625/:643/:679/:685,
+    /// unreachable-negative branches included, so every machine failed provisioning). The scan
+    /// mirrors the parser's block shape: a trimmed line ending with `(` opens a multi-line block,
+    /// a lone `)` closes it (single-line `(...)` constructs are ignored); `rem` comment lines and
+    /// `echo` lines OUTSIDE blocks are never flagged (a top-level paren is legal cmd); inside a
+    /// block, every `)` on an echo line must be caret-escaped (`^)`) or absent.
+    /// </summary>
+    private static void InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen()
+    {
+        string installPath = RepoFile("templates\\install.cmd");
+        string install = null;
+        try { install = File.ReadAllText(installPath, Encoding.UTF8); }
+        catch (DecoderFallbackException) { install = File.ReadAllText(installPath, Encoding.Default); }
+        string[] lines = install.Split('\n');
+        int depth = 0;
+        List<string> violations = new List<string>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;   // comment lines
+            bool opens = line[line.Length - 1] == '(';                    // multi-line block open
+            bool closes = line[0] == ')';                                // starts by closing a block
+            if (!opens && !closes && depth > 0
+                && line.StartsWith("echo", StringComparison.OrdinalIgnoreCase))
+            {
+                for (int c = 0; c < line.Length; c++)
+                {
+                    if (line[c] != ')') continue;
+                    bool escaped = c > 0 && line[c - 1] == '^';
+                    if (!escaped)
+                    {
+                        violations.Add((i + 1).ToString(CultureInfo.InvariantCulture) + ": " + line);
+                        break;
+                    }
+                }
+            }
+            // A `) else (` line closes one block and reopens another (net zero).
+            if (closes && depth > 0) depth--;
+            if (opens) depth++;
+        }
+        Expect(depth == 0, "the block scan lost its depth balance: install.cmd has an unclosed block");
+        Expect(violations.Count == 0,
+            "install.cmd has echo lines inside parenthesized blocks carrying a RAW unescaped ')' - cmd parses block text even when the branch is skipped, so the whole batch chain dies on this shape (D1/D1b, fixed in e562c1f): "
+            + string.Join(" | ", violations.ToArray()));
+        Console.WriteLine("PASS InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen");
     }
 
     private static int Main(string[] args)
