@@ -58,6 +58,12 @@ internal static class WatermarkRenderingTests
         new TestEntry("Grid_ComplexBackgroundPreservesSpatialDistribution", Grid_ComplexBackgroundPreservesSpatialDistribution),
         new TestEntry("Grid_FullScreenMedianAlgorithmUnchanged", Grid_FullScreenMedianAlgorithmUnchanged),
         new TestEntry("Grid_UntrustedOrIncompleteGridIsNotCommitted", Grid_UntrustedOrIncompleteGridIsNotCommitted),
+        new TestEntry("GridCache_FirstGridCommitsAndCopyOnWriteSnapshotsAreImmutable", GridCache_FirstGridCommitsAndCopyOnWriteSnapshotsAreImmutable),
+        new TestEntry("GridCache_HysteresisConfirmsMarginalChangesAndCommitsObviousChanges", GridCache_HysteresisConfirmsMarginalChangesAndCommitsObviousChanges),
+        new TestEntry("GridCache_LocalSignatureStableForUniformGridAndChangesForGridCommits", GridCache_LocalSignatureStableForUniformGridAndChangesForGridCommits),
+        new TestEntry("GridCache_GlobalSignatureBytesAndFrameVersionPreserved", GridCache_GlobalSignatureBytesAndFrameVersionPreserved),
+        new TestEntry("GridCache_GridlessUpdateKeepsOldGridAndFailuresKeepLastKnownGood", GridCache_GridlessUpdateKeepsOldGridAndFailuresKeepLastKnownGood),
+        new TestEntry("GridCache_WorkerCommitsGridThroughConfirmationAndRedrawsOnCommit", GridCache_WorkerCommitsGridThroughConfirmationAndRedrawsOnCommit),
         new TestEntry("Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge", Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge),
         new TestEntry("Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame", Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame),
         new TestEntry("Compose_SameBucketSourceTransitionDoesNoRedraw", Compose_SameBucketSourceTransitionDoesNoRedraw),
@@ -2559,6 +2565,340 @@ internal static class WatermarkRenderingTests
             worker.RunOnce();
             Assert(commits == 2, "same-bucket resample was not committed once more");
             Assert(redraws == 1, "same-bucket resample requested an extra redraw");
+        }
+        finally { worker.Dispose(); }
+        Assert(sampler.Disposed, "sampler fake was not disposed");
+    }
+
+    private static void GridCache_FirstGridCommitsAndCopyOnWriteSnapshotsAreImmutable()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        MonitorBucketCache buckets = new MonitorBucketCache();
+        Assert(buckets.ResolveGrid(key) == null, "unknown monitor resolved a committed grid");
+        Assert(buckets.UpdateTrusted(key, 100), "initial full-screen trusted update did not leave the fallback bucket");
+        Assert(buckets.ResolveGrid(key) == null, "gridless trusted update committed a grid");
+
+        // copy-on-write: 已发布快照在任何后续提交后必须原值不变, 缓存不得原地改写旧数组。
+        buckets.SetGridConfirmation(GridConfirmationMode.Fast);
+        buckets.SetScope(AdaptiveScope.Local);
+        int[] uniformCells = UniformCells(100);
+        Assert(!buckets.UpdateTrusted(key, 100, uniformCells), "uniform first grid changed the local signature");
+        int[] snapshot = buckets.ResolveGrid(key);
+        AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, snapshot,
+            "first trusted grid was not committed immediately");
+
+        int[] mixedCells = UniformCells(100);
+        mixedCells[3] = 200;
+        Assert(buckets.UpdateTrusted(key, 100, mixedCells), "fast grid commit did not change the local signature");
+        int[] updated = buckets.ResolveGrid(key);
+        Assert(!Object.ReferenceEquals(updated, snapshot), "grid commit reused the published snapshot array");
+        Assert(updated[3] == 2, "fast grid commit did not commit the changed cell");
+        Assert(snapshot[3] == 1, "published grid snapshot was mutated in place (copy-on-write broken)");
+        AssertIntsEqual(new int[] { 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1 }, updated, "fast committed grid");
+
+        // 全屏桶不受格桶确认规则约束: smart 档下亮度桶变化仍立即提交。
+        buckets.SetGridConfirmation(GridConfirmationMode.Smart);
+        Assert(buckets.UpdateTrusted(key, 250, mixedCells), "full-screen bucket change was deferred by grid confirmation");
+        MonitorBucketState fullScreen = buckets.Resolve(key);
+        Assert(fullScreen.Bucket == 2 && fullScreen.Luminance == 250 && fullScreen.Source == BucketSource.Sample,
+            "full-screen bucket did not commit immediately under smart confirmation");
+    }
+
+    private static void GridCache_HysteresisConfirmsMarginalChangesAndCommitsObviousChanges()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+
+        // A. smart 临界上越 (桶1→桶2, 129-128=1 < 16): 第一轮不提交, 连续第二轮提交。
+        MonitorBucketCache smart = new MonitorBucketCache();
+        smart.SetScope(AdaptiveScope.Local);
+        smart.SetGridConfirmation(GridConfirmationMode.Smart);
+        smart.UpdateTrusted(key, 100, UniformCells(100));
+        AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, smart.ResolveGrid(key),
+            "smart initial grid");
+        int[] marginalUp = UniformCells(100); marginalUp[5] = 129;
+        Assert(!smart.UpdateTrusted(key, 100, marginalUp), "marginal single-round change changed the local signature");
+        Assert(smart.ResolveGrid(key)[5] == 1, "marginal single-round grid change was committed without confirmation");
+        int[] pending = smart.ResolveGrid(key);
+        Assert(smart.UpdateTrusted(key, 100, marginalUp), "second consecutive marginal round did not commit");
+        Assert(smart.ResolveGrid(key)[5] == 2, "confirmed marginal change did not commit the new bucket");
+        Assert(pending[5] == 1, "pending grid snapshot changed before confirmation");
+
+        // B. smart 127↔129 抖动: 观测桶在提交桶/新桶间来回, 永不连续两轮相同新桶 → 永不提交。
+        MonitorBucketCache flicker = new MonitorBucketCache();
+        flicker.SetScope(AdaptiveScope.Local);
+        flicker.SetGridConfirmation(GridConfirmationMode.Smart);
+        flicker.UpdateTrusted(key, 100, UniformCells(100));
+        int[] flipUp = UniformCells(100); flipUp[5] = 129;
+        int[] flipBack = UniformCells(100);
+        for (int round = 0; round < 4; round++)
+        {
+            flicker.UpdateTrusted(key, 100, flipUp);
+            Assert(flicker.ResolveGrid(key)[5] == 1,
+                "boundary-hovering cell was committed before two consecutive rounds (round " + round + ")");
+            flicker.UpdateTrusted(key, 100, flipBack);
+            Assert(flicker.ResolveGrid(key)[5] == 1,
+                "boundary-hovering cell was committed after returning to the committed bucket (round " + round + ")");
+        }
+
+        // C. smart 明显上越 128 阈值: 144 (差 16) 立即提交; 143 (差 15) 临界两轮。
+        MonitorBucketCache obvious = new MonitorBucketCache();
+        obvious.SetScope(AdaptiveScope.Local);
+        obvious.SetGridConfirmation(GridConfirmationMode.Smart);
+        obvious.UpdateTrusted(key, 100, UniformCells(100));
+        int[] exactThreshold = UniformCells(100); exactThreshold[0] = 144;
+        Assert(obvious.UpdateTrusted(key, 100, exactThreshold), "16-beyond-threshold change did not commit immediately");
+        Assert(obvious.ResolveGrid(key)[0] == 2, "obvious change did not commit the new bucket in one round");
+
+        MonitorBucketCache justBelow = new MonitorBucketCache();
+        justBelow.SetScope(AdaptiveScope.Local);
+        justBelow.SetGridConfirmation(GridConfirmationMode.Smart);
+        justBelow.UpdateTrusted(key, 100, UniformCells(100));
+        int[] marginal143 = UniformCells(100); marginal143[0] = 143;
+        Assert(!justBelow.UpdateTrusted(key, 100, marginal143), "15-beyond-threshold change committed in one round");
+        Assert(justBelow.ResolveGrid(key)[0] == 1, "marginal 143 luminance was committed without two rounds");
+
+        // D. smart 桶2 下越 128: 112 (差 16) 立即提交; 桶0 上越 64: 80 立即、79 临界两轮。
+        MonitorBucketCache down = new MonitorBucketCache();
+        down.SetScope(AdaptiveScope.Local);
+        down.SetGridConfirmation(GridConfirmationMode.Smart);
+        down.UpdateTrusted(key, 200, UniformCells(200));
+        int[] down112 = UniformCells(200); down112[7] = 112;
+        Assert(down.UpdateTrusted(key, 200, down112), "obvious downward change did not commit immediately");
+        Assert(down.ResolveGrid(key)[7] == 1, "obvious downward change did not commit bucket 1");
+
+        MonitorBucketCache upFromDark = new MonitorBucketCache();
+        upFromDark.SetScope(AdaptiveScope.Local);
+        upFromDark.SetGridConfirmation(GridConfirmationMode.Smart);
+        upFromDark.UpdateTrusted(key, 20, UniformCells(20));
+        int[] darkCells = UniformCells(20);
+        darkCells[6] = 80;   // 80-64=16 → 明显, 立即
+        darkCells[7] = 79;   // 79-64=15 → 临界, 待确认
+        Assert(upFromDark.UpdateTrusted(key, 20, darkCells), "obvious bucket-0 upward change did not commit immediately");
+        int[] darkGrid = upFromDark.ResolveGrid(key);
+        Assert(darkGrid[6] == 1, "obvious bucket-0 upward change did not commit bucket 1");
+        Assert(darkGrid[7] == 0, "marginal bucket-0 upward change committed in one round");
+        int[] darkConfirm = UniformCells(20); darkConfirm[6] = 80; darkConfirm[7] = 79;
+        Assert(upFromDark.UpdateTrusted(key, 20, darkConfirm), "second consecutive bucket-0 marginal round did not commit");
+        Assert(upFromDark.ResolveGrid(key)[7] == 1, "confirmed bucket-0 marginal change did not commit");
+
+        // E. fast 档: 临界值也单轮立即提交。
+        MonitorBucketCache fast = new MonitorBucketCache();
+        fast.SetScope(AdaptiveScope.Local);
+        fast.SetGridConfirmation(GridConfirmationMode.Fast);
+        fast.UpdateTrusted(key, 100, UniformCells(100));
+        int[] fastMarginal = UniformCells(100); fastMarginal[9] = 129;
+        Assert(fast.UpdateTrusted(key, 100, fastMarginal), "fast tier did not commit a marginal change in one round");
+        Assert(fast.ResolveGrid(key)[9] == 2, "fast tier did not commit the new bucket");
+
+        // F. eco 档与 smart 相同迟滞: 临界两轮, 明显一轮。
+        MonitorBucketCache eco = new MonitorBucketCache();
+        eco.SetScope(AdaptiveScope.Local);
+        eco.SetGridConfirmation(GridConfirmationMode.Eco);
+        eco.UpdateTrusted(key, 100, UniformCells(100));
+        int[] ecoMarginal = UniformCells(100); ecoMarginal[11] = 129;
+        Assert(!eco.UpdateTrusted(key, 100, ecoMarginal), "eco marginal single-round change was committed");
+        Assert(eco.UpdateTrusted(key, 100, ecoMarginal), "eco second consecutive marginal round did not commit");
+        Assert(eco.ResolveGrid(key)[11] == 2, "eco confirmed change did not commit");
+
+        // G. 临界确认按"新桶"计数: 两轮中位数不同但同一新桶 → 第二轮提交。
+        MonitorBucketCache sameBucket = new MonitorBucketCache();
+        sameBucket.SetScope(AdaptiveScope.Local);
+        sameBucket.SetGridConfirmation(GridConfirmationMode.Smart);
+        sameBucket.UpdateTrusted(key, 100, UniformCells(100));
+        int[] firstRound = UniformCells(100); firstRound[4] = 129;
+        int[] secondRound = UniformCells(100); secondRound[4] = 135;
+        Assert(!sameBucket.UpdateTrusted(key, 100, firstRound), "first marginal round committed");
+        Assert(sameBucket.UpdateTrusted(key, 100, secondRound), "second-round same-bucket median did not confirm");
+        Assert(sameBucket.ResolveGrid(key)[4] == 2, "confirmed same-bucket change did not commit");
+    }
+
+    private static void GridCache_LocalSignatureStableForUniformGridAndChangesForGridCommits()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        MonitorBucketCache buckets = new MonitorBucketCache();
+        buckets.SetScope(AdaptiveScope.Local);
+        buckets.SetGridConfirmation(GridConfirmationMode.Fast);
+
+        // 无历史: 局部签名退化为与 global 相同的每屏格式 (只有全屏桶, 无格桶序列)。
+        string noGrid = buckets.RenderSignature(topology);
+
+        // 全格同桶: 均匀网格渲染与无网格等价 → 签名稳定, 不触发重绘。
+        Assert(!buckets.UpdateTrusted(key, 200, UniformCells(200)), "uniform first grid changed the local signature");
+        Assert(buckets.RenderSignature(topology) == noGrid, "uniform grid changed the local signature");
+
+        // 签名不含原始亮度与采样来源: 同桶亮度/来源变化不得改变签名。
+        buckets.UpdateTrusted(key, 199, UniformCells(199));
+        Assert(buckets.RenderSignature(topology) == noGrid, "same-bucket luminance change altered the local signature");
+        buckets.MarkSampleFailed(key);
+        Assert(buckets.RenderSignature(topology) == noGrid, "last-known-good source change altered the local signature");
+
+        // 局部变化: 一格提交桶变化 → 量化格桶序列进入签名。
+        int[] mixed = UniformCells(200); mixed[2] = 20;
+        Assert(buckets.UpdateTrusted(key, 200, mixed), "local grid commit did not change the local signature");
+        string changed = buckets.RenderSignature(topology);
+        Assert(changed != noGrid, "local grid commit did not change the local signature");
+        Assert(changed.IndexOf("220222222222", StringComparison.Ordinal) >= 0,
+            "local signature omitted the quantized grid bucket sequence");
+        buckets.UpdateTrusted(key, 199, mixed);
+        Assert(buckets.RenderSignature(topology) == changed, "luminance/source change altered the committed grid signature");
+
+        // 另一格变化 → 序列变化 → 签名再次变化。
+        int[] secondChange = UniformCells(200); secondChange[2] = 20; secondChange[5] = 100;
+        Assert(buckets.UpdateTrusted(key, 200, secondChange), "second local grid commit did not change the local signature");
+        string changedAgain = buckets.RenderSignature(topology);
+        Assert(changedAgain != changed, "second local grid commit kept the old signature");
+        Assert(changedAgain.IndexOf("220221222222", StringComparison.Ordinal) >= 0,
+            "local signature did not reflect the new quantized grid bucket sequence");
+
+        // 回到均匀网格: 签名恢复稳定形态 (与无网格一致)。
+        Assert(buckets.UpdateTrusted(key, 200, UniformCells(200)), "uniform restoration did not change the local signature");
+        Assert(buckets.RenderSignature(topology) == noGrid, "returning to a uniform grid did not restore the stable signature");
+    }
+
+    private static void GridCache_GlobalSignatureBytesAndFrameVersionPreserved()
+    {
+        MonitorKey first = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        MonitorKey second = new MonitorKey("DISPLAY2", new Rectangle(100, 0, 100, 100));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { second, first }), 1L);
+        MonitorBucketCache buckets = new MonitorBucketCache();
+
+        // global: 与旧版逐字节一致的手算金值 (长度前缀 key + 全屏桶, canonical 顺序)。
+        buckets.UpdateTrusted(first, 20);
+        buckets.UpdateTrusted(second, 200);
+        buckets.MarkSampleFailed(second);
+        const string expectedGlobal =
+            "22:8:DISPLAY1|0,0,100,100|0|" +
+            "24:8:DISPLAY2|100,0,100,100|2|";
+        AssertBytesEqual(Encoding.UTF8.GetBytes(expectedGlobal), Encoding.UTF8.GetBytes(buckets.RenderSignature(topology)),
+            "global render signature bytes changed");
+
+        // 已提交的非均匀网格不得泄漏进 global 签名。
+        buckets.SetGridConfirmation(GridConfirmationMode.Fast);
+        int[] mixed = UniformCells(200); mixed[0] = 20;
+        buckets.UpdateTrusted(first, 20, mixed);
+        AssertBytesEqual(Encoding.UTF8.GetBytes(expectedGlobal), Encoding.UTF8.GetBytes(buckets.RenderSignature(topology)),
+            "committed grid leaked into the global render signature");
+
+        // 帧签名版本: global 保留 smart-v1, local 使用 smart-v2, 往返切换不改变 global 字节。
+        string globalFrame = WatermarkRenderSignatures.Frame("content-style", topology, buckets, "badge-state");
+        Assert(globalFrame.IndexOf("smart-v1", StringComparison.Ordinal) >= 0, "global frame signature lost smart-v1");
+        Assert(globalFrame.IndexOf("smart-v2", StringComparison.Ordinal) < 0, "global frame signature contains the local version");
+        buckets.SetScope(AdaptiveScope.Local);
+        string localFrame = WatermarkRenderSignatures.Frame("content-style", topology, buckets, "badge-state");
+        Assert(localFrame.IndexOf("smart-v2", StringComparison.Ordinal) >= 0, "local frame signature lost smart-v2");
+        Assert(localFrame.IndexOf("smart-v1", StringComparison.Ordinal) < 0, "local frame signature contains the global version");
+        buckets.SetScope(AdaptiveScope.Global);
+        Assert(globalFrame == WatermarkRenderSignatures.Frame("content-style", topology, buckets, "badge-state"),
+            "scope round trip did not restore the exact global frame signature");
+        AssertBytesEqual(Encoding.UTF8.GetBytes(expectedGlobal), Encoding.UTF8.GetBytes(buckets.RenderSignature(topology)),
+            "scope round trip did not restore the exact global bucket signature bytes");
+    }
+
+    private static void GridCache_GridlessUpdateKeepsOldGridAndFailuresKeepLastKnownGood()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        MonitorBucketCache buckets = new MonitorBucketCache();
+        buckets.SetGridConfirmation(GridConfirmationMode.Fast);
+        buckets.SetScope(AdaptiveScope.Local);
+        int[] mixed = UniformCells(200); mixed[8] = 20;
+        buckets.UpdateTrusted(key, 200, mixed);
+        int[] committedGrid = new int[] { 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2 };
+        AssertIntsEqual(committedGrid, buckets.ResolveGrid(key), "committed mixed grid");
+        string gridSignature = buckets.RenderSignature(topology);
+
+        // 采样失败: last-known-good 保留, 全屏状态与网格不动。
+        buckets.MarkSampleFailed(key);
+        MonitorBucketState failed = buckets.Resolve(key);
+        Assert(failed.Source == BucketSource.LastKnownGood && failed.Bucket == 2 && failed.Luminance == 200,
+            "MarkSampleFailed lost the last-known-good full-screen state");
+        AssertIntsEqual(committedGrid, buckets.ResolveGrid(key), "MarkSampleFailed lost the committed grid");
+        Assert(buckets.RenderSignature(topology) == gridSignature, "MarkSampleFailed changed the local signature");
+
+        // 采样器不支持网格 (cellMedians=null): 只更新全屏中位数, 不清空旧网格。
+        Assert(buckets.UpdateTrusted(key, 30), "gridless full-screen bucket change was not reported");
+        MonitorBucketState gridless = buckets.Resolve(key);
+        Assert(gridless.Bucket == 0 && gridless.Luminance == 30 && gridless.Source == BucketSource.Sample,
+            "gridless trusted update did not update the full-screen median");
+        AssertIntsEqual(committedGrid, buckets.ResolveGrid(key), "gridless update cleared the old grid");
+        Assert(!buckets.UpdateTrusted(key, 30, new int[] { 30, 30, 30 }),
+            "short cell median array reported a signature change");
+        AssertIntsEqual(committedGrid, buckets.ResolveGrid(key), "short cell median array cleared the old grid");
+
+        // Prune: 离开拓扑的监视器整条 entry (含网格) 一并清除, 在位监视器不受影响。
+        MonitorKey other = new MonitorKey("DISPLAY2", new Rectangle(100, 0, 100, 100));
+        buckets.UpdateTrusted(other, 200, UniformCells(200));
+        Assert(buckets.ResolveGrid(other) != null, "second monitor grid was not committed");
+        buckets.Prune(OneMonitorTopology(key));
+        Assert(!buckets.Contains(other) && buckets.ResolveGrid(other) == null, "pruned monitor kept its grid");
+        AssertIntsEqual(committedGrid, buckets.ResolveGrid(key), "prune removed the present monitor's grid");
+    }
+
+    private static void GridCache_WorkerCommitsGridThroughConfirmationAndRedrawsOnCommit()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        AffinitySessionTracker tracker = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); });
+        worker.Cache.SetScope(AdaptiveScope.Local);
+        worker.Cache.SetGridConfirmation(GridConfirmationMode.Smart);
+        int commits = 0;
+        int redraws = 0;
+        worker.SampleCommitted += delegate(MonitorKey committed, int luminance, MonitorSampleGrid grid) { commits++; };
+        worker.BucketChanged += delegate(MonitorKey changed) { redraws++; };
+        try
+        {
+            // 首个可信样本: 整份网格立即建立; 全屏桶 fallback 2→1 触发一次重绘。
+            sampler.RespondWithCells(key, 100, UniformCells(100));
+            worker.RunOnce();
+            Assert(commits == 1, "first trusted sample was not committed exactly once");
+            AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, worker.Cache.ResolveGrid(key),
+                "worker first grid");
+            Assert(redraws == 1, "first sample requested " + redraws + " redraws instead of 1 (bucket 2->1)");
+
+            // smart 临界变化: 第一轮提交事件照发但不重绘、不提交格桶; 第二轮相同新桶提交并重绘。
+            int[] marginal = UniformCells(100); marginal[5] = 129;
+            sampler.RespondWithCells(key, 100, marginal);
+            worker.RunOnce();
+            Assert(commits == 2, "marginal first round was not reported as a trusted sample");
+            Assert(redraws == 1, "marginal single-round change requested a redraw");
+            Assert(worker.Cache.ResolveGrid(key)[5] == 1, "marginal change was committed in one round");
+            worker.RunOnce();
+            Assert(commits == 3, "marginal second round was not reported as a trusted sample");
+            Assert(redraws == 2, "confirmed marginal change did not request exactly one redraw");
+            Assert(worker.Cache.ResolveGrid(key)[5] == 2, "confirmed marginal change did not commit the new bucket");
+            AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1 }, worker.Cache.ResolveGrid(key),
+                "worker grid after marginal confirmation");
+
+            // 采样失败: 缓存保留 last-known-good 网格, 不提交不重绘。
+            sampler.Fail(key, "capture failed");
+            worker.RunOnce();
+            Assert(commits == 3 && redraws == 2, "failed capture was committed or triggered a redraw");
+            Assert(worker.Cache.Resolve(key).Source == BucketSource.LastKnownGood,
+                "failed capture lost the last-known-good source");
+            AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1 }, worker.Cache.ResolveGrid(key),
+                "failed capture lost the committed grid");
+
+            // 明显变化: 立即提交并重绘。
+            int[] obvious = UniformCells(100); obvious[5] = 100;
+            sampler.RespondWithCells(key, 100, obvious);
+            worker.RunOnce();
+            Assert(commits == 4 && redraws == 3, "obvious change did not commit and redraw immediately");
+            Assert(worker.Cache.ResolveGrid(key)[5] == 1, "obvious change did not commit bucket 1");
+            AssertIntsEqual(new int[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, worker.Cache.ResolveGrid(key),
+                "worker grid after obvious change");
+
+            // 全屏桶不受确认规则约束: 亮度桶变化立即提交并重绘, 网格不变不额外重绘。
+            sampler.RespondWithCells(key, 250, UniformCells(100));
+            worker.RunOnce();
+            Assert(commits == 5, "same-bucket full-screen resample was not committed");
+            MonitorBucketState fullScreen = worker.Cache.Resolve(key);
+            Assert(fullScreen.Bucket == 2 && fullScreen.Luminance == 250 && fullScreen.Source == BucketSource.Sample,
+                "full-screen bucket was deferred by grid confirmation rules");
+            Assert(redraws == 4, "full-screen bucket change requested " + redraws + " redraws instead of one more");
         }
         finally { worker.Dispose(); }
         Assert(sampler.Disposed, "sampler fake was not disposed");

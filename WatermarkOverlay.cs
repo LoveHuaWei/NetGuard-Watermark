@@ -174,6 +174,12 @@ namespace NetGuard.Watermark
 
     internal enum BucketSource { Sample, LastKnownGood, Fallback }
 
+    /// <summary>自适应亮度分桶的作用域: global=现有每屏一桶路径; local=4x3 局部网格路径。</summary>
+    internal enum AdaptiveScope { Global, Local }
+
+    /// <summary>格桶确认档位: fast=1 轮立即提交; smart/eco=明显变化立即, 临界变化连续两轮相同新桶。</summary>
+    internal enum GridConfirmationMode { Fast, Smart, Eco }
+
     internal struct MonitorBucketState
     {
         public readonly int Bucket;
@@ -190,16 +196,52 @@ namespace NetGuard.Watermark
 
     internal sealed class MonitorBucketCache
     {
+        private const int ObviousGridChangeDistance = 16;
+
         private sealed class Entry
         {
             public int Luminance;
             public BucketSource Source;
+            // 已提交格桶快照 (null=尚无网格历史)。数组 copy-on-write: 发布后缓存不再原地改写,
+            // ResolveGrid 直接把该数组作为不可变快照交出, 任何后续提交都会分配新数组。
+            public int[] CommittedBuckets;
+            // 最近一次观测格桶 (仅缓存内部使用, 用于"连续两轮相同新桶"判定)。
+            public int[] ObservedBuckets;
+            // 每格连续确认计数: 连续观测到同一非提交桶的轮数; 观测桶回到提交桶时清零。
+            public int[] ConfirmationCounts;
         }
 
         private readonly object _sync = new object();
         private readonly Dictionary<MonitorKey, Entry> _entries = new Dictionary<MonitorKey, Entry>();
+        private AdaptiveScope _scope = AdaptiveScope.Global;
+        private GridConfirmationMode _gridConfirmation = GridConfirmationMode.Smart;
+
+        public AdaptiveScope Scope
+        {
+            get { lock (_sync) { return _scope; } }
+        }
+
+        public void SetScope(AdaptiveScope scope)
+        {
+            lock (_sync) { _scope = scope; }
+        }
+
+        public GridConfirmationMode GridConfirmation
+        {
+            get { lock (_sync) { return _gridConfirmation; } }
+        }
+
+        public void SetGridConfirmation(GridConfirmationMode mode)
+        {
+            lock (_sync) { _gridConfirmation = mode; }
+        }
 
         public bool UpdateTrusted(MonitorKey key, int luminance)
+        {
+            return UpdateTrusted(key, luminance, null);
+        }
+
+        public bool UpdateTrusted(MonitorKey key, int luminance, int[] cellMedians)
         {
             int median = Math.Max(0, Math.Min(255, luminance));
             int bucket = BucketFor(median);
@@ -214,7 +256,14 @@ namespace NetGuard.Watermark
                 }
                 entry.Luminance = median;
                 entry.Source = BucketSource.Sample;
-                return previousBucket != bucket;
+                bool fullScreenChanged = previousBucket != bucket;
+                // 全屏桶始终立即提交; 格桶按 fast/smart/eco 确认规则提交。
+                bool gridSignatureChanged = false;
+                if (cellMedians != null && cellMedians.Length == MonitorSampleGrid.CellCount)
+                    gridSignatureChanged = UpdateGridLocked(entry, cellMedians);
+                // 采样器不支持网格 (null/长度不符): 只更新全屏中位数, 保留旧网格 (last-known-good)。
+                return fullScreenChanged ||
+                    (_scope == AdaptiveScope.Local && gridSignatureChanged);
             }
         }
 
@@ -230,6 +279,20 @@ namespace NetGuard.Watermark
         public MonitorBucketState Resolve(MonitorKey key)
         {
             lock (_sync) { return ResolveLocked(key); }
+        }
+
+        /// <summary>
+        /// 已提交格桶的不可变快照 (12 项, 行主序, 每项 0/1/2); 无网格历史时返回 null。
+        /// 数组 copy-on-write: 返回后缓存不再原地改写, 调用方只读。
+        /// </summary>
+        public int[] ResolveGrid(MonitorKey key)
+        {
+            lock (_sync)
+            {
+                Entry entry;
+                if (!_entries.TryGetValue(key, out entry)) return null;
+                return entry.CommittedBuckets;
+            }
         }
 
         public bool Contains(MonitorKey key)
@@ -264,15 +327,109 @@ namespace NetGuard.Watermark
             StringBuilder signature = new StringBuilder();
             lock (_sync)
             {
+                bool local = _scope == AdaptiveScope.Local;
                 for (int i = 0; i < topology.Monitors.Count; i++)
                 {
                     MonitorKey key = topology.Monitors[i];
                     MonitorBucketState state = ResolveLocked(key);
                     AppendSignaturePart(signature, key.CacheKey());
                     signature.Append(state.Bucket.ToString(CultureInfo.InvariantCulture)).Append('|');
+                    if (!local) continue;
+                    // local: 追加量化格桶序列 (只含桶号, 不含原始亮度或采样来源)。
+                    // 均匀网格/无网格不追加 —— 与 global 渲染等价, 防止无谓重绘。
+                    Entry entry;
+                    if (!_entries.TryGetValue(key, out entry)) continue;
+                    string grid = GridSignaturePartLocked(entry);
+                    if (grid.Length > 0) signature.Append(grid).Append('|');
                 }
             }
             return signature.ToString();
+        }
+
+        // 用一份新的可信格观测更新 entry 的网格状态, 返回"签名可见的网格部分"是否变化。
+        // 确认规则: 首个网格立即建立; 之后格桶变化按档位确认 —— fast 立即; smart/eco 明显变化
+        // (新中位数越过提交桶边界 ≥16) 立即, 临界变化 (<16) 需连续两轮观测到同一新桶。
+        private bool UpdateGridLocked(Entry entry, int[] cellMedians)
+        {
+            string before = GridSignaturePartLocked(entry);
+            int[] oldCommitted = entry.CommittedBuckets;
+            int[] oldObserved = entry.ObservedBuckets;
+            int[] oldConfirmations = entry.ConfirmationCounts;
+            bool firstGrid = oldCommitted == null;
+
+            int[] observed = new int[MonitorSampleGrid.CellCount];
+            int[] confirmations = new int[MonitorSampleGrid.CellCount];
+            int[] committed = firstGrid ? new int[MonitorSampleGrid.CellCount] : (int[])oldCommitted.Clone();
+            bool committedChanged = false;
+
+            for (int i = 0; i < MonitorSampleGrid.CellCount; i++)
+            {
+                int median = cellMedians[i] < 0 ? 0 : (cellMedians[i] > 255 ? 255 : cellMedians[i]);
+                int observedBucket = BucketFor(median);
+                observed[i] = observedBucket;
+                confirmations[i] = 0;
+
+                if (firstGrid)
+                {
+                    // 冷启动不是"变化": 首个完整网格立即建立初始已提交状态。
+                    committed[i] = observedBucket;
+                    committedChanged = true;
+                    continue;
+                }
+
+                int committedBucket = oldCommitted[i];
+                if (observedBucket == committedBucket) continue;   // 与提交桶一致: 等待清零
+
+                bool immediate = _gridConfirmation == GridConfirmationMode.Fast ||
+                    IsObviousGridChange(committedBucket, median);
+                int consecutive = 1;
+                if (oldObserved != null && oldConfirmations != null && oldObserved[i] == observedBucket)
+                    consecutive = oldConfirmations[i] + 1;
+                if (immediate || consecutive >= 2)
+                {
+                    committed[i] = observedBucket;
+                    committedChanged = true;
+                }
+                else
+                {
+                    confirmations[i] = consecutive;   // 临界待确认: 记录连续轮数
+                }
+            }
+
+            if (committedChanged) entry.CommittedBuckets = committed;   // copy-on-write: 换新数组
+            entry.ObservedBuckets = observed;
+            entry.ConfirmationCounts = confirmations;
+
+            string after = GridSignaturePartLocked(entry);
+            return !string.Equals(before, after, StringComparison.Ordinal);
+        }
+
+        // "明显变化": 新格中位数已越过提交桶的边界 (离开提交桶时跨越的第一条阈值, 上越 64/128、
+        // 下越 128/64) 至少 ObviousGridChangeDistance; 距边界不足 16 属临界变化 (如中位数在 128
+        // 附近抖动), 需连续两轮相同新桶确认, 防止桶号闪烁。
+        private static bool IsObviousGridChange(int committedBucket, int median)
+        {
+            if (committedBucket == 0) return median - 64 >= ObviousGridChangeDistance;
+            if (committedBucket == 2) return 128 - median >= ObviousGridChangeDistance;
+            return median - 128 >= ObviousGridChangeDistance ||
+                64 - median >= ObviousGridChangeDistance;
+        }
+
+        // 签名可见的网格部分: 非均匀网格返回 12 位桶数字 (行主序), 均匀网格/无网格返回 ""
+        // (均匀网格渲染与全屏桶路径等价, 与无网格共用同一签名形态)。
+        private static string GridSignaturePartLocked(Entry entry)
+        {
+            int[] committed = entry.CommittedBuckets;
+            if (committed == null) return "";
+            bool uniform = true;
+            for (int i = 1; i < committed.Length; i++)
+            {
+                if (committed[i] != committed[0]) { uniform = false; break; }
+            }
+            if (uniform) return "";
+            StringBuilder grid = new StringBuilder(MonitorSampleGrid.CellCount);
+            for (int i = 0; i < committed.Length; i++) grid.Append((char)('0' + committed[i]));
+            return grid.ToString();
         }
 
         private MonitorBucketState ResolveLocked(MonitorKey key)
@@ -297,13 +454,15 @@ namespace NetGuard.Watermark
 
     internal static class WatermarkRenderSignatures
     {
-        public const string RendererVersion = "smart-v1";
+        public const string RendererVersion = "smart-v1";          // global (legacy) 帧签名版本
+        public const string LocalRendererVersion = "smart-v2";     // local (4x3 网格) 帧签名版本
 
         public static string Frame(string contentStyle, TopologySnapshot topology,
             MonitorBucketCache buckets, string badgeGeometryAndState)
         {
+            bool local = buckets != null && buckets.Scope == AdaptiveScope.Local;
             StringBuilder signature = new StringBuilder();
-            AppendSignaturePart(signature, RendererVersion);
+            AppendSignaturePart(signature, local ? LocalRendererVersion : RendererVersion);
             AppendSignaturePart(signature, topology == null ? "" : topology.Signature);
             AppendSignaturePart(signature, buckets == null ? "" : buckets.RenderSignature(topology));
             AppendSignaturePart(signature, contentStyle);
@@ -573,6 +732,7 @@ namespace NetGuard.Watermark
                     result.StartAffinity = start.Affinity.ActualAffinity;
                     result.Luminance = 0;
                     result.Error = "";
+                    int[] capturedCellMedians = null;
                     if (start.Affinity.Interactive && start.Affinity.ActualAffinity == DisplayAffinityState.NonBlock)
                     {
                         try
@@ -584,6 +744,7 @@ namespace NetGuard.Watermark
                             result.Luminance = luminance;
                             result.Error = error;
                             result.Grid = MonitorSampleGrid.FromCellMedians(cellMedians);
+                            capturedCellMedians = cellMedians;
                         }
                         catch (Exception ex)
                         {
@@ -607,7 +768,7 @@ namespace NetGuard.Watermark
                     SampleRejection rejection = SampleTrust.Validate(result, current);
                     if (rejection == SampleRejection.None)
                     {
-                        bool changed = _cache.UpdateTrusted(key, result.Luminance);
+                        bool changed = _cache.UpdateTrusted(key, result.Luminance, capturedCellMedians);
                         try { if (SampleCommitted != null) SampleCommitted(key, result.Luminance, result.Grid); } catch { }
                         if (changed)
                         {
