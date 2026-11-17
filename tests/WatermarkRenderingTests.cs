@@ -53,6 +53,11 @@ internal static class WatermarkRenderingTests
         new TestEntry("Sample_BlockEntryRetainsLastKnownGoodAndExitReenablesSampling", Sample_BlockEntryRetainsLastKnownGoodAndExitReenablesSampling),
         new TestEntry("Sample_NonInteractiveAndCaptureFailureAreRejected", Sample_NonInteractiveAndCaptureFailureAreRejected),
         new TestEntry("Sample_UnchangedBucketUpdatesProvenanceWithoutRedraw", Sample_UnchangedBucketUpdatesProvenanceWithoutRedraw),
+        new TestEntry("Grid_CellMediansMatch4x3HistogramBins", Grid_CellMediansMatch4x3HistogramBins),
+        new TestEntry("Grid_OddSizedPixelMappingCoversBoundaryCoordinates", Grid_OddSizedPixelMappingCoversBoundaryCoordinates),
+        new TestEntry("Grid_ComplexBackgroundPreservesSpatialDistribution", Grid_ComplexBackgroundPreservesSpatialDistribution),
+        new TestEntry("Grid_FullScreenMedianAlgorithmUnchanged", Grid_FullScreenMedianAlgorithmUnchanged),
+        new TestEntry("Grid_UntrustedOrIncompleteGridIsNotCommitted", Grid_UntrustedOrIncompleteGridIsNotCommitted),
         new TestEntry("Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge", Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge),
         new TestEntry("Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame", Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame),
         new TestEntry("Compose_SameBucketSourceTransitionDoesNoRedraw", Compose_SameBucketSourceTransitionDoesNoRedraw),
@@ -87,6 +92,7 @@ internal static class WatermarkRenderingTests
     {
         public bool Succeeds;
         public int Luminance;
+        public int[] CellMedians;
         public string Error;
         public Action DuringCapture;
     }
@@ -107,15 +113,27 @@ internal static class WatermarkRenderingTests
 
         public void Respond(MonitorKey key, int luminance)
         {
-            RespondWithAction(key, luminance, null);
+            RespondWithCellsAndAction(key, luminance, UniformCells(luminance), null);
+        }
+
+        public void RespondWithCells(MonitorKey key, int luminance, int[] cellMedians)
+        {
+            RespondWithCellsAndAction(key, luminance, cellMedians, null);
         }
 
         public void RespondWithAction(MonitorKey key, int luminance, Action duringCapture)
+        {
+            RespondWithCellsAndAction(key, luminance, UniformCells(luminance), duringCapture);
+        }
+
+        public void RespondWithCellsAndAction(MonitorKey key, int luminance,
+            int[] cellMedians, Action duringCapture)
         {
             _responses[key.DeviceName] = new FakeCapture
             {
                 Succeeds = true,
                 Luminance = luminance,
+                CellMedians = cellMedians,
                 Error = "",
                 DuringCapture = duringCapture
             };
@@ -127,6 +145,7 @@ internal static class WatermarkRenderingTests
             {
                 Succeeds = false,
                 Luminance = 0,
+                CellMedians = null,
                 Error = error,
                 DuringCapture = null
             };
@@ -138,13 +157,14 @@ internal static class WatermarkRenderingTests
             {
                 Succeeds = true,
                 Luminance = luminance,
+                CellMedians = UniformCells(luminance),
                 Error = "",
                 DuringCapture = null
             };
         }
 
         public bool TryCapture(MonitorKey monitor, Bitmap reusable128x72,
-            out int medianLuminance, out string error)
+            out int medianLuminance, out int[] cellMedians, out string error)
         {
             Calls.Add(monitor);
             Bitmaps.Add(reusable128x72);
@@ -153,6 +173,7 @@ internal static class WatermarkRenderingTests
             if (response == null)
             {
                 medianLuminance = 0;
+                cellMedians = null;
                 error = "unexpected capture";
                 Logs.Add(error);
                 return false;
@@ -161,12 +182,14 @@ internal static class WatermarkRenderingTests
                 reusable128x72.PixelFormat != PixelFormat.Format24bppRgb)
             {
                 medianLuminance = 0;
+                cellMedians = null;
                 error = "invalid reusable bitmap";
                 Logs.Add(error);
                 return false;
             }
             if (response.DuringCapture != null) response.DuringCapture();
             medianLuminance = response.Luminance;
+            cellMedians = response.CellMedians;
             error = response.Error;
             if (!response.Succeeds && !string.IsNullOrEmpty(error)) Logs.Add(error);
             return response.Succeeds;
@@ -176,6 +199,41 @@ internal static class WatermarkRenderingTests
         {
             Disposed = true;
         }
+    }
+
+    // 与生产 GdiMonitorPixelSampler 看到的 LockBits 缓冲同构的可控 128x72 合成缓冲:
+    // 24bppRgb、BGR 逐像素排列、stride 可含垃圾填充字节, 用于确定性验证格分箱算法。
+    private sealed class SyntheticCapture
+    {
+        public readonly int Stride;
+        public readonly byte[] Buffer;
+
+        public SyntheticCapture(int stride)
+        {
+            Stride = stride;
+            Buffer = new byte[stride * MonitorSampleGrid.SampleHeight];
+            for (int i = 0; i < Buffer.Length; i++) Buffer[i] = 0xAB; // 填充字节必须是垃圾且被忽略
+        }
+
+        public void SetPixel(int x, int y, int r, int g, int b)
+        {
+            int off = y * Stride + x * 3;
+            Buffer[off] = (byte)b;
+            Buffer[off + 1] = (byte)g;
+            Buffer[off + 2] = (byte)r;
+        }
+
+        public void SetGray(int x, int y, int gray)
+        {
+            SetPixel(x, y, gray, gray, gray);
+        }
+    }
+
+    private static int[] UniformCells(int luminance)
+    {
+        int[] cells = new int[MonitorSampleGrid.CellCount];
+        for (int i = 0; i < cells.Length; i++) cells[i] = luminance;
+        return cells;
     }
 
     private sealed class FakeFrameSurfaceFactory : IFrameSurfaceFactory
@@ -2203,6 +2261,309 @@ internal static class WatermarkRenderingTests
         finally { worker.Dispose(); }
     }
 
+    private static void Grid_CellMediansMatch4x3HistogramBins()
+    {
+        // 每格填入互不相同的灰度(含纯红/绿/蓝格), 验证 4x3 分箱互不串格且亮度公式正确;
+        // 第 5 格为 384+384 双峰, 钉死格中位数与 40 点算法一致的上中位数(sorted[Count/2])约定。
+        SyntheticCapture capture = new SyntheticCapture(MonitorSampleGrid.SampleWidth * 3);
+        for (int cell = 0; cell < MonitorSampleGrid.CellCount; cell++)
+        {
+            int col = cell % MonitorSampleGrid.Columns;
+            int row = cell / MonitorSampleGrid.Columns;
+            int x0 = col * (MonitorSampleGrid.SampleWidth / MonitorSampleGrid.Columns);
+            int y0 = row * (MonitorSampleGrid.SampleHeight / MonitorSampleGrid.Rows);
+            int x1 = x0 + MonitorSampleGrid.SampleWidth / MonitorSampleGrid.Columns;
+            int y1 = y0 + MonitorSampleGrid.SampleHeight / MonitorSampleGrid.Rows;
+            if (cell == 5)
+            {
+                for (int y = y0; y < y0 + 12; y++)
+                    for (int x = x0; x < x1; x++) capture.SetGray(x, y, 10);
+                for (int y = y0 + 12; y < y1; y++)
+                    for (int x = x0; x < x1; x++) capture.SetGray(x, y, 200);
+            }
+            else if (cell == 2)
+            {
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++) capture.SetPixel(x, y, 255, 0, 0); // 亮度 76
+            }
+            else if (cell == 6)
+            {
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++) capture.SetPixel(x, y, 0, 255, 0); // 亮度 149
+            }
+            else if (cell == 10)
+            {
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++) capture.SetPixel(x, y, 0, 0, 255); // 亮度 29
+            }
+            else
+            {
+                int gray = 10 * cell + 5;
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++) capture.SetGray(x, y, gray);
+            }
+        }
+        int[] cells = new int[MonitorSampleGrid.CellCount];
+        Assert(GdiMonitorPixelSampler.TryComputeCellMedians(capture.Buffer, capture.Stride, cells),
+            "single-pass grid computation failed on a valid 128x72 LockBits buffer");
+        int[] expected = new int[] { 5, 15, 76, 35, 45, 200, 149, 75, 85, 95, 29, 115 };
+        AssertIntsEqual(expected, cells, "4x3 cell medians did not match the per-cell histogram bins");
+    }
+
+    private static void Grid_OddSizedPixelMappingCoversBoundaryCoordinates()
+    {
+        // 规范映射 column = x*4/128、row = y*3/72: 先乘后除的整数语义与全部边界/末像素坐标。
+        Assert(MonitorSampleGrid.CellIndex(0, 0) == 0, "top-left pixel did not map to cell 0");
+        Assert(MonitorSampleGrid.CellIndex(31, 0) == 0 && MonitorSampleGrid.CellIndex(32, 0) == 1,
+            "column boundary x=31/32 did not map to cells 0/1");
+        Assert(MonitorSampleGrid.CellIndex(63, 0) == 1 && MonitorSampleGrid.CellIndex(64, 0) == 2,
+            "column boundary x=63/64 did not map to cells 1/2");
+        Assert(MonitorSampleGrid.CellIndex(95, 0) == 2 && MonitorSampleGrid.CellIndex(96, 0) == 3,
+            "column boundary x=95/96 did not map to cells 2/3");
+        Assert(MonitorSampleGrid.CellIndex(127, 0) == 3, "rightmost pixel did not map to column 3");
+        Assert(MonitorSampleGrid.CellIndex(0, 23) == 0 && MonitorSampleGrid.CellIndex(0, 24) == 4,
+            "row boundary y=23/24 did not map to cells 0/4");
+        Assert(MonitorSampleGrid.CellIndex(127, 47) == 7 && MonitorSampleGrid.CellIndex(0, 48) == 8,
+            "row boundary y=47/48 did not map to cells 7/8");
+        Assert(MonitorSampleGrid.CellIndex(127, 71) == 11 && MonitorSampleGrid.CellIndex(96, 71) == 11,
+            "bottom-right pixels did not map to cell 11");
+
+        int[] counts = new int[MonitorSampleGrid.CellCount];
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++)
+                counts[MonitorSampleGrid.CellIndex(x, y)]++;
+        for (int i = 0; i < counts.Length; i++)
+            Assert(counts[i] == 768, "cell " + i + " received " + counts[i] + " pixels instead of 768");
+
+        // 直方图路径的归属验证: 画布全黑, 每次只把一个格的精确矩形涂白, 只有该格中位数为 255。
+        for (int cell = 0; cell < MonitorSampleGrid.CellCount; cell++)
+        {
+            int col = cell % MonitorSampleGrid.Columns;
+            int row = cell / MonitorSampleGrid.Columns;
+            SyntheticCapture capture = new SyntheticCapture(MonitorSampleGrid.SampleWidth * 3);
+            for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+                for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++) capture.SetGray(x, y, 0);
+            for (int y = row * (MonitorSampleGrid.SampleHeight / MonitorSampleGrid.Rows);
+                y < (row + 1) * (MonitorSampleGrid.SampleHeight / MonitorSampleGrid.Rows); y++)
+                for (int x = col * (MonitorSampleGrid.SampleWidth / MonitorSampleGrid.Columns);
+                    x < (col + 1) * (MonitorSampleGrid.SampleWidth / MonitorSampleGrid.Columns); x++)
+                    capture.SetGray(x, y, 255);
+            int[] cells = new int[MonitorSampleGrid.CellCount];
+            Assert(GdiMonitorPixelSampler.TryComputeCellMedians(capture.Buffer, capture.Stride, cells),
+                "grid computation failed for cell " + cell + " rectangle");
+            for (int i = 0; i < cells.Length; i++)
+                Assert(cells[i] == (i == cell ? 255 : 0),
+                    "cell " + cell + " rectangle produced median " + cells[i] + " in cell " + i);
+        }
+
+        // 带垃圾填充字节的 stride(如 388)不得改变任何格中位数。
+        SyntheticCapture reference = new SyntheticCapture(MonitorSampleGrid.SampleWidth * 3);
+        SyntheticCapture padded = new SyntheticCapture(MonitorSampleGrid.SampleWidth * 3 + 4);
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++)
+            {
+                int gray = (x * 7 + y * 13) % 256;
+                reference.SetGray(x, y, gray);
+                padded.SetGray(x, y, gray);
+            }
+        int[] referenceCells = new int[MonitorSampleGrid.CellCount];
+        int[] paddedCells = new int[MonitorSampleGrid.CellCount];
+        Assert(GdiMonitorPixelSampler.TryComputeCellMedians(reference.Buffer, reference.Stride, referenceCells),
+            "grid computation failed on gradient reference");
+        Assert(GdiMonitorPixelSampler.TryComputeCellMedians(padded.Buffer, padded.Stride, paddedCells),
+            "grid computation failed on padded stride");
+        AssertIntsEqual(referenceCells, paddedCells, "padded stride changed cell medians");
+    }
+
+    private static void Grid_ComplexBackgroundPreservesSpatialDistribution()
+    {
+        // 复杂背景: 左暗右亮 + 中部横向条带 + 左下角覆盖 + 左上格内 288 个高亮噪点。
+        SyntheticCapture capture = new SyntheticCapture(MonitorSampleGrid.SampleWidth * 3);
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+        {
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++)
+            {
+                int gray;
+                if (y >= 24 && y < 48) gray = 100;
+                else if (x < 64) gray = 18;
+                else if (x < 96) gray = 230;
+                else gray = 240;
+                capture.SetGray(x, y, gray);
+            }
+        }
+        for (int y = 9; y < 18; y++)
+            for (int x = 0; x < 32; x++)
+                capture.SetGray(x, y, 255);
+        for (int y = 48; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < 32; x++)
+                capture.SetGray(x, y, 25);
+
+        int[] cells = new int[MonitorSampleGrid.CellCount];
+        Assert(GdiMonitorPixelSampler.TryComputeCellMedians(capture.Buffer, capture.Stride, cells),
+            "grid computation failed on complex background");
+        int[] expected = new int[] { 18, 18, 230, 240, 100, 100, 100, 100, 25, 18, 230, 240 };
+        AssertIntsEqual(expected, cells, "complex background cell medians lost their spatial distribution");
+
+        int median;
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(capture.Buffer, capture.Stride, out median),
+            "full-screen median failed on complex background");
+        Assert(median == 100, "complex background full-screen median expected 100 but was " + median);
+    }
+
+    private static void Grid_FullScreenMedianAlgorithmUnchanged()
+    {
+        // 既有 40 点算法回归钉子: 采样点 px=(gx*2+1)*128/16、py=(gy*2+1)*72/10,
+        // 亮度 (r*299+g*587+b*114)/1000, 中位数取 sorted[20](40 个值的上中位数)。
+        int stride = MonitorSampleGrid.SampleWidth * 3;
+        int median;
+        SyntheticCapture black = new SyntheticCapture(stride);
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++) black.SetGray(x, y, 0);
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(black.Buffer, black.Stride, out median) && median == 0,
+            "all-black full-screen median expected 0");
+        SyntheticCapture white = new SyntheticCapture(stride);
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++) white.SetGray(x, y, 255);
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(white.Buffer, white.Stride, out median) && median == 255,
+            "all-white full-screen median expected 255");
+
+        SyntheticCapture red = new SyntheticCapture(stride);
+        SyntheticCapture green = new SyntheticCapture(stride);
+        SyntheticCapture blue = new SyntheticCapture(stride);
+        for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++)
+            {
+                red.SetPixel(x, y, 255, 0, 0);
+                green.SetPixel(x, y, 0, 255, 0);
+                blue.SetPixel(x, y, 0, 0, 255);
+            }
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(red.Buffer, red.Stride, out median) && median == 76,
+            "pure-red full-screen median expected 76 but was " + median);
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(green.Buffer, green.Stride, out median) && median == 149,
+            "pure-green full-screen median expected 149 but was " + median);
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(blue.Buffer, blue.Stride, out median) && median == 29,
+            "pure-blue full-screen median expected 29 but was " + median);
+
+        SyntheticCapture distinct = new SyntheticCapture(stride);
+        for (int gy = 0; gy < 5; gy++)
+            for (int gx = 0; gx < 8; gx++)
+                distinct.SetGray((gx * 2 + 1) * 128 / 16, (gy * 2 + 1) * 72 / 10, 6 * (gy * 8 + gx));
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(distinct.Buffer, distinct.Stride, out median) && median == 120,
+            "distinct 40-point median expected 120 but was " + median);
+
+        SyntheticCapture halfSplit = new SyntheticCapture(stride);
+        for (int gy = 0; gy < 5; gy++)
+            for (int gx = 0; gx < 8; gx++)
+                halfSplit.SetGray((gx * 2 + 1) * 128 / 16, (gy * 2 + 1) * 72 / 10,
+                    ((gy * 8 + gx) % 2 == 0) ? 0 : 255);
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(halfSplit.Buffer, halfSplit.Stride, out median) && median == 255,
+            "20x0+20x255 median must stay the upper median 255 but was " + median);
+
+        SyntheticCapture padded = new SyntheticCapture(stride + 4);
+        for (int gy = 0; gy < 5; gy++)
+            for (int gx = 0; gx < 8; gx++)
+                padded.SetGray((gx * 2 + 1) * 128 / 16, (gy * 2 + 1) * 72 / 10, 6 * (gy * 8 + gx));
+        Assert(GdiMonitorPixelSampler.TryComputeFullScreenMedian(padded.Buffer, padded.Stride, out median) && median == 120,
+            "padded stride changed the full-screen median to " + median);
+    }
+
+    private static void Grid_UntrustedOrIncompleteGridIsNotCommitted()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        AffinitySessionTracker tracker = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); });
+        int commits = 0;
+        int committedLuminance = -1;
+        MonitorSampleGrid committedGrid = null;
+        int redraws = 0;
+        worker.SampleCommitted += delegate(MonitorKey committed, int luminance, MonitorSampleGrid grid)
+        {
+            commits++;
+            committedLuminance = luminance;
+            committedGrid = grid;
+        };
+        worker.BucketChanged += delegate(MonitorKey changed) { redraws++; };
+        try
+        {
+            // A: 声称抓屏成功但没有格数据 → 不可信, 不得提交。
+            sampler.RespondWithCells(key, 64, null);
+            worker.RunOnce();
+            Assert(commits == 0 && redraws == 0, "gridless capture was committed");
+            Assert(worker.Cache.Resolve(key).Source == BucketSource.Fallback,
+                "gridless capture changed the bucket cache");
+            Assert(sampler.Count == 1, "gridless capture was not attempted exactly once");
+
+            // B: 长度不完整 / 超范围格值 → 不可信, 不得提交。
+            sampler.RespondWithCells(key, 64, new int[] { 64, 64, 64 });
+            worker.RunOnce();
+            Assert(commits == 0, "short grid was committed");
+            int[] outOfRange = UniformCells(64);
+            outOfRange[7] = -1;
+            sampler.RespondWithCells(key, 64, outOfRange);
+            worker.RunOnce();
+            Assert(commits == 0, "negative cell median was committed");
+            int[] tooBright = UniformCells(64);
+            tooBright[11] = 256;
+            sampler.RespondWithCells(key, 64, tooBright);
+            worker.RunOnce();
+            Assert(commits == 0, "out-of-range cell median was committed");
+            Assert(worker.Cache.Resolve(key).Source == BucketSource.Fallback,
+                "incomplete grid changed the bucket cache");
+            Assert(sampler.Count == 4, "incomplete grids were not each attempted once");
+
+            // B2: SampleTrust.Validate 必须独立拒绝无格/坏格结果。
+            AffinitySessionSnapshot affinity = tracker.Snapshot();
+            SamplingSnapshot current = CurrentSampling(topology, tracker, "audit");
+            MonitorSampleResult gridless = CompletedResult(key, topology.Generation, affinity.Epoch, affinity.Epoch,
+                true, DisplayAffinityState.NonBlock, DisplayAffinityState.NonBlock, true, 64);
+            Assert(SampleTrust.Validate(gridless, current) == SampleRejection.CaptureFailed,
+                "Validate trusted a capture without grid data");
+            MonitorSampleResult badGrid = CompletedResult(key, topology.Generation, affinity.Epoch, affinity.Epoch,
+                true, DisplayAffinityState.NonBlock, DisplayAffinityState.NonBlock, true, 64);
+            badGrid.Grid = MonitorSampleGrid.FromCellMedians(tooBright);
+            Assert(badGrid.Grid != null, "test fixture could not build the out-of-range grid");
+            Assert(SampleTrust.Validate(badGrid, current) == SampleRejection.CaptureFailed,
+                "Validate trusted a grid with an out-of-range cell median");
+
+            // C: 抓屏期间 affinity epoch 变化 → 完整网格也不得提交。
+            int[] goodCells = new int[MonitorSampleGrid.CellCount];
+            for (int i = 0; i < goodCells.Length; i++) goodCells[i] = 20 + i;
+            sampler.RespondWithCellsAndAction(key, 64, goodCells, delegate
+            {
+                tracker.OnAffinityApplied(DisplayAffinityState.Block);
+                tracker.OnAffinityApplied(DisplayAffinityState.NonBlock);
+            });
+            worker.RunOnce();
+            Assert(commits == 0 && redraws == 0, "grid captured across an affinity epoch change was committed");
+            Assert(worker.Cache.Resolve(key).Source == BucketSource.Fallback,
+                "epoch-raced grid changed the bucket cache");
+
+            // D: 完整可信样本 → 整份网格一次提交(禁止逐格提交), 12 格数据逐格一致。
+            sampler.RespondWithCells(key, 96, goodCells);
+            worker.RunOnce();
+            Assert(commits == 1, "trusted 12-cell grid was not committed exactly once (commits=" + commits + ")");
+            Assert(committedLuminance == 96, "committed luminance expected 96 but was " + committedLuminance);
+            Assert(committedGrid != null, "commit did not carry the whole grid");
+            for (int i = 0; i < MonitorSampleGrid.CellCount; i++)
+                Assert(committedGrid.CellMedian(i) == 20 + i,
+                    "committed grid cell " + i + " expected " + (20 + i) + " but was " + committedGrid.CellMedian(i));
+            Assert(worker.Cache.Resolve(key).Bucket == 1 && worker.Cache.Resolve(key).Luminance == 96 &&
+                worker.Cache.Resolve(key).Source == BucketSource.Sample,
+                "trusted grid sample did not update the bucket cache");
+            Assert(redraws == 1, "trusted grid sample requested " + redraws + " redraws instead of 1");
+
+            // 同桶复采样: 仍整份提交一次, 但不触发额外重绘。
+            worker.RunOnce();
+            Assert(commits == 2, "same-bucket resample was not committed once more");
+            Assert(redraws == 1, "same-bucket resample requested an extra redraw");
+        }
+        finally { worker.Dispose(); }
+        Assert(sampler.Disposed, "sampler fake was not disposed");
+    }
+
     private static void Badge_AdaptiveColorFalseSkipsPerMonitorButSamplesWholeScreenBadge()
     {
         MonitorKey first = new MonitorKey("DISPLAY1", new Rectangle(-100, 0, 100, 100));
@@ -2950,6 +3311,17 @@ internal static class WatermarkRenderingTests
         for (int i = 0; i < expected.Length; i++)
         {
             if (expected[i] != actual[i]) throw new Exception(message + " (first difference at byte " + i +
+                ": expected " + expected[i] + ", actual " + actual[i] + ")");
+        }
+    }
+
+    private static void AssertIntsEqual(int[] expected, int[] actual, string message)
+    {
+        if (expected == null || actual == null) throw new Exception(message + " (null int array)");
+        if (expected.Length != actual.Length) throw new Exception(message + " (length " + expected.Length + " != " + actual.Length + ")");
+        for (int i = 0; i < expected.Length; i++)
+        {
+            if (expected[i] != actual[i]) throw new Exception(message + " (first difference at index " + i +
                 ": expected " + expected[i] + ", actual " + actual[i] + ")");
         }
     }

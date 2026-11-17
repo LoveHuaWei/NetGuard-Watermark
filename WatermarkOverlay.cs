@@ -407,6 +407,52 @@ namespace NetGuard.Watermark
         }
     }
 
+    /// <summary>
+    /// 不可变的 4x3 局部格中位亮度数据。格索引按行主序: index = row * Columns + column,
+    /// 其中 column = x * Columns / SampleWidth、row = y * Rows / SampleHeight(128x72 采样位图)。
+    /// 构造时深拷贝一次, 之后任何人(含测试 fake)都无法改写已提交的格数据。
+    /// </summary>
+    internal sealed class MonitorSampleGrid
+    {
+        public const int Columns = 4;
+        public const int Rows = 3;
+        public const int SampleWidth = 128;
+        public const int SampleHeight = 72;
+        public const int CellCount = Columns * Rows;
+
+        private readonly int[] _cellMedians;
+
+        public MonitorSampleGrid(int[] cellMedians)
+        {
+            if (cellMedians == null) throw new ArgumentNullException("cellMedians");
+            if (cellMedians.Length != CellCount)
+                throw new ArgumentException("cellMedians must contain exactly " + CellCount + " entries");
+            _cellMedians = new int[CellCount];
+            for (int i = 0; i < CellCount; i++) _cellMedians[i] = cellMedians[i];
+        }
+
+        public int CellMedian(int index) { return _cellMedians[index]; }
+
+        public int CellMedian(int column, int row)
+        {
+            return _cellMedians[row * Columns + column];
+        }
+
+        // 采样位图像素 (x, y) 所属格索引: column = x*Columns/SampleWidth、row = y*Rows/SampleHeight
+        // (128/4=32、72/3=24 恰好整除, 但保持先乘后除的整数写法以固定边界语义)。
+        public static int CellIndex(int x, int y)
+        {
+            return (y * Rows / SampleHeight) * Columns + x * Columns / SampleWidth;
+        }
+
+        // 采样器输出的格数组转成不可变网格; 长度不符(含 null)时返回 null, 由信任校验拒绝。
+        public static MonitorSampleGrid FromCellMedians(int[] cellMedians)
+        {
+            if (cellMedians == null || cellMedians.Length != CellCount) return null;
+            return new MonitorSampleGrid(cellMedians);
+        }
+    }
+
     internal sealed class MonitorSampleResult
     {
         public MonitorKey Key;
@@ -418,6 +464,7 @@ namespace NetGuard.Watermark
         public DisplayAffinityState EndAffinity;
         public bool CaptureSucceeded;
         public int Luminance;
+        public MonitorSampleGrid Grid;
         public string Error;
     }
 
@@ -437,7 +484,22 @@ namespace NetGuard.Watermark
                 return SampleRejection.ProtectedOrUnknown;
             if (!result.CaptureSucceeded || result.Luminance < 0 || result.Luminance > 255)
                 return SampleRejection.CaptureFailed;
+            // 格数据完整性: 可信样本必须携带完整 12 项且各格均在 [0,255] 的格中位数。
+            if (!HasCompleteGrid(result))
+                return SampleRejection.CaptureFailed;
             return SampleRejection.None;
+        }
+
+        private static bool HasCompleteGrid(MonitorSampleResult result)
+        {
+            MonitorSampleGrid grid = result.Grid;
+            if (grid == null) return false;
+            for (int i = 0; i < MonitorSampleGrid.CellCount; i++)
+            {
+                int median = grid.CellMedian(i);
+                if (median < 0 || median > 255) return false;
+            }
+            return true;
         }
 
         internal static bool ContainsKey(TopologySnapshot topology, MonitorKey key)
@@ -453,8 +515,10 @@ namespace NetGuard.Watermark
 
     internal interface IMonitorPixelSampler
     {
+        // 一次抓屏同时输出: 全屏 40 点中位数 medianLuminance + 12 项格中位数 cellMedians
+        // (行主序 index = row * 4 + column)。成功时 cellMedians 为 12 项 [0,255]; 失败时为 null。
         bool TryCapture(MonitorKey monitor, Bitmap reusable128x72,
-            out int medianLuminance, out string error);
+            out int medianLuminance, out int[] cellMedians, out string error);
     }
 
     internal sealed class MonitorSamplingWorker : IDisposable
@@ -469,7 +533,8 @@ namespace NetGuard.Watermark
         private bool _disposed;
 
         internal event Action<MonitorKey> BucketChanged;
-        internal event Action<MonitorKey, int> SampleCommitted;
+        // 完整样本可信时, 整份网格随一次提交一起发出(逐格提交是被禁止的)。
+        internal event Action<MonitorKey, int, MonitorSampleGrid> SampleCommitted;
         internal MonitorBucketCache Cache { get { return _cache; } }
 
         public MonitorSamplingWorker(IMonitorPixelSampler sampler, Func<SamplingSnapshot> currentSnapshot)
@@ -513,10 +578,12 @@ namespace NetGuard.Watermark
                         try
                         {
                             int luminance;
+                            int[] cellMedians;
                             string error;
-                            result.CaptureSucceeded = _sampler.TryCapture(key, _bitmap, out luminance, out error);
+                            result.CaptureSucceeded = _sampler.TryCapture(key, _bitmap, out luminance, out cellMedians, out error);
                             result.Luminance = luminance;
                             result.Error = error;
+                            result.Grid = MonitorSampleGrid.FromCellMedians(cellMedians);
                         }
                         catch (Exception ex)
                         {
@@ -541,7 +608,7 @@ namespace NetGuard.Watermark
                     if (rejection == SampleRejection.None)
                     {
                         bool changed = _cache.UpdateTrusted(key, result.Luminance);
-                        try { if (SampleCommitted != null) SampleCommitted(key, result.Luminance); } catch { }
+                        try { if (SampleCommitted != null) SampleCommitted(key, result.Luminance, result.Grid); } catch { }
                         if (changed)
                         {
                             try { if (BucketChanged != null) BucketChanged(key); } catch { }
@@ -633,9 +700,10 @@ namespace NetGuard.Watermark
                 start.Affinity.ActualAffinity != DisplayAffinityState.NonBlock) return;
             MonitorKey wholeScreen = new MonitorKey("WHOLE_SCREEN", start.Topology.VirtualBounds);
             int luminance;
+            int[] badgeCellMedians;
             string error;
             bool captured;
-            try { captured = _badgeSampler.TryCapture(wholeScreen, _badgeBitmap, out luminance, out error); }
+            try { captured = _badgeSampler.TryCapture(wholeScreen, _badgeBitmap, out luminance, out badgeCellMedians, out error); }
             catch { return; }
             SamplingSnapshot current = _currentSnapshot();
             if (!captured || luminance < 0 || luminance > 255 || current == null || current.Topology == null ||
@@ -681,9 +749,10 @@ namespace NetGuard.Watermark
         private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
 
         public bool TryCapture(MonitorKey monitor, Bitmap reusable128x72,
-            out int medianLuminance, out string error)
+            out int medianLuminance, out int[] cellMedians, out string error)
         {
             medianLuminance = 0;
+            cellMedians = null;
             error = "";
             if (reusable128x72 == null || reusable128x72.Width != 128 || reusable128x72.Height != 72 ||
                 reusable128x72.PixelFormat != PixelFormat.Format24bppRgb ||
@@ -728,28 +797,19 @@ namespace NetGuard.Watermark
                     int bytes = stride * 72;
                     byte[] buf = new byte[bytes];
                     Marshal.Copy(bd.Scan0, buf, 0, bytes);
-                    List<int> lums = new List<int>(40);
-                    for (int gy = 0; gy < 5; gy++)
-                    {
-                        int py = (gy * 2 + 1) * 72 / 10;
-                        for (int gx = 0; gx < 8; gx++)
-                        {
-                            int px = (gx * 2 + 1) * 128 / 16;
-                            int off = py * stride + px * 3;
-                            if (off + 2 >= bytes) continue;
-                            int b = buf[off];
-                            int gg = buf[off + 1];
-                            int r = buf[off + 2];
-                            lums.Add((r * 299 + gg * 587 + b * 114) / 1000);
-                        }
-                    }
-                    if (lums.Count != 40)
+                    if (!TryComputeFullScreenMedian(buf, stride, out medianLuminance))
                     {
                         error = "sample points unavailable";
                         return false;
                     }
-                    lums.Sort();
-                    medianLuminance = lums[lums.Count / 2];
+                    cellMedians = new int[MonitorSampleGrid.CellCount];
+                    if (!TryComputeCellMedians(buf, stride, cellMedians))
+                    {
+                        medianLuminance = 0;
+                        cellMedians = null;
+                        error = "grid cells unavailable";
+                        return false;
+                    }
                     return true;
                 }
                 finally { reusable128x72.UnlockBits(bd); }
@@ -757,10 +817,93 @@ namespace NetGuard.Watermark
             catch (Exception ex)
             {
                 medianLuminance = 0;
+                cellMedians = null;
                 error = ex.GetType().Name;
                 return false;
             }
             finally { ReleaseDC(IntPtr.Zero, screenDc); }
+        }
+
+        // 既有全屏 40 点中位数算法(逐字节保持不变, 仅从 TryCapture 原位提取为可测试的纯函数):
+        // 5x8 网格采样点, 取 40 个亮度值的上中位数(sorted[Count/2])。
+        internal static bool TryComputeFullScreenMedian(byte[] buf, int stride, out int medianLuminance)
+        {
+            medianLuminance = 0;
+            if (buf == null || stride <= 0) return false;
+            int bytes = buf.Length;
+            List<int> lums = new List<int>(40);
+            for (int gy = 0; gy < 5; gy++)
+            {
+                int py = (gy * 2 + 1) * 72 / 10;
+                for (int gx = 0; gx < 8; gx++)
+                {
+                    int px = (gx * 2 + 1) * 128 / 16;
+                    int off = py * stride + px * 3;
+                    if (off + 2 >= bytes) continue;
+                    int b = buf[off];
+                    int gg = buf[off + 1];
+                    int r = buf[off + 2];
+                    lums.Add((r * 299 + gg * 587 + b * 114) / 1000);
+                }
+            }
+            if (lums.Count != 40)
+            {
+                return false;
+            }
+            lums.Sort();
+            medianLuminance = lums[lums.Count / 2];
+            return true;
+        }
+
+        // 在同一次 LockBits 缓冲上单趟扫描全部 128x72=9216 像素, 按
+        // column = x*4/128、row = y*3/72 归入 12 格直方图并取每格上中位数。
+        internal static bool TryComputeCellMedians(byte[] buf, int stride, int[] cellMedians)
+        {
+            if (buf == null || cellMedians == null ||
+                cellMedians.Length != MonitorSampleGrid.CellCount ||
+                stride < MonitorSampleGrid.SampleWidth * 3 ||
+                buf.Length < stride * MonitorSampleGrid.SampleHeight)
+            {
+                return false;
+            }
+            int bytes = buf.Length;
+            int[] histograms = new int[MonitorSampleGrid.CellCount * 256];
+            for (int y = 0; y < MonitorSampleGrid.SampleHeight; y++)
+            {
+                int rowOff = y * stride;
+                for (int x = 0; x < MonitorSampleGrid.SampleWidth; x++)
+                {
+                    int off = rowOff + x * 3;
+                    if (off + 2 >= bytes) continue;
+                    int b = buf[off];
+                    int gg = buf[off + 1];
+                    int r = buf[off + 2];
+                    int lum = (r * 299 + gg * 587 + b * 114) / 1000;
+                    histograms[MonitorSampleGrid.CellIndex(x, y) * 256 + lum]++;
+                }
+            }
+            for (int cell = 0; cell < MonitorSampleGrid.CellCount; cell++)
+            {
+                int total = 0;
+                for (int v = 0; v < 256; v++) total += histograms[cell * 256 + v];
+                if (total == 0) return false;
+                // 上中位数(sorted[Count/2]): 累计计数首次超过 total/2 的亮度值。
+                int half = total / 2;
+                int running = 0;
+                int median = -1;
+                for (int v = 0; v < 256; v++)
+                {
+                    running += histograms[cell * 256 + v];
+                    if (running > half)
+                    {
+                        median = v;
+                        break;
+                    }
+                }
+                if (median < 0) return false;
+                cellMedians[cell] = median;
+            }
+            return true;
         }
     }
 
@@ -1931,7 +2074,7 @@ namespace NetGuard.Watermark
                 new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
                 delegate { return _adaptiveColor; }, delegate { return _badgeBgR < 0; },
                 delegate(int luminance) { _bgLuminance = luminance; });
-            _monitorSamplingWorker.SampleCommitted += delegate(MonitorKey key, int luminance)
+            _monitorSamplingWorker.SampleCommitted += delegate(MonitorKey key, int luminance, MonitorSampleGrid grid)
             {
                 // The global value remains only the legacy single-monitor input. Multi-monitor
                 // watermark buckets live exclusively in MonitorBucketCache.
@@ -4113,7 +4256,8 @@ namespace NetGuard.Watermark
 
         // Background sampling is split between MonitorSamplingWorker (per-monitor watermarks)
         // and BackgroundSamplingCoordinator.SampleWholeScreenBadgeLuminance (legacy badge input).
-        // Both use GdiMonitorPixelSampler's existing 128x72 HALFTONE/40-point median algorithm.
+        // Both use GdiMonitorPixelSampler's existing 128x72 HALFTONE/40-point median algorithm;
+        // the same single StretchBlt/LockBits pass now also emits the 4x3 MonitorSampleGrid.
 
         /// <summary>
         /// FIX OVL-11: 重绘异常兜底 —— 单帧失败 (内存不足/显卡驱动异常/虚拟屏异常大) 只记限流
