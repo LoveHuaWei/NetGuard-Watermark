@@ -70,6 +70,7 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
         tests.Add(new TestEntry("Overlay_HeartbeatCannotOverwriteWatchCache", "Bundle", Overlay_HeartbeatCannotOverwriteWatchCache));
         tests.Add(new TestEntry("Overlay_NonActiveSessionUsesSafeBaseline", "Bundle", Overlay_NonActiveSessionUsesSafeBaseline));
+        tests.Add(new TestEntry("Overlay_AdaptiveScopePerfResetBySafeBaseline", "Bundle", Overlay_AdaptiveScopePerfResetBySafeBaseline));
         tests.Add(new TestEntry("Bundle_PartialOrUserModeKeepsLegacyChannels", "Bundle", Bundle_PartialOrUserModeKeepsLegacyChannels));
         tests.Add(new TestEntry("Bundle_CacheEventLossRecoversWithinTwoSeconds", "Bundle", Bundle_CacheEventLossRecoversWithinTwoSeconds));
         tests.Add(new TestEntry("Bundle_SharesOneProcessIdentityAcrossPolicyHeartbeatAndAudit", "Bundle",
@@ -543,6 +544,99 @@ internal static class WatchV1GuardTests
             form.Dispose();
         }
         Console.WriteLine("PASS Overlay_NonActiveSessionUsesSafeBaseline");
+    }
+
+    /// <summary>
+    /// Task 4: the previous user's adaptive_scope=global / adaptive_perf=fast residue is
+    /// reset by the fixed SafeBaseline on EVERY non-consume path (identity-pending,
+    /// non-active session, identity mismatch) - the old incremental line parser keeps
+    /// no previous-user adaptive value - and a matching active session consumes the
+    /// ready adaptive values normally.
+    /// </summary>
+    private static void Overlay_AdaptiveScopePerfResetBySafeBaseline()
+    {
+        WatermarkForm form = NewOverlayForm();
+        try
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            MemoryStore store = new MemoryStore();
+            WriteReadyWire(store, Ident("alice", 1, 100, 5), "pol-alice", 7,
+                "adaptive_scope=global\nadaptive_perf=fast\nscreenshot_policy=audit\npolicy_rev=7\n");
+            form.WatchCacheStoreOverride = store;
+            form.BundleMode = WatchV1BundleMode.Watch;
+            Expect(form.RunWatchCacheTick(), "the ready wire was not applied");
+            Expect((string)Field(form, "_adaptiveScope") == "global",
+                "the active-session tick did not apply the cached adaptive scope");
+            Expect((string)Field(form, "_adaptivePerf") == "fast",
+                "the active-session tick did not apply the cached adaptive perf");
+            MonitorBucketCache cache = (MonitorBucketCache)Field(form, "_monitorBucketCache");
+            Expect(cache.Scope == AdaptiveScope.Global, "the cached adaptive scope did not reach the bucket cache");
+            Expect(cache.GridConfirmation == GridConfirmationMode.Fast,
+                "the cached adaptive perf did not reach the grid confirmation");
+
+            // (a) identity switch: the pending wire carries the EXACT SafeBaseline - the
+            // previous user's global/fast adaptive values cannot survive it.
+            WritePendingWire(store, Ident("bob", 2, 200, 6));
+            Expect(form.RunWatchCacheTick(), "the pending wire was not applied");
+            Expect((string)Field(form, "_adaptiveScope") == "local",
+                "identity-pending kept the previous user's adaptive scope");
+            Expect((string)Field(form, "_adaptivePerf") == "smart",
+                "identity-pending kept the previous user's adaptive perf");
+            Expect(cache.Scope == AdaptiveScope.Local, "identity-pending did not reset the bucket cache scope");
+            Expect(cache.GridConfirmation == GridConfirmationMode.Smart,
+                "identity-pending did not reset the grid confirmation");
+
+            // (b) bob's ready wire carries global/fast again; a NON-ACTIVE session must
+            // consume the SafeBaseline instead of bob's adaptive values.
+            WriteReadyWire(store, Ident("bob", 2, 200, 6), "pol-bob", 9,
+                "adaptive_scope=global\nadaptive_perf=fast\nscreenshot_policy=watermark\npolicy_rev=9\n");
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", true);
+            Expect(form.RunWatchCacheTick(), "the non-active-session tick did not run");
+            Expect((string)Field(form, "_adaptiveScope") == "local",
+                "a non-active session consumed the active user's adaptive scope");
+            Expect((string)Field(form, "_adaptivePerf") == "smart",
+                "a non-active session consumed the active user's adaptive perf");
+            Expect(cache.Scope == AdaptiveScope.Local && cache.GridConfirmation == GridConfirmationMode.Smart,
+                "a non-active session consumed the active user's adaptive bucket state");
+
+            // (c) interactive again: bob's ready adaptive values apply normally.
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            Expect(form.RunWatchCacheTick(), "the interactivity flip back did not re-consume the ready wire");
+            Expect((string)Field(form, "_adaptiveScope") == "global" &&
+                   (string)Field(form, "_adaptivePerf") == "fast",
+                "the re-interactive session did not restore the ready adaptive values");
+            Expect(cache.Scope == AdaptiveScope.Global && cache.GridConfirmation == GridConfirmationMode.Fast,
+                "the re-interactive session did not restore the adaptive bucket state");
+
+            // (d) an identity-MISMATCHED ready wire applies the SafeBaseline adaptive values.
+            WriteReadyWire(store, Ident("eve", 3, 300, 7), "pol-eve", 11,
+                "adaptive_scope=global\nadaptive_perf=fast\npolicy_rev=11\n");
+            using (LocalIdentityScope mismatch = new LocalIdentityScope("mallory", 9))
+            {
+                Expect(form.RunWatchCacheTick(), "the identity-mismatch tick did not run");
+                Expect((string)Field(form, "_adaptiveScope") == "local",
+                    "an identity-MISMATCHED ready wire kept the overlay adaptive scope");
+                Expect((string)Field(form, "_adaptivePerf") == "smart",
+                    "an identity-MISMATCHED ready wire kept the overlay adaptive perf");
+            }
+
+            // (e) a revoked wire applies the same fixed SafeBaseline adaptive values.
+            Expect(NewWriter(store).WriteRevoked(Ident("eve", 3, 300, 7), "10.1.1.1")
+                == WatchV1CacheWriteResult.Written, "the fixture revoked wire was rejected");
+            Expect(form.RunWatchCacheTick(), "the revoked tick did not run");
+            Expect((string)Field(form, "_adaptiveScope") == "local",
+                "a revoked wire kept the previous user's adaptive scope");
+            Expect((string)Field(form, "_adaptivePerf") == "smart",
+                "a revoked wire kept the previous user's adaptive perf");
+            Expect(cache.Scope == AdaptiveScope.Local && cache.GridConfirmation == GridConfirmationMode.Smart,
+                "a revoked wire kept the previous user's adaptive bucket state");
+        }
+        finally
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            form.Dispose();
+        }
+        Console.WriteLine("PASS Overlay_AdaptiveScopePerfResetBySafeBaseline");
     }
 
     /// <summary>

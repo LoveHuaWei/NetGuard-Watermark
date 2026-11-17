@@ -322,6 +322,21 @@ public static class EffectivePolicyV1Projector
         string effectiveFlatJson, int legacyPolicyRev, string legacyPolicyHash,
         WatchV1IdentityBinding identity)
     {
+        return Project(policyId, effectiveRev, effectiveFlatJson, legacyPolicyRev,
+            legacyPolicyHash, identity, null);
+    }
+
+    /// <summary>
+    /// Task 4 recovery path: exemptFields (null = strict, the behavior of every existing
+    /// caller) names recovery fields that are skipped whether absent or present, so a
+    /// pre-feature effective flat projects to exactly its OLD canonical model and
+    /// effectiveHash. The publisher owns the only non-null set; everything else about the
+    /// projection stays strict.
+    /// </summary>
+    internal static EffectivePolicyV1Snapshot Project(string policyId, long effectiveRev,
+        string effectiveFlatJson, int legacyPolicyRev, string legacyPolicyHash,
+        WatchV1IdentityBinding identity, HashSet<string> exemptFields)
+    {
         if (identity == null) throw new WatchV1PublishException("identity binding is required");
         ValidatePolicyId(policyId);
         if (effectiveRev < 0)
@@ -332,7 +347,7 @@ public static class EffectivePolicyV1Projector
         if (effectiveFlatJson == null)
             throw new WatchV1PublishException("effectiveFlatJson is required");
 
-        Dictionary<string, object> fields = BuildModelFields(ParseFlatTokens(effectiveFlatJson));
+        Dictionary<string, object> fields = BuildModelFields(ParseFlatTokens(effectiveFlatJson), exemptFields);
         WatchV1PolicyModel model = new WatchV1PolicyModel(policyId, fields);
 
         byte[] canonical = model.CanonicalBytes;
@@ -369,7 +384,7 @@ public static class EffectivePolicyV1Projector
 
     // --- model construction -------------------------------------------------
 
-    private static Dictionary<string, object> BuildModelFields(List<FlatToken> tokens)
+    private static Dictionary<string, object> BuildModelFields(List<FlatToken> tokens, HashSet<string> exemptFields)
     {
         Dictionary<string, object> fields = new Dictionary<string, object>(StringComparer.Ordinal);
         for (int i = 0; i < tokens.Count; i++)
@@ -379,24 +394,27 @@ public static class EffectivePolicyV1Projector
                 throw new WatchV1PublishException(
                     "effective flat must not contain revision metadata: " + token.Key);
             if (ExcludedFieldNames.Contains(token.Key)) continue;
+            if (exemptFields != null && exemptFields.Contains(token.Key)) continue;
             if (StringFieldNames.Contains(token.Key)) { fields[token.Key] = StringValue(token); continue; }
             if (IntegerFieldNames.Contains(token.Key)) { fields[token.Key] = IntegerValue(token); continue; }
             if (DecimalFieldNames.Contains(token.Key)) { fields[token.Key] = DecimalValue(token); continue; }
             if (BoolFieldNames.Contains(token.Key)) { fields[token.Key] = BoolValue(token); continue; }
             throw new WatchV1PublishException("unknown effective flat field: " + token.Key);
         }
-        RequireField(fields, StringFieldNames);
-        RequireField(fields, IntegerFieldNames);
-        RequireField(fields, DecimalFieldNames);
-        RequireField(fields, BoolFieldNames);
+        RequireField(fields, StringFieldNames, exemptFields);
+        RequireField(fields, IntegerFieldNames, exemptFields);
+        RequireField(fields, DecimalFieldNames, exemptFields);
+        RequireField(fields, BoolFieldNames, exemptFields);
         return fields;
     }
 
-    private static void RequireField(Dictionary<string, object> fields, HashSet<string> declared)
+    private static void RequireField(Dictionary<string, object> fields, HashSet<string> declared,
+        HashSet<string> exemptFields)
     {
         foreach (string key in declared)
         {
-            if (!fields.ContainsKey(key) && key != OptionalField)
+            if (!fields.ContainsKey(key) && key != OptionalField &&
+                (exemptFields == null || !exemptFields.Contains(key)))
                 throw new WatchV1PublishException("effective flat is missing required field: " + key);
         }
     }
@@ -540,6 +558,19 @@ public static class EffectivePolicyV1Projector
     }
 
     // --- validation ----------------------------------------------------------
+
+    /// <summary>
+    /// Task 4 recovery classification: parses the flat with the strict tokenizer and
+    /// reports whether it declares NONE of the given keys. A flat that declares even one
+    /// of them (or fails to parse) is not a pre-feature flat.
+    /// </summary>
+    internal static bool StrictlyLacksFields(string flatJson, HashSet<string> keys)
+    {
+        List<FlatToken> tokens = ParseFlatTokens(flatJson);
+        for (int i = 0; i < tokens.Count; i++)
+            if (keys.Contains(tokens[i].Key)) return false;
+        return true;
+    }
 
     private static void ValidatePolicyId(string policyId)
     {
@@ -1115,6 +1146,28 @@ public sealed class WatchV1Publisher
         (byte)'N', (byte)'G', (byte)'W', (byte)'P', (byte)'M', (byte)'F', (byte)'1', (byte)'\n'
     };
 
+    // ── Task 4: pre-feature durable state recovery exemption ─────────────────────────
+    //
+    // Persisted pre-feature definitions lack the adaptiveScope/adaptivePerf fields the
+    // strict projector now requires, while Recover verifies the old state before its
+    // normal Publish catch-up. This private publisher-owned set is the ONLY non-null
+    // exemption that ever reaches the projector: a legacy state classifies ONLY when its
+    // raw durable GlobalFlat strictly lacks BOTH fields; the exempt projection then skips
+    // the two fields (absent or present) so Recover's tuple verification and ComputeTuple
+    // reproduce the OLD canonical model/effectiveHash. Any other missing/unknown/corrupt
+    // field rethrows the strict failure (fail closed) - ordinary corruption is never
+    // migratable. No default is injected before old-hash verification; the old state file
+    // is never rewritten by the recovery itself.
+    private static readonly HashSet<string> RecoveryExemptFields = BuildRecoveryExemptFields();
+
+    private static HashSet<string> BuildRecoveryExemptFields()
+    {
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+        fields.Add("adaptiveScope");
+        fields.Add("adaptivePerf");
+        return fields;
+    }
+
     private readonly string _root;
     private readonly IWatchV1Durability _durability;
     private readonly object _sync = new object();
@@ -1460,7 +1513,10 @@ public sealed class WatchV1Publisher
                 string deviceId = deviceOrder[i];
                 DeviceBinding binding = state.Bindings[deviceId];
                 DeviceTuple stored = state.Tuples[deviceId];
-                ComputedTuple computed = ComputeTuple(binding, state.Definitions);
+                // Task 4: a recovered pre-feature generation verifies through its recovery
+                // exemption, so the OLD canonical model/effectiveHash it was written with
+                // still reprojects (no default is injected before this old-hash check).
+                ComputedTuple computed = ComputeTuple(binding, state.Definitions, state.RecoveryExemption);
                 // Only the deterministic pair can verify: the legacy FNV hashes the raw
                 // effective flat with its wall-clock updatedAt member, so it is restored from
                 // the durable state and never recomputed.
@@ -1725,8 +1781,38 @@ public sealed class WatchV1Publisher
         }
         reader.ExpectEnd();
         PreparedDefinitions definitions = new PreparedDefinitions(globalFlat, targeted, dept);
-        DefinitionKeys keys = BuildKeys(definitions);
-        return new GenerationState(generation, legacyRev, definitions, keys, bindings, tuples);
+        // Task 4: strict first. A persisted pre-feature generation (its GlobalFlat strictly
+        // lacking BOTH recovery fields) classifies as legacy and re-projects with the
+        // recovery exemption so its stored tuples verify against the OLD canonical model.
+        // Anything else - one field present, a third missing or unknown field - rethrows
+        // the strict failure: ordinary corruption is never migratable.
+        DefinitionKeys keys;
+        HashSet<string> recoveryExemption = null;
+        try
+        {
+            keys = BuildKeys(definitions);
+        }
+        catch (WatchV1PublishException strictFailure)
+        {
+            if (!IsPreFeatureLegacyDefinitions(definitions)) throw strictFailure;
+            try { keys = BuildKeys(definitions, RecoveryExemptFields); }
+            catch (WatchV1PublishException) { throw strictFailure; }
+            recoveryExemption = RecoveryExemptFields;
+        }
+        return new GenerationState(generation, legacyRev, definitions, keys, bindings, tuples, recoveryExemption);
+    }
+
+    // The pre-feature classification gate: the raw durable GlobalFlat must STRICTLY lack
+    // BOTH recovery fields (a half-upgraded state with one field present never migrates).
+    // An unparseable GlobalFlat is not a legacy state either.
+    private static bool IsPreFeatureLegacyDefinitions(PreparedDefinitions definitions)
+    {
+        try
+        {
+            return EffectivePolicyV1Projector.StrictlyLacksFields(definitions.GlobalFlat, RecoveryExemptFields);
+        }
+        catch (WatchV1PublishException) { return false; }
+        catch (Exception) { return false; }
     }
 
     // --- definitions preparation and keys -------------------------------------
@@ -1762,9 +1848,16 @@ public sealed class WatchV1Publisher
 
     private static DefinitionKeys BuildKeys(PreparedDefinitions definitions)
     {
+        return BuildKeys(definitions, null);
+    }
+
+    // Task 4: exemptFields != null is the pre-feature recovery projection (see
+    // RecoveryExemptFields); every publish/rebind/migration path keeps the strict null.
+    private static DefinitionKeys BuildKeys(PreparedDefinitions definitions, HashSet<string> exemptFields)
+    {
         // Projects every definition so unrepresentable content fails the publish before a
         // revision is allocated (fail closed: v1 goes down, the legacy path keeps working).
-        byte[] globalModel = CanonicalModelBytes("pol-default-01", definitions.GlobalFlat);
+        byte[] globalModel = CanonicalModelBytes("pol-default-01", definitions.GlobalFlat, exemptFields);
         string[] ids = new string[definitions.Targeted.Count];
         string[] scopeKeys = new string[definitions.Targeted.Count];
         byte[][] models = new byte[definitions.Targeted.Count][];
@@ -1774,7 +1867,7 @@ public sealed class WatchV1Publisher
             ids[i] = targeted.Id;
             scopeKeys[i] = targeted.ScopeKey;
             models[i] = CanonicalModelBytes(targeted.Id,
-                NetGuard.Server.Program.BuildEffectiveFlat(targeted.Flat, definitions.GlobalFlat));
+                NetGuard.Server.Program.BuildEffectiveFlat(targeted.Flat, definitions.GlobalFlat), exemptFields);
         }
         Dictionary<string, string> dept = new Dictionary<string, string>(definitions.DeptTags, StringComparer.Ordinal);
         return new DefinitionKeys(globalModel, ids, scopeKeys, models, dept);
@@ -1782,8 +1875,13 @@ public sealed class WatchV1Publisher
 
     private static byte[] CanonicalModelBytes(string policyId, string effectiveFlat)
     {
+        return CanonicalModelBytes(policyId, effectiveFlat, null);
+    }
+
+    private static byte[] CanonicalModelBytes(string policyId, string effectiveFlat, HashSet<string> exemptFields)
+    {
         EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(policyId, 0, effectiveFlat, 0,
-            NetGuard.Server.Program.ComputePolicyHash(effectiveFlat), ComparisonIdentity);
+            NetGuard.Server.Program.ComputePolicyHash(effectiveFlat), ComparisonIdentity, exemptFields);
         return snapshot.Model.CanonicalBytes;
     }
 
@@ -1810,6 +1908,14 @@ public sealed class WatchV1Publisher
 
     private static ComputedTuple ComputeTuple(DeviceBinding binding, PreparedDefinitions definitions)
     {
+        return ComputeTuple(binding, definitions, null);
+    }
+
+    // Task 4: exemptFields != null is the pre-feature recovery projection (Recover's old
+    // tuple verification); every publish/rebind/migration path keeps the strict null.
+    private static ComputedTuple ComputeTuple(DeviceBinding binding, PreparedDefinitions definitions,
+        HashSet<string> exemptFields)
+    {
         PreparedTargeted matched = MatchPolicy(binding, definitions);
         string policyId = matched != null ? matched.Id : "pol-default-01";
         string effectiveFlat = matched != null
@@ -1820,7 +1926,7 @@ public sealed class WatchV1Publisher
         // assigned revisions are stamped by the caller onto the tuple it keeps.
         EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(policyId, 0, effectiveFlat, 0,
             legacyHash, new WatchV1IdentityBinding(binding.DeviceId, binding.Hostname, binding.Username,
-                binding.SessionId, binding.LogonId, binding.IdentityGeneration));
+                binding.SessionId, binding.LogonId, binding.IdentityGeneration), exemptFields);
         return new ComputedTuple(policyId, snapshot.EffectiveHash, legacyHash);
     }
 
@@ -2172,10 +2278,22 @@ public sealed class WatchV1Publisher
         internal readonly DefinitionKeys Keys;
         internal readonly Dictionary<string, DeviceBinding> Bindings;
         internal readonly Dictionary<string, DeviceTuple> Tuples;
+        // Task 4: non-null ONLY on a recovered pre-feature generation - the recovery
+        // exemption its Keys were projected with, so Recover's tuple verification and
+        // ComputeTuple reproduce the OLD canonical model/effectiveHash. The normal
+        // Publish catch-up immediately replaces this state with a strict one.
+        internal readonly HashSet<string> RecoveryExemption;
 
         internal GenerationState(long generation, int legacyRev, PreparedDefinitions definitions,
             DefinitionKeys keys, Dictionary<string, DeviceBinding> bindings,
             Dictionary<string, DeviceTuple> tuples)
+            : this(generation, legacyRev, definitions, keys, bindings, tuples, null)
+        {
+        }
+
+        internal GenerationState(long generation, int legacyRev, PreparedDefinitions definitions,
+            DefinitionKeys keys, Dictionary<string, DeviceBinding> bindings,
+            Dictionary<string, DeviceTuple> tuples, HashSet<string> recoveryExemption)
         {
             Generation = generation;
             LegacyRev = legacyRev;
@@ -2183,6 +2301,7 @@ public sealed class WatchV1Publisher
             Keys = keys;
             Bindings = bindings;
             Tuples = tuples;
+            RecoveryExemption = recoveryExemption;
         }
     }
 

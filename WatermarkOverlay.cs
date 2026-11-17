@@ -213,7 +213,8 @@ namespace NetGuard.Watermark
 
         private readonly object _sync = new object();
         private readonly Dictionary<MonitorKey, Entry> _entries = new Dictionary<MonitorKey, Entry>();
-        private AdaptiveScope _scope = AdaptiveScope.Global;
+        // Task 4: 新运行时默认 local (4x3 局部网格); 显式 global 保持 smart-v1 单屏 golden 路径。
+        private AdaptiveScope _scope = AdaptiveScope.Local;
         private GridConfirmationMode _gridConfirmation = GridConfirmationMode.Smart;
 
         public AdaptiveScope Scope
@@ -1096,6 +1097,8 @@ namespace NetGuard.Watermark
         public string WmOutlineColorRgb;
         public int WmOutlineAlpha;
         public string FontFamily;
+        public string AdaptiveScope;
+        public string AdaptivePerf;
 
         public SmartWatermarkClientPolicy()
         {
@@ -1105,6 +1108,9 @@ namespace NetGuard.Watermark
             WmOutlineColorRgb = "";
             WmOutlineAlpha = 0;
             FontFamily = "Microsoft YaHei";
+            // Task 4: 新运行时默认 Local+Smart; 显式 global 保持 smart-v1 单屏 golden 路径。
+            AdaptiveScope = "local";
+            AdaptivePerf = "smart";
         }
     }
 
@@ -1885,6 +1891,13 @@ namespace NetGuard.Watermark
         private int _tileOriginY = 40;
         // v2.29.5: 自适应反差强度 0~100 (80 = 旧版 4:1 混合; 100 = 纯反差目标色, 深色屏最醒目)
         private int _adaptiveStrength = 80;
+        // Task 4: 自适应作用域与性能档位 (KV adaptive_scope/adaptive_perf, JSON adaptiveScope/adaptivePerf;
+        // 默认 local/smart)。scope 只切换 MonitorBucketCache.SetScope, perf 只改采样间隔与格确认档位,
+        // 均不重启/替换采样 worker 或桶缓存。
+        private string _adaptiveScope = "local";
+        private string _adaptivePerf = "smart";
+        // 采样线程的档位间隔 (fast=2000/smart=4000/eco=10000)。volatile: 策略应用改, 采样线程每轮读取。
+        private volatile int _adaptiveSamplingIntervalMs = 4000;
         private int _spacingY = 240;
         private int _angle = -22;
 
@@ -2365,8 +2378,11 @@ namespace NetGuard.Watermark
                     while (true)
                     {
                         try { _samplingCoordinator.RunOnce(); } catch { }
-                        // FIX-B B-2: 采样周期 3 秒 -> 10 秒 (背景亮度是慢变量, 10 秒足够)
-                        try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
+                        // Task 4: 采样周期按 perf 档位读取 (fast=2000/smart=4000/eco=10000, 默认 smart);
+                        // 档位切换只改这一处间隔, 线程/优先级/worker/缓存都不动。背景亮度是慢变量。
+                        int interval = _adaptiveSamplingIntervalMs;
+                        if (interval < 500) interval = 500;
+                        try { Thread.Sleep(interval); } catch { Thread.Sleep(interval); }
                     }
                 });
                 sampleThread.IsBackground = true;
@@ -2984,6 +3000,47 @@ namespace NetGuard.Watermark
             return true;
         }
 
+        // Task 4: perf 档位 → 采样线程间隔 (fast=2000/smart=4000/eco=10000)。perf 不经过
+        // WatermarkRefreshMs 或内容刷新调度 (那是 wm 的职责)。
+        internal static int AdaptiveSamplingIntervalMs(string perf)
+        {
+            if (perf == "fast") return 2000;
+            if (perf == "eco") return 10000;
+            return 4000;
+        }
+
+        // Task 4: perf 档位 → 格桶确认档位 (fast=立即, smart=明显变化立即+临界两轮, eco=同 smart)。
+        internal static GridConfirmationMode AdaptiveGridConfirmation(string perf)
+        {
+            if (perf == "fast") return GridConfirmationMode.Fast;
+            if (perf == "eco") return GridConfirmationMode.Eco;
+            return GridConfirmationMode.Smart;
+        }
+
+        /// <summary>
+        /// Task 4: 应用自适应作用域 (local=4x3 局部网格 / global=每屏一桶)。只切换现有
+        /// MonitorBucketCache 的 scope, 不替换缓存/worker; 后续重绘由调用方既有的
+        /// RenderDirtyReason.Policy 重绘携带 (签名头 smart-v1/v2 随 scope 切换)。
+        /// </summary>
+        private void ApplyAdaptiveScope(string scope)
+        {
+            _adaptiveScope = scope;
+            MonitorBucketCache buckets = _monitorBucketCache;
+            if (buckets != null) buckets.SetScope(scope == "global" ? AdaptiveScope.Global : AdaptiveScope.Local);
+        }
+
+        /// <summary>
+        /// Task 4: 应用性能档位。只改采样间隔 (线程每轮可见) 与格桶确认档位,
+        /// 绝不经过 WatermarkRefreshMs/内容刷新调度, 不重启采样线程。
+        /// </summary>
+        private void ApplyAdaptivePerf(string perf)
+        {
+            _adaptivePerf = perf;
+            _adaptiveSamplingIntervalMs = AdaptiveSamplingIntervalMs(perf);
+            MonitorBucketCache buckets = _monitorBucketCache;
+            if (buckets != null) buckets.SetGridConfirmation(AdaptiveGridConfirmation(perf));
+        }
+
         private static void ApplySmartPolicyField(string key, string raw, SmartWatermarkClientPolicy state)
         {
             int number;
@@ -3014,6 +3071,17 @@ namespace NetGuard.Watermark
                 text = (raw ?? "").Trim();
                 if (text.Length > 0) state.FontFamily = text;
             }
+            // Task 4: 自适应作用域/性能档位 (local|global / fast|smart|eco); 缺键或非法值保持现值。
+            else if (key == "adaptiveScope")
+            {
+                text = (raw ?? "").Trim().ToLowerInvariant();
+                if (text == "local" || text == "global") state.AdaptiveScope = text;
+            }
+            else if (key == "adaptivePerf")
+            {
+                text = (raw ?? "").Trim().ToLowerInvariant();
+                if (text == "fast" || text == "smart" || text == "eco") state.AdaptivePerf = text;
+            }
         }
 
         internal static void ApplySmartWatermarkJsonFields(string json,
@@ -3021,7 +3089,8 @@ namespace NetGuard.Watermark
         {
             if (state == null || string.IsNullOrEmpty(json)) return;
             string[] keys = new string[] {
-                "watermarkRefreshMs", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha"
+                "watermarkRefreshMs", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha",
+                "adaptiveScope", "adaptivePerf"
             };
             for (int i = 0; i < keys.Length; i++)
                 if (MiniJson.HasJsonField(json, keys[i])) ApplySmartPolicyField(keys[i], SmartJsonValue(json, keys[i]), state);
@@ -3043,6 +3112,8 @@ namespace NetGuard.Watermark
                 case "wm_outline_color_rgb": canonical = "wmOutlineColorRgb"; break;
                 case "wm_outline_alpha": canonical = "wmOutlineAlpha"; break;
                 case "font_family": canonical = "fontFamily"; break;
+                case "adaptive_scope": canonical = "adaptiveScope"; break;
+                case "adaptive_perf": canonical = "adaptivePerf"; break;
                 default: return; // aliases and unknown keys never mutate approved state
             }
             ApplySmartPolicyField(canonical, value, state);
@@ -3063,6 +3134,9 @@ namespace NetGuard.Watermark
                 smart.WmOutlineColorRgb = _wmOutlineColorRgb;
                 smart.WmOutlineAlpha = _wmOutlineAlpha;
                 smart.FontFamily = _fontFamily;
+                // Task 4: 作用域/档位从当前生效值播种; 缺键或非法值保持现值。
+                smart.AdaptiveScope = _adaptiveScope;
+                smart.AdaptivePerf = _adaptivePerf;
                 bool explicitShot = false;
                 foreach (string line in lines)
                 {
@@ -3167,6 +3241,10 @@ namespace NetGuard.Watermark
                 _wmOutlineColorRgb = smart.WmOutlineColorRgb;
                 _wmOutlineAlpha = smart.WmOutlineAlpha;
                 _fontFamily = smart.FontFamily;
+                // Task 4: scope 只切缓存作用域 (Policy 重绘随之携带签名头切换);
+                // perf 只改采样间隔与格确认, 不触发内容刷新, 不替换 worker/缓存。
+                if (smart.AdaptiveScope != _adaptiveScope) ApplyAdaptiveScope(smart.AdaptiveScope);
+                if (smart.AdaptivePerf != _adaptivePerf) ApplyAdaptivePerf(smart.AdaptivePerf);
                 RequestImmediateRedraw(RenderDirtyReason.Policy);
             }
             catch { }
@@ -3449,6 +3527,9 @@ namespace NetGuard.Watermark
                 smart.WmOutlineColorRgb = _wmOutlineColorRgb;
                 smart.WmOutlineAlpha = _wmOutlineAlpha;
                 smart.FontFamily = _fontFamily;
+                // Task 4: 作用域/档位从当前生效值播种; 缺键或非法值保持现值。
+                smart.AdaptiveScope = _adaptiveScope;
+                smart.AdaptivePerf = _adaptivePerf;
                 ApplySmartWatermarkJsonFields(json, smart);
                 if (smart.WatermarkRefreshMs != _watermarkRefreshMs)
                 {
@@ -3465,6 +3546,9 @@ namespace NetGuard.Watermark
                     changed = true;
                 }
                 if (smart.FontFamily != _fontFamily) { _fontFamily = smart.FontFamily; changed = true; }
+                // Task 4: scope/perf 与 smart 描边族同源解析; 变化才应用。
+                if (smart.AdaptiveScope != _adaptiveScope) { ApplyAdaptiveScope(smart.AdaptiveScope); changed = true; }
+                if (smart.AdaptivePerf != _adaptivePerf) { ApplyAdaptivePerf(smart.AdaptivePerf); changed = true; }
 
                 // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后落盘并回报 ──
                 double revNum = MiniJson.ExtractJsonNumber(json, "policyRev");

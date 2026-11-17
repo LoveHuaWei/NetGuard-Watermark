@@ -47,6 +47,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Cache_FirstV1EmptyTupleRebaselinesLegacyRevision", "PolicyCache", Cache_FirstV1EmptyTupleRebaselinesLegacyRevision));
         tests.Add(new TestEntry("Cache_IdentityPendingContainsNoPreviousUserKv", "PolicyCache", Cache_IdentityPendingContainsNoPreviousUserKv));
         tests.Add(new TestEntry("Cache_RevokedUsesSafeBaseline", "PolicyCache", Cache_RevokedUsesSafeBaseline));
+        tests.Add(new TestEntry("Cache_SafeBaselineCarriesAdaptiveDefaults", "PolicyCache", Cache_SafeBaselineCarriesAdaptiveDefaults));
         tests.Add(new TestEntry("Cache_EqualLowerAndMismatchedRevisionRules", "PolicyCache", Cache_EqualLowerAndMismatchedRevisionRules));
         tests.Add(new TestEntry("Cache_TamperedHmacIsIgnored", "PolicyCache", Cache_TamperedHmacIsIgnored));
         tests.Add(new TestEntry("Cache_EventLossRecoveredByTwoSecondPoll", "PolicyCache", Cache_EventLossRecoveredByTwoSecondPoll));
@@ -1098,6 +1099,59 @@ internal static class WatchV1ClientTests
         Expect(ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 5000 && ready.HighWaterRev == 5000 && ready.CacheSeq == 3,
             "the post-revocation ready wire did not round-trip");
         Console.WriteLine("PASS Cache_RevokedUsesSafeBaseline");
+    }
+
+    // Task 4: the fixed SafeBaseline carries the adaptive policy keys exactly once with the
+    // canonical local/smart defaults, so the previous user's global/fast residue can never
+    // survive an identity switch through the incremental legacy line parser.
+    private static void Cache_SafeBaselineCarriesAdaptiveDefaults()
+    {
+        string kv = WatchV1SafeBaseline.KvText;
+        Expect(kv.IndexOf("adaptive_scope=local\n", StringComparison.Ordinal) >= 0,
+            "the SafeBaseline does not carry adaptive_scope=local");
+        Expect(kv.IndexOf("adaptive_perf=smart\n", StringComparison.Ordinal) >= 0,
+            "the SafeBaseline does not carry adaptive_perf=smart");
+        Expect(CountKvLines(kv, "adaptive_scope=") == 1,
+            "the SafeBaseline does not carry exactly one adaptive_scope line");
+        Expect(CountKvLines(kv, "adaptive_perf=") == 1,
+            "the SafeBaseline does not carry exactly one adaptive_perf line");
+        Expect(kv.EndsWith("\n", StringComparison.Ordinal),
+            "the extended SafeBaseline lost its trailing LF");
+
+        // A pending or revoked write keeps being the EXACT fixed baseline, and the old
+        // line parser sees the adaptive defaults through the wire.
+        string dir = FixtureDir("cache-adaptive-baseline");
+        FilePolicyCacheStore store = new FilePolicyCacheStore(dir);
+        WatchV1CacheWriter writer = new WatchV1CacheWriter(store, LocalPolicyKey(), null);
+        WatchV1CacheReader reader = new WatchV1CacheReader(store, LocalPolicyKey());
+        WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
+        string kvA = BuildReadyKv("dept-adaptive", "pol-adaptive", 4711, ShaHex('a'))
+            + "adaptive_scope=global\r\n"
+            + "adaptive_perf=fast\r\n";
+        Expect(writer.WriteReady("pol-adaptive", 4711, ShaHex('a'), kvA, userA, "10.1.2.3", "watch")
+            == WatchV1CacheWriteResult.Written, "the ready write before the pending switch failed");
+        Expect(writer.WriteIdentityPending(CacheId("user-b", 2, 200, 8), "10.1.2.3")
+            == WatchV1CacheWriteResult.Written, "the identity-pending write failed");
+        WatchV1CacheSnapshot pending = reader.ReadVerified();
+        Expect(pending != null && pending.State == WatchV1CacheState.IdentityPending,
+            "the pending state did not round-trip");
+        Expect(pending.Kv == WatchV1SafeBaseline.KvText,
+            "the extended pending KV is not the exact fixed SafeBaseline");
+        Dictionary<string, string> legacy = LegacyParseLines(store.Load());
+        Expect(legacy["adaptive_scope"] == "local",
+            "the old parser did not see the baseline adaptive_scope default");
+        Expect(legacy["adaptive_perf"] == "smart",
+            "the old parser did not see the baseline adaptive_perf default");
+        Console.WriteLine("PASS Cache_SafeBaselineCarriesAdaptiveDefaults");
+    }
+
+    private static int CountKvLines(string kv, string prefix)
+    {
+        int count = 0;
+        string[] lines = kv.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+            if (lines[i].StartsWith(prefix, StringComparison.Ordinal)) count++;
+        return count;
     }
 
     private static void Cache_EqualLowerAndMismatchedRevisionRules()

@@ -278,6 +278,7 @@ function createConsole(options) {
         "normalizeSmartWatermarkControls: typeof normalizeSmartWatermarkControls === 'function' ? normalizeSmartWatermarkControls : null," +
         "setOutlineControlsEnabled: typeof setOutlineControlsEnabled === 'function' ? setOutlineControlsEnabled : null," +
         "buildDualMonitorPreviewModel: typeof buildDualMonitorPreviewModel === 'function' ? buildDualMonitorPreviewModel : null," +
+        "buildDualPreviewEffectiveFlat: typeof buildDualPreviewEffectiveFlat === 'function' ? buildDualPreviewEffectiveFlat : null," +
         "reorderDualMonitorPreview: typeof reorderDualMonitorPreview === 'function' ? reorderDualMonitorPreview : null," +
         "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
         "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null," +
@@ -1194,6 +1195,161 @@ function ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode
         "ordinary modern department was not rendered");
 }
 
+function optionValues(select) {
+    var values = [];
+    for (var i = 0; i < select.options.length; i++) values.push(select.options[i].value);
+    return values;
+}
+
+function countPosts(server) {
+    var posts = 0;
+    for (var i = 0; i < server.requests.length; i++)
+        if (server.requests[i].method === "POST") posts++;
+    return posts;
+}
+
+// Task 4: #f_adaptiveScope/#f_adaptivePerf select local|global and fast|smart|eco as
+// TOP-LEVEL policy fields (never visibleWatermark, never dual-preview style keys).
+// Hydration whitelists fall back to local/smart; badge/screenshot/vault dispatches and
+// the effective preview stay decoupled from dirty editor adaptive values; targeted
+// dispatch uses the SAVED policy values; save-only keeps its saveOnly=1 route.
+function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
+    var c = createConsole();
+
+    // (a) both selects exist with the exact option sets and local/smart defaults.
+    var scope = c.elements.f_adaptiveScope;
+    var perf = c.elements.f_adaptivePerf;
+    assert.ok(scope && scope.tagName === "SELECT", "the console has no #f_adaptiveScope select");
+    assert.ok(perf && perf.tagName === "SELECT", "the console has no #f_adaptivePerf select");
+    assert.deepStrictEqual(optionValues(scope), ["local", "global"],
+        "the adaptive scope option set is not local|global");
+    assert.deepStrictEqual(optionValues(perf), ["fast", "smart", "eco"],
+        "the adaptive perf option set is not fast|smart|eco");
+    assert.strictEqual(scope.value, "local", "the adaptive scope default is not local");
+    assert.strictEqual(perf.value, "smart", "the adaptive perf default is not smart");
+
+    // (b) hydration whitelist: valid server flat values map in, invalid or absent fall back.
+    c.api.fillFormFromFlat(flatFixture({ adaptiveScope: "global", adaptivePerf: "eco" }));
+    assert.strictEqual(c.elements.f_adaptiveScope.value, "global", "a valid flat adaptiveScope did not hydrate");
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "eco", "a valid flat adaptivePerf did not hydrate");
+    c.api.fillFormFromFlat(flatFixture({ adaptiveScope: "near", adaptivePerf: "rapid" }));
+    assert.strictEqual(c.elements.f_adaptiveScope.value, "local", "an invalid flat adaptiveScope did not fall back to local");
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "smart", "an invalid flat adaptivePerf did not fall back to smart");
+    c.api.fillFormFromFlat(flatFixture({}));
+    assert.strictEqual(c.elements.f_adaptiveScope.value, "local", "an absent flat adaptiveScope did not default to local");
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "smart", "an absent flat adaptivePerf did not default to smart");
+
+    // (c) buildPolicyObject carries them TOP-LEVEL; visibleWatermark never sees them.
+    c.elements.f_adaptiveScope.value = "global";
+    c.elements.f_adaptivePerf.value = "fast";
+    var built = c.api.buildPolicyObject();
+    assert.strictEqual(built.adaptiveScope, "global", "buildPolicyObject lost the top-level adaptiveScope");
+    assert.strictEqual(built.adaptivePerf, "fast", "buildPolicyObject lost the top-level adaptivePerf");
+    assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "adaptiveScope"),
+        "adaptiveScope was nested into visibleWatermark");
+    assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "adaptivePerf"),
+        "adaptivePerf was nested into visibleWatermark");
+    assertNoForbiddenAliases(built);
+
+    // (d) save-only keeps its saveOnly=1 route and carries the adaptive values.
+    c.context.savePolicyOnly();
+    var savePost = c.server.lastPolicyPost();
+    assert.ok(savePost, "the save-only route did not POST");
+    assert.strictEqual(savePost.adaptiveScope, "global", "the save-only body lost adaptiveScope");
+    assert.strictEqual(savePost.adaptivePerf, "fast", "the save-only body lost adaptivePerf");
+    var savePostPath = null;
+    for (var d = c.server.requests.length - 1; d >= 0; d--)
+        if (c.server.requests[d].method === "POST") { savePostPath = c.server.requests[d].path; break; }
+    assert.ok(savePostPath && savePostPath.indexOf("/api/policies?saveOnly=1") === 0,
+        "the save-only route lost its saveOnly=1 query: " + savePostPath);
+
+    // (e) the ordinary dispatch uses the normal route (no saveOnly query).
+    c.context.dispatchPolicy();
+    var dispatchPost = c.server.lastPolicyPost();
+    assert.ok(dispatchPost, "the dispatch route did not POST");
+    assert.strictEqual(dispatchPost.adaptiveScope, "global", "the dispatch body lost adaptiveScope");
+    assert.strictEqual(dispatchPost.adaptivePerf, "fast", "the dispatch body lost adaptivePerf");
+    var dispatchPostPath = null;
+    for (var e = c.server.requests.length - 1; e >= 0; e--)
+        if (c.server.requests[e].method === "POST") { dispatchPostPath = c.server.requests[e].path; break; }
+    assert.strictEqual(dispatchPostPath, "/api/policies",
+        "the ordinary dispatch did not use the normal route: " + dispatchPostPath);
+
+    // (f) badge / screenshot / vault dispatches never carry the dirty editor adaptive values.
+    c.elements.f_adaptiveScope.value = "local";
+    c.elements.f_adaptivePerf.value = "eco";
+    var postsBeforeDecoupled = countPosts(c.server);
+    c.context.dispatchBadgePolicy();
+    c.context.dispatchScreenshotPolicy();
+    c.context.dispatchVaultPolicy();
+    var allPosts = [];
+    for (var i = 0; i < c.server.requests.length; i++)
+        if (c.server.requests[i].method === "POST") allPosts.push(c.server.requests[i]);
+    assert.strictEqual(allPosts.length, postsBeforeDecoupled + 3,
+        "the three decoupled dispatches did not POST exactly three policies");
+    for (var j = allPosts.length - 3; j < allPosts.length; j++) {
+        assert.ok(!allPosts[j].body || !Object.prototype.hasOwnProperty.call(allPosts[j].body, "adaptiveScope"),
+            "a badge/screenshot/vault dispatch carried adaptiveScope");
+        assert.ok(!allPosts[j].body || !Object.prototype.hasOwnProperty.call(allPosts[j].body, "adaptivePerf"),
+            "a badge/screenshot/vault dispatch carried adaptivePerf");
+    }
+
+    // (g) targeted dispatch uses the SAVED policy adaptive values, not the dirty editor.
+    c.elements.tgtPolicy.value = built.id;
+    c.elements.tgtScope.value = "PC-ADAPTIVE";
+    c.elements.tgtWatermarkOverride.value = "inherit";
+    c.context.dispatchTargeted();
+    var targeted = c.server.lastPolicyPost();
+    assert.strictEqual(targeted.targetScope, "PC-ADAPTIVE", "the targeted dispatch lost its scope");
+    assert.strictEqual(targeted.adaptiveScope, "global",
+        "the targeted dispatch used the dirty editor adaptiveScope instead of the saved policy");
+    assert.strictEqual(targeted.adaptivePerf, "fast",
+        "the targeted dispatch used the dirty editor adaptivePerf instead of the saved policy");
+
+    // (h) loading the saved policy round-trips the adaptive values back into the selects.
+    c.context.applySavedPolicy(built.id, false);
+    assert.strictEqual(c.elements.f_adaptiveScope.value, "global", "the saved adaptiveScope did not round-trip");
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "fast", "the saved adaptivePerf did not round-trip");
+
+    // (i) the effective preview displays the SERVER flat values and issues no mutation;
+    // dirty editor adaptive values must not leak into the read-only preview.
+    c.server.effective = {
+        source: "targeted",
+        policyName: "Targeted adaptive",
+        policyId: built.id,
+        scope: "device",
+        rev: 7,
+        hash: "abc",
+        flat: flatFixture({ adaptiveScope: "global", adaptivePerf: "eco" })
+    };
+    c.elements.f_adaptiveScope.value = "local";
+    c.elements.f_adaptivePerf.value = "fast";
+    var postsBefore = countPosts(c.server);
+    c.context.previewEffective();
+    var effectiveHtml = c.elements.effResult.innerHTML;
+    assert.ok(effectiveHtml.indexOf("全局") >= 0, "the effective preview omitted the server adaptive scope");
+    assert.ok(effectiveHtml.indexOf("节能") >= 0, "the effective preview omitted the server adaptive perf");
+    assert.ok(effectiveHtml.indexOf("局部") < 0,
+        "the effective preview leaked the dirty editor adaptive scope");
+    assert.ok(effectiveHtml.indexOf("快速") < 0,
+        "the effective preview leaked the dirty editor adaptive perf");
+    assert.strictEqual(countPosts(c.server), postsBefore, "the effective preview dispatched a mutation");
+
+    // (j) the dual preview effective flat carries them, but they are NOT dual-preview style
+    // keys: flipping the selects never changes the deterministic preview signature.
+    var flatBefore = c.api.buildDualPreviewEffectiveFlat();
+    assert.strictEqual(flatBefore.adaptiveScope, "local", "the dual preview flat lost adaptiveScope");
+    assert.strictEqual(flatBefore.adaptivePerf, "fast", "the dual preview flat lost adaptivePerf");
+    var modelBefore = c.api.buildDualMonitorPreviewModel(flatBefore, null);
+    c.elements.f_adaptiveScope.value = "global";
+    c.elements.f_adaptivePerf.value = "eco";
+    var modelAfter = c.api.buildDualMonitorPreviewModel(c.api.buildDualPreviewEffectiveFlat(), null);
+    assert.strictEqual(modelAfter.signature, modelBefore.signature,
+        "the adaptive selects changed the dual preview signature");
+    assert.notStrictEqual(modelAfter.effectiveFlat.adaptiveScope, modelBefore.effectiveFlat.adaptiveScope,
+        "flipping the select did not change the preview effective flat");
+}
+
 function Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges() {
     var c = createConsole();
     assert.ok(typeof c.api.refreshWatchStatus === "function",
@@ -1261,6 +1417,7 @@ var TESTS = [
     { name: "ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral", run: ConsoleDualPreview_LegacyRawTagsAndEntitiesStayLiteral },
     { name: "ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment", run: ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment },
     { name: "ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode", run: ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode },
+    { name: "Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled", run: Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled },
     { name: "Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges", run: Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges }
 ];
 

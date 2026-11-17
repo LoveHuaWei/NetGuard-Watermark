@@ -515,10 +515,12 @@ internal static class EvidenceServerTests
     private static void AssertSingleCanonicalFields(string flat, string kv)
     {
         string[] flatKeys = new string[] {
-            "watermarkRefreshMs", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha", "fontFamily"
+            "watermarkRefreshMs", "wmOutline", "wmOutlineWidth", "wmOutlineColorRgb", "wmOutlineAlpha", "fontFamily",
+            "adaptiveScope", "adaptivePerf"
         };
         string[] kvKeys = new string[] {
-            "watermark_refresh_ms=", "wm_outline=", "wm_outline_width=", "wm_outline_color_rgb=", "wm_outline_alpha=", "font_family="
+            "watermark_refresh_ms=", "wm_outline=", "wm_outline_width=", "wm_outline_color_rgb=", "wm_outline_alpha=", "font_family=",
+            "adaptive_scope=", "adaptive_perf="
         };
         for (int i = 0; i < flatKeys.Length; i++)
             Assert(Occurrences(flat, "\"" + flatKeys[i] + "\"") == 1,
@@ -646,6 +648,170 @@ internal static class EvidenceServerTests
         AssertPolicyValue(flat, "watermarkRefreshMs", "5000");
         AssertSingleCanonicalFields(flat, PolicyKv(flat));
         Pass("Schema_ForbiddenAliasesAreIgnored");
+    }
+
+    // Task 4: adaptiveScope=local|global / adaptivePerf=fast|smart|eco are canonical policy
+    // fields. Every projection carries the canonical local/smart defaults (a legacy raw
+    // policy missing the keys never projects an empty string), every valid enum value
+    // round-trips through the flat and KV projections, and malformed values default
+    // independently.
+    private static void Schema_AdaptiveScopePerfCanonicalDefaultsAndProjections()
+    {
+        string flat = FlatPolicy("{}", "{}");
+        AssertPolicyValue(flat, "adaptiveScope", "local");
+        AssertPolicyValue(flat, "adaptivePerf", "smart");
+        string kv = PolicyKv(flat);
+        Assert(HasKvLine(kv, "adaptive_scope=local"), "the canonical KV lost adaptive_scope=local");
+        Assert(HasKvLine(kv, "adaptive_perf=smart"), "the canonical KV lost adaptive_perf=smart");
+        AssertSingleCanonicalFields(flat, kv);
+
+        // BuildPolicyKvText emits the canonical defaults even for raw legacy JSON that
+        // misses both keys - it never forwards a missing value.
+        string legacyRaw = "{\"template\":\"Legacy\",\"dept\":\"D\",\"opacity\":22,\"fontSize\":13}";
+        string legacyKv = PolicyKv(legacyRaw);
+        Assert(HasKvLine(legacyKv, "adaptive_scope=local"),
+            "the legacy raw KV did not emit the adaptive_scope default");
+        Assert(HasKvLine(legacyKv, "adaptive_perf=smart"),
+            "the legacy raw KV did not emit the adaptive_perf default");
+
+        // Every valid enum value round-trips through flat and KV.
+        string[] scopeValues = new string[] { "local", "global" };
+        for (int i = 0; i < scopeValues.Length; i++)
+        {
+            string scopeFlat = FlatPolicy("{\"adaptiveScope\":\"" + scopeValues[i] + "\"}", "{}");
+            AssertPolicyValue(scopeFlat, "adaptiveScope", scopeValues[i]);
+            AssertPolicyValue(scopeFlat, "adaptivePerf", "smart");
+            string scopeKv = PolicyKv(scopeFlat);
+            Assert(HasKvLine(scopeKv, "adaptive_scope=" + scopeValues[i]),
+                "adaptiveScope " + scopeValues[i] + " did not reach the KV");
+            Assert(HasKvLine(scopeKv, "adaptive_perf=smart"),
+                "an adaptiveScope-only change leaked into the adaptive_perf KV line");
+        }
+        string[] perfValues = new string[] { "fast", "smart", "eco" };
+        for (int i = 0; i < perfValues.Length; i++)
+        {
+            string perfFlat = FlatPolicy("{\"adaptivePerf\":\"" + perfValues[i] + "\"}", "{}");
+            AssertPolicyValue(perfFlat, "adaptivePerf", perfValues[i]);
+            AssertPolicyValue(perfFlat, "adaptiveScope", "local");
+            string perfKv = PolicyKv(perfFlat);
+            Assert(HasKvLine(perfKv, "adaptive_perf=" + perfValues[i]),
+                "adaptivePerf " + perfValues[i] + " did not reach the KV");
+            Assert(HasKvLine(perfKv, "adaptive_scope=local"),
+                "an adaptivePerf-only change leaked into the adaptive_scope KV line");
+        }
+
+        // Malformed global values default independently.
+        string malformed = FlatPolicy("{\"adaptiveScope\":\"region\",\"adaptivePerf\":\"turbo\"}", "{}");
+        AssertPolicyValue(malformed, "adaptiveScope", "local");
+        AssertPolicyValue(malformed, "adaptivePerf", "smart");
+        AssertSingleCanonicalFields(malformed, PolicyKv(malformed));
+        string halfValid = FlatPolicy("{\"adaptiveScope\":\"global\",\"adaptivePerf\":\"turbo\"}", "{}");
+        AssertPolicyValue(halfValid, "adaptiveScope", "global");
+        AssertPolicyValue(halfValid, "adaptivePerf", "smart");
+
+        // BuildEffectiveFlat: enum-specific override -> base -> local/smart handling, so
+        // legacy missing keys never become empty strings and malformed overrides inherit.
+        string effDefaults = Task6Effective("{}", "{}");
+        AssertPolicyValue(effDefaults, "adaptiveScope", "local");
+        AssertPolicyValue(effDefaults, "adaptivePerf", "smart");
+        string effBase = Task6Effective("{}", "{\"adaptiveScope\":\"global\",\"adaptivePerf\":\"eco\"}");
+        AssertPolicyValue(effBase, "adaptiveScope", "global");
+        AssertPolicyValue(effBase, "adaptivePerf", "eco");
+        string effOverride = Task6Effective("{\"adaptiveScope\":\"local\"}", "{\"adaptiveScope\":\"global\",\"adaptivePerf\":\"eco\"}");
+        AssertPolicyValue(effOverride, "adaptiveScope", "local");
+        AssertPolicyValue(effOverride, "adaptivePerf", "eco");
+        string effMalformed = Task6Effective("{\"adaptiveScope\":\"region\",\"adaptivePerf\":\"rapid\"}", "{\"adaptiveScope\":\"global\",\"adaptivePerf\":\"eco\"}");
+        AssertPolicyValue(effMalformed, "adaptiveScope", "global");
+        AssertPolicyValue(effMalformed, "adaptivePerf", "eco");
+        Pass("Schema_AdaptiveScopePerfCanonicalDefaultsAndProjections");
+    }
+
+    // Task 4: targeted adaptive overrides keep the sparse three-state semantics (absent
+    // inherits, malformed retains only its own previous valid override), a historical
+    // full-flat diff never emits empty enum values, and every adaptive key changes the
+    // effective hash / heartbeat / KV caches on its own.
+    private static void Targeted_AdaptiveScopePerfOverrideInheritAndHashPerKey()
+    {
+        Task6ServerState state = Task6ServerState.Capture();
+        try
+        {
+            string global = FlatPolicy("{}", "{}");
+            state.Begin(global);
+            AssertPolicyValue(global, "adaptiveScope", "local");
+            AssertPolicyValue(global, "adaptivePerf", "smart");
+
+            // Sparse targeted override: present scope only; absent perf inherits.
+            string scopeOnly = Task6TargetedOverride("{\"adaptiveScope\":\"global\"}", global, "{}");
+            Assert(Task6HasField(scopeOnly, "adaptiveScope"), "the scope-only override lost its present field");
+            Assert(!Task6HasField(scopeOnly, "adaptivePerf"), "the absent adaptivePerf became an override");
+            string effScopeOnly = Task6Effective(scopeOnly, global);
+            AssertPolicyValue(effScopeOnly, "adaptiveScope", "global");
+            AssertPolicyValue(effScopeOnly, "adaptivePerf", "smart");
+
+            // A later absence drops the previous scope override (sparse three-state).
+            string perfOnly = Task6TargetedOverride("{\"adaptivePerf\":\"eco\"}", global, scopeOnly);
+            Assert(!Task6HasField(perfOnly, "adaptiveScope"),
+                "a later adaptiveScope absence retained the stale scope override");
+            string effPerfOnly = Task6Effective(perfOnly, global);
+            AssertPolicyValue(effPerfOnly, "adaptiveScope", "local");
+            AssertPolicyValue(effPerfOnly, "adaptivePerf", "eco");
+
+            // Malformed present values retain only their own previous valid override,
+            // or inherit when none exists.
+            string malformedNoPrevious = Task6TargetedOverride("{\"adaptiveScope\":\"region\"}", global, "{}");
+            Assert(!Task6HasField(malformedNoPrevious, "adaptiveScope"),
+                "a malformed scope without a previous value became a default override");
+            AssertPolicyValue(Task6Effective(malformedNoPrevious, global), "adaptiveScope", "local");
+            string malformedWithPrevious = Task6TargetedOverride("{\"adaptiveScope\":\"region\"}", global, scopeOnly);
+            AssertPolicyValue(malformedWithPrevious, "adaptiveScope", "global");
+            AssertPolicyValue(Task6Effective(malformedWithPrevious, global), "adaptiveScope", "global");
+            string malformedPerfKeeps = Task6TargetedOverride("{\"adaptivePerf\":\"turbo\"}", global, perfOnly);
+            AssertPolicyValue(malformedPerfKeeps, "adaptivePerf", "eco");
+
+            // A historical full-flat diff never emits empty enum values: a legacy full
+            // flat without the keys inherits instead of emitting "".
+            string legacyFullFlat = "{\"template\":\"Legacy Full\",\"opacity\":200,\"adaptiveColor\":true}";
+            string historicalOverride = (string)RequiredMethod("BuildOverrideFlat", new Type[] {
+                typeof(string), typeof(string)
+            }).Invoke(null, new object[] { legacyFullFlat, global });
+            Assert(!Task6HasField(historicalOverride, "adaptiveScope"),
+                "the historical full-flat diff emitted an empty adaptiveScope override");
+            Assert(!Task6HasField(historicalOverride, "adaptivePerf"),
+                "the historical full-flat diff emitted an empty adaptivePerf override");
+            string effHistorical = Task6Effective(historicalOverride, global);
+            AssertPolicyValue(effHistorical, "adaptiveScope", "local");
+            AssertPolicyValue(effHistorical, "adaptivePerf", "smart");
+
+            // Every adaptive key changes the effective hash and the KV / heartbeat caches.
+            SchemaUiPoliciesJson = "[]";
+            Task6Upsert("pol-adaptive-hash", "{\"adaptiveScope\":\"global\"}");
+            object scopeChanged = Task6OnlyTargetedPolicy();
+            string hashScope = Task6TargetedText(scopeChanged, "Hash");
+            string kvScope = Task6TargetedText(scopeChanged, "KvBytes");
+            Assert(HasKvLine(kvScope, "adaptive_scope=global"), "the targeted KV lost the adaptive_scope override");
+            Assert(HasKvLine(kvScope, "adaptive_perf=smart"), "the targeted KV lost the inherited adaptive_perf");
+            Task6Upsert("pol-adaptive-hash", "{\"adaptivePerf\":\"eco\"}");
+            object perfChanged = Task6OnlyTargetedPolicy();
+            string hashPerf = Task6TargetedText(perfChanged, "Hash");
+            Assert(hashPerf != hashScope, "an adaptivePerf-only change did not change the effective hash");
+            Assert(PolicyValue(Task6TargetedText(perfChanged, "FlatBytes"), "policyHash") == hashPerf,
+                "the heartbeat cache kept a stale effective hash after the adaptivePerf change");
+            Task6Upsert("pol-adaptive-hash", "{\"adaptiveScope\":\"local\"}");
+            object backChanged = Task6OnlyTargetedPolicy();
+            string hashBack = Task6TargetedText(backChanged, "Hash");
+            Assert(hashBack != hashPerf, "an adaptiveScope-only change did not change the effective hash");
+
+            // Targeted propagation: a global change recomputes the targeted effective
+            // through the normal inheritance (absent keys follow the new global).
+            WriteStaticField("_currentConfigJson", FlatPolicy("{\"adaptiveScope\":\"global\"}", "{}"));
+            RequiredMethod("RecomputeTargetedEffective", new Type[] { Task6TargetedType() })
+                .Invoke(null, new object[] { backChanged });
+            string recomputed = Task6TargetedText(backChanged, "FlatBytes");
+            AssertPolicyValue(recomputed, "adaptiveScope", "local");
+            AssertPolicyValue(recomputed, "adaptivePerf", "smart");
+            Pass("Targeted_AdaptiveScopePerfOverrideInheritAndHashPerKey");
+        }
+        finally { state.Restore(); }
     }
 
     private static void Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset()
@@ -1030,6 +1196,8 @@ internal static class EvidenceServerTests
         tests.Add(new TestEntry("Schema_NestedFieldPrecedesFlatField", "Schema", delegate { Schema_NestedFieldPrecedesFlatField(); }));
         tests.Add(new TestEntry("Schema_CustomUnicodeFontRoundTripsVerbatim", "Schema", delegate { Schema_CustomUnicodeFontRoundTripsVerbatim(); }));
         tests.Add(new TestEntry("Schema_ForbiddenAliasesAreIgnored", "Schema", delegate { Schema_ForbiddenAliasesAreIgnored(); }));
+        tests.Add(new TestEntry("Schema_AdaptiveScopePerfCanonicalDefaultsAndProjections", "Schema", delegate { Schema_AdaptiveScopePerfCanonicalDefaultsAndProjections(); }));
+        tests.Add(new TestEntry("Targeted_AdaptiveScopePerfOverrideInheritAndHashPerKey", "Targeted", delegate { Targeted_AdaptiveScopePerfOverrideInheritAndHashPerKey(); }));
         tests.Add(new TestEntry("Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset", "Schema", delegate { Schema_KvEmitsAllFieldsAndExplicitEmptyOutlineReset(); }));
         tests.Add(new TestEntry("Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent", "Targeted", delegate { Targeted_SparseAbsentMalformedAndValidFieldsAreIndependent(); }));
         tests.Add(new TestEntry("Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField", "Targeted", delegate { Targeted_EffectiveHashKvAndCachesChangeWithEveryNewField(); }));

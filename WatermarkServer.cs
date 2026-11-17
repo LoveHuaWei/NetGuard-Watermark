@@ -398,6 +398,8 @@ namespace NetGuard.Server
                 "  \"tileOffsetX\": -100,\n" +
                 "  \"tileOffsetY\": 40,\n" +
                 "  \"adaptiveStrength\": 80,\n" +
+                "  \"adaptiveScope\": \"local\",\n" +
+                "  \"adaptivePerf\": \"smart\",\n" +
                 "  \"spacingY\": 240,\n" +
                 "  \"angle\": -22,\n" +
                 "  \"antiCapture\": false,\n" +
@@ -4095,6 +4097,10 @@ namespace NetGuard.Server
                 n = ParseIntRange(ExtractJsonVal(json, "tileOffsetX"), -2000, 2000, -2001); if (n != -2001) sb.AppendLine("tile_offset_x=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "tileOffsetY"), -2000, 2000, -2001); if (n != -2001) sb.AppendLine("tile_offset_y=" + n);
                 n = ParseIntRange(ExtractJsonVal(json, "adaptiveStrength"), 0, 100, -1); if (n >= 0) sb.AppendLine("adaptive_strength=" + n);
+                // Task 4: 作用域/性能档位必须下行 (即使旧策略缺键也回退规范默认 local/smart,
+                // 绝不整行缺失让终端保留旧值)。
+                sb.AppendLine("adaptive_scope=" + CanonicalAdaptiveEnumValue(json, "{}", "adaptiveScope"));
+                sb.AppendLine("adaptive_perf=" + CanonicalAdaptiveEnumValue(json, "{}", "adaptivePerf"));
                 string adapt = ExtractJsonVal(json, "adaptiveColor");
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
                 string wm = ExtractJsonVal(json, "watermarkEnabled");
@@ -5440,6 +5446,50 @@ namespace NetGuard.Server
             return fontFamily.Length > 0;
         }
 
+        // ── Task 4: 自适应作用域/性能档位 (枚举字符串) 的规范化 ──────────────────────
+        // adaptiveScope=local|global (默认 local), adaptivePerf=fast|smart|eco (默认 smart)。
+        // 枚举值白名单校验: 现值非法一律回退默认, 绝不把任意字符串/空值投进 flat/KV。
+        private static bool IsValidAdaptiveScope(string value)
+        {
+            return value == "local" || value == "global";
+        }
+
+        private static bool IsValidAdaptivePerf(string value)
+        {
+            return value == "fast" || value == "smart" || value == "eco";
+        }
+
+        private static bool IsAdaptiveEnumKey(string key)
+        {
+            return key == "adaptiveScope" || key == "adaptivePerf";
+        }
+
+        private static string AdaptiveEnumFallback(string key)
+        {
+            return key == "adaptiveScope" ? "local" : "smart";
+        }
+
+        private static bool TryCanonicalAdaptiveEnum(string source, string key, out string value)
+        {
+            value = "";
+            if (!HasJsonField(source, key)) return false;
+            string raw = ExtractJsonVal(source, key).Trim().ToLowerInvariant();
+            bool valid = key == "adaptiveScope" ? IsValidAdaptiveScope(raw) : IsValidAdaptivePerf(raw);
+            if (!valid) return false;
+            value = raw;
+            return true;
+        }
+
+        // BuildEffectiveFlat 的枚举字段解析: override → base → 默认 (local/smart)。
+        // 通用字符串分支不用 DefaultFlatValue, 枚举字段缺键绝不能落成空串。
+        private static string CanonicalAdaptiveEnumValue(string overrideJson, string baseFlat, string key)
+        {
+            string value;
+            if (TryCanonicalAdaptiveEnum(overrideJson, key, out value)) return value;
+            if (TryCanonicalAdaptiveEnum(baseFlat, key, out value)) return value;
+            return AdaptiveEnumFallback(key);
+        }
+
         // 从控制台提交的策略 JSON 中提取终端需要的扁平水印配置 (心跳响应使用)
         private static string PolicyVal(string policyJson, string currentFlat, string key, string fallback)
         {
@@ -5573,6 +5623,21 @@ namespace NetGuard.Server
             int adaptiveStrength = (int)Math.Round(adaptiveStrengthRaw);
             if (adaptiveStrength < 0) adaptiveStrength = 0;
             if (adaptiveStrength > 100) adaptiveStrength = 100;
+
+            // Task 4: 自适应作用域/性能档位 (枚举)。策略原件 → 当前 flat → 默认 local/smart;
+            // 现值非法一律按默认处理 (与其它全局字段一致, 互相独立)。
+            string adaptiveScope = AdaptiveEnumFallback("adaptiveScope");
+            {
+                string parsed;
+                if (TryCanonicalAdaptiveEnum(policyJson, "adaptiveScope", out parsed)) adaptiveScope = parsed;
+                else if (TryCanonicalAdaptiveEnum(currentFlat, "adaptiveScope", out parsed)) adaptiveScope = parsed;
+            }
+            string adaptivePerf = AdaptiveEnumFallback("adaptivePerf");
+            {
+                string parsed;
+                if (TryCanonicalAdaptiveEnum(policyJson, "adaptivePerf", out parsed)) adaptivePerf = parsed;
+                else if (TryCanonicalAdaptiveEnum(currentFlat, "adaptivePerf", out parsed)) adaptivePerf = parsed;
+            }
 
             // 5) 截图管控策略 (四级): block=完全禁止 / audit=允许+水印+审计上报 / watermark=允许+强制水印 / allow=完全放开
             //    兼容旧 antiCapture 布尔与 antiScreenshot 子对象
@@ -5731,6 +5796,8 @@ namespace NetGuard.Server
             sbFlat.Append("  \"tileOffsetX\": ").Append(tileOffsetX).Append(",\n");
             sbFlat.Append("  \"tileOffsetY\": ").Append(tileOffsetY).Append(",\n");
             sbFlat.Append("  \"adaptiveStrength\": ").Append(adaptiveStrength).Append(",\n");
+            sbFlat.Append("  \"adaptiveScope\": ").Append(JsonQuote(adaptiveScope)).Append(",\n");
+            sbFlat.Append("  \"adaptivePerf\": ").Append(JsonQuote(adaptivePerf)).Append(",\n");
             sbFlat.Append("  \"spacingY\": ").Append(spacingY).Append(",\n");
             sbFlat.Append("  \"angle\": ").Append(angle).Append(",\n");
             sbFlat.Append("  \"antiCapture\": ").Append(screenshotPolicy == "block" ? "true" : "false").Append(",\n");
@@ -5777,7 +5844,8 @@ namespace NetGuard.Server
         //   同一份 flat 字段表, 不复制不漂移; 除可见性外声明保持不变。
         internal static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "timeFormat", "fontFamily", "colorRgb", "screenshotPolicy",
-            "wmOutlineColorRgb", "badgeHoverAction", "badgeText", "badgeColorRgb", "badgeBgColorRgb",
+            "wmOutlineColorRgb", "adaptiveScope", "adaptivePerf", "badgeHoverAction", "badgeText",
+            "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
         internal static readonly string[] FlatNumberFields = new string[] {
@@ -5797,6 +5865,8 @@ namespace NetGuard.Server
             switch (key)
             {
                 case "wmOutlineColorRgb": return "";
+                case "adaptiveScope": return "local";          // Task 4: 新运行时默认局部 4x3 网格
+                case "adaptivePerf": return "smart";           // Task 4: 新运行时默认智能档
                 case "opacity": return "31";                 // 0.12 * 255，同 BuildFlatConfigFromPolicy
                 case "fontSize": return "16";
                 case "lineSpacing": return "1.45";
@@ -5862,6 +5932,12 @@ namespace NetGuard.Server
                 {
                     if (!TryCanonicalFontFamily(overrideJson, out value) &&
                         !TryCanonicalFontFamily(baseFlat, out value)) value = "Microsoft YaHei";
+                }
+                else if (IsAdaptiveEnumKey(key))
+                {
+                    // Task 4: 枚举字段走 override → base → 默认 (local/smart);
+                    // 现值非法回退继承, 缺键绝不落成空串 (通用字符串分支不走 DefaultFlatValue)。
+                    value = CanonicalAdaptiveEnumValue(overrideJson, baseFlat, key);
                 }
                 else
                 {
@@ -5948,7 +6024,8 @@ namespace NetGuard.Server
         {
             return key == "watermarkRefreshMs" || key == "wmOutline" ||
                 key == "wmOutlineWidth" || key == "wmOutlineColorRgb" ||
-                key == "wmOutlineAlpha" || key == "fontFamily";
+                key == "wmOutlineAlpha" || key == "fontFamily" ||
+                key == "adaptiveScope" || key == "adaptivePerf";   // Task 4: 枚举字段走定向三态投影
         }
 
         /// <summary>计算 fullFlat 相对 baseFlat 的差异字段; 相同字段不落库, 让它继承全局。</summary>
@@ -5972,6 +6049,19 @@ namespace NetGuard.Server
             {
                 string key = FlatStringFields[i];
                 if (!includeSmartFields && IsSmartWatermarkField(key)) continue;
+                // Task 4: 历史 full-flat 差异投影绝不输出空枚举值 —— fullFlat 缺键/现值非法
+                // 视为继承 (跳过), 与 base 相同也跳过, 绝不把空串投进定向覆盖。
+                if (IsAdaptiveEnumKey(key))
+                {
+                    string fullEnum;
+                    if (!TryCanonicalAdaptiveEnum(fullFlat, key, out fullEnum)) continue;
+                    string baseEnum;
+                    if (TryCanonicalAdaptiveEnum(baseFlat, key, out baseEnum) && fullEnum == baseEnum) continue;
+                    if (!first) sb.Append(",");
+                    sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(fullEnum));
+                    first = false;
+                    continue;
+                }
                 if (ExtractJsonVal(fullFlat, key) == ExtractJsonVal(baseFlat, key)) continue;
                 if (!first) sb.Append(",");
                 sb.Append("\"").Append(key).Append("\":").Append(JsonQuote(ExtractJsonString(fullFlat, key)));
@@ -6061,6 +6151,19 @@ namespace NetGuard.Server
             sb.Append(JsonQuote(value));
         }
 
+        // Task 4: 定向枚举覆盖 (adaptiveScope/adaptivePerf)。稀疏三态语义与 AppendTargetedInt
+        // 一致: 缺键=继承 (不落覆盖); 现值非法只保留自己的上一有效覆盖值, 没有则继承。
+        private static void AppendTargetedEnum(StringBuilder sb, ref bool first, string key,
+            string source, string previousOverride)
+        {
+            if (source == null) return;
+            string value;
+            if (!TryCanonicalAdaptiveEnum(source, key, out value) &&
+                !TryCanonicalAdaptiveEnum(previousOverride, key, out value)) return;
+            AppendTargetedFieldName(sb, ref first, key);
+            sb.Append(JsonQuote(value));
+        }
+
         private static string BuildTargetedOverrideFromPolicy(string policyJson,
             string currentFlat, string previousOverride)
         {
@@ -6085,6 +6188,10 @@ namespace NetGuard.Server
                 TargetedPolicyFieldSource(policyJson, visibleWatermark, "wmOutlineAlpha"), previousOverride, 0, 255);
             AppendTargetedFont(sb, ref first,
                 TargetedPolicyFieldSource(policyJson, visibleWatermark, "fontFamily"), previousOverride);
+            AppendTargetedEnum(sb, ref first, "adaptiveScope",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptiveScope"), previousOverride);
+            AppendTargetedEnum(sb, ref first, "adaptivePerf",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptivePerf"), previousOverride);
             sb.Append("}");
             return sb.ToString();
         }

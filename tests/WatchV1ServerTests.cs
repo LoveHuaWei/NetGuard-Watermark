@@ -41,6 +41,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_MigrationStartsAboveEveryLegacyRevision", "WatchV1Publisher", Publisher_MigrationStartsAboveEveryLegacyRevision));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_CrashRestoresOnlyCompleteGeneration", "WatchV1Publisher", Publisher_CrashRestoresOnlyCompleteGeneration));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration", "WatchV1Publisher", Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration));
+        tests.Add(new EvidenceServerTests.TestEntry("Publisher_PreFeatureDurableStateUpgradesExactlyOnce", "WatchV1Publisher", Publisher_PreFeatureDurableStateUpgradesExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce", "WatchV1Registry", Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_StaleRequestAndForeignOwnerCannotReplace", "WatchV1Registry", Registry_StaleRequestAndForeignOwnerCannotReplace));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_SameOwnerNewerSequenceReplacesOnce", "WatchV1Registry", Registry_SameOwnerNewerSequenceReplacesOnce));
@@ -960,6 +961,8 @@ internal static class WatchV1ServerTests
         expected.Fields["colorRgb"] = null;
         expected.Fields["screenshotPolicy"] = null;
         expected.Fields["wmOutlineColorRgb"] = null;
+        expected.Fields["adaptiveScope"] = "local";
+        expected.Fields["adaptivePerf"] = "smart";
         expected.Fields["badgeHoverAction"] = "hide";
         expected.Fields["badgeText"] = null;
         expected.Fields["badgeColorRgb"] = null;
@@ -997,7 +1000,7 @@ internal static class WatchV1ServerTests
         expected.Fields["badgeHideOnHover"] = true;
         expected.Fields["badgePerMonitor"] = true;
         AssertBytes(WatchV1Canonical.PolicyBytes(expected), canonical, "NGPOL1 model bytes");
-        Expect(snapshot.Model.Fields.Count == 43, "model field count is " + snapshot.Model.Fields.Count);
+        Expect(snapshot.Model.Fields.Count == 45, "model field count is " + snapshot.Model.Fields.Count);
         Expect(ContainsBytes(canonical, Bytes("key=11:lineSpacing\ntype=1:s\nvalue=4:1.45\n")),
             "lineSpacing is not carried as the canonical decimal string");
         Expect(!ContainsBytes(canonical, Bytes("updatedAt")), "updatedAt leaked into the NGPOL1 model");
@@ -1024,6 +1027,8 @@ internal static class WatchV1ServerTests
         Expect(ContainsBytes(kvBytes, Bytes("template=TGT")), "KV is missing the inherited template");
         Expect(ContainsBytes(kvBytes, Bytes("opacity=200")), "KV is missing the targeted opacity");
         Expect(ContainsBytes(kvBytes, Bytes("line_spacing=1.45")), "KV is missing the line_spacing decimal");
+        Expect(ContainsBytes(kvBytes, Bytes("adaptive_scope=local")), "KV is missing the canonical adaptive_scope default");
+        Expect(ContainsBytes(kvBytes, Bytes("adaptive_perf=smart")), "KV is missing the canonical adaptive_perf default");
         Expect(ContainsBytes(kvBytes, Bytes("watermark_enabled=1")), "KV is missing watermark_enabled");
         Expect(ContainsBytes(kvBytes, Bytes("badge_hover_action=hide")), "KV is missing badge_hover_action");
         Expect(ContainsBytes(kvBytes, Bytes("policy_rev=9")), "KV is missing the legacy policy_rev");
@@ -1841,6 +1846,337 @@ internal static class WatchV1ServerTests
         Expect(publisher.LookupEffective("PC-001").EffectiveRev == 5L && publisher.LookupEffective("PC-002").EffectiveRev == 5L,
             "unrelated devices must keep their revisions");
         EvidenceServerTests.Pass("Publisher_DeleteDepartmentAndRollbackWakeOldAndNewScopes");
+    }
+
+    // --- Task 4: pre-feature durable state upgrade -----------------------------------------------
+    //
+    // The recovery exemption the publisher owns (mirrored here so the test can compute the
+    // OLD canonical hashes of a pre-feature flat): a wrong publisher-side set cannot match
+    // the stored old hashes, so the upgrade verification fails closed on any drift.
+    private static HashSet<string> TestRecoveryExemptFields()
+    {
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+        fields.Add("adaptiveScope");
+        fields.Add("adaptivePerf");
+        return fields;
+    }
+
+    // Removes the two adaptive members from a machine-generated effective flat (BuildEffectiveFlat
+    // output): the exact shape a pre-feature server persisted.
+    private static string StripAdaptiveMembers(string flat)
+    {
+        string[] keys = new string[] { "adaptiveScope", "adaptivePerf" };
+        string result = flat;
+        for (int i = 0; i < keys.Length; i++)
+        {
+            string marker = "\"" + keys[i] + "\":";
+            int at = result.IndexOf(marker, StringComparison.Ordinal);
+            if (at < 0) continue;
+            int end = at + marker.Length;
+            while (end < result.Length && result[end] != ',' && result[end] != '}') end++;
+            if (end < result.Length && result[end] == ',')
+                result = result.Substring(0, at) + result.Substring(end + 1);
+            else
+                result = result.Substring(0, at).TrimEnd(',') + result.Substring(end);
+        }
+        return result;
+    }
+
+    // The OLD (pre-feature) effective hash: the canonical model WITHOUT the two adaptive
+    // fields - exactly what the recovery-exempt projection reproduces.
+    private static string LegacyProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
+    {
+        return EffectivePolicyV1Projector.Project(policyId, 0, flat, 0, LegacyFnvOf(flat), identity,
+            TestRecoveryExemptFields()).EffectiveHash;
+    }
+
+    private static string StrictProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
+    {
+        return EffectivePolicyV1Projector.Project(policyId, 0, flat, 0, LegacyFnvOf(flat), identity).EffectiveHash;
+    }
+
+    // Encodes a pre-feature generation state + manifest with the frozen StateFormatVersion=1
+    // format (headers, field order and little-endian widths mirror the publisher exactly).
+    private sealed class LegacyPublisherState
+    {
+        public long Generation = 30;
+        public int LegacyRev = 25;
+        public string GlobalFlat = "{}";
+        public string[] TargetedIds = new string[0];
+        public string[] TargetedScopes = new string[0];
+        public string[] TargetedFlats = new string[0];
+        public string DeviceId = "PC-001";
+        public string Hostname = "pc-001";
+        public string Username = "user-a";
+        public string Ip = "10.66.0.1";
+        public long SessionId = 1;
+        public long LogonId = 100;
+        public long IdentityGeneration = 7;
+        public string PolicyId = "pol-default-01";
+        public long EffectiveRev = 30;
+        public int TupleLegacyRev = 25;
+        public string EffectiveHash = "";
+        public string LegacyHash = "";
+        public string SecondDeviceId = null;
+        public string SecondPolicyId = null;
+        public string SecondEffectiveHash = null;
+        public string SecondLegacyHash = null;
+
+        public void Write(string root)
+        {
+            Directory.CreateDirectory(root);
+            List<byte> buffer = new List<byte>(4096);
+            AppendRaw(buffer, Encoding.ASCII.GetBytes("NGWPOL1\n"));
+            AppendLegacyInt32(buffer, 1);                          // StateFormatVersion (frozen)
+            AppendLegacyInt64(buffer, Generation);
+            AppendLegacyInt32(buffer, LegacyRev);
+            AppendLegacyString(buffer, GlobalFlat);
+            AppendLegacyInt32(buffer, TargetedIds.Length);
+            for (int i = 0; i < TargetedIds.Length; i++)
+            {
+                AppendLegacyString(buffer, TargetedIds[i]);
+                AppendLegacyString(buffer, TargetedScopes[i]);
+                AppendLegacyString(buffer, TargetedFlats[i]);
+            }
+            AppendLegacyInt32(buffer, 0);                         // no dept tags
+            AppendLegacyInt32(buffer, SecondDeviceId == null ? 1 : 2);
+            AppendBinding(buffer, DeviceId, Hostname, Username, Ip);
+            if (SecondDeviceId != null)
+                AppendBinding(buffer, SecondDeviceId, SecondDeviceId.ToLowerInvariant(), "user-b", "10.66.0.2");
+            AppendLegacyInt32(buffer, SecondDeviceId == null ? 1 : 2);
+            AppendTuple(buffer, DeviceId, PolicyId, TupleLegacyRev, EffectiveHash, LegacyHash);
+            if (SecondDeviceId != null)
+                AppendTuple(buffer, SecondDeviceId, SecondPolicyId, TupleLegacyRev, SecondEffectiveHash, SecondLegacyHash);
+
+            byte[] stateBytes = buffer.ToArray();
+            byte[] checksum;
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                checksum = sha.ComputeHash(stateBytes);
+            string stateName = "policy-state-" + Generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".bin";
+            File.WriteAllBytes(Path.Combine(root, stateName), stateBytes);
+
+            List<byte> manifest = new List<byte>(128);
+            AppendRaw(manifest, Encoding.ASCII.GetBytes("NGWPMF1\n"));
+            AppendLegacyInt32(manifest, 1);                        // ManifestFormatVersion (frozen)
+            AppendLegacyInt64(manifest, Generation);
+            AppendLegacyString(manifest, stateName);
+            AppendRaw(manifest, checksum);
+            File.WriteAllBytes(Path.Combine(root, "policy-manifest.bin"), manifest.ToArray());
+        }
+
+        private static void AppendBinding(List<byte> buffer, string deviceId, string hostname,
+            string username, string ip)
+        {
+            AppendLegacyString(buffer, deviceId);
+            AppendLegacyString(buffer, hostname);
+            AppendLegacyString(buffer, username);
+            AppendLegacyString(buffer, ip);
+            AppendLegacyInt64(buffer, 1);
+            AppendLegacyInt64(buffer, 100);
+            AppendLegacyInt64(buffer, 7);
+        }
+
+        private static void AppendTuple(List<byte> buffer, string deviceId, string policyId,
+            int tupleLegacyRev, string effectiveHash, string legacyHash)
+        {
+            AppendLegacyString(buffer, deviceId);
+            AppendLegacyString(buffer, policyId);
+            AppendLegacyInt64(buffer, 30);
+            AppendLegacyInt32(buffer, tupleLegacyRev);
+            AppendLegacyString(buffer, effectiveHash);
+            AppendLegacyString(buffer, legacyHash);
+        }
+    }
+
+    private static void AppendRaw(List<byte> buffer, byte[] bytes)
+    {
+        buffer.AddRange(bytes);
+    }
+
+    private static void AppendLegacyInt32(List<byte> buffer, int value)
+    {
+        buffer.Add((byte)(value & 0xFF));
+        buffer.Add((byte)((value >> 8) & 0xFF));
+        buffer.Add((byte)((value >> 16) & 0xFF));
+        buffer.Add((byte)((value >> 24) & 0xFF));
+    }
+
+    private static void AppendLegacyInt64(List<byte> buffer, long value)
+    {
+        AppendLegacyInt32(buffer, unchecked((int)(value & 0xFFFFFFFFL)));
+        AppendLegacyInt32(buffer, unchecked((int)((value >> 32) & 0xFFFFFFFFL)));
+    }
+
+    private static void AppendLegacyString(List<byte> buffer, string value)
+    {
+        byte[] bytes = new UTF8Encoding(false, true).GetBytes(value == null ? "" : value);
+        AppendLegacyInt32(buffer, bytes.Length);
+        AppendRaw(buffer, bytes);
+    }
+
+    private static void Publisher_PreFeatureDurableStateUpgradesExactlyOnce()
+    {
+        // A pre-feature durable generation: definitions persisted by the OLD schema (no
+        // adaptiveScope/adaptivePerf anywhere), device tuples carrying the OLD canonical hashes.
+        string newGlobal = PublisherGlobalFlat("{}");                       // new schema: local/smart
+        string legacyGlobal = StripAdaptiveMembers(newGlobal);
+        string targetedFlat = "{\"opacity\":200}";                           // sparse targeted override
+        string legacyTargetedEffective = StripAdaptiveMembers(
+            NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, legacyGlobal));
+        WatchV1IdentityBinding pc1 = new WatchV1IdentityBinding("PC-001", "pc-001", "user-a", 1, 100, 7);
+        WatchV1IdentityBinding pc2 = new WatchV1IdentityBinding("PC-002", "pc-002", "user-b", 2, 200, 8);
+        string oldTargetedHash = LegacyProjectedHash("pol-t1", legacyTargetedEffective, pc1);
+        string oldDefaultHash = LegacyProjectedHash("pol-default-01", legacyGlobal, pc2);
+
+        string root = PublisherRoot("pre-feature-upgrade");
+        LegacyPublisherState legacy = new LegacyPublisherState();
+        legacy.GlobalFlat = legacyGlobal;
+        legacy.TargetedIds = new string[] { "pol-t1" };
+        legacy.TargetedScopes = new string[] { "PC-001" };
+        legacy.TargetedFlats = new string[] { targetedFlat };
+        legacy.DeviceId = "PC-001";
+        legacy.PolicyId = "pol-t1";
+        legacy.EffectiveHash = oldTargetedHash;
+        legacy.LegacyHash = LegacyFnvOf(legacyTargetedEffective);
+        legacy.SecondDeviceId = "PC-002";
+        legacy.SecondPolicyId = "pol-default-01";
+        legacy.SecondEffectiveHash = oldDefaultHash;
+        legacy.SecondLegacyHash = LegacyFnvOf(legacyGlobal);
+        legacy.Write(root);
+
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", targetedFlat);
+        WatchV1Definitions defs = PublisherDefs(newGlobal, t1);
+
+        // First upgraded startup: the legacy state verifies its OLD tuple hashes, then the
+        // normal Publish catch-up persists the normalized definitions atomically and
+        // allocates EXACTLY ONE new generation/revision.
+        CountingPublisherObserver observer = new CountingPublisherObserver();
+        WatchV1Publisher publisher = new WatchV1Publisher(root, null);
+        publisher.RegisterObserver(observer);
+        Expect(publisher.HasPersistedState, "the pre-feature durable state was not written");
+        publisher.Recover(defs);
+        Expect(publisher.IsUsable, "the pre-feature upgrade failed closed");
+        Expect(publisher.Generation.Value == 31,
+            "the first upgraded startup did not allocate exactly one catch-up generation (got " + publisher.Generation.Value + ")");
+        Expect(publisher.LegacyRev == 26,
+            "the schema catch-up did not advance the compat rev exactly once (got " + publisher.LegacyRev + ")");
+        Expect(observer.Count == 1, "the first upgraded startup did not notify exactly once (" + observer.Count + ")");
+
+        WatchV1EffectiveTuple upgradedPc1 = publisher.LookupEffective("PC-001");
+        WatchV1EffectiveTuple upgradedPc2 = publisher.LookupEffective("PC-002");
+        Expect(upgradedPc1.PolicyId == "pol-t1" && upgradedPc2.PolicyId == "pol-default-01",
+            "the schema catch-up lost the targeted match");
+        Expect(upgradedPc1.EffectiveRev == 31 && upgradedPc2.EffectiveRev == 31,
+            "the schema catch-up did not stamp both devices with the new revision");
+        Expect(upgradedPc1.EffectiveHash != oldTargetedHash && upgradedPc2.EffectiveHash != oldDefaultHash,
+            "the schema catch-up kept a pre-feature effective hash");
+        // The new tuples are the STRICT projections of the normalized definitions.
+        string newTargetedEffective = NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, newGlobal);
+        Expect(StrictProjectedHash("pol-t1", newTargetedEffective, pc1) == upgradedPc1.EffectiveHash,
+            "the upgraded targeted tuple is not the strict projection of the normalized definitions");
+        Expect(StrictProjectedHash("pol-default-01", newGlobal, pc2) == upgradedPc2.EffectiveHash,
+            "the upgraded default tuple is not the strict projection of the normalized definitions");
+
+        // Second restart: the strict path recovers with ZERO growth.
+        CountingPublisherObserver secondObserver = new CountingPublisherObserver();
+        WatchV1Publisher second = new WatchV1Publisher(root, null);
+        second.RegisterObserver(secondObserver);
+        Expect(second.HasPersistedState, "the catch-up generation did not persist");
+        second.Recover(defs);
+        Expect(second.IsUsable, "the second restart failed");
+        Expect(second.Generation.Value == 31, "the second restart grew the generation (" + second.Generation.Value + ")");
+        Expect(second.LegacyRev == 26, "the second restart changed the compat rev");
+        Expect(secondObserver.Count == 0, "the second restart notified an observer (" + secondObserver.Count + ")");
+        Expect(second.LookupEffective("PC-001").EffectiveRev == 31 &&
+               second.LookupEffective("PC-001").EffectiveHash == upgradedPc1.EffectiveHash &&
+               second.LookupEffective("PC-002").EffectiveHash == upgradedPc2.EffectiveHash,
+            "the second restart changed a device tuple");
+
+        // Third restart: still zero growth.
+        WatchV1Publisher third = new WatchV1Publisher(root, null);
+        third.Recover(defs);
+        Expect(third.Generation.Value == 31, "the third restart grew the generation");
+
+        // Fail-closed cases: ordinary corruption is never classified as migratable.
+        // (a) a THIRD missing field: the legacy flat lacks wmOutlineColorRgb too.
+        string thirdMissing = StripAdaptiveMembers(
+            NetGuard.Server.Program.BuildEffectiveFlat("{}", legacyGlobal));
+        int cut = thirdMissing.IndexOf(",\"wmOutlineColorRgb\"", StringComparison.Ordinal);
+        Expect(cut > 0, "the third-missing fixture could not drop wmOutlineColorRgb");
+        int cutEnd = thirdMissing.IndexOf(',', cut + 1);
+        thirdMissing = thirdMissing.Substring(0, cut) + (cutEnd < 0 ? "}" : thirdMissing.Substring(cutEnd));
+        LegacyPublisherState missingExtra = new LegacyPublisherState();
+        missingExtra.GlobalFlat = thirdMissing;
+        missingExtra.PolicyId = "pol-default-01";
+        missingExtra.EffectiveHash = oldTargetedHash;
+        missingExtra.LegacyHash = LegacyFnvOf(thirdMissing);
+        string missingExtraRoot = PublisherRoot("pre-feature-third-missing");
+        missingExtra.Write(missingExtraRoot);
+        ExpectReject(delegate { new WatchV1Publisher(missingExtraRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a pre-feature state with a third missing field recovered instead of failing closed");
+
+        // (b) only ONE new field present: a half-upgraded state never migrates.
+        // (The compact BuildEffectiveFlat output always opens with {"template".)
+        string halfGlobal = legacyGlobal.Replace("{\"template\"", "{\"adaptiveScope\":\"local\",\"template\"");
+        LegacyPublisherState half = new LegacyPublisherState();
+        half.GlobalFlat = halfGlobal;
+        half.PolicyId = "pol-default-01";
+        half.EffectiveHash = oldDefaultHash;
+        half.LegacyHash = LegacyFnvOf(halfGlobal);
+        string halfRoot = PublisherRoot("pre-feature-half");
+        half.Write(halfRoot);
+        ExpectReject(delegate { new WatchV1Publisher(halfRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a state with only one adaptive field recovered instead of failing closed");
+
+        // (c) an unknown field: the exempt projection stays strict about everything else.
+        string unknownGlobal = legacyGlobal.Replace("{\"template\"", "{\"bogusField\":\"x\",\"template\"");
+        LegacyPublisherState unknown = new LegacyPublisherState();
+        unknown.GlobalFlat = unknownGlobal;
+        unknown.PolicyId = "pol-default-01";
+        unknown.EffectiveHash = oldDefaultHash;
+        unknown.LegacyHash = LegacyFnvOf(unknownGlobal);
+        string unknownRoot = PublisherRoot("pre-feature-unknown");
+        unknown.Write(unknownRoot);
+        ExpectReject(delegate { new WatchV1Publisher(unknownRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a state with an unknown field recovered instead of failing closed");
+
+        // (d) checksum corruption of an otherwise migratable legacy state.
+        LegacyPublisherState corrupted = new LegacyPublisherState();
+        corrupted.GlobalFlat = legacyGlobal;
+        corrupted.PolicyId = "pol-default-01";
+        corrupted.EffectiveHash = oldDefaultHash;
+        corrupted.LegacyHash = LegacyFnvOf(legacyGlobal);
+        string corruptedRoot = PublisherRoot("pre-feature-corrupt");
+        corrupted.Write(corruptedRoot);
+        string corruptedState = Path.Combine(corruptedRoot, "policy-state-30.bin");
+        byte[] tampered = File.ReadAllBytes(corruptedState);
+        tampered[tampered.Length - 8] ^= 0x40;
+        File.WriteAllBytes(corruptedState, tampered);
+        ExpectReject(delegate { new WatchV1Publisher(corruptedRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a checksum-corrupted legacy state recovered instead of failing closed");
+
+        // (e) manifest corruption.
+        string corruptedRoot2 = PublisherRoot("pre-feature-corrupt-manifest");
+        corrupted.Write(corruptedRoot2);
+        string manifestPath = Path.Combine(corruptedRoot2, "policy-manifest.bin");
+        byte[] manifestBytes = File.ReadAllBytes(manifestPath);
+        manifestBytes[manifestBytes.Length - 1] ^= 0x20;
+        File.WriteAllBytes(manifestPath, manifestBytes);
+        ExpectReject(delegate { new WatchV1Publisher(corruptedRoot2, null).Recover(PublisherDefs(newGlobal)); },
+            "a manifest-corrupted legacy state recovered instead of failing closed");
+
+        // (f) a legacy state whose STORED tuple hash does not reproject from its own
+        // definitions: the old-hash verification itself fails closed.
+        LegacyPublisherState wrongHash = new LegacyPublisherState();
+        wrongHash.GlobalFlat = legacyGlobal;
+        wrongHash.PolicyId = "pol-default-01";
+        wrongHash.EffectiveHash = "sha256:" + new string('f', 64);
+        wrongHash.LegacyHash = LegacyFnvOf(legacyGlobal);
+        string wrongHashRoot = PublisherRoot("pre-feature-wrong-hash");
+        wrongHash.Write(wrongHashRoot);
+        ExpectReject(delegate { new WatchV1Publisher(wrongHashRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a legacy state with a wrong stored tuple hash recovered instead of failing closed");
+        EvidenceServerTests.Pass("Publisher_PreFeatureDurableStateUpgradesExactlyOnce");
     }
 
     private static void Publisher_MigrationStartsAboveEveryLegacyRevision()
@@ -5289,6 +5625,8 @@ internal static class WatchV1ServerTests
             "  \"tileOffsetX\": -100,\n" +
             "  \"tileOffsetY\": 40,\n" +
             "  \"adaptiveStrength\": 80,\n" +
+            "  \"adaptiveScope\": \"local\",\n" +
+            "  \"adaptivePerf\": \"smart\",\n" +
             "  \"spacingY\": 240,\n" +
             "  \"angle\": -22,\n" +
             "  \"antiCapture\": false,\n" +
@@ -5328,6 +5666,8 @@ internal static class WatchV1ServerTests
         object savedConfig = PublisherProgramField("_currentConfigJson");
         object savedRev = PublisherProgramField("_policyRev");
         object savedHash = PublisherProgramField("_policyHash");
+        object savedJsonBytes = PublisherProgramField("_cachedConfigBytes");
+        object savedKvBytes = PublisherProgramField("_globalKvBytes");
         try
         {
             PublisherSetProgramField("_currentConfigJson", defaultConfig);
@@ -5343,12 +5683,39 @@ internal static class WatchV1ServerTests
             Expect(defs.GlobalFlat.IndexOf("wmOutlineColorRgb", StringComparison.Ordinal) >= 0 &&
                    defs.GlobalFlat.IndexOf("watermarkRefreshMs", StringComparison.Ordinal) >= 0,
                 "the normalized global flat does not complete the missing declared fields");
+            // Task 4: the production default config carries the canonical adaptive defaults.
+            Expect(defaultConfig.IndexOf("\"adaptiveScope\": \"local\"", StringComparison.Ordinal) >= 0 &&
+                   defaultConfig.IndexOf("\"adaptivePerf\": \"smart\"", StringComparison.Ordinal) >= 0,
+                "the production default policy literal does not carry the canonical adaptive defaults");
+            Expect(defs.GlobalFlat.IndexOf("\"adaptiveScope\":\"local\"", StringComparison.Ordinal) >= 0 &&
+                   defs.GlobalFlat.IndexOf("\"adaptivePerf\":\"smart\"", StringComparison.Ordinal) >= 0,
+                "the normalized global flat lost the canonical adaptive defaults");
             WatchV1Publisher first = new WatchV1Publisher(policyRoot, null);
             Expect(!first.HasPersistedState, "a fresh root must not carry persisted watch state");
             WatchV1PublishResult migrated = first.MigrateFromLegacy(defs, new WatchV1DeviceIdentity[0], 0, 0);
             Expect(first.IsUsable, "the production default config did not migrate: startup would fail closed forever");
             Expect(migrated.Generation.Value == 1L && first.Generation.Value == 1L,
                 "the first migration generation is not 1");
+
+            // A LEGACY raw config (predating the adaptive fields) is never rewritten or
+            // re-projected on the raw global heartbeat channel - nothing is injected into
+            // the raw config - while the legacy KV projection of the same raw config
+            // carries the canonical adaptive defaults.
+            string legacyRaw = StripAdaptiveMembers(defaultConfig);
+            Expect(legacyRaw != defaultConfig && legacyRaw.IndexOf("adaptiveScope", StringComparison.Ordinal) < 0,
+                "the legacy raw config fixture still carries the adaptive fields");
+            PublisherSetProgramField("_currentConfigJson", legacyRaw);
+            PublisherInvokeProgram("RebuildResponseCache", new Type[0], new object[0]);
+            byte[] legacyHeartbeat = (byte[])PublisherProgramField("_cachedConfigBytes");
+            string legacyHeartbeatText = Encoding.UTF8.GetString(legacyHeartbeat);
+            Expect(legacyHeartbeatText.IndexOf("\"adaptiveScope\"", StringComparison.Ordinal) < 0,
+                "the raw global heartbeat injected the adaptive fields into the raw config");
+            string legacyKvText = Encoding.UTF8.GetString((byte[])PublisherProgramField("_globalKvBytes"));
+            Expect(legacyKvText.IndexOf("adaptive_scope=local", StringComparison.Ordinal) >= 0 &&
+                   legacyKvText.IndexOf("adaptive_perf=smart", StringComparison.Ordinal) >= 0,
+                "the legacy KV projection of a legacy raw config lost the canonical adaptive defaults");
+            PublisherSetProgramField("_currentConfigJson", defaultConfig);
+            PublisherInvokeProgram("RebuildResponseCache", new Type[0], new object[0]);
 
             // Restart: recover from the same durable roots through the same definitions builder.
             WatchV1Definitions defsAgain = (WatchV1Definitions)PublisherInvokeProgram(
@@ -5374,6 +5741,8 @@ internal static class WatchV1ServerTests
             PublisherSetProgramField("_currentConfigJson", savedConfig);
             PublisherSetProgramField("_policyRev", savedRev);
             PublisherSetProgramField("_policyHash", savedHash);
+            PublisherSetProgramField("_cachedConfigBytes", savedJsonBytes);
+            PublisherSetProgramField("_globalKvBytes", savedKvBytes);
         }
         EvidenceServerTests.Pass("Http_ProductionDefaultConfigStartsAndRecovers");
     }

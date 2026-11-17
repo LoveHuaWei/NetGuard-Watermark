@@ -633,6 +633,23 @@ table.data tr:hover td { background: #f8fbff; }
           </select>
         </div>
         <div class="form-item">
+          <label>自适应作用域</label>
+          <select id="f_adaptiveScope" onchange="onStyleChange()">
+            <option value="local" selected>局部 (4x3 网格分桶)</option>
+            <option value="global">全局 (每屏一桶)</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">局部=每屏 4x3 网格按格分桶配色；全局=每屏一桶（旧版路径）。</div>
+        </div>
+        <div class="form-item">
+          <label>采样性能档位</label>
+          <select id="f_adaptivePerf" onchange="onStyleChange()">
+            <option value="fast">快速 (2 秒采样)</option>
+            <option value="smart" selected>智能 (4 秒采样)</option>
+            <option value="eco">节能 (10 秒采样)</option>
+          </select>
+          <div class="hint" style="margin:4px 0 0;">只影响背景亮度采样间隔与分桶确认速度，不重启采样线程。</div>
+        </div>
+        <div class="form-item">
           <label>平铺水印</label>
           <select id="f_watermark_enabled" onchange="onStyleChange()">
             <option value="1">◉ 开启平铺水印</option>
@@ -1994,6 +2011,9 @@ table.data tr:hover td { background: #f8fbff; }
     $("f_adaptStrength").value = (flat.adaptiveStrength === 0 || flat.adaptiveStrength) ? flat.adaptiveStrength : 80;
     syncPickerFromText();
     $("f_adaptive").value = (flat.adaptiveColor === false) ? "0" : "1";
+    // Task 4: 作用域/性能档位白名单回填 —— 非法/缺省一律回默认 local/smart。
+    $("f_adaptiveScope").value = (flat.adaptiveScope === "global") ? "global" : "local";
+    $("f_adaptivePerf").value = (flat.adaptivePerf === "fast" || flat.adaptivePerf === "eco") ? flat.adaptivePerf : "smart";
     $("f_watermark_enabled").value = (flat.watermarkEnabled === false) ? "0" : "1";
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
@@ -3599,6 +3619,9 @@ table.data tr:hover td { background: #f8fbff; }
       tileOffsetY: vw.tileOffsetY,
       adaptiveStrength: vw.adaptiveStrength,
       adaptiveColor: $("f_adaptive").value === "1",
+      // Task 4: 作用域/性能档位随预览 flat 下发 (不在 DUAL_PREVIEW_STYLE_KEYS 里, 不影响画布像素与签名)。
+      adaptiveScope: $("f_adaptiveScope").value,
+      adaptivePerf: $("f_adaptivePerf").value,
       watermarkEnabled: vw.enabled,
       templateIsHtml: templateEditorSupported
     };
@@ -4026,6 +4049,9 @@ table.data tr:hover td { background: #f8fbff; }
       screenshotPolicy: state.screenshotPolicy || "watermark",
       // v2.26: 背景自适应开关此前没进 POST, 是死开关; 这里补上
       adaptiveColor: $("f_adaptive").value === "1",
+      // Task 4: 作用域/性能档位是顶层策略字段 (不属于 visibleWatermark)。
+      adaptiveScope: $("f_adaptiveScope").value,
+      adaptivePerf: $("f_adaptivePerf").value,
       source: "web-console-v27",
       updatedAt: formatNow()
     };
@@ -4714,6 +4740,8 @@ table.data tr:hover td { background: #f8fbff; }
         ["颜色 / 角度", (f.colorRgb || "-") + " / " + (f.angle || 0) + "°"],
         ["间距 X×Y", (f.spacingX || "-") + " × " + (f.spacingY || "-")],
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
+        ["自适应作用域", f.adaptiveScope === "global" ? "全局 (每屏一桶)" : "局部 (4x3 网格)"],
+        ["采样性能档位", f.adaptivePerf === "fast" ? "快速 (2000ms)" : (f.adaptivePerf === "eco" ? "节能 (10000ms)" : "智能 (4000ms)")],
         ["内容刷新间隔", (f.watermarkRefreshMs === undefined ? 1000 : f.watermarkRefreshMs) + " ms"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],

@@ -86,6 +86,8 @@ internal static class WatermarkRenderingTests
         new TestEntry("Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate", Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate),
         new TestEntry("Diagnostics_SampleFrameUlwWatchdogAreDistinct", Diagnostics_SampleFrameUlwWatchdogAreDistinct),
         new TestEntry("Client_JsonAndKvApplySameSmartPolicy", Client_JsonAndKvApplySameSmartPolicy),
+        new TestEntry("Client_AdaptiveScopeAndPerfApplyFromJsonAndKv", Client_AdaptiveScopeAndPerfApplyFromJsonAndKv),
+        new TestEntry("Client_AdaptivePolicyDrivesScopeGridAndInterval", Client_AdaptivePolicyDrivesScopeGridAndInterval),
         new TestEntry("Client_EmptyOutlineColorResetsAutomaticMode", Client_EmptyOutlineColorResetsAutomaticMode),
         new TestEntry("Client_MalformedFieldsRetainOnlyTheirPreviousValues", Client_MalformedFieldsRetainOnlyTheirPreviousValues),
         new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState),
@@ -1198,6 +1200,8 @@ internal static class WatermarkRenderingTests
         WatermarkForm legacy = CreateComposeForm(topology, legacyFactory, legacyPresenter, true, false);
         try
         {
+            // Task 4: legacy 对照臂显式选择 global (默认已是 Local)。
+            Buckets(legacy).SetScope(AdaptiveScope.Global);
             SetPrivateField(legacy, "_bgLuminance", 100);
             legacy.RedrawLayeredWatermark();
             Assert(ComposeCount(legacy) == 0, "global single-monitor frame left the legacy single-monitor path");
@@ -1392,6 +1396,8 @@ internal static class WatermarkRenderingTests
         WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, adaptive, outline);
         try
         {
+            // Task 4: golden 四联钉的是 legacy 单屏路径, 显式选择 global (默认已是 Local)。
+            Buckets(form).SetScope(AdaptiveScope.Global);
             form.RedrawLayeredWatermark();
             RenderOperationStats stats = Stats(form);
             Assert(presenter.LastFrame != null, "single-monitor legacy path did not present a frame");
@@ -1459,6 +1465,8 @@ internal static class WatermarkRenderingTests
         WatermarkForm form = CreateComposeForm(OneMonitorTopology(key), factory, presenter, adaptive, outline);
         try
         {
+            // Task 4: 本夹具钉的是 legacy 单屏路径 (golden 四联), 显式选择 global。
+            Buckets(form).SetScope(AdaptiveScope.Global);
             SetPrivateField(form, "_wmOutlineWidth", width);
             SetPrivateField(form, "_wmOutlineColorRgb", color);
             SetPrivateField(form, "_wmOutlineAlpha", alpha);
@@ -2392,7 +2400,9 @@ internal static class WatermarkRenderingTests
     {
         MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
         TopologySnapshot topology = OneMonitorTopology(key);
+        // Task 4: 显式 global 钉住 smart-v1 签名 (缓存默认已翻转为 Local)。
         MonitorBucketCache buckets = new MonitorBucketCache();
+        buckets.SetScope(AdaptiveScope.Global);
         string frame = WatermarkRenderSignatures.Frame("content-style", topology, buckets, "badge-state");
         Assert(frame.IndexOf(WatermarkRenderSignatures.RendererVersion, StringComparison.Ordinal) >= 0, "frame signature omitted the renderer version");
         Assert(frame.IndexOf(key.CacheKey(), StringComparison.Ordinal) >= 0, "frame signature omitted canonical monitor identity");
@@ -3174,6 +3184,8 @@ internal static class WatermarkRenderingTests
         MonitorKey second = new MonitorKey("DISPLAY2", new Rectangle(100, 0, 100, 100));
         TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { second, first }), 1L);
         MonitorBucketCache buckets = new MonitorBucketCache();
+        // Task 4: global 字节钉子显式选择 global (缓存默认已翻转为 Local)。
+        buckets.SetScope(AdaptiveScope.Global);
 
         // global: 与旧版逐字节一致的手算金值 (长度前缀 key + 全屏桶, canonical 顺序)。
         buckets.UpdateTrusted(first, 20);
@@ -3461,6 +3473,171 @@ internal static class WatermarkRenderingTests
         AssertClientPolicy(kv, 5000, true, 8, "1,2,3", 255, "Previous Custom Font", "KV ranges/aliases");
         WatermarkForm.ApplySmartWatermarkKvField("font_family", "Unknown Not Installed Font", kv);
         Assert(kv.FontFamily == "Unknown Not Installed Font", "KV rejected an unknown nonempty font family");
+    }
+
+    private static void AssertClientAdaptive(SmartWatermarkClientPolicy policy,
+        string scope, string perf, string label)
+    {
+        Assert(policy.AdaptiveScope == scope, label + ": adaptiveScope expected " + scope +
+            " but was " + (policy.AdaptiveScope == null ? "<null>" : policy.AdaptiveScope));
+        Assert(policy.AdaptivePerf == perf, label + ": adaptivePerf expected " + perf +
+            " but was " + (policy.AdaptivePerf == null ? "<null>" : policy.AdaptivePerf));
+    }
+
+    // Task 4: adaptiveScope=local|global / adaptivePerf=fast|smart|eco join the shared smart
+    // policy parser. Defaults are Local+Smart, JSON and KV agree, and missing or illegal
+    // values preserve the current values independently.
+    private static void Client_AdaptiveScopeAndPerfApplyFromJsonAndKv()
+    {
+        SmartWatermarkClientPolicy fresh = new SmartWatermarkClientPolicy();
+        AssertClientAdaptive(fresh, "local", "smart", "fresh defaults");
+
+        SmartWatermarkClientPolicy json = new SmartWatermarkClientPolicy();
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"adaptiveScope\":\"global\",\"adaptivePerf\":\"fast\"}", json);
+        SmartWatermarkClientPolicy kv = new SmartWatermarkClientPolicy();
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_scope", "global", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_perf", "fast", kv);
+        AssertClientAdaptive(json, "global", "fast", "JSON valid");
+        AssertClientAdaptive(kv, "global", "fast", "KV valid");
+
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"adaptiveScope\":\"local\",\"adaptivePerf\":\"eco\"}", json);
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_scope", " local ", kv);
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_perf", " ECO ", kv);
+        AssertClientAdaptive(json, "local", "eco", "JSON cross-apply");
+        AssertClientAdaptive(kv, "local", "eco", "KV whitespace-tolerant cross-apply");
+
+        // Missing keys preserve the current values independently.
+        SmartWatermarkClientPolicy seeded = new SmartWatermarkClientPolicy();
+        seeded.AdaptiveScope = "global";
+        seeded.AdaptivePerf = "eco";
+        WatermarkForm.ApplySmartWatermarkJsonFields("{\"adaptiveScope\":\"local\"}", seeded);
+        AssertClientAdaptive(seeded, "local", "eco", "JSON missing perf keeps current");
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_perf", "smart", seeded);
+        AssertClientAdaptive(seeded, "local", "smart", "KV missing scope keeps current");
+
+        // Illegal values keep the current values (JSON and KV).
+        SmartWatermarkClientPolicy jsonIllegal = new SmartWatermarkClientPolicy();
+        jsonIllegal.AdaptiveScope = "global";
+        jsonIllegal.AdaptivePerf = "fast";
+        WatermarkForm.ApplySmartWatermarkJsonFields(
+            "{\"adaptiveScope\":\"region\",\"adaptivePerf\":\"turbo\"}", jsonIllegal);
+        AssertClientAdaptive(jsonIllegal, "global", "fast", "JSON illegal keeps current");
+        SmartWatermarkClientPolicy kvIllegal = new SmartWatermarkClientPolicy();
+        kvIllegal.AdaptiveScope = "global";
+        kvIllegal.AdaptivePerf = "fast";
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_scope", "region", kvIllegal);
+        WatermarkForm.ApplySmartWatermarkKvField("adaptive_perf", "fastest", kvIllegal);
+        AssertClientAdaptive(kvIllegal, "global", "fast", "KV illegal keeps current");
+    }
+
+    private static void ApplyPolicyKvLines(WatermarkForm form, string kv)
+    {
+        System.Reflection.MethodInfo method = typeof(WatermarkForm).GetMethod("ApplyPolicyKeyValueLines",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        if (method == null) throw new Exception("missing ApplyPolicyKeyValueLines");
+        method.Invoke(form, new object[] { kv.Replace("\r\n", "\n").Split('\n') });
+    }
+
+    private static void ApplyServerConfigResponse(WatermarkForm form, string json)
+    {
+        System.Reflection.MethodInfo method = typeof(WatermarkForm).GetMethod("ParseServerConfigResponse",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        if (method == null) throw new Exception("missing ParseServerConfigResponse");
+        method.Invoke(form, new object[] { json });
+    }
+
+    // Task 4: the adaptive policy keys drive MonitorBucketCache.SetScope / SetGridConfirmation and
+    // the sampling interval. The new runtime default is Local+Smart (scope local, grid smart,
+    // interval 4000); explicit global keeps smart-v1; fast/smart/eco map to 2000/4000/10000.
+    // Perf never routes through watermarkRefreshMs or the content refresh interval, and no
+    // policy change replaces the bucket cache or the sampling worker.
+    private static void Client_AdaptivePolicyDrivesScopeGridAndInterval()
+    {
+        Assert(WatermarkForm.AdaptiveSamplingIntervalMs("fast") == 2000, "fast interval is not 2000");
+        Assert(WatermarkForm.AdaptiveSamplingIntervalMs("smart") == 4000, "smart interval is not 4000");
+        Assert(WatermarkForm.AdaptiveSamplingIntervalMs("eco") == 10000, "eco interval is not 10000");
+
+        Assert(new MonitorBucketCache().Scope == AdaptiveScope.Local,
+            "a fresh bucket cache default scope is not Local");
+
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1920, 1080));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Assert(Buckets(form).Scope == AdaptiveScope.Local, "fresh form scope default is not Local");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "fresh form grid confirmation default is not Smart");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 4000,
+                "fresh form sampling interval is not the smart 4000");
+            string defaultFrameSignature = WatermarkRenderSignatures.Frame("style", topology, Buckets(form), "");
+            Assert(defaultFrameSignature.StartsWith(
+                "8:" + WatermarkRenderSignatures.LocalRendererVersion + "|", StringComparison.Ordinal),
+                "the default local scope did not select the smart-v2 frame signature");
+
+            MonitorBucketCache cacheBefore = Buckets(form);
+            ApplyPolicyKvLines(form, "adaptive_scope=global\nadaptive_perf=fast\n");
+            // Scope changes ride the existing Policy redraw request of a policy application.
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "a scope-changing policy application did not request a Policy redraw");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global, "KV adaptive_scope=global did not apply");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Fast,
+                "KV adaptive_perf=fast did not set fast grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 2000,
+                "KV adaptive_perf=fast did not set the fast sampling interval");
+            Assert(ReferenceEquals(cacheBefore, Buckets(form)),
+                "an adaptive policy change replaced the bucket cache");
+            Assert(WatermarkRenderSignatures.Frame("style", topology, Buckets(form), "").StartsWith(
+                "8:" + WatermarkRenderSignatures.RendererVersion + "|", StringComparison.Ordinal),
+                "explicit global scope did not keep the smart-v1 frame signature");
+
+            // Perf-only change: the interval and confirmation move, the content refresh
+            // scheduling (watermarkRefreshMs / scheduler content interval) does not.
+            int refreshMs = (int)GetPrivateField(form, "_watermarkRefreshMs");
+            int contentInterval = (int)GetPrivateField(Scheduler(form), "_contentIntervalMs");
+            ApplyPolicyKvLines(form, "adaptive_perf=eco\n");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global, "a perf-only change moved the scope");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "KV adaptive_perf=eco did not set eco grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 10000,
+                "KV adaptive_perf=eco did not set the eco sampling interval");
+            Assert((int)GetPrivateField(form, "_watermarkRefreshMs") == refreshMs,
+                "an adaptive perf change leaked into watermarkRefreshMs");
+            Assert((int)GetPrivateField(Scheduler(form), "_contentIntervalMs") == contentInterval,
+                "an adaptive perf change leaked into the content refresh interval");
+
+            // Missing keys keep the current values; illegal values keep the current values.
+            ApplyPolicyKvLines(form, "opacity=200\n");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global &&
+                Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "an unrelated policy line moved the adaptive scope/perf");
+            ApplyPolicyKvLines(form, "adaptive_scope=region\nadaptive_perf=turbo\n");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global, "an illegal adaptive_scope replaced the scope");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "an illegal adaptive_perf replaced the grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 10000,
+                "an illegal adaptive_perf replaced the sampling interval");
+
+            // JSON parity: the heartbeat response path applies the same keys.
+            ApplyServerConfigResponse(form, "{\"adaptiveScope\":\"local\",\"adaptivePerf\":\"smart\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Local, "JSON adaptiveScope=local did not apply");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "JSON adaptivePerf=smart did not set smart grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 4000,
+                "JSON adaptivePerf=smart did not set the smart sampling interval");
+            ApplyServerConfigResponse(form, "{\"adaptiveScope\":\"near\",\"adaptivePerf\":\"rapid\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Local, "an illegal JSON scope replaced the scope");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "an illegal JSON perf replaced the grid confirmation");
+        }
+        finally
+        {
+            form.Dispose();
+        }
     }
 
     private static void Budget_Dual4KSingleFrameThreePeriodsAndTransientUlw()

@@ -222,6 +222,10 @@ public static class WatchV1SafeBaseline
         "tile_offset_x=-100\n" +
         "tile_offset_y=40\n" +
         "adaptive_strength=80\n" +
+        // Task 4: 上一用户的 adaptive_scope=global / adaptive_perf=fast 等档位同样必须被
+        // 固定基线重置 (增量行解析器缺键即保留旧值, 这里显式重置为默认 local/smart)。
+        "adaptive_scope=local\n" +
+        "adaptive_perf=smart\n" +
         "adaptive_color=1\n" +
         "watermark_refresh_ms=1000\n" +
         "wm_outline=0\n" +
