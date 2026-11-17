@@ -3702,6 +3702,39 @@ internal static class WatermarkRenderingTests
                 "an illegal JSON perf replaced the sampling interval");
             Assert(!Scheduler(form).ConsumeImmediateRedraw(),
                 "an illegal JSON adaptive change requested an immediate Policy redraw");
+
+            // Fix round 1 (生产形状): 真实心跳响应总带 InjectPolicyMeta —— 每次都是新的
+            // policyRev/policyHash。perf-only 心跳要应用 perf 并更新回报元数据, 但零重绘;
+            // 纯元数据心跳同样零重绘; 真实渲染字段 (scope) 同报才重新请求 Policy 重绘。
+            ApplyServerConfigResponse(form,
+                "{\"adaptivePerf\":\"eco\",\"policyRev\":4451,\"policyHash\":\"fnv-prod-a\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Local, "a production perf-only heartbeat moved the scope");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "a production perf-only heartbeat did not apply the perf");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 10000,
+                "a production perf-only heartbeat did not set the eco sampling interval");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4451,
+                "a production perf-only heartbeat did not update the applied rev");
+            Assert((string)GetPrivateField(form, "_appliedHash") == "fnv-prod-a",
+                "a production perf-only heartbeat did not update the applied hash");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "a production perf-only heartbeat with fresh rev/hash requested an immediate Policy redraw");
+            // A metadata-only heartbeat (no render change): the reporting values update, zero redraw.
+            ApplyServerConfigResponse(form, "{\"policyRev\":4452,\"policyHash\":\"fnv-prod-b\"}");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4452,
+                "a metadata-only heartbeat did not update the applied rev");
+            Assert((string)GetPrivateField(form, "_appliedHash") == "fnv-prod-b",
+                "a metadata-only heartbeat did not update the applied hash");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "a metadata-only heartbeat requested an immediate Policy redraw");
+            // A real render field in the same heartbeat still redraws (the rev/hash update rides it).
+            ApplyServerConfigResponse(form,
+                "{\"adaptiveScope\":\"global\",\"policyRev\":4453,\"policyHash\":\"fnv-prod-c\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global, "a scope heartbeat did not apply the scope");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4453,
+                "a scope heartbeat did not update the applied rev");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "a scope heartbeat with fresh rev/hash lost the existing Policy redraw");
         }
         finally
         {

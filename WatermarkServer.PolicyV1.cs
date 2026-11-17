@@ -1792,16 +1792,32 @@ public sealed class WatchV1Publisher
         {
             keys = BuildKeys(definitions);
         }
-        catch (WatchV1PublishException strictFailure)
+        catch (WatchV1PublishException)
         {
             // Task 5 (Minor): bare `throw;` rethrows the ACTIVE (strict) exception with its
             // original stack; the fail-closed reason is unchanged.
             if (!IsPreFeatureLegacyDefinitions(definitions)) throw;
-            // The exempt retry failing rethrows the STRICT failure - NOT a bare `throw;`,
-            // which would rethrow the active INNER exemption failure and change the
-            // fail-closed reason to the wrong field.
-            try { keys = BuildKeys(definitions, RecoveryExemptFields); }
-            catch (WatchV1PublishException) { throw strictFailure; }
+            // Fix round 1 (CA2200): the exempt-retry failure is recorded in a flag and
+            // rethrown as a bare `throw;` from THIS catch block. Inside the inner catch the
+            // active exception would be the retry failure (the wrong reason); here the
+            // still-active exception is the STRICT failure, so the bare throw keeps its
+            // original stack and reason. Non-WatchV1PublishException retry failures keep
+            // propagating unchanged (fail closed).
+            bool retryFailed = true;
+            try
+            {
+                keys = BuildKeys(definitions, RecoveryExemptFields);
+                retryFailed = false;
+            }
+            catch (WatchV1PublishException)
+            {
+                // Deliberately swallowed: the bare `throw;` below rethrows the outer
+                // STRICT failure, not this retry failure. The null only satisfies the
+                // compiler's definite assignment - a failed retry never falls through
+                // past the throw, so the null is never observable.
+                keys = null;
+            }
+            if (retryFailed) throw;
             recoveryExemption = RecoveryExemptFields;
         }
         return new GenerationState(generation, legacyRev, definitions, keys, bindings, tuples, recoveryExemption);

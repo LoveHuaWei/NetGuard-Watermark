@@ -3557,15 +3557,19 @@ namespace NetGuard.Watermark
                 if (adaptivePerfChanged) ApplyAdaptivePerf(smart.AdaptivePerf);
                 if (adaptiveScopeChanged) changed = true;
 
-                // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后落盘并回报 ──
+                // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后回报 ──
+                // Fix round 1: 元数据只更新回报值 (_appliedRev/_appliedHash), 不再计入 changed ——
+                // 生产心跳 (InjectPolicyMeta 每次都带新 rev/hash) 的 perf-only/纯元数据轮次保持
+                // 零重绘; 只有真实渲染字段变化才触发 CheckHklmPolicyUpdate/Policy 重绘。
+                // KV 批处理路径 (ApplyPolicyKeyValueLines) 不受影响, 始终一次性重绘。
                 double revNum = MiniJson.ExtractJsonNumber(json, "policyRev");
                 if (!double.IsNaN(revNum))
                 {
                     int rev = (int)revNum;
-                    if (rev >= 0 && rev != _appliedRev) { _appliedRev = rev; changed = true; }
+                    if (rev >= 0 && rev != _appliedRev) _appliedRev = rev;
                 }
                 string srvHash = MiniJson.ExtractJsonString(json, "policyHash");
-                if (srvHash.Length > 0 && srvHash != _appliedHash) { _appliedHash = srvHash; changed = true; }
+                if (srvHash.Length > 0 && srvHash != _appliedHash) _appliedHash = srvHash;
 
                 // ── 截图管控策略 (block / audit / watermark / allow) ──
                 string shot = MiniJson.ExtractJsonString(json, "screenshotPolicy").Trim().ToLower();
