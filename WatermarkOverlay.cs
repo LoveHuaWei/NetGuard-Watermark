@@ -3546,9 +3546,16 @@ namespace NetGuard.Watermark
                     changed = true;
                 }
                 if (smart.FontFamily != _fontFamily) { _fontFamily = smart.FontFamily; changed = true; }
-                // Task 4: scope/perf 与 smart 描边族同源解析; 变化才应用。
-                if (smart.AdaptiveScope != _adaptiveScope) { ApplyAdaptiveScope(smart.AdaptiveScope); changed = true; }
-                if (smart.AdaptivePerf != _adaptivePerf) { ApplyAdaptivePerf(smart.AdaptivePerf); changed = true; }
+                // Task 4/5: scope 是渲染字段 (签名头 smart-v1/v2 与单/多屏路径切换), 变化计入
+                // changed 走既有 Policy 重绘; perf 只改采样间隔与格确认 (采样线程与缓存各自
+                // 立即可见), 应用但绝不请求一次性 Policy 重绘, 也不进入 changed 触发的
+                // HKLM 轮询 —— JSON 心跳的 perf-only 变化零重绘。KV 批处理路径
+                // (ApplyPolicyKeyValueLines) 保持既有的一次性 Policy 重绘不变。
+                bool adaptiveScopeChanged = smart.AdaptiveScope != _adaptiveScope;
+                bool adaptivePerfChanged = smart.AdaptivePerf != _adaptivePerf;
+                if (adaptiveScopeChanged) ApplyAdaptiveScope(smart.AdaptiveScope);
+                if (adaptivePerfChanged) ApplyAdaptivePerf(smart.AdaptivePerf);
+                if (adaptiveScopeChanged) changed = true;
 
                 // ── 策略版本号与指纹: 服务端每次下发 +1, 终端感知后落盘并回报 ──
                 double revNum = MiniJson.ExtractJsonNumber(json, "policyRev");

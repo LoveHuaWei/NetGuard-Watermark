@@ -75,6 +75,7 @@ internal static class WatermarkRenderingTests
         new TestEntry("Compose_LocalUniformGridMatchesGlobalPixels", Compose_LocalUniformGridMatchesGlobalPixels),
         new TestEntry("Compose_LocalSingleMonitorUsesCompositionPath", Compose_LocalSingleMonitorUsesCompositionPath),
         new TestEntry("Compose_LocalPeriodFailureFallsBackInsideBucketRegion", Compose_LocalPeriodFailureFallsBackInsideBucketRegion),
+        new TestEntry("Compose_LocalPeriodFailureWithBadgeMatchesPerBucketReferences", Compose_LocalPeriodFailureWithBadgeMatchesPerBucketReferences),
         new TestEntry("Compose_LocalOddResolutionGridSeamsSplitExactly", Compose_LocalOddResolutionGridSeamsSplitExactly),
         new TestEntry("Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw", Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw),
         new TestEntry("Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal", Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal),
@@ -1254,6 +1255,50 @@ internal static class WatermarkRenderingTests
         }
         finally { form.Dispose(); }
         Assert(factory.LiveBitmapCount == 0, "period-failure frame leaked bitmaps after disposal");
+    }
+
+    // Task 3 (Minor 复审): 复杂 local 网格 + 某桶 period 失败 + 徽标让位开启。逐像素对比
+    // 独立参考 (失败桶整屏 vector 参考、成功桶整屏 period 参考, 全部带同样的徽标让位),
+    // 同时证明: 徽标让位清除/绘制与参考一致、修复/回退用对桶、alpha 只叠加一次 (任何
+    // 桶 Region 重叠/二次修复/清除区被后填桶重铺都会让 alpha 叠两次而逐字节不等)。
+    private static void Compose_LocalPeriodFailureWithBadgeMatchesPerBucketReferences()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 540));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        int[] grid = new int[] { 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2 };
+        // 独立参考: 桶 0 = 整屏 vector (period 全失败), 桶 1/2 = 整屏 period —— 同一拓扑、
+        // 同一徽标让位设置; 桶 0 是失败桶, 走 vector 参考。
+        FrameSnapshot[] references = new FrameSnapshot[3];
+        references[0] = RenderUniformBucketFrame(topology, BucketLuminance(0), true, true);
+        references[1] = RenderUniformBucketFrame(topology, BucketLuminance(1), false, true);
+        references[2] = RenderUniformBucketFrame(topology, BucketLuminance(2), false, true);
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailNextPeriod = true;   // 第一个 period 构建 (桶 0) 失败, 其余桶照常
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            SetPrivateField(form, "_badgeEnabled", true);
+            SetPrivateField(form, "_badgeText", "B");
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            Buckets(form).UpdateTrusted(key, 100, CellsFromBuckets(grid));
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "period failure with badge did not stay a single clear/ULW frame");
+            Assert(stats.VectorFallbackCount == 1 && stats.PeriodBuildCount == 2 && Periods(form).Count == 2,
+                "period failure with badge did not fall back for exactly one bucket region");
+            Assert(factory.PeriodAllocationFailureCount == 1, "test did not inject exactly one period failure");
+            Assert(presenter.LastFrame != null, "period failure with badge was not presented");
+            Dictionary<MonitorKey, int[]> grids = new Dictionary<MonitorKey, int[]>();
+            grids[key] = grid;
+            AssertFrameMatchesBucketReferences(presenter.LastFrame, references,
+                ExpectedBucketsPerPixel(topology, grids),
+                "period-failure badge frame pixels differ from per-bucket vector/period references");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "period-failure badge frame leaked bitmaps after disposal");
     }
 
     // Task 3: 1365x767 奇分辨率 —— 4 列 341/341/341/342, 3 行 255/255/257; 每种桶接缝组合
@@ -3609,6 +3654,10 @@ internal static class WatermarkRenderingTests
                 "an adaptive perf change leaked into watermarkRefreshMs");
             Assert((int)GetPrivateField(Scheduler(form), "_contentIntervalMs") == contentInterval,
                 "an adaptive perf change leaked into the content refresh interval");
+            // KV batch redraw compatibility: a KV policy application keeps the existing
+            // one-shot Policy redraw even when only perf changed.
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "a perf-only KV batch lost the existing Policy redraw");
 
             // Missing keys keep the current values; illegal values keep the current values.
             ApplyPolicyKvLines(form, "opacity=200\n");
@@ -3621,18 +3670,38 @@ internal static class WatermarkRenderingTests
                 "an illegal adaptive_perf replaced the grid confirmation");
             Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 10000,
                 "an illegal adaptive_perf replaced the sampling interval");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the KV applications did not request their batch redraws");
 
-            // JSON parity: the heartbeat response path applies the same keys.
+            // JSON parity: the heartbeat response path applies the same keys. A PERF-only
+            // JSON change applies the interval/confirmation but requests NO immediate Policy
+            // redraw (no render field moved); a SCOPE change still rides the Policy redraw.
+            ApplyServerConfigResponse(form, "{\"adaptivePerf\":\"fast\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global, "a perf-only JSON change moved the scope");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Fast,
+                "JSON adaptivePerf=fast did not set fast grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 2000,
+                "JSON adaptivePerf=fast did not set the fast sampling interval");
+            Assert((int)GetPrivateField(form, "_watermarkRefreshMs") == refreshMs,
+                "a perf-only JSON change leaked into watermarkRefreshMs");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "a perf-only JSON change requested an immediate Policy redraw");
             ApplyServerConfigResponse(form, "{\"adaptiveScope\":\"local\",\"adaptivePerf\":\"smart\"}");
             Assert(Buckets(form).Scope == AdaptiveScope.Local, "JSON adaptiveScope=local did not apply");
             Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
                 "JSON adaptivePerf=smart did not set smart grid confirmation");
             Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 4000,
                 "JSON adaptivePerf=smart did not set the smart sampling interval");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "a scope JSON change did not request the existing Policy redraw");
             ApplyServerConfigResponse(form, "{\"adaptiveScope\":\"near\",\"adaptivePerf\":\"rapid\"}");
             Assert(Buckets(form).Scope == AdaptiveScope.Local, "an illegal JSON scope replaced the scope");
             Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
                 "an illegal JSON perf replaced the grid confirmation");
+            Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == 4000,
+                "an illegal JSON perf replaced the sampling interval");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "an illegal JSON adaptive change requested an immediate Policy redraw");
         }
         finally
         {

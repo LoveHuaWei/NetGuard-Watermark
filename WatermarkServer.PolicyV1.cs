@@ -1794,7 +1794,12 @@ public sealed class WatchV1Publisher
         }
         catch (WatchV1PublishException strictFailure)
         {
-            if (!IsPreFeatureLegacyDefinitions(definitions)) throw strictFailure;
+            // Task 5 (Minor): bare `throw;` rethrows the ACTIVE (strict) exception with its
+            // original stack; the fail-closed reason is unchanged.
+            if (!IsPreFeatureLegacyDefinitions(definitions)) throw;
+            // The exempt retry failing rethrows the STRICT failure - NOT a bare `throw;`,
+            // which would rethrow the active INNER exemption failure and change the
+            // fail-closed reason to the wrong field.
             try { keys = BuildKeys(definitions, RecoveryExemptFields); }
             catch (WatchV1PublishException) { throw strictFailure; }
             recoveryExemption = RecoveryExemptFields;

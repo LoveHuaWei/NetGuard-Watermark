@@ -1882,12 +1882,66 @@ internal static class WatchV1ServerTests
         return result;
     }
 
-    // The OLD (pre-feature) effective hash: the canonical model WITHOUT the two adaptive
-    // fields - exactly what the recovery-exempt projection reproduces.
-    private static string LegacyProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
+    // Task 5 (Minor 复审): 手写 BASE (13c920d) canonical oracle —— 升级夹具存的旧 hash
+    // 不再用被测 exempt projector 自证。42 个 pre-feature 字段逐个手写: BuildEffectiveFlat
+    // 的字符串分支没有缺省回退 (缺键→空串→规范投影 null), 只有 fontFamily 回退
+    // "Microsoft YaHei"; 合法省略可选的 badgeHoverAction 后默认 flat 模型为 42 字段 (BASE 版
+    // Snapshot 测试的 43 字段期望模型减去它, 该期望模型在 BASE 上以 BASE canonical 字节验证过);
+    // 数值/布尔走 DefaultFlatValue 表。
+    private static WatchV1Policy HandBuiltPreFeaturePolicy(string policyId, long opacity)
     {
-        return EffectivePolicyV1Projector.Project(policyId, 0, flat, 0, LegacyFnvOf(flat), identity,
-            TestRecoveryExemptFields()).EffectiveHash;
+        WatchV1Policy policy = new WatchV1Policy();
+        policy.PolicyId = policyId;
+        policy.Fields["template"] = null;
+        policy.Fields["dept"] = null;
+        policy.Fields["timeFormat"] = null;
+        policy.Fields["fontFamily"] = "Microsoft YaHei";
+        policy.Fields["colorRgb"] = null;
+        policy.Fields["screenshotPolicy"] = null;
+        policy.Fields["wmOutlineColorRgb"] = null;
+        policy.Fields["badgeText"] = null;
+        policy.Fields["badgeColorRgb"] = null;
+        policy.Fields["badgeBgColorRgb"] = null;
+        policy.Fields["shot_vault"] = null;
+        policy.Fields["forensic_fetch"] = null;
+        policy.Fields["shot_auto_sync"] = null;
+        policy.Fields["opacity"] = opacity;
+        policy.Fields["fontSize"] = 16L;
+        policy.Fields["spacingX"] = 380L;
+        policy.Fields["spacingY"] = 240L;
+        policy.Fields["angle"] = -22L;
+        policy.Fields["watermarkRefreshMs"] = 1000L;
+        policy.Fields["wmOutlineWidth"] = 0L;
+        policy.Fields["wmOutlineAlpha"] = 0L;
+        policy.Fields["badgeFontSize"] = 17L;
+        policy.Fields["badgeMarginRight"] = 40L;
+        policy.Fields["badgeMarginTop"] = 14L;
+        policy.Fields["badgePosX"] = 1000L;
+        policy.Fields["badgePosY"] = 0L;
+        policy.Fields["badgeBgAlpha"] = 80L;
+        policy.Fields["badgeTextAlpha"] = 235L;
+        policy.Fields["tileOffsetX"] = -100L;
+        policy.Fields["tileOffsetY"] = 40L;
+        policy.Fields["adaptiveStrength"] = 80L;
+        policy.Fields["shot_vault_max_mb"] = 512L;
+        policy.Fields["shot_vault_days"] = 90L;
+        policy.Fields["lineSpacing"] = "1.45";
+        policy.Fields["isBold"] = false;
+        policy.Fields["antiCapture"] = false;
+        policy.Fields["adaptiveColor"] = true;
+        policy.Fields["watermarkEnabled"] = true;
+        policy.Fields["wmOutline"] = false;
+        policy.Fields["badgeEnabled"] = true;
+        policy.Fields["badgeHideOnHover"] = true;
+        policy.Fields["badgePerMonitor"] = true;
+        Expect(policy.Fields.Count == 42, "the hand-written BASE oracle is not the 42-field pre-feature model");
+        return policy;
+    }
+
+    // The OLD (pre-feature) effective hash from the independent hand-built BASE model.
+    private static string OraclePreFeatureHash(string policyId, long opacity)
+    {
+        return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(HandBuiltPreFeaturePolicy(policyId, opacity)));
     }
 
     private static string StrictProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
@@ -1944,9 +1998,9 @@ internal static class WatchV1ServerTests
             if (SecondDeviceId != null)
                 AppendBinding(buffer, SecondDeviceId, SecondDeviceId.ToLowerInvariant(), "user-b", "10.66.0.2");
             AppendLegacyInt32(buffer, SecondDeviceId == null ? 1 : 2);
-            AppendTuple(buffer, DeviceId, PolicyId, TupleLegacyRev, EffectiveHash, LegacyHash);
+            AppendTuple(buffer, DeviceId, PolicyId, EffectiveRev, TupleLegacyRev, EffectiveHash, LegacyHash);
             if (SecondDeviceId != null)
-                AppendTuple(buffer, SecondDeviceId, SecondPolicyId, TupleLegacyRev, SecondEffectiveHash, SecondLegacyHash);
+                AppendTuple(buffer, SecondDeviceId, SecondPolicyId, EffectiveRev, TupleLegacyRev, SecondEffectiveHash, SecondLegacyHash);
 
             byte[] stateBytes = buffer.ToArray();
             byte[] checksum;
@@ -1977,11 +2031,15 @@ internal static class WatchV1ServerTests
         }
 
         private static void AppendTuple(List<byte> buffer, string deviceId, string policyId,
-            int tupleLegacyRev, string effectiveHash, string legacyHash)
+            long effectiveRev, int tupleLegacyRev, string effectiveHash, string legacyHash)
         {
             AppendLegacyString(buffer, deviceId);
             AppendLegacyString(buffer, policyId);
-            AppendLegacyInt64(buffer, 30);
+            // The stored effectiveRev comes from the FIXTURE field (never a hardcode): the
+            // pre-generation anti-rollback case below fails closed only when this exact value
+            // reaches the bytes, so a hardcoded rev would encode a non-corrupt value and the
+            // ExpectReject below would fail.
+            AppendLegacyInt64(buffer, effectiveRev);
             AppendLegacyInt32(buffer, tupleLegacyRev);
             AppendLegacyString(buffer, effectiveHash);
             AppendLegacyString(buffer, legacyHash);
@@ -2025,8 +2083,19 @@ internal static class WatchV1ServerTests
             NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, legacyGlobal));
         WatchV1IdentityBinding pc1 = new WatchV1IdentityBinding("PC-001", "pc-001", "user-a", 1, 100, 7);
         WatchV1IdentityBinding pc2 = new WatchV1IdentityBinding("PC-002", "pc-002", "user-b", 2, 200, 8);
-        string oldTargetedHash = LegacyProjectedHash("pol-t1", legacyTargetedEffective, pc1);
-        string oldDefaultHash = LegacyProjectedHash("pol-default-01", legacyGlobal, pc2);
+        // The stored OLD hashes come from the independent hand-built BASE oracle (42 fields,
+        // no adaptive fields) - never from the exempt projector under test. The cross-check
+        // below then proves the exempt projection agrees with that hand-written model; the
+        // fixture stores the oracle value, Recover verifies its own recomputation against it.
+        string oldTargetedHash = OraclePreFeatureHash("pol-t1", 200L);
+        string oldDefaultHash = OraclePreFeatureHash("pol-default-01", 31L);
+        WatchV1IdentityBinding oracleIdentity = new WatchV1IdentityBinding("oracle", "", "", 0, 0, 0);
+        Expect(EffectivePolicyV1Projector.Project("pol-t1", 0, legacyTargetedEffective, 0,
+            LegacyFnvOf(legacyTargetedEffective), oracleIdentity, TestRecoveryExemptFields()).EffectiveHash == oldTargetedHash,
+            "the exempt projection disagrees with the hand-built BASE model for the targeted flat");
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 0, legacyGlobal, 0,
+            LegacyFnvOf(legacyGlobal), oracleIdentity, TestRecoveryExemptFields()).EffectiveHash == oldDefaultHash,
+            "the exempt projection disagrees with the hand-built BASE model for the global flat");
 
         string root = PublisherRoot("pre-feature-upgrade");
         LegacyPublisherState legacy = new LegacyPublisherState();
@@ -2036,6 +2105,9 @@ internal static class WatchV1ServerTests
         legacy.TargetedFlats = new string[] { targetedFlat };
         legacy.DeviceId = "PC-001";
         legacy.PolicyId = "pol-t1";
+        // 29 (≠ generation 30): proves AppendTuple writes the FIXTURE field, and stays legal
+        // under ParseState's anti-rollback rule (effectiveRev ≤ generation).
+        legacy.EffectiveRev = 29;
         legacy.EffectiveHash = oldTargetedHash;
         legacy.LegacyHash = LegacyFnvOf(legacyTargetedEffective);
         legacy.SecondDeviceId = "PC-002";
@@ -2176,6 +2248,20 @@ internal static class WatchV1ServerTests
         wrongHash.Write(wrongHashRoot);
         ExpectReject(delegate { new WatchV1Publisher(wrongHashRoot, null).Recover(PublisherDefs(newGlobal)); },
             "a legacy state with a wrong stored tuple hash recovered instead of failing closed");
+
+        // (g) pre-generation anti-rollback stays fail closed: the fixture field (31) exceeds
+        // the generation (30) and MUST reach the encoded tuple - a hardcoded AppendTuple rev
+        // would encode a legal value, Recover would succeed and this ExpectReject would fail.
+        LegacyPublisherState rollback = new LegacyPublisherState();
+        rollback.GlobalFlat = legacyGlobal;
+        rollback.PolicyId = "pol-default-01";
+        rollback.EffectiveRev = 31;
+        rollback.EffectiveHash = oldDefaultHash;
+        rollback.LegacyHash = LegacyFnvOf(legacyGlobal);
+        string rollbackRoot = PublisherRoot("pre-feature-rev-rollback");
+        rollback.Write(rollbackRoot);
+        ExpectReject(delegate { new WatchV1Publisher(rollbackRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a legacy state whose stored effectiveRev exceeds its generation recovered instead of failing closed");
         EvidenceServerTests.Pass("Publisher_PreFeatureDurableStateUpgradesExactlyOnce");
     }
 
