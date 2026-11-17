@@ -71,6 +71,13 @@ internal static class WatermarkRenderingTests
         new TestEntry("Compose_NegativeOriginsKeepVirtualGridPhaseAndClips", Compose_NegativeOriginsKeepVirtualGridPhaseAndClips),
         new TestEntry("Compose_BadgesUseCanonicalTopologyAndHoverOwnership", Compose_BadgesUseCanonicalTopologyAndHoverOwnership),
         new TestEntry("Compose_PeriodFailureUsesPerBucketVectorAndOneFrame", Compose_PeriodFailureUsesPerBucketVectorAndOneFrame),
+        new TestEntry("Compose_LocalComplexGridMatchesPerBucketReferencesPerPixel", Compose_LocalComplexGridMatchesPerBucketReferencesPerPixel),
+        new TestEntry("Compose_LocalUniformGridMatchesGlobalPixels", Compose_LocalUniformGridMatchesGlobalPixels),
+        new TestEntry("Compose_LocalSingleMonitorUsesCompositionPath", Compose_LocalSingleMonitorUsesCompositionPath),
+        new TestEntry("Compose_LocalPeriodFailureFallsBackInsideBucketRegion", Compose_LocalPeriodFailureFallsBackInsideBucketRegion),
+        new TestEntry("Compose_LocalOddResolutionGridSeamsSplitExactly", Compose_LocalOddResolutionGridSeamsSplitExactly),
+        new TestEntry("Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw", Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw),
+        new TestEntry("Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal", Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal),
         new TestEntry("Compose_SingleMonitorUsesLegacyPathAndMatchesGolden", Compose_SingleMonitorUsesLegacyPathAndMatchesGolden),
         new TestEntry("Frame_EmptyTopologyDoesNotClearOrPresent", Frame_EmptyTopologyDoesNotClearOrPresent),
         new TestEntry("Schedule_60000MsOtherDutiesCauseNoContentRedraw", Schedule_60000MsOtherDutiesCauseNoContentRedraw),
@@ -724,6 +731,110 @@ internal static class WatermarkRenderingTests
         return result;
     }
 
+    // ── Task 3 (局部自适应): 复杂网格帧的逐桶参考帧与期望分割 ──────────────────
+
+    // 桶 → 参考亮度 (20→桶0 / 100→桶1 / 220→桶2)。实现用代表亮度 32/96/200; 两者在每个桶的
+    // MixInk 三段 (<64 / <128 / ≥128) 内产生逐位相同的墨色, 参考帧与复杂帧像素必须一致。
+    private static int BucketLuminance(int bucket)
+    {
+        return bucket == 0 ? 20 : (bucket == 1 ? 100 : 220);
+    }
+
+    private static int[] CellsFromBuckets(int[] buckets)
+    {
+        int[] cells = new int[buckets.Length];
+        for (int i = 0; i < buckets.Length; i++) cells[i] = BucketLuminance(buckets[i]);
+        return cells;
+    }
+
+    // 整屏同一桶参考帧: 同一拓扑逐屏均匀网格 (local 作用域) → 单 clip/单填充路径渲染整帧。
+    private static FrameSnapshot RenderUniformBucketFrame(TopologySnapshot topology, int luminance,
+        bool failPeriods, bool withBadge)
+    {
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailPeriods = failPeriods;
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            if (withBadge)
+            {
+                SetPrivateField(form, "_badgeEnabled", true);
+                SetPrivateField(form, "_badgeText", "B");
+            }
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            for (int i = 0; i < topology.Monitors.Count; i++)
+                Buckets(form).UpdateTrusted(topology.Monitors[i], luminance, UniformCells(luminance));
+            form.RedrawLayeredWatermark();
+            Assert(presenter.LastFrame != null, "uniform bucket reference frame was not presented");
+            return presenter.LastFrame;
+        }
+        finally { form.Dispose(); }
+    }
+
+    // 期望桶图 (每像素一行主序): 与简报一致的独立分割规则 —— 局部矩形整除部分均分
+    // (col = lx / (W/4), row = ly / (H/3)), 末列/末行收边 Right/Bottom。不依赖实现代码。
+    private static int[] ExpectedBucketsPerPixel(TopologySnapshot topology, Dictionary<MonitorKey, int[]> grids)
+    {
+        Rectangle bounds = topology.VirtualBounds;
+        int[] map = new int[bounds.Width * bounds.Height];
+        for (int m = 0; m < topology.Monitors.Count; m++)
+        {
+            MonitorKey key = topology.Monitors[m];
+            int[] grid;
+            if (!grids.TryGetValue(key, out grid) || grid == null || grid.Length != MonitorSampleGrid.CellCount)
+                throw new Exception("missing grid expectation for monitor " + key.DeviceName);
+            Rectangle local = topology.ToFrameLocal(key);
+            int columnWidth = Math.Max(1, local.Width / MonitorSampleGrid.Columns);
+            int rowHeight = Math.Max(1, local.Height / MonitorSampleGrid.Rows);
+            for (int y = local.Y; y < local.Bottom; y++)
+            {
+                int row = Math.Min(MonitorSampleGrid.Rows - 1, (y - local.Y) / rowHeight);
+                int rowBase = row * MonitorSampleGrid.Columns;
+                for (int x = local.X; x < local.Right; x++)
+                {
+                    int column = Math.Min(MonitorSampleGrid.Columns - 1, (x - local.X) / columnWidth);
+                    map[y * bounds.Width + x] = grid[rowBase + column];
+                }
+            }
+        }
+        return map;
+    }
+
+    // 复杂帧每像素 == 该格桶的整屏参考帧同位置像素: 同时证明 4x3 分割精确 (无漏格/无缝)、
+    // 区域无重叠 (重叠会二次叠加 alpha)、平铺相位连续 (Region 边界与参考帧逐字节一致)。
+    private static void AssertFrameMatchesBucketReferences(FrameSnapshot actual, FrameSnapshot[] references,
+        int[] expectedBuckets, string message)
+    {
+        if (actual == null) throw new Exception(message + " (null frame)");
+        if (references == null || references.Length != 3) throw new Exception(message + " (bad reference set)");
+        int pixelSize = actual.Stride / actual.Width;
+        for (int b = 0; b < 3; b++)
+        {
+            if (references[b] == null) throw new Exception(message + " (missing reference bucket " + b + ")");
+            if (references[b].Bytes.Length != actual.Bytes.Length || references[b].Stride != actual.Stride)
+                throw new Exception(message + " (reference bucket " + b + " has different geometry)");
+        }
+        for (int y = 0; y < actual.Height; y++)
+        {
+            int rowOffset = y * actual.Stride;
+            int bucketRow = y * actual.Width;
+            for (int x = 0; x < actual.Width; x++)
+            {
+                int bucket = expectedBuckets[bucketRow + x];
+                FrameSnapshot reference = references[bucket];
+                int offset = rowOffset + x * pixelSize;
+                for (int byteIndex = 0; byteIndex < pixelSize; byteIndex++)
+                {
+                    if (actual.Bytes[offset + byteIndex] != reference.Bytes[offset + byteIndex])
+                        throw new Exception(message + " (pixel (" + x + "," + y + ") byte " + byteIndex +
+                            " differs from its bucket " + bucket + " reference)");
+                }
+            }
+        }
+    }
+
+
     private static void Compose_BlackWhiteMediumShareAtMostThreePeriodsInOneFrame()
     {
         MonitorKey dark = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 1080));
@@ -969,6 +1080,307 @@ internal static class WatermarkRenderingTests
                 "failed bucket pixels differ from the per-bucket vector reference");
         }
         finally { vector.Dispose(); }
+    }
+
+    // Task 3: 复杂帧每像素等于同位置整屏桶参考帧 (负原点双屏 + 右屏复杂网格 + 徽标让位)。
+    // 同时证明: ToFrameLocal 4x3 分割精确 (无漏格)、Region 无重叠 (alpha 一次)、
+    // 平铺相位连续 (Region 边界像素与参考帧一致)、让位清除每屏一次 (清除跨全部桶)。
+    private static void Compose_LocalComplexGridMatchesPerBucketReferencesPerPixel()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(-640, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(0, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 5L);
+        Assert(topology.ToFrameLocal(left).Equals(new Rectangle(0, 0, 640, 540)) &&
+            topology.ToFrameLocal(right).Equals(new Rectangle(640, 0, 640, 540)),
+            "negative-origin frame locals are not (0,0) and (640,0)");
+        int[] leftGrid = new int[] { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };    // 均匀桶 1 → 单填充路径
+        int[] rightGrid = new int[] { 0, 0, 1, 1, 0, 1, 2, 2, 1, 2, 2, 2 };  // 复杂网格 (三桶)
+        FrameSnapshot[] references = new FrameSnapshot[3];
+        for (int bucket = 0; bucket < 3; bucket++)
+            references[bucket] = RenderUniformBucketFrame(topology, BucketLuminance(bucket), false, true);
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            SetPrivateField(form, "_badgeEnabled", true);
+            SetPrivateField(form, "_badgeText", "B");
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            Buckets(form).UpdateTrusted(left, 100, CellsFromBuckets(leftGrid));
+            Buckets(form).UpdateTrusted(right, 100, CellsFromBuckets(rightGrid));
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                ComposeCount(form) == 1 && stats.VectorFallbackCount == 0,
+                "complex local frame did not stay exactly one clear/ULW compose frame");
+            Assert(stats.PeriodBuildCount == 3 && Periods(form).Count == 3,
+                "complex local frame did not build exactly the three shared bucket periods");
+            Dictionary<MonitorKey, int[]> grids = new Dictionary<MonitorKey, int[]>();
+            grids[left] = leftGrid;
+            grids[right] = rightGrid;
+            AssertFrameMatchesBucketReferences(presenter.LastFrame, references,
+                ExpectedBucketsPerPixel(topology, grids),
+                "complex local frame pixels differ from the per-bucket full-screen references");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "complex local frame leaked bitmaps after disposal");
+    }
+
+    // Task 3: 均匀网格 (全格同桶) 与 global 同像素 —— local 均匀网格必须继续走现有
+    // 全屏桶单 clip/单填充路径, 不按格桶渲染。
+    private static void Compose_LocalUniformGridMatchesGlobalPixels()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 1L);
+
+        FakeFrameSurfaceFactory localFactory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter localPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm local = CreateComposeForm(topology, localFactory, localPresenter, true, false);
+        FrameSnapshot localFrame;
+        try
+        {
+            Buckets(local).SetScope(AdaptiveScope.Local);
+            Buckets(local).UpdateTrusted(left, 100, UniformCells(100));
+            Buckets(local).UpdateTrusted(right, 220, UniformCells(220));
+            local.RedrawLayeredWatermark();
+            localFrame = localPresenter.LastFrame;
+            Assert(localFrame != null, "local uniform-grid frame was not presented");
+            Assert(Stats(local).PeriodBuildCount == 2, "local uniform grid did not keep one period per bucket");
+        }
+        finally { local.Dispose(); }
+
+        FakeFrameSurfaceFactory globalFactory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter globalPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm global = CreateComposeForm(topology, globalFactory, globalPresenter, true, false);
+        try
+        {
+            Buckets(global).UpdateTrusted(left, 100);
+            Buckets(global).UpdateTrusted(right, 220);
+            global.RedrawLayeredWatermark();
+            Assert(globalPresenter.LastFrame != null, "global reference frame was not presented");
+            Assert(Stats(global).PeriodBuildCount == 2, "global reference did not keep one period per bucket");
+            AssertBytesEqual(globalPresenter.LastFrame.Bytes, localFrame.Bytes,
+                "uniform local grid pixels differ from global full-screen-bucket pixels");
+        }
+        finally { global.Dispose(); }
+    }
+
+    // Task 3: 单屏 local 走多屏合成路径 (ComposeCount 递增), 单屏 global 保持 legacy 单屏路径;
+    // 同桶同步亮度时两条路径逐字节一致。
+    private static void Compose_LocalSingleMonitorUsesCompositionPath()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 540));
+        TopologySnapshot topology = OneMonitorTopology(key);
+
+        FakeFrameSurfaceFactory localFactory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter localPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm local = CreateComposeForm(topology, localFactory, localPresenter, true, false);
+        FrameSnapshot localFrame;
+        try
+        {
+            Buckets(local).SetScope(AdaptiveScope.Local);
+            Buckets(local).UpdateTrusted(key, 100, UniformCells(100));
+            SetPrivateField(local, "_bgLuminance", 100);
+            local.RedrawLayeredWatermark();
+            localFrame = localPresenter.LastFrame;
+            RenderOperationStats stats = Stats(local);
+            Assert(localFrame != null, "local single-monitor frame was not presented");
+            Assert(ComposeCount(local) == 1, "local single-monitor frame did not route through composition");
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                stats.PeriodBuildCount == 1, "local single-monitor composition did not clear/build/present once");
+        }
+        finally { local.Dispose(); }
+
+        FakeFrameSurfaceFactory legacyFactory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter legacyPresenter = new FakeLayeredFramePresenter();
+        WatermarkForm legacy = CreateComposeForm(topology, legacyFactory, legacyPresenter, true, false);
+        try
+        {
+            SetPrivateField(legacy, "_bgLuminance", 100);
+            legacy.RedrawLayeredWatermark();
+            Assert(ComposeCount(legacy) == 0, "global single-monitor frame left the legacy single-monitor path");
+            Assert(legacyPresenter.LastFrame != null, "legacy single-monitor frame was not presented");
+            AssertBytesEqual(legacyPresenter.LastFrame.Bytes, localFrame.Bytes,
+                "local single-monitor composition pixels differ from the legacy single-monitor path");
+        }
+        finally { legacy.Dispose(); }
+    }
+
+    // Task 3: period 失败只在该桶 Region 内走矢量回退 —— 失败桶的像素等于该桶的全屏矢量参考,
+    // 其余桶照常周期填充; 不能退化为每格全屏矢量平铺 (VectorFallbackCount 恰为 1)。
+    private static void Compose_LocalPeriodFailureFallsBackInsideBucketRegion()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 540));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        int[] grid = new int[] { 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2 };
+        FrameSnapshot[] references = new FrameSnapshot[3];
+        for (int bucket = 0; bucket < 3; bucket++)
+            references[bucket] = RenderUniformBucketFrame(topology, BucketLuminance(bucket), bucket == 0, false);
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        factory.FailNextPeriod = true;   // 第一个 period 构建 (桶 0) 失败, 其余桶照常构建
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            Buckets(form).UpdateTrusted(key, 100, CellsFromBuckets(grid));
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "period failure frame did not stay a single clear/ULW frame");
+            Assert(stats.VectorFallbackCount == 1 && stats.PeriodBuildCount == 2 && Periods(form).Count == 2,
+                "period failure did not fall back for exactly one bucket region");
+            Assert(factory.PeriodAllocationFailureCount == 1, "test did not inject exactly one period failure");
+            Assert(presenter.LastFrame != null, "period failure frame was not presented");
+            Dictionary<MonitorKey, int[]> grids = new Dictionary<MonitorKey, int[]>();
+            grids[key] = grid;
+            AssertFrameMatchesBucketReferences(presenter.LastFrame, references,
+                ExpectedBucketsPerPixel(topology, grids),
+                "period-failure frame pixels differ from per-bucket vector/period references");
+            bool reasonLogged = false;
+            for (int i = 0; i < FrameLogs(form).Count; i++)
+            {
+                if (FrameLogs(form)[i].IndexOf("reason=period-allocation", StringComparison.Ordinal) >= 0)
+                { reasonLogged = true; break; }
+            }
+            Assert(reasonLogged, "bucket-region vector fallback did not log reason=period-allocation");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "period-failure frame leaked bitmaps after disposal");
+    }
+
+    // Task 3: 1365x767 奇分辨率 —— 4 列 341/341/341/342, 3 行 255/255/257; 每种桶接缝组合
+    // 都出现在模式里, 逐像素对比证明末列/末行收边无缝无重叠。
+    private static void Compose_LocalOddResolutionGridSeamsSplitExactly()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1365, 767));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        int[] grid = new int[] { 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+        FrameSnapshot[] references = new FrameSnapshot[3];
+        for (int bucket = 0; bucket < 3; bucket++)
+            references[bucket] = RenderUniformBucketFrame(topology, BucketLuminance(bucket), false, false);
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            Buckets(form).UpdateTrusted(key, 150, CellsFromBuckets(grid));
+            form.RedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                stats.VectorFallbackCount == 0 && stats.PeriodBuildCount == 3,
+                "odd-resolution complex frame did not compose exactly once with three periods");
+            Dictionary<MonitorKey, int[]> grids = new Dictionary<MonitorKey, int[]>();
+            grids[key] = grid;
+            AssertFrameMatchesBucketReferences(presenter.LastFrame, references,
+                ExpectedBucketsPerPixel(topology, grids),
+                "1365x767 odd-resolution grid split differs from the per-bucket references");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "odd-resolution frame leaked bitmaps after disposal");
+    }
+
+    // Task 3: 缓存命中与最多一次 coalesced redraw —— 一次采样轮提交两个屏的复杂网格产生两个
+    // BucketChanged 信号, 调度器合并为恰一次重绘; 桶不变的重绘复用 period 缓存 (0 新构建)。
+    private static void Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 1L);
+        int[] leftInitial = new int[] { 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1 };
+        int[] rightInitial = new int[] { 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2 };
+        int[] leftChanged = new int[] { 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2 };
+
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        try
+        {
+            Buckets(form).SetScope(AdaptiveScope.Local);
+            Buckets(form).UpdateTrusted(left, 100, CellsFromBuckets(leftInitial));
+            Buckets(form).UpdateTrusted(right, 220, CellsFromBuckets(rightInitial));
+            RenderDutyScheduler scheduler = Scheduler(form);
+            scheduler.MarkDirty(RenderDirtyReason.BucketChanged);   // 事件 1: left 网格提交
+            scheduler.MarkDirty(RenderDirtyReason.BucketChanged);   // 事件 2: right 网格提交
+            Assert(scheduler.ConsumeImmediateRedraw(), "coalesced grid commits did not yield a redraw token");
+            Assert(!scheduler.ConsumeImmediateRedraw(), "coalesced grid commits yielded a second redraw token");
+            form.SafeRedrawLayeredWatermark();
+            RenderOperationStats stats = Stats(form);
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                ComposeCount(form) == 1, "coalesced grid redraw did not produce exactly one compose frame");
+            Assert(stats.PeriodBuildCount == 3 && Periods(form).Count == 3,
+                "cold complex frame did not build exactly one period per bucket");
+
+            // 签名未变: 整帧短路, 不重绘 (缓存的最强命中)。ComposeCount 计的是进入合成路径的
+            // 次数 (含被签名短路的那次), 帧计数 (clear/ULW/presented) 不动。
+            form.RedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1,
+                "unchanged complex frame redrew");
+            Assert(ComposeCount(form) == 2, "unchanged complex frame did not enter the composition path once");
+
+            // left 网格再提交变化 → 一次重绘; 需要的桶 {1,2} 已全部缓存 → 0 新构建。
+            Buckets(form).UpdateTrusted(left, 100, CellsFromBuckets(leftChanged));
+            scheduler.MarkDirty(RenderDirtyReason.BucketChanged);
+            Assert(scheduler.ConsumeImmediateRedraw(), "second grid commit did not yield a redraw token");
+            form.SafeRedrawLayeredWatermark();
+            Assert(stats.FrameClearCount == 2 && stats.UlwCallCount == 2 && stats.PresentedSequence == 2 &&
+                ComposeCount(form) == 3, "grid-change redraw did not produce exactly one more compose frame (clears=" +
+                stats.FrameClearCount + " ulw=" + stats.UlwCallCount + " presented=" + stats.PresentedSequence +
+                " compose=" + ComposeCount(form) + ")");
+            Assert(stats.PeriodBuildCount == 3 && Periods(form).Count == 3,
+                "grid-change redraw rebuilt cached bucket periods instead of reusing them");
+        }
+        finally { form.Dispose(); }
+        Assert(factory.LiveBitmapCount == 0, "cache-hit frame leaked bitmaps after disposal");
+    }
+
+    // Task 3: worker 级 —— 同一轮采样里两屏网格同时提交只产生每屏一个 BucketChanged 信号,
+    // 调度器把它们合并为最多一次重绘; 网格不变的轮次不产生任何信号。
+    private static void Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 3L);
+        AffinitySessionTracker tracker = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); });
+        worker.Cache.SetScope(AdaptiveScope.Local);
+        worker.Cache.SetGridConfirmation(GridConfirmationMode.Fast);
+        int bucketChangedSignals = 0;
+        worker.BucketChanged += delegate(MonitorKey changed) { bucketChangedSignals++; };
+        try
+        {
+            // 首轮: 双屏整份网格建立 + 全屏桶 fallback 2→1 → 每屏恰一个信号。
+            sampler.RespondWithCells(left, 100, UniformCells(100));
+            sampler.RespondWithCells(right, 100, UniformCells(100));
+            worker.RunOnce();
+            Assert(bucketChangedSignals == 2, "first round did not emit exactly one signal per monitor");
+
+            // 次轮: 同一轮内两屏网格同时变复杂 → 仍每屏恰一个信号, 合并为最多一次重绘。
+            int[] leftMixed = UniformCells(100); leftMixed[0] = 20; leftMixed[5] = 220;
+            int[] rightMixed = UniformCells(100); rightMixed[2] = 220; rightMixed[7] = 20;
+            sampler.RespondWithCells(left, 100, leftMixed);
+            sampler.RespondWithCells(right, 100, rightMixed);
+            worker.RunOnce();
+            Assert(bucketChangedSignals == 4, "grid commit round did not emit one signal per changed monitor");
+            RenderDutyScheduler scheduler = new RenderDutyScheduler(new FakeRenderClock());
+            scheduler.MarkDirty(RenderDirtyReason.BucketChanged);
+            scheduler.MarkDirty(RenderDirtyReason.BucketChanged);
+            Assert(scheduler.ConsumeImmediateRedraw(), "coalesced grid signals lost the single redraw token");
+            Assert(!scheduler.ConsumeImmediateRedraw(), "coalesced grid signals produced a second redraw token");
+
+            // 第三轮: 网格不变 → 无新信号。
+            worker.RunOnce();
+            Assert(bucketChangedSignals == 4, "unchanged grid round emitted extra redraw signals");
+        }
+        finally { worker.Dispose(); }
+        Assert(sampler.Disposed, "coalescing test sampler fake was not disposed");
     }
 
     private static GoldenRender RenderSingleGolden(bool adaptive, bool outline, bool forceVector)

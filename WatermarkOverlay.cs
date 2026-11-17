@@ -324,24 +324,40 @@ namespace NetGuard.Watermark
         public string RenderSignature(TopologySnapshot topology)
         {
             if (topology == null) return "";
-            StringBuilder signature = new StringBuilder();
+            lock (_sync) { return RenderSignatureLocked(topology); }
+        }
+
+        /// <summary>
+        /// Task 3: 单锁同时读取 scope 与桶签名 —— Frame 的版本选择 (smart-v1/v2) 与签名正文
+        /// 不再分两次加锁, scope 翻转瞬间不会产出版本头与格桶段不一致的签名串。
+        /// </summary>
+        public string RenderSignature(TopologySnapshot topology, out AdaptiveScope scope)
+        {
             lock (_sync)
             {
-                bool local = _scope == AdaptiveScope.Local;
-                for (int i = 0; i < topology.Monitors.Count; i++)
-                {
-                    MonitorKey key = topology.Monitors[i];
-                    MonitorBucketState state = ResolveLocked(key);
-                    AppendSignaturePart(signature, key.CacheKey());
-                    signature.Append(state.Bucket.ToString(CultureInfo.InvariantCulture)).Append('|');
-                    if (!local) continue;
-                    // local: 追加量化格桶序列 (只含桶号, 不含原始亮度或采样来源)。
-                    // 均匀网格/无网格不追加 —— 与 global 渲染等价, 防止无谓重绘。
-                    Entry entry;
-                    if (!_entries.TryGetValue(key, out entry)) continue;
-                    string grid = GridSignaturePartLocked(entry);
-                    if (grid.Length > 0) signature.Append(grid).Append('|');
-                }
+                scope = _scope;
+                if (topology == null) return "";
+                return RenderSignatureLocked(topology);
+            }
+        }
+
+        private string RenderSignatureLocked(TopologySnapshot topology)
+        {
+            StringBuilder signature = new StringBuilder();
+            bool local = _scope == AdaptiveScope.Local;
+            for (int i = 0; i < topology.Monitors.Count; i++)
+            {
+                MonitorKey key = topology.Monitors[i];
+                MonitorBucketState state = ResolveLocked(key);
+                AppendSignaturePart(signature, key.CacheKey());
+                signature.Append(state.Bucket.ToString(CultureInfo.InvariantCulture)).Append('|');
+                if (!local) continue;
+                // local: 追加量化格桶序列 (只含桶号, 不含原始亮度或采样来源)。
+                // 均匀网格/无网格不追加 —— 与 global 渲染等价, 防止无谓重绘。
+                Entry entry;
+                if (!_entries.TryGetValue(key, out entry)) continue;
+                string grid = GridSignaturePartLocked(entry);
+                if (grid.Length > 0) signature.Append(grid).Append('|');
             }
             return signature.ToString();
         }
@@ -460,11 +476,15 @@ namespace NetGuard.Watermark
         public static string Frame(string contentStyle, TopologySnapshot topology,
             MonitorBucketCache buckets, string badgeGeometryAndState)
         {
-            bool local = buckets != null && buckets.Scope == AdaptiveScope.Local;
+            // Task 3: scope 与桶签名单锁合并读取 (缓存内部一致), 版本头与格桶段不会错位。
+            AdaptiveScope scope = AdaptiveScope.Global;
+            string bucketSignature = "";
+            if (buckets != null) bucketSignature = buckets.RenderSignature(topology, out scope);
+            bool local = scope == AdaptiveScope.Local;
             StringBuilder signature = new StringBuilder();
             AppendSignaturePart(signature, local ? LocalRendererVersion : RendererVersion);
             AppendSignaturePart(signature, topology == null ? "" : topology.Signature);
-            AppendSignaturePart(signature, buckets == null ? "" : buckets.RenderSignature(topology));
+            AppendSignaturePart(signature, bucketSignature);
             AppendSignaturePart(signature, contentStyle);
             AppendSignaturePart(signature, badgeGeometryAndState);
             return signature.ToString();
@@ -4460,7 +4480,10 @@ namespace NetGuard.Watermark
         {
             TopologySnapshot topology = CurrentRenderingTopology();
             if (topology == null || topology.Monitors.Count == 0) return;
-            if (topology.Monitors.Count == 1) RedrawLegacySingleMonitorWatermark(topology);
+            // Task 3 (统一局部合成): 单屏 global 继续走 legacy 单屏路径; local 作用域 (单屏/多屏)
+            // 统一走多屏合成路径 —— 单屏 local 也要按格桶分桶渲染。
+            bool localScope = _monitorBucketCache != null && _monitorBucketCache.Scope == AdaptiveScope.Local;
+            if (topology.Monitors.Count == 1 && !localScope) RedrawLegacySingleMonitorWatermark(topology);
             else RedrawMultiMonitorWatermark(topology);
         }
 
@@ -7087,6 +7110,7 @@ namespace NetGuard.Watermark
             Rectangle bounds = topology.VirtualBounds;
             string contentStyle = BuildWatermarkContentStyleSignature(displayText, fontFamily);
             Dictionary<int, string> failedBuckets = new Dictionary<int, string>();
+            bool localScope = _monitorBucketCache != null && _monitorBucketCache.Scope == AdaptiveScope.Local;
             int pw = Math.Max(1, _spacingX);
             int ph = Math.Max(1, _spacingY * 2);
             for (int mi = 0; mi < topology.Monitors.Count; mi++)
@@ -7099,6 +7123,16 @@ namespace NetGuard.Watermark
                 Region oldClip = g.Clip;
                 try
                 {
+                    // Task 3 (局部自适应): local 作用域且该屏已提交非均匀网格 → 该屏按格桶 Region 合成。
+                    // 无网格/均匀网格/非自适应 → 保持现有"全屏桶单 clip/单填充"路径 (与签名一致,
+                    // 均匀网格的签名不含格桶, 渲染也不得依赖格桶)。
+                    int[] grid = localScope ? _monitorBucketCache.ResolveGrid(key) : null;
+                    if (grid != null && context.AdaptiveColor && !IsUniformGrid(grid))
+                    {
+                        DrawMonitorGridRegions(g, bounds, key, local, grid, displayText, wl, fontFamily,
+                            safeOpacity, totalH, badgeSkipRects, contentStyle, failedBuckets, pw, ph);
+                        continue;
+                    }
                     g.SetClip(local, CombineMode.Replace);
                     if (!context.AdaptiveColor)
                     {
@@ -7107,55 +7141,14 @@ namespace NetGuard.Watermark
                         continue;
                     }
 
-                    PeriodVariant variant = null;
                     string failureReason;
-                    if (!failedBuckets.TryGetValue(context.Bucket, out failureReason))
-                    {
-                        failureReason = "";
-                        if ((long)pw * (long)ph > MaxPeriodPixels)
-                        {
-                            failureReason = "period-cap";
-                        }
-                        else
-                        {
-                            int scale = (_fontSize <= 13) ? 3 : 1;
-                            if (scale > 1 && (long)pw * scale * (ph * scale) > MaxPeriodPixels) scale = 1;
-                            string signature = WatermarkRenderSignatures.Period(contentStyle, context.Bucket) + "|x" + scale;
-                            try
-                            {
-                                string buildReason = "";
-                                variant = _periodVariantCache.GetOrBuild(context.Bucket, signature,
-                                    delegate
-                                    {
-                                        PeriodVariant built = BuildWatermarkPeriodVariant(displayText, wl,
-                                            fontFamily, safeOpacity, context, signature, pw, ph, scale, out buildReason);
-                                        if (built != null) _renderOperationStats.PeriodBuildCount++;
-                                        return built;
-                                    });
-                                failureReason = buildReason;
-                            }
-                            catch { failureReason = "period-allocation"; }
-                        }
-                        if (variant == null)
-                        {
-                            if (string.IsNullOrEmpty(failureReason)) failureReason = "period-allocation";
-                            failedBuckets[context.Bucket] = failureReason;
-                        }
-                    }
-
+                    PeriodVariant variant = ResolvePeriodVariant(context, contentStyle, displayText, wl,
+                        fontFamily, safeOpacity, failedBuckets, pw, ph, out failureReason);
                     if (variant != null)
                     {
                         if (!variant.ContentBox.IsEmpty)
                         {
-                            using (TextureBrush tb = new TextureBrush(variant.Bitmap, WrapMode.Tile))
-                            {
-                                if (variant.Scale > 1)
-                                    tb.ScaleTransform(1f / variant.Scale, 1f / variant.Scale,
-                                        System.Drawing.Drawing2D.MatrixOrder.Prepend);
-                                tb.TranslateTransform((float)_tileOriginX, (float)_tileOriginY,
-                                    System.Drawing.Drawing2D.MatrixOrder.Append);
-                                g.FillRectangle(tb, 0, 0, bounds.Width, bounds.Height);
-                            }
+                            FillPeriodTiling(g, variant, bounds);
                             ClearSkippedWatermarkTiles(g, bounds, badgeSkipRects, totalH, variant.ContentBox);
                             RepairLeftEdgeTiles(g, bounds, badgeSkipRects, wl, fontFamily, safeOpacity,
                                 totalH, variant.ContentBox, context);
@@ -7175,6 +7168,201 @@ namespace NetGuard.Watermark
                     try { oldClip.Dispose(); } catch { }
                 }
             }
+        }
+
+        /// <summary>
+        /// Task 3: period 变体获取/构建 (按桶缓存, 失败按桶记录) —— 原 DrawMultiMonitorWatermark
+        /// 的内联块提取为单屏单桶路径与复杂网格路径共用, 语句行为逐条保持。
+        /// </summary>
+        private PeriodVariant ResolvePeriodVariant(WatermarkStyleContext context, string contentStyle,
+            string displayText, WmLine[] wl, string fontFamily, int safeOpacity,
+            Dictionary<int, string> failedBuckets, int pw, int ph, out string failureReason)
+        {
+            PeriodVariant variant = null;
+            failureReason = "";
+            if (!failedBuckets.TryGetValue(context.Bucket, out failureReason))
+            {
+                failureReason = "";
+                if ((long)pw * (long)ph > MaxPeriodPixels)
+                {
+                    failureReason = "period-cap";
+                }
+                else
+                {
+                    int scale = (_fontSize <= 13) ? 3 : 1;
+                    if (scale > 1 && (long)pw * scale * (ph * scale) > MaxPeriodPixels) scale = 1;
+                    string signature = WatermarkRenderSignatures.Period(contentStyle, context.Bucket) + "|x" + scale;
+                    try
+                    {
+                        string buildReason = "";
+                        variant = _periodVariantCache.GetOrBuild(context.Bucket, signature,
+                            delegate
+                            {
+                                PeriodVariant built = BuildWatermarkPeriodVariant(displayText, wl,
+                                    fontFamily, safeOpacity, context, signature, pw, ph, scale, out buildReason);
+                                if (built != null) _renderOperationStats.PeriodBuildCount++;
+                                return built;
+                            });
+                        failureReason = buildReason;
+                    }
+                    catch { failureReason = "period-allocation"; }
+                }
+                if (variant == null)
+                {
+                    if (string.IsNullOrEmpty(failureReason)) failureReason = "period-allocation";
+                    failedBuckets[context.Bucket] = failureReason;
+                }
+            }
+            return variant;
+        }
+
+        /// <summary>
+        /// Task 3: 现有 TextureBrush 平铺序列 (缩放 Prepend + 平移 Append, 锚定帧全局相位) ——
+        /// 单屏单桶路径与复杂网格逐桶 Region 共用; 任意 clip 只做掩蔽, 平铺相位与整屏填充连续。
+        /// </summary>
+        private void FillPeriodTiling(Graphics g, PeriodVariant variant, Rectangle bounds)
+        {
+            using (TextureBrush tb = new TextureBrush(variant.Bitmap, WrapMode.Tile))
+            {
+                if (variant.Scale > 1)
+                    tb.ScaleTransform(1f / variant.Scale, 1f / variant.Scale, System.Drawing.Drawing2D.MatrixOrder.Prepend);
+                tb.TranslateTransform((float)_tileOriginX, (float)_tileOriginY, System.Drawing.Drawing2D.MatrixOrder.Append);
+                g.FillRectangle(tb, 0, 0, bounds.Width, bounds.Height);
+            }
+        }
+
+        /// <summary>
+        /// Task 3 (局部自适应): 复杂网格单屏合成 —— 把屏局部矩形精确切成 4x3=12 格 (末列/末行
+        /// 收边, 无缝无重叠), 按桶合并为最多 3 个 Region; 每桶用代表亮度上下文取同一 period cache
+        /// (最多三份) 填充, period 失败只在该桶 Region 内走现有矢量回退 (不是每格全屏矢量平铺)。
+        /// 全部桶填完后, 让位清除与左缘修复每屏各恰执行一次, 补画使用该屏左缘所在格的对应桶。
+        /// </summary>
+        private void DrawMonitorGridRegions(Graphics g, Rectangle bounds, MonitorKey key, Rectangle local,
+            int[] grid, string displayText, WmLine[] wl, string fontFamily, int safeOpacity, float totalH,
+            List<Rectangle> badgeSkipRects, string contentStyle, Dictionary<int, string> failedBuckets,
+            int pw, int ph)
+        {
+            Rectangle[] cells = SplitMonitorGridCells(local);
+            Region[] bucketRegions = new Region[3];
+            try
+            {
+                for (int i = 0; i < cells.Length; i++)
+                {
+                    int bucket = ClampGridBucket(grid[i]);
+                    if (bucketRegions[bucket] == null) bucketRegions[bucket] = new Region(cells[i]);
+                    else bucketRegions[bucket].Union(cells[i]);
+                }
+                // 填充全部在清除之前: 后填的桶不会覆盖已让位清除的区 (清除每屏恰一次, 在下方执行)。
+                RectangleF contentBox = RectangleF.Empty;
+                for (int bucket = 0; bucket < 3; bucket++)
+                {
+                    if (bucketRegions[bucket] == null) continue;
+                    WatermarkStyleContext context = GridBucketStyleContext(bucket);
+                    g.SetClip(bucketRegions[bucket], CombineMode.Replace);
+                    string failureReason;
+                    PeriodVariant variant = ResolvePeriodVariant(context, contentStyle, displayText, wl,
+                        fontFamily, safeOpacity, failedBuckets, pw, ph, out failureReason);
+                    if (variant != null)
+                    {
+                        if (!variant.ContentBox.IsEmpty)
+                        {
+                            FillPeriodTiling(g, variant, bounds);
+                            if (contentBox.IsEmpty) contentBox = variant.ContentBox;
+                        }
+                    }
+                    else
+                    {
+                        _renderOperationStats.VectorFallbackCount++;
+                        RecordPeriodFallback(key, context, failureReason);
+                        DrawWatermarkTilesByVector(g, bounds, badgeSkipRects, wl, fontFamily,
+                            safeOpacity, totalH, context);
+                    }
+                }
+                if (!contentBox.IsEmpty)
+                {
+                    // 每屏恰一次: 让位清除 + 左缘修复 (clip 收回整屏; 三桶共用同一内容盒)。
+                    // 补画上下文取该屏左缘中点所在格的桶 —— 对应桶, 不恢复全屏统一色。
+                    g.SetClip(local, CombineMode.Replace);
+                    ClearSkippedWatermarkTiles(g, bounds, badgeSkipRects, totalH, contentBox);
+                    RepairLeftEdgeTiles(g, bounds, badgeSkipRects, wl, fontFamily, safeOpacity, totalH,
+                        contentBox, GridBucketStyleContext(ClampGridBucket(GridBucketAtLeftEdge(local, cells, grid))));
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < bucketRegions.Length; i++)
+                {
+                    if (bucketRegions[i] != null) { try { bucketRegions[i].Dispose(); } catch { } }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Task 3: 4x3 精确分割 (行主序, 与 MonitorSampleGrid 一致): 整除部分均分, 末列/末行收边到
+        /// Right/Bottom —— 12 格并集恰为整屏且两两无重叠 (每像素只被一个 Region 填充, alpha 不叠加),
+        /// 负原点屏的局部矩形同样成立 (纯局部坐标加法; 平铺相位由 FillPeriodTiling 的帧级锚点保证不变)。
+        /// </summary>
+        private static Rectangle[] SplitMonitorGridCells(Rectangle local)
+        {
+            Rectangle[] cells = new Rectangle[MonitorSampleGrid.CellCount];
+            int columnWidth = local.Width / MonitorSampleGrid.Columns;
+            int rowHeight = local.Height / MonitorSampleGrid.Rows;
+            for (int row = 0; row < MonitorSampleGrid.Rows; row++)
+            {
+                int y = local.Y + row * rowHeight;
+                int height = row == MonitorSampleGrid.Rows - 1 ? local.Bottom - y : rowHeight;
+                for (int column = 0; column < MonitorSampleGrid.Columns; column++)
+                {
+                    int x = local.X + column * columnWidth;
+                    int width = column == MonitorSampleGrid.Columns - 1 ? local.Right - x : columnWidth;
+                    cells[row * MonitorSampleGrid.Columns + column] = new Rectangle(x, y, width, height);
+                }
+            }
+            return cells;
+        }
+
+        private static int ClampGridBucket(int bucket)
+        {
+            if (bucket < 0) return 0;
+            if (bucket > 2) return 2;
+            return bucket;
+        }
+
+        private static bool IsUniformGrid(int[] grid)
+        {
+            if (grid == null || grid.Length != MonitorSampleGrid.CellCount) return true;
+            for (int i = 1; i < grid.Length; i++)
+            {
+                if (grid[i] != grid[0]) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Task 3: 桶 → 代表亮度 32/96/200。桶内任意中位数与代表亮度的墨色逐位相同 (MixInk 只按
+        /// &lt;64 / &lt;128 / ≥128 三段决定反差目标色与强度), 按桶渲染不依赖未保存的原始格亮度。
+        /// </summary>
+        private WatermarkStyleContext GridBucketStyleContext(int bucket)
+        {
+            int luminance = bucket == 0 ? 32 : (bucket == 1 ? 96 : 200);
+            return new WatermarkStyleContext(bucket, luminance, _adaptiveColor, _adaptiveStrength,
+                _wmOutline, _wmOutlineWidth, _wmOutlineColorRgb, _wmOutlineAlpha);
+        }
+
+        /// <summary>
+        /// Task 3: 左缘修复的"对应桶" —— 修复带位于帧左缘 (RepairLeftEdgeTiles 的 band 以帧 x=0
+        /// 起, 进入本屏的一侧即本屏左缘), 取本屏左缘中点所在格的桶。归一化平铺起点恒 ≤0, 该修复
+        /// 分支为 v3.0.2 前兼容残留不触发; 但一旦触发也按对应桶补画, 不退回全屏统一色。
+        /// </summary>
+        private static int GridBucketAtLeftEdge(Rectangle local, Rectangle[] cells, int[] grid)
+        {
+            int probeX = local.X;
+            int probeY = local.Y + local.Height / 2;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (cells[i].Contains(probeX, probeY)) return grid[i];
+            }
+            return grid[0];
         }
 
         /// <summary>FIX-B B-1: 计算矩形绕原点旋转 angle 度后的包围盒 (角度与 GDI+ 一致: 正=顺时针)。</summary>
