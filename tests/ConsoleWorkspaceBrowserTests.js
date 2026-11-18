@@ -191,6 +191,7 @@ async function startFixtureServer() {
         posts: [],
         unknown: [],
         unauthorized: [],
+        groupsRaw: "Isolated|host|ISO-|#2456e6|fixture",
         sockets: new Set()
     };
 
@@ -223,11 +224,13 @@ async function startFixtureServer() {
         if (method === "GET" && pathname === "/api/groups") {
             return {
                 data: empty ? [] : [{ name: "Isolated", type: "host", pattern: "ISO-", color: "#2456e6", note: "fixture", total: 1, online: 1, lag: 0 }],
-                raw: empty ? "" : "Isolated|host|ISO-|#2456e6|fixture",
+                raw: empty ? "" : state.groupsRaw,
                 ungrouped: { total: 0, online: 0, lag: 0 }
             };
         }
-        if (method === "POST" && pathname === "/api/groups") return { success: true };
+        if (method === "POST" && pathname === "/api/groups") {
+            return { success: true };
+        }
         if (method === "GET" && pathname === "/api/admin/list") return { users: ["fixture-admin"] };
         if (method === "GET" && pathname === "/api/policy/history") return { data: [] };
         if (method === "GET" && pathname === "/api/effective") {
@@ -302,6 +305,9 @@ async function startFixtureServer() {
             const record = { method: req.method, path: pathname + url.search, body };
             state.requests.push(record);
             if (req.method !== "GET") state.posts.push(record);
+            if (req.method === "POST" && pathname === "/api/groups" && body && typeof body.groups === "string") {
+                state.groupsRaw = body.groups;
+            }
             if (req.headers["x-admin-token"] !== TOKEN) {
                 state.unauthorized.push(record);
                 jsonResponse(res, 401, { success: false, error: "isolated token required" });
@@ -561,6 +567,10 @@ async function retryWorkspace(browser, fragment) {
     if (fragment) await browser.waitFor(statusExpression(fragment), `workspace status ${fragment}`);
 }
 
+function countRequests(records, prefix) {
+    return records.filter((entry) => entry.method === "GET" && entry.path.indexOf(prefix) === 0).length;
+}
+
 function canvasSignatureExpression(id) {
     return `(function(){var c=document.getElementById(${JSON.stringify(id)});var d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;var h=2166136261;for(var i=0;i<d.length;i+=17){h^=d[i];h=Math.imul(h,16777619);}return h>>>0;})()`;
 }
@@ -584,6 +594,8 @@ test("SevenWorkspacesExposeRealTabsAndSingletonStatus", async ({ browser }) => {
 });
 
 test("PolicyAndAuditInternalTabsSupportSelectionAndArrowKeys", async ({ browser }) => {
+    const decorativeLabels = await browser.evaluate("Array.prototype.map.call(document.querySelectorAll('#policyViewNav > .pn-label, .audit-view-nav > .pn-label'),function(e){return e.getAttribute('role');})");
+    assert.deepStrictEqual(decorativeLabels, ["presentation", "presentation", "presentation"], "tablist walker must see tabs only");
     await openWorkspace(browser, "policy");
     for (const view of ["style", "badge", "saved", "history"]) {
         await browser.click(`#policy-${view}-tab`);
@@ -694,6 +706,28 @@ test("DualAndBlackWhiteBluePreviewsRenderAndDialogConstrainsAndRestoresFocus", a
     assert.strictEqual(await browser.evaluate("document.activeElement.id"), "previewZoomOpen", "close button did not restore opener focus");
 });
 
+test("GroupEditorInvalidInputRestoresVisibleValueAndSaveMatches", async ({ browser, fixture }) => {
+    await openWorkspace(browser, "fleet");
+    const selector = "#groupEditorBody input[data-group-field=\"note\"]";
+    await browser.waitFor(`document.querySelector(${JSON.stringify(selector)}) !== null`, "group editor input");
+    await browser.focus(selector);
+    await browser.evaluate(`(function(){var e=document.querySelector(${JSON.stringify(selector)});e.value='bad|note';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+    assert.strictEqual(await browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).value`), "fixture", "invalid pipe remained in the visible input");
+    assert.ok((await browser.evaluate("document.getElementById('grpMsg').textContent")).includes("不能包含"));
+
+    await browser.evaluate(`(function(){var e=document.querySelector(${JSON.stringify(selector)});e.value='good note';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+    assert.strictEqual(await browser.evaluate("document.getElementById('grpMsg').textContent"), "");
+    const before = fixture.state.posts.length;
+    await browser.click("#card-groups .btn-primary");
+    await browser.waitFor("document.getElementById('grpMsg').textContent.indexOf('已保存') >= 0", "valid group save");
+    const post = fixture.state.posts.slice(before).find((entry) => entry.path === "/api/groups");
+    const expected = "Isolated|host|ISO-|#2456e6|good note";
+    assert.ok(post, "valid group edit did not POST");
+    assert.deepStrictEqual(post.body, { groups: expected });
+    assert.strictEqual(await browser.evaluate("document.getElementById('grpText').value"), post.body.groups);
+    assert.strictEqual(await browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).value`), "good note");
+});
+
 test("ScreenshotDispatchPostDoesNotLeakUnrelatedPolicyEditors", async ({ browser, fixture }) => {
     await openWorkspace(browser, "capture");
     await browser.click("#cap-watermark");
@@ -754,6 +788,31 @@ test("LoadingEmptyOfflinePartialFailureStatesAreTruthfulAndRetryable", async ({ 
     assert.strictEqual(fixture.state.heldSummary.length, 1, "fixture did not hold the summary request");
     fixture.releaseSummary();
     await browser.waitFor(statusExpression("数据已更新"), "held summary release");
+});
+
+test("ManualInvalidHashReplaceStatePreservesLegalBackForward", async ({ browser, fixture }) => {
+    await openWorkspace(browser, "policy");
+    await browser.waitFor("document.getElementById('policyTableBody').textContent.indexOf('Isolated fixture policy') >= 0", "policy loader settled");
+    const beforeInvalid = fixture.state.requests.length;
+    await browser.evaluate("location.hash='fleet?deviceId=SECRET';true");
+    await browser.waitFor("location.hash === '#overview' && document.getElementById('tab-overview').classList.contains('active')", "manual invalid hash recovery");
+    const invalidRequests = fixture.state.requests.slice(beforeInvalid);
+    assert.strictEqual(countRequests(invalidRequests, "/api/summary?"), 1, "invalid hash duplicated summary loading");
+    assert.strictEqual(countRequests(invalidRequests, "/api/clients?"), 1, "invalid hash duplicated fleet loading");
+
+    const beforeBack = fixture.state.requests.length;
+    await browser.evaluate("history.back();true");
+    await browser.waitFor("location.hash === '#policy' && document.getElementById('tab-policy').classList.contains('active')", "Back to legal policy entry");
+    const backRequests = fixture.state.requests.slice(beforeBack);
+    assert.strictEqual(countRequests(backRequests, "/api/policies?"), 1, "Back duplicated the policy loader");
+    assert.strictEqual(countRequests(backRequests, "/api/summary?"), 0, "Back incorrectly returned to overview");
+
+    const beforeForward = fixture.state.requests.length;
+    await browser.evaluate("history.forward();true");
+    await browser.waitFor("location.hash === '#overview' && document.getElementById('tab-overview').classList.contains('active')", "Forward to replaced overview entry");
+    const forwardRequests = fixture.state.requests.slice(beforeForward);
+    assert.strictEqual(countRequests(forwardRequests, "/api/summary?"), 1, "Forward duplicated summary loading");
+    assert.strictEqual(countRequests(forwardRequests, "/api/clients?"), 1, "Forward duplicated fleet loading");
 });
 
 test("ZeroUnknownApisLoginRedirectsExternalResourcesAndUncaughtExceptions", async ({ browser, fixture }) => {

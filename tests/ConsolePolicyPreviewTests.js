@@ -3984,6 +3984,8 @@ function Fleet_CrossLinksDoNotDispatchUnsavedPolicy() {
     assert.ok(c.elements["tab-audit"].className.indexOf("active") >= 0, "audit link did not navigate");
     assert.strictEqual(c.context.openFleetCapture(), true, "screenshot cross link did not navigate");
     assert.ok(c.elements["tab-capture"].className.indexOf("active") >= 0, "capture pane did not activate");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "capture cross link did not load real shot stats");
+    assert.strictEqual(String(c.elements.shotCount.innerHTML), "0", "capture cross link displayed an unloaded shot count");
 
     c.context.groupToPolicy("IP 优先", "ip", "10.0.*");
     assert.strictEqual(c.elements.tgtScope.value, "ip:10.0.*", "group cross link did not prefill the target scope");
@@ -4140,6 +4142,10 @@ function Workspace_LegacyFallbackAndAccessibility() {
     assert.ok(/id="policyMsg"[^>]*aria-live="polite"/.test(MARKUP), "save feedback is not announced");
     assert.ok(/id="previewZoomMask"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="previewZoomTitle"/.test(MARKUP),
         "zoom preview lacks dialog semantics");
+    assert.ok(/<span class="pn-label" role="presentation">策略视图<\/span>/.test(MARKUP),
+        "policy tablist exposes a decorative label as a tab candidate");
+    var auditLabels = MARKUP.match(/<span class="pn-label" role="presentation">审计与日志<\/span>/g) || [];
+    assert.strictEqual(auditLabels.length, 2, "audit tablists must hide both decorative labels from tab walkers");
 }
 
 function workspaceKeyboardEvent(key, keyCode) {
@@ -4322,6 +4328,140 @@ function Workspace_LoadingEmptyAndErrorStatesNeverInventData() {
     assert.strictEqual(String(capture.elements.shotSize.innerHTML), "—", "failed capture stats displayed a simulated byte count");
 }
 
+function flushAllWorkspaceXHR(c) {
+    var guard = 0;
+    while (c.pendingXHRCount() > 0) {
+        assert.ok(c.flushNextXHR(), "a deferred request could not be delivered");
+        guard++;
+        assert.ok(guard < 30, "deferred request graph did not settle");
+    }
+}
+
+function pollWorkspaceNow(c) {
+    for (var i = 0; i < 10; i++) c.api.tick();
+}
+
+function Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers() {
+    var overview = createConsole({ deferredXHR: true });
+    overview.server.clients = [{ deviceId: "healthy-device", hostname: "HEALTHY-01", status: "online", policySynced: true }];
+    overview.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    overview.context.switchTab("overview");
+    flushAllWorkspaceXHR(overview);
+    assert.strictEqual(String(overview.elements.mTotal.innerHTML), "1");
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0);
+    pollWorkspaceNow(overview);
+    assert.strictEqual(String(overview.elements.mTotal.innerHTML), "1", "healthy delayed polling blanked the last-known KPI");
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "healthy delayed polling changed ready to loading");
+    flushAllWorkspaceXHR(overview);
+
+    overview.server.failPaths["/api/summary"] = 503;
+    pollWorkspaceNow(overview);
+    flushAllWorkspaceXHR(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("部分接口失败") >= 0,
+        "injected summary failure did not surface: " + overview.elements.workspaceStatusText.innerHTML);
+    overview.server.failPaths = {};
+    pollWorkspaceNow(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
+        "the cycle after a failure did not enter loading");
+    flushAllWorkspaceXHR(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "the cycle after a failure did not recover");
+
+    var capture = createConsole({ deferredXHR: true });
+    capture.context.retryWorkspace("capture");
+    flushAllWorkspaceXHR(capture);
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "0");
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0);
+    pollWorkspaceNow(capture);
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "0", "healthy capture polling blanked shot stats");
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "healthy capture polling changed empty to loading");
+    flushAllWorkspaceXHR(capture);
+
+    var policy = createConsole();
+    policy.context.switchTab("policy");
+    policy.server.failPaths["/api/targeted"] = 503;
+    pollWorkspaceNow(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("部分接口失败") >= 0);
+    policy.server.failPaths = {};
+    pollWorkspaceNow(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "policy polling did not recover a failed targeted refresh");
+    pollWorkspaceNow(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "healthy policy polling manufactured a new loading cycle");
+}
+
+function Workspace_LogAutoOffDoesNotOpenEmptyCycle() {
+    var c = createConsole();
+    c.elements.logAuto.checked = false;
+    c.server.failPaths["/api/logs"] = 503;
+    c.context.switchTab("logs");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("失败") >= 0);
+    var before = workspaceRequestCount(c, "/api/logs?");
+    c.server.failPaths = {};
+    c.api.logTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), before, "auto-off logTick issued a request");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("失败") >= 0,
+        "auto-off logTick reset the previous error or manufactured ready");
+    c.context.retryWorkspace();
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), before + 1, "manual retry was blocked by auto-off");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "manual retry did not report the real empty log response");
+}
+
+function Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency() {
+    var c = createConsole();
+    var raw = "Host 重叠|host|10.0.|#a1b2c3|host note";
+    c.api.syncGroupEditorFromRaw(raw);
+    var input = element("input", "");
+    input.value = "bad|note";
+    assert.doesNotThrow(function () { c.context.groupEditorField(0, "note", input.value, input); },
+        "real input path leaked an uncaught validation exception");
+    assert.strictEqual(input.value, "host note", "invalid input remained visible after state rollback");
+    assert.ok(String(c.elements.grpMsg.innerHTML).indexOf("不能包含") >= 0, "invalid input did not expose an error");
+    assert.strictEqual(c.elements.grpText.value, raw, "invalid input changed the raw legal value");
+
+    input.value = "good note";
+    c.context.groupEditorField(0, "note", input.value, input);
+    assert.strictEqual(input.value, "good note", "valid visible edit was rerendered or rolled back");
+    assert.strictEqual(String(c.elements.grpMsg.innerHTML), "", "valid edit did not clear the old error");
+    var expected = "Host 重叠|host|10.0.|#a1b2c3|good note";
+    assert.strictEqual(c.elements.grpText.value, expected);
+    c.context.saveGroups();
+    var post = lastGroupSaveRequest(c.server);
+    assert.ok(post, "valid table edit did not save");
+    assert.deepStrictEqual(post.body, { groups: expected }, "save request diverged from the visible legal value");
+    assert.strictEqual(c.elements.grpText.value, post.body.groups);
+
+    assert.throws(function () { c.context.groupEditorField(0, "note", "bad|legacy"); }, /\|/,
+        "legacy three-argument validation contract changed");
+}
+
+function Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad() {
+    var c = createConsole();
+    var replacements = [];
+    c.context.history = {
+        replaceState: function (state, title, url) {
+            replacements.push(url);
+            c.context.location.hash = url;
+        }
+    };
+    c.context.switchTab("policy");
+    c.context.location.hash = "#fleet?deviceId=SECRET";
+    assert.strictEqual(c.api.restoreTabFromHash(), "overview");
+    assert.deepStrictEqual(replacements, ["#overview"], "rejected raw fragment was not replaced in history");
+    assert.strictEqual(c.context.location.hash, "#overview");
+    assert.strictEqual(workspaceRequestCount(c, "/api/summary?"), 1, "invalid hash loaded summary more than once");
+    assert.strictEqual(workspaceRequestCount(c, "/api/clients?"), 1, "invalid hash loaded fleet more than once");
+    c.context.switchTab("policy");
+    assert.deepStrictEqual(replacements, ["#overview"], "legal tab navigation used replaceState");
+    assert.strictEqual(c.context.location.hash, "#policy", "legal tab navigation lost its normal hash update");
+    assert.strictEqual(workspaceRequestCount(c, "/api/policies?"), 2,
+        "legal policy navigation did not use exactly its normal loader calls");
+}
+
 var TESTS = [
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
@@ -4337,6 +4477,10 @@ var TESTS = [
     { name: "Workspace_LegacyFallbackAndAccessibility", run: Workspace_LegacyFallbackAndAccessibility },
     { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },
+    { name: "Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers", run: Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers },
+    { name: "Workspace_LogAutoOffDoesNotOpenEmptyCycle", run: Workspace_LogAutoOffDoesNotOpenEmptyCycle },
+    { name: "Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad", run: Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad },
+    { name: "Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency", run: Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency },
     { name: "Workspace_ShellRoutesOverviewAndSettings", run: Workspace_ShellRoutesOverviewAndSettings },
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
     { name: "Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh", run: Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh },

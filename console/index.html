@@ -488,7 +488,7 @@ table.data tr:hover td { background: #f8fbff; }
       <span class="save-msg" id="policyMsg" aria-live="polite"></span>
     </div>
     <div class="policy-nav policy-view-nav" id="policyViewNav" role="tablist" aria-label="策略内部视图">
-      <span class="pn-label">策略视图</span>
+      <span class="pn-label" role="presentation">策略视图</span>
       <button type="button" id="policy-style-tab" class="pn-btn policy-view-btn active" data-policy-view="style" role="tab" aria-controls="policy-style" aria-selected="true" tabindex="0" onclick="switchPolicyView('style')" onkeydown="return policyViewKey(event,'style')">平铺水印与预览</button>
       <button type="button" id="policy-badge-tab" class="pn-btn policy-view-btn" data-policy-view="badge" role="tab" aria-controls="policy-badge" aria-selected="false" tabindex="-1" onclick="switchPolicyView('badge')" onkeydown="return policyViewKey(event,'badge')">独立标语</button>
       <button type="button" id="policy-saved-tab" class="pn-btn policy-view-btn" data-policy-view="saved" role="tab" aria-controls="policy-saved" aria-selected="false" tabindex="-1" onclick="switchPolicyView('saved')" onkeydown="return policyViewKey(event,'saved')">策略库 / 定向 / 有效策略</button>
@@ -1219,7 +1219,7 @@ table.data tr:hover td { background: #f8fbff; }
   <!-- ============ 审计日志 ============ -->
   <section id="tab-audit" class="tab-pane" role="tabpanel" aria-labelledby="audit-tab" aria-hidden="true" hidden>
     <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
-      <span class="pn-label">审计与日志</span>
+      <span class="pn-label" role="presentation">审计与日志</span>
       <button type="button" id="audit-events-tab" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" tabindex="0" onclick="switchAuditView('events')" onkeydown="return auditViewKey(event,'events')">审计事件</button>
       <button type="button" id="audit-client-tab" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" tabindex="-1" onclick="switchAuditView('client')" onkeydown="return auditViewKey(event,'client')">客户端错误</button>
       <button type="button" id="audit-logs-tab" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" tabindex="-1" onclick="switchAuditView('logs')" onkeydown="return auditViewKey(event,'logs')">服务端日志</button>
@@ -1403,7 +1403,7 @@ table.data tr:hover td { background: #f8fbff; }
   <!-- ============ 运行日志 (v2.27 新增) ============ -->
   <section id="tab-logs" class="tab-pane" role="tabpanel" aria-labelledby="audit-tab logs-logs-tab" aria-hidden="true" hidden>
     <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
-      <span class="pn-label">审计与日志</span>
+      <span class="pn-label" role="presentation">审计与日志</span>
       <button type="button" id="logs-events-tab" class="pn-btn audit-view-btn" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="false" tabindex="-1" onclick="switchAuditView('events')" onkeydown="return auditViewKey(event,'events')">审计事件</button>
       <button type="button" id="logs-client-tab" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" tabindex="-1" onclick="switchAuditView('client')" onkeydown="return auditViewKey(event,'client')">客户端错误</button>
       <button type="button" id="logs-logs-tab" class="pn-btn audit-view-btn active" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="true" tabindex="0" onclick="switchAuditView('logs')" onkeydown="return auditViewKey(event,'logs')">服务端日志</button>
@@ -1880,8 +1880,12 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function renderWorkspaceState(workspace) {
     var s = workspaceStateFor(workspace), label = workspaceStatusLabel(workspace);
+    var settledKind = s.kind;
     s.kind = "ready";
-    if (s.pending > 0) s.kind = "loading";
+    if (s.pending > 0) {
+      if (s.success && !s.failed && settledKind && settledKind !== "loading") s.kind = settledKind;
+      else s.kind = "loading";
+    }
     else if (s.failed && s.success) s.kind = "partial";
     else if (s.failed && s.offline) s.kind = "offline";
     else if (s.failed) s.kind = "error";
@@ -1896,12 +1900,12 @@ table.data tr:hover td { background: #f8fbff; }
   function beginWorkspaceCycle(workspace) {
     if (!workspace) return;
     var previous = workspaceStateFor(workspace);
+    var resetPlaceholders = !previous || !previous.success;
     workspaceStatusStates[workspace] = {
       cycle: ++workspaceCycleSerial, pending: 0, failed: false, offline: false, success: false,
       sawCollection: false, nonEmptyCollection: false, kind: "loading"
     };
-    if (previous && previous.pending < 0) previous.pending = 0;
-    if (workspace === "overview") {
+    if (workspace === "overview" && resetPlaceholders) {
       var ids = ["mTotal", "mOnline", "mAlert", "mCompliant"];
       for (var i = 0; i < ids.length; i++) if ($(ids[i])) $(ids[i]).innerHTML = "—";
       if ($("currentShotChip")) { $("currentShotChip").className = "chip chip-allow"; $("currentShotChip").innerHTML = "—"; }
@@ -1911,7 +1915,7 @@ table.data tr:hover td { background: #f8fbff; }
       if ($("srvText")) $("srvText").innerHTML = "连接中…";
       if ($("srvBuild")) $("srvBuild").innerHTML = "—";
     }
-    if (workspace === "capture") {
+    if (workspace === "capture" && resetPlaceholders) {
       if ($("shotCount")) $("shotCount").innerHTML = "—";
       if ($("shotSize")) $("shotSize").innerHTML = "—";
       if ($("shotLatest")) $("shotLatest").innerHTML = "—";
@@ -1920,7 +1924,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function prepareWorkspaceCycle(workspace) {
     var s = workspaceStateFor(workspace);
-    if (s.pending === 0 && s.kind !== "loading") beginWorkspaceCycle(workspace);
+    if (s.pending === 0 && s.failed) beginWorkspaceCycle(workspace);
   }
   function workspaceRequestStart(path) {
     var workspace = workspaceStatusPath(path);
@@ -2009,7 +2013,6 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function loadAuditView(view, manual) {
     if (!isAuditView(view) || pageHidden() || !auditSubviewActive(view)) return;
-    prepareWorkspaceCycle("audit");
     if (view === "events") {
       state.nowMs = new Date().getTime();
       refreshAudit();
@@ -2072,7 +2075,15 @@ table.data tr:hover td { background: #f8fbff; }
   function restoreTabFromHash(skipRefresh) {
     var route = "";
     try { route = String(location.hash || "").replace(/^#/, ""); } catch (e) {}
-    if (!isWorkspaceRoute(route)) route = "overview";
+    if (!isWorkspaceRoute(route)) {
+      route = "overview";
+      // 已进入页面后手动输入的非法 fragment 只占当前历史项；合法 switchTab 仍保留正常 hash 导航。
+      try {
+        if (location.hash && window.history && typeof window.history.replaceState === "function") {
+          window.history.replaceState(null, "", "#overview");
+        }
+      } catch (e2) {}
+    }
     switchTab(route, skipRefresh === true);
     return route;
   }
@@ -5032,7 +5043,7 @@ table.data tr:hover td { background: #f8fbff; }
   window.openFleetAudit = openFleetAudit;
 
   function openFleetCapture() {
-    switchTab("capture", true);
+    switchTab("capture");
     pnGo("card-shotctrl", "capture");
     return true;
   }
@@ -5242,7 +5253,7 @@ table.data tr:hover td { background: #f8fbff; }
       for (var j = 0; j < fields.length; j++) {
         var value = groupState.editor[i][fields[j]] || "";
         html += '<td><input type="text" aria-label="分组第 ' + (i + 1) + " 行 " + fields[j] + '" data-group-field="' + fields[j] + '" value="' + esc(value) +
-          '" oninput="groupEditorField(' + i + ",'" + fields[j] + "',this.value)\"></td>";
+          '" oninput="groupEditorField(' + i + ",'" + fields[j] + "',this.value,this)\"></td>";
       }
       html += "</tr>";
     }
@@ -5314,7 +5325,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.groupRawChanged = groupRawChanged;
 
-  function groupEditorField(index, field, value) {
+  function groupEditorField(index, field, value, input) {
     if (field !== "name" && field !== "type" && field !== "pattern" && field !== "color" && field !== "note") return;
     var row = groupState.editor[index];
     if (!row) return;
@@ -5322,12 +5333,24 @@ table.data tr:hover td { background: #f8fbff; }
     row[field] = String(value === null || value === undefined ? "" : value);
     var text;
     try { text = serializeGroupEditorPreservingRaw(); }
-    catch (e) { row[field] = previous; throw e; }
+    catch (e) {
+      row[field] = previous;
+      if (input) {
+        input.value = previous;
+        setMsg("grpMsg", e.message || String(e), false);
+        return false;
+      }
+      throw e;
+    }
     groupState.editorRevision++;
     groupState.editorSource = "table";
     groupState.editorDirty = true;
     var t = $("grpText");
     if (t) t.value = text;
+    if (input) {
+      var msg = $("grpMsg");
+      if (msg) { msg.innerHTML = ""; msg.className = "save-msg"; }
+    }
   }
   window.groupEditorField = groupEditorField;
 
@@ -6698,7 +6721,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (state.countdown <= 0) {
       state.nowMs = new Date().getTime() + 500;
       var polledWorkspace = workspaceForTab(_activeWorkspaceRoute);
-      if (polledWorkspace === "overview" || polledWorkspace === "fleet") prepareWorkspaceCycle(polledWorkspace);
+      if (polledWorkspace === "overview" || polledWorkspace === "fleet" || polledWorkspace === "policy") prepareWorkspaceCycle(polledWorkspace);
       loadSummary();
       if ($("tab-overview").className.indexOf("active") >= 0) refreshFleet();
       if ($("tab-fleet").className.indexOf("active") >= 0) { refreshFleet(); refreshGroups(); }
