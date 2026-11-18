@@ -125,6 +125,11 @@ function parseElements() {
         var tagName = tag.toLowerCase();
         if (!tags[tagName]) tags[tagName] = [];
         tags[tagName].push(el);
+        if (tagName === "button" && (" " + el.className + " ").indexOf(" tab-btn ") >= 0) {
+            var buttonClose = MARKUP.toLowerCase().indexOf("</button>", pattern.lastIndex);
+            var buttonBody = buttonClose >= 0 ? MARKUP.substring(pattern.lastIndex, buttonClose) : "";
+            el.innerHTML = buttonBody.replace(/<[^>]*>/g, "").replace(/^\s+|\s+$/g, "");
+        }
         if (tagName === "select" || tagName === "datalist") {
             var close = MARKUP.toLowerCase().indexOf("</" + tagName + ">", pattern.lastIndex);
             var body = close >= 0 ? MARKUP.substring(pattern.lastIndex, close) : "";
@@ -240,29 +245,54 @@ function createConsole(options) {
         execCommand: function () { return false; }
     };
     var storage = {};
+    if (options.authenticated) {
+        storage.netguard_admin = JSON.stringify({ token: "workspace-test-token", user: "admin" });
+    }
     var localStorage = {
         getItem: function (key) { return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null; },
         setItem: function (key, value) { storage[key] = String(value); },
         removeItem: function (key) { delete storage[key]; }
     };
     var timerId = 0;
+    var timeouts = [];
+    var listeners = {};
+    function addListener(name, callback) {
+        if (!listeners[name]) listeners[name] = [];
+        listeners[name].push(callback);
+    }
+    function emit(name) {
+        var callbacks = listeners[name] || [];
+        for (var i = 0; i < callbacks.length; i++) callbacks[i]({ type: name });
+    }
+    function flushTimeouts() {
+        var pending = timeouts.slice();
+        timeouts.length = 0;
+        for (var i = 0; i < pending.length; i++) pending[i].callback();
+    }
     var context = {
         document: document,
         navigator: {},
         location: { replace: function () {}, hash: "" },
         localStorage: localStorage,
         console: { log: function () {} },
-        setTimeout: function () { timerId++; return timerId; },
-        clearTimeout: function () {},
+        setTimeout: function (callback, delay) {
+            timerId++;
+            timeouts.push({ id: timerId, callback: callback, delay: delay });
+            return timerId;
+        },
+        clearTimeout: function (id) {
+            for (var i = timeouts.length - 1; i >= 0; i--) if (timeouts[i].id === id) timeouts.splice(i, 1);
+        },
         setInterval: function () { timerId++; return timerId; },
         clearInterval: function () {},
-        addEventListener: function () {},
-        attachEvent: function () {},
+        addEventListener: function (name, callback) { addListener(name, callback); },
+        attachEvent: function (name, callback) { addListener(name, callback); },
         confirm: function () { return true; },
         alert: function () {},
         prompt: function () { return ""; },
         open: function () {}
     };
+    if (options.legacyEvents) context.addEventListener = null;
     context.window = context;
     context.window.localStorage = localStorage;
     context.XMLHttpRequest = function () {
@@ -306,7 +336,15 @@ function createConsole(options) {
     if (end < 0) throw new Error("console IIFE terminator was not found");
     script = script.substring(0, end) + exportSource + script.substring(end);
     vm.runInContext(script, context, { filename: "console/index.html" });
-    return { context: context, api: context.__consoleTest, elements: elements, server: server };
+    return {
+        context: context,
+        api: context.__consoleTest,
+        elements: elements,
+        server: server,
+        listeners: listeners,
+        emit: emit,
+        flushTimeouts: flushTimeouts
+    };
 }
 
 function flatFixture(overrides) {
@@ -1510,9 +1548,34 @@ function Workspace_ShellRoutesOverviewAndSettings() {
     requireFunction(c.api.tick, "tick");
     assert.ok(c.api.WORKSPACE_NAV && c.api.WORKSPACE_NAV.length === 7,
         "WORKSPACE_NAV must describe exactly seven primary workspaces");
+    var expectedNav = [
+        ["overview", "安全概览"],
+        ["policy", "策略管理"],
+        ["fleet", "终端与分组"],
+        ["audit", "审计与日志"],
+        ["capture", "截图与存证"],
+        ["deploy", "部署与 Watch"],
+        ["settings", "管理员设置"]
+    ];
     var navIds = [];
-    for (var i = 0; i < c.api.WORKSPACE_NAV.length; i++) navIds.push(c.api.WORKSPACE_NAV[i].id);
-    assert.deepStrictEqual(navIds, ["overview", "policy", "capture", "fleet", "audit", "deploy", "settings"]);
+    var navLabels = [];
+    for (var i = 0; i < c.api.WORKSPACE_NAV.length; i++) {
+        navIds.push(c.api.WORKSPACE_NAV[i].id);
+        navLabels.push(c.api.WORKSPACE_NAV[i].label);
+    }
+    assert.deepStrictEqual(navIds, expectedNav.map(function (entry) { return entry[0]; }));
+    assert.deepStrictEqual(navLabels, expectedNav.map(function (entry) { return entry[1]; }));
+    var visibleIds = [];
+    var visibleLabels = [];
+    var navButtons = c.context.document.getElementsByTagName("button");
+    for (var b = 0; b < navButtons.length; b++) {
+        if ((" " + navButtons[b].className + " ").indexOf(" tab-btn ") >= 0) {
+            visibleIds.push(navButtons[b].getAttribute("data-tab"));
+            visibleLabels.push(navButtons[b].innerHTML);
+        }
+    }
+    assert.deepStrictEqual(visibleIds, navIds, "visible workspace buttons do not match WORKSPACE_NAV order");
+    assert.deepStrictEqual(visibleLabels, navLabels, "visible workspace labels do not match the approved names");
     assert.strictEqual(c.api.workspaceForTab("logs"), "audit", "logs must share the audit workspace");
     assert.strictEqual(c.api.workspaceForTab("audit"), "audit");
     assert.strictEqual(c.api.workspaceForTab("settings"), "settings");
@@ -1540,6 +1603,10 @@ function Workspace_ShellRoutesOverviewAndSettings() {
     assert.strictEqual(workspaceRequestCount(c, "/api/admin/list"), 1, "settings did not call refreshAdmins");
     assert.ok(c.elements.adminList.innerHTML.indexOf("admin") >= 0, "settings did not render the loaded admin account");
     assert.ok(workspaceSection("settings").indexOf('id="card-faq"') >= 0, "settings lost the FAQ");
+    assert.ok(workspaceSection("settings").indexOf("终端与分组") >= 0, "FAQ still lacks the approved fleet workspace name");
+    assert.ok(workspaceSection("settings").indexOf("截图与存证") >= 0, "FAQ still lacks the approved capture workspace name");
+    assert.ok(workspaceSection("settings").indexOf("终端管理") < 0, "FAQ retains the old 终端管理 link name");
+    assert.ok(workspaceSection("settings").indexOf("截图管控") < 0, "FAQ retains the old 截图管控 link name");
 
     var auditSection = workspaceSection("audit");
     var logsSection = workspaceSection("logs");
@@ -1608,10 +1675,98 @@ function Workspace_HashRestoreNeverIncludesSensitiveFilters() {
     assert.strictEqual(c.context.location.hash, "#overview");
 }
 
+function Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh() {
+    var c = createConsole();
+    requireFunction(c.listeners.hashchange && c.listeners.hashchange[0], "window hashchange listener");
+
+    c.context.switchTab("logs");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "direct logs navigation did not load once");
+    c.emit("hashchange");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1,
+        "switchTab hash write caused a duplicate logs refresh");
+
+    c.context.location.hash = "#audit";
+    c.emit("hashchange");
+    assert.ok(c.elements["tab-audit"].className.indexOf("active") >= 0, "Back-style event did not restore audit pane");
+    assert.ok(c.elements["tab-logs"].className.indexOf("active") < 0, "Back-style event left logs pane active");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "Back-style audit restored the wrong parent nav");
+
+    c.context.location.hash = "#logs";
+    c.emit("hashchange");
+    assert.ok(c.elements["tab-logs"].className.indexOf("active") >= 0, "Forward-style event did not restore logs pane");
+    assert.ok(c.elements["tab-audit"].className.indexOf("active") < 0, "Forward-style event left audit pane active");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "Forward-style logs did not highlight the audit parent");
+
+    c.context.location.hash = "#fleet";
+    c.emit("hashchange");
+    assert.ok(c.elements["tab-fleet"].className.indexOf("active") >= 0, "hashchange did not restore fleet pane");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["fleet"], "hashchange restored the wrong fleet parent nav");
+
+    var legacy = createConsole({ legacyEvents: true });
+    requireFunction(legacy.listeners.onhashchange && legacy.listeners.onhashchange[0], "attachEvent onhashchange listener");
+    legacy.context.location.hash = "#logs";
+    legacy.emit("onhashchange");
+    assert.ok(legacy.elements["tab-logs"].className.indexOf("active") >= 0,
+        "attachEvent fallback did not restore logs pane");
+    assert.deepStrictEqual(workspaceActiveNav(legacy), ["audit"],
+        "attachEvent fallback did not highlight the audit parent");
+}
+
+function assertInitialWorkspaceRequests(c) {
+    var seen = {};
+    for (var i = 0; i < c.server.requests.length; i++) {
+        var request = c.server.requests[i];
+        assert.strictEqual(request.method, "GET", "initial deep link issued a mutation: " + request.path);
+        var key = request.path.replace(/[?&]t=[0-9]+/g, "");
+        assert.ok(!seen[key], "initial deep link duplicated GET " + key);
+        seen[key] = true;
+    }
+}
+
+function loadInitialWorkspace(route) {
+    var c = createConsole({ authenticated: true });
+    c.context.location.hash = "#" + route;
+    requireFunction(c.listeners.load && c.listeners.load[0], "window load listener");
+    c.emit("load");
+    return c;
+}
+
+function Workspace_InitialDeepLinksLoadExactlyOnce() {
+    var logs = loadInitialWorkspace("logs");
+    assert.strictEqual(workspaceRequestCount(logs, "/api/logs?"), 1,
+        "initial #logs did not immediately refresh logs exactly once");
+    assert.deepStrictEqual(workspaceActiveNav(logs), ["audit"], "initial #logs did not highlight its parent");
+    logs.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(logs, "/api/logs?"), 1, "initial #logs repeated the logs request");
+    assertInitialWorkspaceRequests(logs);
+
+    var deploy = loadInitialWorkspace("deploy");
+    assert.strictEqual(workspaceRequestCount(deploy, "/api/watch/status"), 1,
+        "initial #deploy did not immediately refresh Watch exactly once");
+    assert.deepStrictEqual(workspaceActiveNav(deploy), ["deploy"], "initial #deploy did not highlight its parent");
+    deploy.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(deploy, "/api/watch/status"), 1,
+        "initial #deploy repeated the Watch request");
+    assertInitialWorkspaceRequests(deploy);
+
+    var fleet = loadInitialWorkspace("fleet");
+    assert.strictEqual(workspaceRequestCount(fleet, "/api/groups?"), 1,
+        "initial #fleet did not immediately refresh groups exactly once");
+    assert.deepStrictEqual(workspaceActiveNav(fleet), ["fleet"], "initial #fleet did not highlight its parent");
+    fleet.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(fleet, "/api/clients?"), 1,
+        "initial #fleet did not retain the single baseline fleet load");
+    assert.strictEqual(workspaceRequestCount(fleet, "/api/groups?"), 1,
+        "initial #fleet repeated the groups request");
+    assertInitialWorkspaceRequests(fleet);
+}
+
 var TESTS = [
     { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
     { name: "Workspace_ShellRoutesOverviewAndSettings", run: Workspace_ShellRoutesOverviewAndSettings },
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
+    { name: "Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh", run: Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh },
+    { name: "Workspace_InitialDeepLinksLoadExactlyOnce", run: Workspace_InitialDeepLinksLoadExactlyOnce },
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
     { name: "Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues", run: Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues },

@@ -366,12 +366,12 @@ table.data tr:hover td { background: #f8fbff; }
 <div class="content">
   <div class="tabs" id="workspaceNav">
     <div class="tabs-inner">
-      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">概览</button>
-      <button class="tab-btn" data-tab="policy" onclick="switchTab('policy')">策略中心</button>
-      <button class="tab-btn" data-tab="capture" onclick="switchTab('capture')">截图管控</button>
-      <button class="tab-btn" data-tab="fleet" onclick="switchTab('fleet')">终端管理</button>
+      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">安全概览</button>
+      <button class="tab-btn" data-tab="policy" onclick="switchTab('policy')">策略管理</button>
+      <button class="tab-btn" data-tab="fleet" onclick="switchTab('fleet')">终端与分组</button>
       <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">审计与日志</button>
-      <button class="tab-btn" data-tab="deploy" onclick="switchTab('deploy')">部署与安全</button>
+      <button class="tab-btn" data-tab="capture" onclick="switchTab('capture')">截图与存证</button>
+      <button class="tab-btn" data-tab="deploy" onclick="switchTab('deploy')">部署与 Watch</button>
       <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">管理员设置</button>
     </div>
   </div>
@@ -1380,11 +1380,11 @@ table.data tr:hover td { background: #f8fbff; }
         <table class="data">
           <tbody>
             <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性（v3.0 起登录页同步兼容）。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
-            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端管理"查看每台终端的版本达标情况。</td></tr>
+            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端与分组"查看每台终端的版本达标情况。</td></tr>
             <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
             <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
             <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
-            <tr><td>截图管控四级策略在哪里改？</td><td>"截图管控"页签，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
+            <tr><td>截图与存证四级策略在哪里改？</td><td>"截图与存证"工作区，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
             <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
           </tbody>
         </table>
@@ -1608,12 +1608,12 @@ table.data tr:hover td { background: #f8fbff; }
 
   /* ── 七工作区路由：audit/logs 共用“审计与日志”一级导航 ── */
   var WORKSPACE_NAV = [
-    { id: "overview", label: "概览", tabs: ["overview"] },
-    { id: "policy", label: "策略中心", tabs: ["policy"] },
-    { id: "capture", label: "截图管控", tabs: ["capture"] },
-    { id: "fleet", label: "终端管理", tabs: ["fleet"] },
+    { id: "overview", label: "安全概览", tabs: ["overview"] },
+    { id: "policy", label: "策略管理", tabs: ["policy"] },
+    { id: "fleet", label: "终端与分组", tabs: ["fleet"] },
     { id: "audit", label: "审计与日志", tabs: ["audit", "logs"] },
-    { id: "deploy", label: "部署与安全", tabs: ["deploy"] },
+    { id: "capture", label: "截图与存证", tabs: ["capture"] },
+    { id: "deploy", label: "部署与 Watch", tabs: ["deploy"] },
     { id: "settings", label: "管理员设置", tabs: ["settings"] }
   ];
   var WORKSPACE_ROUTE_NAMES = {
@@ -1633,10 +1633,12 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.WORKSPACE_NAV = WORKSPACE_NAV;
   window.workspaceForTab = workspaceForTab;
+  var _activeWorkspaceRoute = "overview";
 
   /* ── 页签 ── */
   window.switchTab = function (name, skipRefresh) {
     if (!isWorkspaceRoute(name)) name = "overview";
+    _activeWorkspaceRoute = name;
     var workspace = workspaceForTab(name);
     var panes = document.getElementsByTagName("section");
     for (var i = 0; i < panes.length; i++) panes[i].className = "tab-pane";
@@ -1668,6 +1670,14 @@ table.data tr:hover td { background: #f8fbff; }
     if (!isWorkspaceRoute(route)) route = "overview";
     switchTab(route, skipRefresh === true);
     return route;
+  }
+  function handleWorkspaceHashChange() {
+    var route = "";
+    try { route = String(location.hash || "").replace(/^#/, ""); } catch (e) {}
+    // switchTab 已同步完成 pane/nav 与数据刷新；它写入 hash 触发的同源事件直接忽略。
+    // Back/Forward 或手动编辑 hash 时路由不同，才恢复并调用该路由的既有 loader。
+    if (isWorkspaceRoute(route) && route === _activeWorkspaceRoute) return;
+    restoreTabFromHash();
   }
   window.restoreTabFromHash = restoreTabFromHash;
 
@@ -5828,6 +5838,13 @@ table.data tr:hover td { background: #f8fbff; }
       })(_rest[_i], _i);
     }
   }
+  function loadInitialWorkspaceRoute(route) {
+    // loadData 已安排首屏公共 loader；这里只补深链路由缺失的既有 loader，避免重复请求。
+    if (route === "logs") refreshLogs();
+    if (route === "deploy") refreshWatchStatus();
+    if (route === "fleet") refreshGroups();
+    if (route === "audit") { refreshShotStats(); refreshEvidenceIndex(); refreshClientErrors(); }
+  }
   function init() {
     state.nowMs = new Date().getTime();
     initTemplateEditor();     // contentEditable 能力检测须先于策略回显
@@ -5839,6 +5856,7 @@ table.data tr:hover td { background: #f8fbff; }
       if (_boot) _boot.style.display = "none";
       restoreTabFromHash(true);
       loadData();
+      loadInitialWorkspaceRoute(_activeWorkspaceRoute);
     } else {
       location.replace("/login.html");
     }
@@ -5864,8 +5882,13 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
 
-  if (window.addEventListener) { window.addEventListener("load", init, false); }
-  else if (window.attachEvent) { window.attachEvent("onload", init); }
+  if (window.addEventListener) {
+    window.addEventListener("load", init, false);
+    window.addEventListener("hashchange", handleWorkspaceHashChange, false);
+  } else if (window.attachEvent) {
+    window.attachEvent("onload", init);
+    window.attachEvent("onhashchange", handleWorkspaceHashChange);
+  }
 })();
 </script>
 <div id="previewZoomMask" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.58);z-index:9998;overflow:auto;" onclick="zoomMaskClick(event)">
