@@ -4140,13 +4140,23 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
 
-  function renderReadabilityPreview() {
-    var model = buildReadabilityPreviewModel(buildDualPreviewEffectiveFlat());
+  function renderReadabilityPreview(candidateFlat) {
+    var model = buildReadabilityPreviewModel(candidateFlat || buildDualPreviewEffectiveFlat());
+    if (!model.scenes.length) return;
+    var flat = model.scenes[0].flat;
+    var watermarkOn = flat.watermarkEnabled !== false && flat.watermarkEnabled !== "0";
+    var layout = null;
+    var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
+    var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
+    var tileOx = dualPreviewNumber(flat.tileOffsetX, -100), tileOy = dualPreviewNumber(flat.tileOffsetY, 40);
+    var radians = dualPreviewNumber(flat.angle, -22) * Math.PI / 180;
+    var virtualWidth = 3840, virtualHeight = 1080;
     for (var i = 0; i < model.scenes.length; i++) {
       var scene = model.scenes[i], canvas = $(scene.canvas);
       if (!canvas || !canvas.getContext) continue;
       var ctx = canvas.getContext("2d"), W = canvas.width, H = canvas.height;
-      var flat = scene.flat;
+      var scale = canvas.width / virtualWidth;
+      if (!isFinite(scale) || scale <= 0) scale = 1;
       ctx.clearRect(0, 0, W, H);
       ctx.save();
       ctx.beginPath();
@@ -4156,22 +4166,21 @@ table.data tr:hover td { background: #f8fbff; }
       ctx.fillStyle = scene.background === "blue" ? "rgb(42,82,150)" :
         "rgb(" + scene.luminance + "," + scene.luminance + "," + scene.luminance + ")";
       ctx.fillRect(0, 0, W, H);
-      if (flat.watermarkEnabled !== false && flat.watermarkEnabled !== "0") {
-        var fontFamily = String(flat.fontFamily || "Microsoft YaHei");
-        var lineSpacing = Number(flat.lineSpacing);
-        if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
-        var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
-          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT, flat.templateIsHtml === true);
-        var text = (flat.templateIsHtml === true ? dualPreviewRichHtmlToLegacy(expanded) : expanded).split("\\n").join("\n");
-        var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
-        var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
-        var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
-        var tileOx = dualPreviewNumber(flat.tileOffsetX, -100), tileOy = dualPreviewNumber(flat.tileOffsetY, 40);
-        var radians = dualPreviewNumber(flat.angle, -22) * Math.PI / 180;
+      if (watermarkOn) {
+        if (!layout) {
+          var fontFamily = String(flat.fontFamily || "Microsoft YaHei");
+          var lineSpacing = Number(flat.lineSpacing);
+          if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
+          var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
+            flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT, flat.templateIsHtml === true);
+          var text = (flat.templateIsHtml === true ? dualPreviewRichHtmlToLegacy(expanded) : expanded).split("\\n").join("\n");
+          layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
+        }
         var row = 0;
-        for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
-          for (var x = (row % 2) * spacingX / 2 - spacingX + tileOx; x < W + spacingX; x += spacingX) {
-            drawDualPreviewBlock(ctx, layout, x, y, radians, flat, scene);
+        for (var virtualY = 20 + tileOy; virtualY < virtualHeight + spacingY; virtualY += spacingY) {
+          for (var virtualX = (row % 2) * spacingX / 2 - spacingX + tileOx;
+              virtualX < virtualWidth + spacingX; virtualX += spacingX) {
+            drawDualPreviewBlock(ctx, layout, virtualX * scale, virtualY * scale, radians, flat, scene);
           }
           row++;
         }
@@ -4191,7 +4200,7 @@ table.data tr:hover td { background: #f8fbff; }
       " · 起始 " + flat.tileOffsetX + "," + flat.tileOffsetY + " · 自适应变色 " +
       (flat.adaptiveColor ? "开(强度 " + flat.adaptiveStrength + ")" : "关(固定填充)") +
       " · 枚举已" + (_dualPreviewOrderReversed ? "反转" : "恢复"));
-    renderReadabilityPreview();
+    renderReadabilityPreview(model.effectiveFlat);
   };
 
   /* ── 1280×640 放大预览：同一 run 布局/绘制，另模拟桌面与右上角标语 ── */

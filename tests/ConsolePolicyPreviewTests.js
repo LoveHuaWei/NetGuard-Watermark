@@ -435,6 +435,17 @@ function createConsole(options) {
         "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
         "buildReadabilityPreviewModel: typeof buildReadabilityPreviewModel === 'function' ? buildReadabilityPreviewModel : null," +
         "renderReadabilityPreview: typeof renderReadabilityPreview === 'function' ? renderReadabilityPreview : null," +
+        "instrumentReadabilityPreview: function() {" +
+        " var counts={effectiveFlat:0,expand:0,layout:0,receivedFlat:null,dualFlat:null};" +
+        " var originalEffective=buildDualPreviewEffectiveFlat,originalExpand=expandTemplate;" +
+        " var originalLayout=buildWatermarkLayout,originalDual=renderDualMonitorPreview,originalReadability=renderReadabilityPreview;" +
+        " buildDualPreviewEffectiveFlat=function(){counts.effectiveFlat++;return originalEffective.apply(null,arguments);};" +
+        " expandTemplate=function(){counts.expand++;return originalExpand.apply(null,arguments);};" +
+        " buildWatermarkLayout=function(){counts.layout++;return originalLayout.apply(null,arguments);};" +
+        " renderDualMonitorPreview=function(model){counts.dualFlat=model&&model.effectiveFlat;return originalDual.apply(null,arguments);};" +
+        " renderReadabilityPreview=function(flat){counts.receivedFlat=flat||null;return originalReadability.apply(null,arguments);};" +
+        " return counts;" +
+        "}," +
         "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null," +
         "refreshWatchStatus: typeof refreshWatchStatus === 'function' ? refreshWatchStatus : null," +
         "WORKSPACE_NAV: typeof WORKSPACE_NAV !== 'undefined' ? WORKSPACE_NAV : null," +
@@ -1313,6 +1324,132 @@ function ReadabilityPreview_UsesCandidateStyleWithoutMutation() {
     assert.ok(HTML.indexOf("GDI+") >= 0 && HTML.indexOf("像素") >= 0, "GDI+ non-pixel-equivalence disclaimer was lost");
     assert.ok(HTML.indexOf("getImageData") < 0 && HTML.indexOf("getDisplayMedia") < 0,
         "readability preview introduced a screen/pixel read API");
+}
+
+function setReadabilityCandidate(c, flat) {
+    c.api.applySmartWatermarkFlat(flat);
+    c.elements.f_dept.value = flat.dept;
+    c.elements.f_template.value = flat.template;
+    c.elements.f_time_format.value = flat.timeFormat;
+    c.elements.f_lineSpacing.value = String(flat.lineSpacing);
+    c.elements.f_opacity.value = String(flat.opacity);
+    c.elements.f_fontSize.value = String(flat.fontSize);
+    c.elements.f_fontFamily.value = flat.fontFamily;
+    c.elements.f_isBold.value = flat.isBold ? "1" : "0";
+    c.elements.f_colorRgb.value = flat.colorRgb;
+    c.elements.f_angle.value = String(flat.angle);
+    c.elements.f_spacingX.value = String(flat.spacingX);
+    c.elements.f_spacingY.value = String(flat.spacingY);
+    c.elements.f_tileX.value = String(flat.tileOffsetX);
+    c.elements.f_tileY.value = String(flat.tileOffsetY);
+    c.elements.f_adaptStrength.value = String(flat.adaptiveStrength);
+    c.elements.f_adaptive.value = flat.adaptiveColor === false ? "0" : "1";
+    c.elements.f_watermark_enabled.value = flat.watermarkEnabled === false ? "0" : "1";
+}
+
+function resetReadabilityCanvasOperations(c) {
+    var ids = ["readabilityBlackCanvas", "readabilityWhiteCanvas", "readabilityBlueCanvas"];
+    for (var i = 0; i < ids.length; i++) previewOperations(c, ids[i]).length = 0;
+}
+
+function assertReadabilityOffsetsUseDualVirtualPhase(name, flat) {
+    var c = createConsole();
+    setReadabilityCandidate(c, flat);
+    var dualModel = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs());
+    resetDualCanvasOperations(c);
+    c.api.renderDualMonitorPreview(dualModel);
+    var dualScale = c.elements.previewCanvas1.width / dualModel.monitors[0].bounds.width;
+    var dual1 = namedOperations(snapshotPreviewOperations(c, "previewCanvas1"), "translate");
+    var dual2 = namedOperations(snapshotPreviewOperations(c, "previewCanvas2"), "translate");
+    assert.ok(dual1.length > 0, name + ": dual reference rendered no tiles");
+    assert.strictEqual(dual2.length, dual1.length, name + ": dual reference tile counts differ");
+
+    c.api.renderReadabilityPreview(flat);
+    var ids = ["readabilityBlackCanvas", "readabilityWhiteCanvas", "readabilityBlueCanvas"];
+    for (var j = 0; j < ids.length; j++) {
+        var operations = snapshotPreviewOperations(c, ids[j]);
+        assert.ok(textOperations(operations, "fillText", "OFFSET").length > 0,
+            name + ": " + ids[j] + " was blank for a legal candidate offset");
+        var actual = namedOperations(operations, "translate");
+        assert.strictEqual(actual.length, dual1.length,
+            name + ": " + ids[j] + " density differs from the dual virtual grid");
+        var scale = c.elements[ids[j]].width / 3840;
+        for (var k = 0; k < actual.length; k++) {
+            var actualX = actual[k].args[0] / scale;
+            var actualY = actual[k].args[1] / scale;
+            assertClose(actualX, dual1[k].args[0] / dualScale,
+                name + ": " + ids[j] + " X phase differs from DISPLAY1 at tile " + k);
+            assertClose(actualY, dual1[k].args[1] / dualScale,
+                name + ": " + ids[j] + " Y phase differs from DISPLAY1 at tile " + k);
+            assertClose(actualX, dual2[k].args[0] / dualScale + 1920,
+                name + ": " + ids[j] + " X phase differs from DISPLAY2 at tile " + k);
+            assertClose(actualY, dual2[k].args[1] / dualScale,
+                name + ": " + ids[j] + " Y phase differs from DISPLAY2 at tile " + k);
+        }
+    }
+}
+
+function ReadabilityPreview_LargeXOffsetUsesDualVirtualPhase() {
+    assertReadabilityOffsetsUseDualVirtualPhase("large-x", dualPreviewFlat({
+        template: "OFFSET", opacity: 90, angle: 0, wmOutline: false,
+        spacingX: 120, spacingY: 240, tileOffsetX: 1000, tileOffsetY: 40
+    }));
+}
+
+function ReadabilityPreview_LargeYOffsetUsesDualVirtualPhase() {
+    assertReadabilityOffsetsUseDualVirtualPhase("large-y", dualPreviewFlat({
+        template: "OFFSET", opacity: 90, angle: 0, wmOutline: false,
+        spacingX: 380, spacingY: 240, tileOffsetX: -100, tileOffsetY: 400
+    }));
+}
+
+function ReadabilityPreview_ReusesEffectiveFlatAndSharedLayout() {
+    var c = createConsole();
+    requireFunction(c.api.instrumentReadabilityPreview, "instrumentReadabilityPreview");
+    var flat = dualPreviewFlat({ template: "REUSE", opacity: 90, angle: 0, wmOutline: false,
+        spacingX: 380, spacingY: 240, tileOffsetX: -100, tileOffsetY: 40 });
+    setReadabilityCandidate(c, flat);
+    var ids = ["readabilityBlackCanvas", "readabilityWhiteCanvas", "readabilityBlueCanvas"];
+    var explicitFlat = [];
+    var fallbackFlat = [];
+    var previewFlat = [];
+
+    c.api.renderReadabilityPreview(flat);
+    for (var i = 0; i < ids.length; i++) explicitFlat.push(snapshotPreviewOperations(c, ids[i]));
+    resetReadabilityCanvasOperations(c);
+    c.api.renderReadabilityPreview();
+    for (var j = 0; j < ids.length; j++) fallbackFlat.push(snapshotPreviewOperations(c, ids[j]));
+    resetReadabilityCanvasOperations(c);
+    c.context.renderPreview();
+    for (var k = 0; k < ids.length; k++) previewFlat.push(snapshotPreviewOperations(c, ids[k]));
+    for (var s = 0; s < ids.length; s++) {
+        assert.strictEqual(JSON.stringify(fallbackFlat[s]), JSON.stringify(explicitFlat[s]),
+            ids[s] + ": no-argument fallback changed explicit-flat output");
+        assert.strictEqual(JSON.stringify(previewFlat[s]), JSON.stringify(explicitFlat[s]),
+            ids[s] + ": renderPreview reuse changed output");
+    }
+
+    var counts = c.api.instrumentReadabilityPreview();
+    c.context.renderPreview();
+    var renderSummary = {
+        effectiveFlat: counts.effectiveFlat,
+        expand: counts.expand,
+        layout: counts.layout,
+        sameFlat: counts.receivedFlat === counts.dualFlat
+    };
+    assert.ok(counts.effectiveFlat === 1 && counts.expand === 3 && counts.layout === 3 &&
+        counts.receivedFlat === counts.dualFlat,
+        "renderPreview must build one candidate flat, pass model.effectiveFlat, and add only one expand/layout " +
+        "beyond the two dual monitors: " + JSON.stringify(renderSummary));
+
+    counts.effectiveFlat = 0;
+    counts.expand = 0;
+    counts.layout = 0;
+    c.api.renderReadabilityPreview();
+    var fallbackSummary = { effectiveFlat: counts.effectiveFlat, expand: counts.expand, layout: counts.layout };
+    assert.ok(counts.effectiveFlat === 1 && counts.expand === 1 && counts.layout === 1,
+        "no-argument rendering must fall back to one candidate build and share one expand/layout: " +
+        JSON.stringify(fallbackSummary));
 }
 
 function ZoomPreview_ReRendersWhileOpacityChanges() {
@@ -3910,6 +4047,9 @@ var TESTS = [
     { name: "ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge", run: ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge },
     { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality },
     { name: "ReadabilityPreview_UsesCandidateStyleWithoutMutation", run: ReadabilityPreview_UsesCandidateStyleWithoutMutation },
+    { name: "ReadabilityPreview_LargeXOffsetUsesDualVirtualPhase", run: ReadabilityPreview_LargeXOffsetUsesDualVirtualPhase },
+    { name: "ReadabilityPreview_LargeYOffsetUsesDualVirtualPhase", run: ReadabilityPreview_LargeYOffsetUsesDualVirtualPhase },
+    { name: "ReadabilityPreview_ReusesEffectiveFlatAndSharedLayout", run: ReadabilityPreview_ReusesEffectiveFlatAndSharedLayout },
     { name: "ZoomPreview_ReRendersWhileOpacityChanges", run: ZoomPreview_ReRendersWhileOpacityChanges },
     { name: "ConsoleDualPreview_PreviewKeepsPartialRgbEditing", run: ConsoleDualPreview_PreviewKeepsPartialRgbEditing },
     { name: "ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing", run: ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing },
