@@ -2866,6 +2866,73 @@ function Audit_FilterAndTickRejectSupersededResponses() {
     assertNewestAuditResult(c, fixture.shotId, "after stale tick failure");
     flushPendingEvidenceRequests(c);
     assert.strictEqual(c.pendingXHRCount(), 0, "auditTick/filter race left unexpected requests");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "stale audit error changed the latest nonempty workspace status");
+}
+
+function Audit_WorkspaceCollectionIgnoresSupersededEmptyAfterNewest() {
+    var fixture = auditRaceFixture();
+    var c = fixture.c;
+    c.api.auditTick();
+    c.elements.auditType.value = "shot_archived";
+    c.context.auditFilterChanged();
+    c.flushTimeouts();
+    var oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    var newIndex = pendingAuditTypeIndex(c, "shot_archived");
+    assert.ok(oldIndex >= 0 && newIndex >= 0, "audit collection race was not queued");
+
+    c.server.auditEvents = [fixture.newEvent];
+    assert.strictEqual(c.flushXHRAt(newIndex), true, "new nonempty response was not delivered first");
+    assertNewestAuditResult(c, fixture.shotId, "before stale empty");
+    oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    c.server.auditEvents = [];
+    assert.strictEqual(c.flushXHRAt(oldIndex), true, "stale empty response was not delivered last");
+    assertNewestAuditResult(c, fixture.shotId, "after stale empty");
+    flushPendingEvidenceRequests(c);
+    assert.strictEqual(c.pendingXHRCount(), 0);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "stale empty replaced the newest nonempty workspace collection");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") < 0,
+        "stale empty manufactured an empty workspace");
+}
+
+function Audit_WorkspaceCollectionIgnoresSupersededNonemptyAfterNewEmpty() {
+    var fixture = auditRaceFixture();
+    var c = fixture.c;
+    c.api.auditTick();
+    c.elements.auditType.value = "shot_archived";
+    c.context.auditFilterChanged();
+    c.flushTimeouts();
+    var oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    var newIndex = pendingAuditTypeIndex(c, "shot_archived");
+    assert.ok(oldIndex >= 0 && newIndex >= 0, "reverse audit collection race was not queued");
+
+    c.server.auditEvents = [];
+    assert.strictEqual(c.flushXHRAt(newIndex), true, "new empty response was not delivered first");
+    assert.strictEqual(c.api.auditState.cache.length, 0, "new empty result did not clear the table cache");
+    oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    c.server.auditEvents = [fixture.newEvent];
+    assert.strictEqual(c.flushXHRAt(oldIndex), true, "stale nonempty response was not delivered last");
+    assert.strictEqual(c.api.auditState.cache.length, 0, "stale nonempty response replaced the newest empty table");
+    assert.ok(c.elements.auditTableBody.innerHTML.indexOf("SHOT-NEWEST") < 0, "stale shot returned to the table");
+    flushPendingEvidenceRequests(c);
+    assert.strictEqual(c.pendingXHRCount(), 0);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "stale nonempty response replaced the newest empty workspace state");
+}
+
+function Audit_ParallelCollectionKeysAggregateIndependently() {
+    var c = createConsole({ deferredXHR: true });
+    activateAuditViewWithoutRefresh(c, "events");
+    c.server.auditEvents = [];
+    c.server.evidence = [{ shotId: "SHOT-NEWEST", fileId: "evidence-new", deviceId: "PC-HISTORY-01" }];
+    c.api.auditTick();
+    assert.strictEqual(c.pendingXHRCount(), 2, "audit and evidence requests were not queued together");
+    assert.ok(flushWorkspaceXHRPath(c, "/api/shots/evidence?"), "nonempty evidence response was not delivered");
+    assert.ok(flushWorkspaceXHRPath(c, "/api/audit/events?"), "empty audit response was not delivered");
+    assert.strictEqual(c.pendingXHRCount(), 0);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "empty auditEvents incorrectly masked nonempty evidence");
 }
 
 function Capture_VaultPollingAndEvidenceLinksSurviveMove() {
@@ -4690,6 +4757,9 @@ var TESTS = [
     { name: "Audit_ParentAndSubviewsShareOneNavigationEntry", run: Audit_ParentAndSubviewsShareOneNavigationEntry },
     { name: "Audit_PollingRunsOnlyForVisibleSubview", run: Audit_PollingRunsOnlyForVisibleSubview },
     { name: "Audit_FilterAndTickRejectSupersededResponses", run: Audit_FilterAndTickRejectSupersededResponses },
+    { name: "Audit_WorkspaceCollectionIgnoresSupersededEmptyAfterNewest", run: Audit_WorkspaceCollectionIgnoresSupersededEmptyAfterNewest },
+    { name: "Audit_WorkspaceCollectionIgnoresSupersededNonemptyAfterNewEmpty", run: Audit_WorkspaceCollectionIgnoresSupersededNonemptyAfterNewEmpty },
+    { name: "Audit_ParallelCollectionKeysAggregateIndependently", run: Audit_ParallelCollectionKeysAggregateIndependently },
     { name: "Capture_ShowShotsOnlyRejectsSupersededHistoryResponses", run: Capture_ShowShotsOnlyRejectsSupersededHistoryResponses },
     { name: "Capture_VaultPollingAndEvidenceLinksSurviveMove", run: Capture_VaultPollingAndEvidenceLinksSurviveMove },
     { name: "Capture_IndependentDispatchDoesNotIncludeWatermarkEdits", run: Capture_IndependentDispatchDoesNotIncludeWatermarkEdits },

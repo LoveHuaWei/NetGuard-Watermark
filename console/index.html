@@ -1836,6 +1836,7 @@ table.data tr:hover td { background: #f8fbff; }
   var auditViewState = { current: "events" };
   var workspaceStatusStates = {};
   var workspaceCycleSerial = 0;
+  var workspaceCollectionSerial = 0;
 
   function workspaceStatusLabel(workspace) {
     for (var i = 0; i < WORKSPACE_NAV.length; i++) if (WORKSPACE_NAV[i].id === workspace) return WORKSPACE_NAV[i].label;
@@ -1861,7 +1862,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (!workspaceStatusStates[workspace]) {
       workspaceStatusStates[workspace] = {
         cycle: 0, pending: 0, failed: false, offline: false, success: false,
-        sawCollection: false, nonEmptyCollection: false, collections: {}, kind: "loading"
+        sawCollection: false, nonEmptyCollection: false, collections: {}, collectionLatest: {}, kind: "loading"
       };
     }
     return workspaceStatusStates[workspace];
@@ -1931,9 +1932,16 @@ table.data tr:hover td { background: #f8fbff; }
     var workspace = workspaceStatusPath(path);
     if (!workspace) return null;
     var s = workspaceStateFor(workspace);
+    var collectionKey = workspaceCollectionKey(path);
+    var collectionSerial = 0;
+    if (collectionKey) {
+      if (!s.collectionLatest) s.collectionLatest = {};
+      collectionSerial = ++workspaceCollectionSerial;
+      s.collectionLatest[collectionKey] = collectionSerial;
+    }
     s.pending++;
     renderWorkspaceState(workspace);
-    return { workspace: workspace, cycle: s.cycle, path: path };
+    return { workspace: workspace, cycle: s.cycle, path: path, collectionKey: collectionKey, collectionSerial: collectionSerial };
   }
   function workspaceCollectionKey(path) {
     if (path.indexOf("/api/clients") === 0) return "clients";
@@ -1949,9 +1957,9 @@ table.data tr:hover td { background: #f8fbff; }
     if (path.indexOf("/api/shots?") === 0) return "shots";
     return null;
   }
-  function workspaceCollectionResult(path, data, s) {
-    var key = workspaceCollectionKey(path);
-    if (!key) return;
+  function workspaceCollectionResult(token, data, s) {
+    var key = token.collectionKey;
+    if (!key || s.collectionLatest[key] !== token.collectionSerial) return;
     var value = null;
     if (data && Object.prototype.toString.call(data.data) === "[object Array]") value = data.data;
     else if (key === "admins" && data && Object.prototype.toString.call(data.users) === "[object Array]") value = data.users;
@@ -1972,6 +1980,10 @@ table.data tr:hover td { background: #f8fbff; }
     var s = workspaceStateFor(token.workspace);
     if (s.cycle !== token.cycle) return;
     if (s.pending > 0) s.pending--;
+    if (token.collectionKey && s.collectionLatest[token.collectionKey] !== token.collectionSerial) {
+      renderWorkspaceState(token.workspace);
+      return;
+    }
     var failed = !!err || !data || (data && data.success === false);
     if (failed) {
       s.failed = true;
@@ -1979,7 +1991,7 @@ table.data tr:hover td { background: #f8fbff; }
       if (err === "timeout" || /HTTP 0|ERR_INTERNET|NetworkError|网络|离线/i.test(message)) s.offline = true;
     } else {
       s.success = true;
-      workspaceCollectionResult(token.path, data, s);
+      workspaceCollectionResult(token, data, s);
     }
     renderWorkspaceState(token.workspace);
   }
