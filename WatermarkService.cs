@@ -156,7 +156,7 @@ namespace NetGuard.Service
         protected override void OnStart(string[] args)
         {
             TryRegisterUninstallKey(); // v2.14: SYSTEM 权限下注册构建期固化卸载密钥
-            EnsureDataDirs();          // v2.28: 安装目录\data 下的截图/保管库/日志/备份
+            EnsureDataDirs();          // 机器 Vault/日志/备份；用户暂存由 Guard 自行创建
             ServiceLog.Write("=== NetGuardWatermarkService started (PID " + Process.GetCurrentProcess().Id + ") ===");
             _isRunning = true;
             // v3.5 Task 13 (spec 10.2): 立即评估一次 full-bundle 门控 (默认 Legacy;
@@ -231,7 +231,6 @@ namespace NetGuard.Service
         // ── v2.19 截图存证保管库 (SYSTEM 独占) ──
         private DateTime _lastVaultMove = DateTime.MinValue;
         private DateTime _lastVaultPrune = DateTime.MinValue;
-        private DateTime _lastStagingCheck = DateTime.MinValue; // v3.0.2: 暂存可写周期自愈
         private static int _vaultMaxMb = 512;
         private static int _vaultRetainDays = 90;   // v2.21: 保留天数, 超期自动删除
         private static bool _vaultAclOk = false;
@@ -239,10 +238,26 @@ namespace NetGuard.Service
         private DateTime _lastFetchPoll = DateTime.MinValue;
         private static DateTime _nextAutoShotSync = DateTime.MinValue;
         private DateTime _lastSelfHeal = DateTime.MinValue;
-        private static bool _legacyDataMigrated = false;   // v2.28: C: -> 安装目录 data 迁移只做一次
+        private static bool _legacyDataMigrated = false;   // 旧暂存/Vault 一次性迁入机器 Vault
         private static bool _forensicFetchOn = true;
         private static bool _shotAutoSyncOn = false;
         private static bool _backupAclOk = false;
+
+        // Explicit OS-boundary seams for the .NET 3.5 Guard test bundle. Production
+        // leaves these null; tests never call WTS, SHGetFolderPath or real evidence.
+        internal static Func<uint, IntPtr> QueryUserTokenOverride;
+        internal static Func<IntPtr, string> UserLocalAppDataOverride;
+        internal static Action<IntPtr> CloseUserTokenOverride;
+        internal static Func<uint[]> EnumerateUserSessionsOverride;
+        internal static Action<string, string> CopyFileOverride;
+        internal static Func<string, FileAttributes> FileAttributesOverride;
+        internal static Func<string, bool> EnsureVaultSecuredOverride;
+        internal static Action<string> DeleteSourceFileOverride;
+
+        private const int CsidlLocalAppData = 0x001c;
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHGetFolderPath(IntPtr hwndOwner, int nFolder,
+            IntPtr hToken, uint dwFlags, StringBuilder pszPath);
 
         /// <summary>
         /// v2.16 策略获取与持久化 (SYSTEM 服务专属职责):
@@ -360,15 +375,20 @@ namespace NetGuard.Service
 
         private static void EnsureDataDirs()
         {
+            EnsureDataDirs(NgStorage.InstallRoot(), NgStorage.VaultDir(), NgStorage.LogDir(), NgStorage.BackupDir());
+        }
+
+        internal static void EnsureDataDirs(string installRoot, string vaultDir, string logDir, string backupDir)
+        {
             try
             {
-                string root = NgStorage.InstallRoot();
-                if (string.IsNullOrEmpty(root)) return;
-                Directory.CreateDirectory(Path.Combine(root, "data"));
-                Directory.CreateDirectory(NgStorage.StagingDir());
-                Directory.CreateDirectory(NgStorage.VaultDir());
-                Directory.CreateDirectory(NgStorage.LogDir());
-                Directory.CreateDirectory(NgStorage.BackupDir());
+                if (string.IsNullOrEmpty(installRoot)) return;
+                Directory.CreateDirectory(Path.Combine(installRoot, "data"));
+                // Never create the process-local staging API result here: under SYSTEM
+                // that is systemprofile, not an interactive user's evidence directory.
+                Directory.CreateDirectory(vaultDir);
+                Directory.CreateDirectory(logDir);
+                Directory.CreateDirectory(backupDir);
             }
             catch (Exception ex) { try { ServiceLog.Write("[Storage] EnsureDataDirs: " + ex.Message); } catch { } }
         }
@@ -377,8 +397,7 @@ namespace NetGuard.Service
         {
             try
             {
-                // v2.28: 保管库随安装目录下沉 (<安装目录>\data\Vault),
-                // 安装器优先把安装目录放到 D: 等非系统盘, 截图密文不再默认写 C:。
+                // 机器保管库固定在 CommonApplicationData\NetGuard\Vault。
                 string v = NgStorage.VaultDir();
                 if (!string.IsNullOrEmpty(v)) return v;
             }
@@ -391,29 +410,95 @@ namespace NetGuard.Service
             catch { return ""; }
         }
 
-        private static string StagingDirPath()
+        internal static string GetUserStagingDir(uint sessionId)
         {
+            IntPtr token = IntPtr.Zero;
             try
             {
-                string s = NgStorage.StagingDir();
-                if (!string.IsNullOrEmpty(s)) return s;
+                if (QueryUserTokenOverride != null)
+                {
+                    token = QueryUserTokenOverride(sessionId);
+                }
+                else if (!SessionHelper.WTSQueryUserToken(sessionId, out token))
+                {
+                    return "";
+                }
+                if (token == IntPtr.Zero) return "";
+
+                string localAppData;
+                if (UserLocalAppDataOverride != null)
+                {
+                    localAppData = UserLocalAppDataOverride(token);
+                }
+                else
+                {
+                    StringBuilder path = new StringBuilder(260);
+                    int hr = SHGetFolderPath(IntPtr.Zero, CsidlLocalAppData, token, 0, path);
+                    localAppData = hr >= 0 ? path.ToString() : "";
+                }
+                if (string.IsNullOrEmpty(localAppData)) return "";
+                return NgStorage.StagingDirForUser(localAppData);
             }
-            catch { }
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screens");
+            catch { return ""; }
+            finally
+            {
+                if (token != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (CloseUserTokenOverride != null) CloseUserTokenOverride(token);
+                        else SessionHelper.CloseHandle(token);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static string[] EnumerateUserStagingDirs()
+        {
+            List<string> dirs = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            uint[] sessions;
+            try
+            {
+                sessions = EnumerateUserSessionsOverride != null
+                    ? EnumerateUserSessionsOverride() : EnumerateUserSessions();
+            }
+            catch { return new string[0]; }
+            if (sessions == null) return new string[0];
+            for (int i = 0; i < sessions.Length; i++)
+            {
+                try
+                {
+                    string dir = GetUserStagingDir(sessions[i]);
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    string full = Path.GetFullPath(dir).TrimEnd('\\', '/');
+                    if (seen.Add(full)) dirs.Add(full);
+                }
+                catch { /* a session without a resolvable profile is skipped */ }
+            }
+            return dirs.ToArray();
         }
 
         /// <summary>
-        /// v2.28: 一次性把旧版 C:\ProgramData\NetGuard\Vault、安装目录\screens
-        /// 和旧 backup 搬到新安装目录 data 下。升级到 D: 安装目录后, 用户不丢
-        /// 已有取证文件, 也不再持续写 C:。失败只记日志, 不阻塞服务。
+        /// 一次性把旧版安装目录暂存/Vault 与既有 ProgramData Vault 迁入机器 Vault。
+        /// 旧暂存已经是加密证据，不再经过 SERVICE 账户或任何用户暂存目录。
+        /// 失败只记日志, 不阻塞服务；ACL 未确认前保持迁移标记以便下轮重试。
         /// </summary>
         private static void MigrateLegacyDataOnce()
         {
             if (_legacyDataMigrated) return;
+            if (!TryEnsureVaultSecured(NgStorage.VaultDir())) return; // leave the latch clear for retry
             _legacyDataMigrated = true;
             try
             {
-                MoveNgsTree(NgStorage.LegacyStagingDir(), NgStorage.StagingDir(), "[Migrate] screens");
+                // Legacy staging is already evidence: migrate it straight into the
+                // machine vault, never through the SERVICE account's LocalApplicationData.
+                MoveNgsTree(NgStorage.LegacyStagingDir(), NgStorage.VaultDir(), "[Migrate] screens");
+                MoveNgsTree(NgStorage.LegacyInstallStagingDir(NgStorage.InstallRoot()),
+                    NgStorage.VaultDir(), "[Migrate] install screens");
+                MoveNgsTree(NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()),
+                    NgStorage.VaultDir(), "[Migrate] install vault");
                 MoveNgsTree(NgStorage.LegacyVaultDir(), NgStorage.VaultDir(), "[Migrate] vault");
 
                 string oldBak = "";
@@ -439,7 +524,11 @@ namespace NetGuard.Service
                     }
                 }
             }
-            catch (Exception ex) { try { ServiceLog.Write("[Migrate] legacy data: " + ex.Message); } catch { } }
+            catch (Exception ex)
+            {
+                _legacyDataMigrated = false;
+                try { ServiceLog.Write("[Migrate] legacy data: " + ex.Message); } catch { }
+            }
         }
 
         private static bool PathEquals(string a, string b)
@@ -488,19 +577,25 @@ namespace NetGuard.Service
         ///   2) 明确 SetOwner(SYSTEM) —— 实测证明: 若属主是某个普通用户 (例如用户
         ///      抢先建了该目录), 他能凭"属主可改 DACL"的规则夺回权限并删除, 加固
         ///      就形同虚设。SYSTEM 持有属主后, 普通用户再无任何抓手;
-        ///   3) \data\Vault: 断开继承, 仅 SYSTEM + Administrators 完全控制
+        ///   3) 机器 Vault: 断开继承, 仅 SYSTEM + Administrators 完全控制
         ///      => 普通用户不可读、不可写、不可删 (实测三项全部被拒);
-        ///   4) v2.29 起不再加固父目录 (data 根) —— v2.28 父目录下有用户要写的
-        ///      data\screens, 可继承的"Users 只读"会弄坏截图暂存; 改由
-        ///      EnsureStagingWritable 保证暂存可写, Vault 自身 DACL 保证不可删。
+        ///   4) 设置后回读 owner/DACL/继承保护，全部确认才允许证据搬入；
+        ///      服务不再给 systemprofile 或用户暂存目录授予 Users=Modify。
         /// 失败不阻断服务 (仅记录), 下一轮继续重试。
         /// </summary>
         private static void EnsureVaultSecured()
         {
+            TryEnsureVaultSecured(VaultDirPath());
+        }
+
+        private static bool TryEnsureVaultSecured(string vault)
+        {
             try
             {
-                string vault = VaultDirPath();
-                if (string.IsNullOrEmpty(vault)) return;
+                if (EnsureVaultSecuredOverride != null) return EnsureVaultSecuredOverride(vault);
+                if (_vaultAclOk) return true;
+                if (string.IsNullOrEmpty(vault)) return false;
+                _vaultAclOk = false;
                 if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
 
                 System.Security.Principal.SecurityIdentifier sidSystem =
@@ -511,16 +606,6 @@ namespace NetGuard.Service
                     System.Security.AccessControl.InheritanceFlags.ContainerInherit |
                     System.Security.AccessControl.InheritanceFlags.ObjectInherit;
 
-                // v2.29 修复: 不再加固父目录 (data 根)。
-                // v2.19 的布局里父目录是 C:\ProgramData\NetGuard (只有 Vault 和日志),
-                // 把"Users 只读"设为可继承没有副作用; v2.28 保管库迁到 <安装目录>\data
-                // 后, 父目录下还有 Guard 以用户身份写入的 data\screens —— 可继承的
-                // Users 只读 ACE 传播过去, 手工升级/ACL 丢失的机器上新截图会全部
-                // 写入失败。改为只加固 Vault 本身: 用户没有 Vault 的任何 ACE, 自然
-                // 也没有 DELETE, 删除/重命名保管库仍被拒绝; data 根由安装器负责。
-                EnsureStagingWritable();
-
-                // ── 保管库本体: 用户完全无权限 (不可读/不可写/不可删) ──
                 System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(vault);
                 sec.SetAccessRuleProtection(true, false);
                 ClearExplicitRules(sec);
@@ -530,20 +615,40 @@ namespace NetGuard.Service
                 sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
                     sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
                     System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                sec.SetOwner(sidSystem);   // 关键: 属主不是用户, 用户无法夺回
+                sec.SetOwner(sidSystem);
                 Directory.SetAccessControl(vault, sec);
 
-                if (!_vaultAclOk)
+                // Do not trust a successful setter alone: read back owner, inheritance
+                // protection and the exact explicit allow set before moving any evidence.
+                System.Security.AccessControl.DirectorySecurity verify = Directory.GetAccessControl(vault);
+                if (!verify.AreAccessRulesProtected) return false;
+                System.Security.Principal.SecurityIdentifier owner = verify.GetOwner(
+                    typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
+                if (owner == null || owner.Value != sidSystem.Value) return false;
+                int rules = 0;
+                foreach (System.Security.AccessControl.FileSystemAccessRule rule in
+                    verify.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
                 {
-                    _vaultAclOk = true;
-                    ServiceLog.Write("[Vault] protected store secured (owner=SYSTEM): " + vault +
-                                     " -- users cannot read, write or delete; administrators can export.");
+                    if (rule.AccessControlType != System.Security.AccessControl.AccessControlType.Allow
+                        || rule.FileSystemRights != System.Security.AccessControl.FileSystemRights.FullControl)
+                        return false;
+                    System.Security.Principal.SecurityIdentifier id = rule.IdentityReference
+                        as System.Security.Principal.SecurityIdentifier;
+                    if (id == null || (id.Value != sidSystem.Value && id.Value != sidAdmins.Value)) return false;
+                    rules++;
                 }
+                if (rules != 2) return false;
+                _vaultAclOk = true;
+                ServiceLog.Write("[Vault] protected store secured and verified (owner=SYSTEM): " + vault +
+                                 " -- users cannot read, write or delete; administrators can export.");
+                return true;
             }
             catch (Exception ex)
             {
-                ServiceLog.Write("[Vault] ACL setup FAILED (will retry): " + ex.Message +
-                                 " -- users may still be able to touch vault files until this succeeds");
+                _vaultAclOk = false;
+                try { ServiceLog.Write("[Vault] ACL setup/verification FAILED (will retry; collection paused): " + ex.Message); }
+                catch { }
+                return false;
             }
         }
 
@@ -559,72 +664,194 @@ namespace NetGuard.Service
                 sec.RemoveAccessRule(r);
         }
 
-        /// <summary>
-        /// v2.29: 确保暂存目录 data\screens 对 Users 可写 (显式 Modify ACE, 幂等)。
-        /// 正常安装由 install.cmd 的 icacls 授予; 这里兜底两类机器:
-        ///   1) 手工复制部署/升级、没跑过新版 install.cmd 的机器;
-        ///   2) 被 v2.28 的"可继承 Users 只读"父目录加固污染过的机器 —— 该继承
-        ///      ACE 与这里新加的显式 Allow 叠加, Users 恢复 Modify, 写入自愈。
-        /// Guard 以登录用户身份写暂存目录, 写不了 = 截图存证全部失败, 必须兜底。
-        /// </summary>
-        private static void EnsureStagingWritable()
+        internal static bool IsEvidenceRelativePath(string relativePath)
         {
-            try
-            {
-                string staging = StagingDirPath();
-                if (string.IsNullOrEmpty(staging)) return;
-                if (!Directory.Exists(staging)) Directory.CreateDirectory(staging);
-
-                System.Security.Principal.SecurityIdentifier sidUsers =
-                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
-
-                // 已有 Users 的 Allow 写权限 (显式或继承) 则不动 DACL, 避免每次启动改写安全描述符
-                try
-                {
-                    System.Security.AccessControl.DirectorySecurity chk = Directory.GetAccessControl(staging);
-                    foreach (System.Security.AccessControl.FileSystemAccessRule r in
-                             chk.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
-                    {
-                        if (r.AccessControlType != System.Security.AccessControl.AccessControlType.Allow) continue;
-                        if (!IdentityEquals(r.IdentityReference, sidUsers)) continue;
-                        if ((r.FileSystemRights & (System.Security.AccessControl.FileSystemRights.Write |
-                                                   System.Security.AccessControl.FileSystemRights.CreateFiles |
-                                                   System.Security.AccessControl.FileSystemRights.CreateDirectories |
-                                                   System.Security.AccessControl.FileSystemRights.Modify |
-                                                   System.Security.AccessControl.FileSystemRights.FullControl)) != 0)
-                            return; // 已可写
-                    }
-                }
-                catch { }
-
-                System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(staging);
-                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidUsers, System.Security.AccessControl.FileSystemRights.Modify,
-                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
-                    System.Security.AccessControl.InheritanceFlags.ObjectInherit,
-                    System.Security.AccessControl.PropagationFlags.None,
-                    System.Security.AccessControl.AccessControlType.Allow));
-                Directory.SetAccessControl(staging, sec);
-                ServiceLog.Write("[Storage] staging dir granted Users=Modify (self-heal): " + staging);
-            }
-            catch (Exception ex)
-            {
-                ServiceLog.Write("[Storage] EnsureStagingWritable failed: " + ex.Message);
-            }
+            string normalized;
+            return TryNormalizeEvidenceRelativePath(relativePath, out normalized);
         }
 
-        private static bool IdentityEquals(System.Security.Principal.IdentityReference id,
-                                           System.Security.Principal.SecurityIdentifier sid)
+        private static bool TryNormalizeEvidenceRelativePath(string relativePath, out string normalized)
+        {
+            normalized = "";
+            try
+            {
+                if (string.IsNullOrEmpty(relativePath) || relativePath != relativePath.Trim()) return false;
+                if (Path.IsPathRooted(relativePath)) return false;
+                if (relativePath[0] == '\\' || relativePath[0] == '/' || relativePath.IndexOf('/') >= 0) return false;
+                string candidate = relativePath;
+                if (candidate.IndexOf("..", StringComparison.Ordinal) >= 0
+                    || candidate.IndexOf(':') >= 0 || candidate.IndexOf('\0') >= 0) return false;
+                string[] parts = candidate.Split('\\');
+                if (parts.Length != 4) return false;
+                for (int i = 0; i < parts.Length; i++)
+                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
+                if (!IsDigits(parts[0], 4) || !IsDigits(parts[1], 2) || !IsDigits(parts[2], 2)) return false;
+                int year = DecimalValue(parts[0]);
+                int month = DecimalValue(parts[1]);
+                int day = DecimalValue(parts[2]);
+                if (year < 1 || month < 1 || month > 12 || day < 1 || day > DateTime.DaysInMonth(year, month))
+                    return false;
+                string name = parts[3];
+                if (name.Length <= 4 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+                if (!string.Equals(Path.GetExtension(name), ".ngs", StringComparison.OrdinalIgnoreCase)) return false;
+                normalized = parts[0] + "\\" + parts[1] + "\\" + parts[2] + "\\" + name;
+                return true;
+            }
+            catch { normalized = ""; return false; }
+        }
+
+        private static bool IsDigits(string value, int count)
+        {
+            if (value == null || value.Length != count) return false;
+            for (int i = 0; i < value.Length; i++) if (value[i] < '0' || value[i] > '9') return false;
+            return true;
+        }
+
+        private static int DecimalValue(string value)
+        {
+            int result = 0;
+            for (int i = 0; i < value.Length; i++) result = result * 10 + (value[i] - '0');
+            return result;
+        }
+
+        private static FileAttributes ReadFileAttributes(string path)
+        {
+            return FileAttributesOverride != null ? FileAttributesOverride(path) : File.GetAttributes(path);
+        }
+
+        private static bool IsReparsePoint(string path)
+        {
+            try { return (ReadFileAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return false; }
+        }
+
+        private static bool IsPathChainStable(string root, string candidate)
         {
             try
             {
-                System.Security.Principal.SecurityIdentifier s = id as System.Security.Principal.SecurityIdentifier;
-                if (s != null) return s.Value == sid.Value;
-                System.Security.Principal.SecurityIdentifier t = id.Translate(
-                    typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
-                return t != null && t.Value == sid.Value;
+                string fullRoot = Path.GetFullPath(root).TrimEnd('\\', '/');
+                string fullCandidate = Path.GetFullPath(candidate).TrimEnd('\\', '/');
+                if (!PathEquals(fullRoot, fullCandidate) && !IsPathWithinRoot(fullRoot, fullCandidate)) return false;
+                if ((ReadFileAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0) return false;
+                if (PathEquals(fullRoot, fullCandidate)) return true;
+                string relative = fullCandidate.Substring(fullRoot.Length).TrimStart('\\', '/');
+                string[] parts = relative.Split('\\');
+                string current = fullRoot;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
+                    current = Path.Combine(current, parts[i]);
+                    if ((ReadFileAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
+                }
+                return true;
             }
             catch { return false; }
+        }
+
+        private static bool IsPathWithinRoot(string root, string candidate)
+        {
+            try
+            {
+                string fullRoot = Path.GetFullPath(root).TrimEnd('\\', '/');
+                string fullCandidate = Path.GetFullPath(candidate);
+                string prefix = fullRoot + "\\";
+                return fullCandidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        private static bool TryFileDigest(string path, out long length, out string sha256)
+        {
+            length = 0;
+            sha256 = "";
+            try
+            {
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    length = stream.Length;
+                    using (System.Security.Cryptography.SHA256 sha =
+                        System.Security.Cryptography.SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(stream);
+                        StringBuilder text = new StringBuilder(hash.Length * 2);
+                        for (int i = 0; i < hash.Length; i++) text.Append(hash[i].ToString("x2"));
+                        sha256 = text.ToString();
+                    }
+                }
+                return true;
+            }
+            catch { length = 0; sha256 = ""; return false; }
+        }
+
+        private static bool SameFileContent(string left, string right)
+        {
+            long leftLength, rightLength;
+            string leftSha, rightSha;
+            return TryFileDigest(left, out leftLength, out leftSha)
+                && TryFileDigest(right, out rightLength, out rightSha)
+                && leftLength == rightLength
+                && string.Equals(leftSha, rightSha, StringComparison.Ordinal);
+        }
+
+        private static bool DeleteSourceIfVerified(string source, string destination, string sourceRoot)
+        {
+            try
+            {
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
+                if (IsReparsePoint(source) || IsReparsePoint(destination)) return false;
+                if (!SameFileContent(source, destination)) return false;
+                // Recheck the complete directory chain AFTER hashing as well as before it.
+                // A post-copy junction replacement therefore cannot authorize source deletion.
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
+                if (DeleteSourceFileOverride != null) DeleteSourceFileOverride(source);
+                else File.Delete(source);
+                return !File.Exists(source);
+            }
+            catch { return false; }
+        }
+
+        internal static bool CopyNgsVerified(string source, string destination)
+        {
+            return CopyNgsVerified(source, destination, null);
+        }
+
+        private static bool CopyNgsVerified(string source, string destination, string sourceRoot)
+        {
+            string temp = "";
+            try
+            {
+                if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(destination)) return false;
+                string src = Path.GetFullPath(source);
+                string dst = Path.GetFullPath(destination);
+                if (PathEquals(src, dst) || IsReparsePoint(src) || IsReparsePoint(dst)) return false;
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
+                string destDir = Path.GetDirectoryName(dst);
+                if (string.IsNullOrEmpty(destDir)) return false;
+                Directory.CreateDirectory(destDir);
+
+                if (File.Exists(dst)) return DeleteSourceIfVerified(src, dst, sourceRoot);
+
+                temp = Path.Combine(destDir, Path.GetFileName(dst) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+                if (CopyFileOverride != null) CopyFileOverride(src, temp);
+                else File.Copy(src, temp, false);
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
+                if (!SameFileContent(src, temp)) return false;
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
+
+                // A racing destination is never overwritten. Identical bytes allow source
+                // cleanup; different bytes preserve both files for a later retry/inspection.
+                if (File.Exists(dst)) return DeleteSourceIfVerified(src, dst, sourceRoot);
+                File.Move(temp, dst); // same-directory temporary file: atomic rename
+                temp = "";
+                // If source deletion fails, the verified destination remains. The next pass
+                // takes the existing-destination Duplicate path and retries source cleanup.
+                return DeleteSourceIfVerified(src, dst, sourceRoot);
+            }
+            catch { return false; }
+            finally
+            {
+                if (!string.IsNullOrEmpty(temp)) { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
+            }
         }
 
         /// <summary>
@@ -632,44 +859,113 @@ namespace NetGuard.Service
         /// 结构。搬入后文件属主即 SYSTEM 且位于 Users 无权限的目录 —— 从此刻起
         /// 普通用户无法删除或查看。暂存期只是几秒的过渡窗口。
         /// </summary>
+        private static bool TryPrepareVaultDirectory(string vaultRoot, string directory)
+        {
+            try
+            {
+                string root = Path.GetFullPath(vaultRoot).TrimEnd('\\', '/');
+                string target = Path.GetFullPath(directory).TrimEnd('\\', '/');
+                if (IsReparsePoint(root)) return false;
+                if (!PathEquals(root, target) && !IsPathWithinRoot(root, target)) return false;
+                Directory.CreateDirectory(root);
+                if (PathEquals(root, target)) return true;
+                string relative = target.Substring(root.Length).TrimStart('\\', '/');
+                string[] parts = relative.Split('\\');
+                string current = root;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
+                    current = Path.Combine(current, parts[i]);
+                    if (Directory.Exists(current))
+                    {
+                        if (IsReparsePoint(current)) return false;
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(current);
+                        if (IsReparsePoint(current)) return false;
+                    }
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
         private static void MoveStagedShots()
         {
             try
             {
-                string staging = StagingDirPath();
-                if (!Directory.Exists(staging)) return;
-                string[] files = Directory.GetFiles(staging, "*.ngs", SearchOption.AllDirectories);
-                if (files.Length == 0) return;
                 string vault = VaultDirPath();
                 if (string.IsNullOrEmpty(vault)) return;
-
-                int moved = 0;
-                string root = staging.TrimEnd('\\', '/');
-                for (int i = 0; i < files.Length; i++)
-                {
-                    try
-                    {
-                        string rel = files[i].Substring(root.Length).TrimStart('\\', '/');
-                        string dest = Path.Combine(vault, rel);
-                        string destDir = Path.GetDirectoryName(dest);
-                        if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
-                            Directory.CreateDirectory(destDir);
-                        if (File.Exists(dest)) { try { File.Delete(dest); } catch { } }
-                        File.Move(files[i], dest);   // 暂存与保管库同在安装目录 data 下, 同卷原子搬移
-                        moved++;
-                    }
-                    catch
-                    {
-                        // 单文件失败 (偶发占用): 留待下一轮, 不影响其它文件
-                    }
-                }
+                int moved = MoveStagedShots(vault);
                 if (moved > 0)
-                {
-                    ServiceLog.Write("[Vault] moved " + moved + " encrypted screenshot(s) from staging into protected store.");
-                    CleanEmptyDirs(staging);
-                }
+                    ServiceLog.Write("[Vault] moved " + moved + " encrypted screenshot(s) from per-user staging into protected store.");
             }
             catch (Exception ex) { ServiceLog.Write("[Vault] move failed: " + ex.Message); }
+        }
+
+        internal static int MoveStagedShots(string vaultDir)
+        {
+            if (string.IsNullOrEmpty(vaultDir)) return 0;
+            if (!TryEnsureVaultSecured(vaultDir)) return 0;
+            string[] stagingDirs = EnumerateUserStagingDirs();
+            int moved = 0;
+            for (int i = 0; i < stagingDirs.Length; i++)
+                moved += MoveStagedShotsFrom(stagingDirs[i], vaultDir);
+            return moved;
+        }
+
+        internal static int MoveStagedShotsFrom(string stagingDir, string vaultDir)
+        {
+            int moved = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(stagingDir) || string.IsNullOrEmpty(vaultDir)) return 0;
+                if (!Directory.Exists(stagingDir) || IsReparsePoint(stagingDir)) return 0;
+                string root = Path.GetFullPath(stagingDir).TrimEnd('\\', '/');
+                string vault = Path.GetFullPath(vaultDir).TrimEnd('\\', '/');
+                if (!TryPrepareVaultDirectory(vault, vault)) return 0;
+
+                Stack<string> pending = new Stack<string>();
+                pending.Push(root);
+                while (pending.Count > 0)
+                {
+                    string directory = pending.Pop();
+                    if (IsReparsePoint(directory)) continue;
+                    string[] files;
+                    try { files = Directory.GetFiles(directory, "*.ngs", SearchOption.TopDirectoryOnly); }
+                    catch { continue; }
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            if (IsReparsePoint(files[i])) continue;
+                            string source = Path.GetFullPath(files[i]);
+                            if (!IsPathWithinRoot(root, source)) continue;
+                            string relative = source.Substring(root.Length).TrimStart('\\', '/');
+                            string normalized;
+                            if (!TryNormalizeEvidenceRelativePath(relative, out normalized)) continue;
+                            string canonical = Path.GetFullPath(Path.Combine(root, normalized));
+                            if (!string.Equals(source, canonical, StringComparison.OrdinalIgnoreCase)) continue;
+                            string destination = Path.GetFullPath(Path.Combine(vault, normalized));
+                            if (!IsPathWithinRoot(vault, destination)) continue;
+                            if (!TryPrepareVaultDirectory(vault, Path.GetDirectoryName(destination))) continue;
+                            if (!IsPathChainStable(root, source)) continue;
+                            if (CopyNgsVerified(source, destination, root)) moved++;
+                        }
+                        catch { /* one busy/invalid file stays for the next pass */ }
+                    }
+
+                    string[] children;
+                    try { children = Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly); }
+                    catch { children = new string[0]; }
+                    for (int i = 0; i < children.Length; i++)
+                        if (!IsReparsePoint(children[i])) pending.Push(children[i]);
+                }
+                if (moved > 0) CleanEmptyDirs(root);
+            }
+            catch { }
+            return moved;
         }
 
         /// <summary>删除空目录 (暂存区搬空后残留的 年/月/日 结构)。</summary>
@@ -677,14 +973,30 @@ namespace NetGuard.Service
         {
             try
             {
-                string[] dirs = Directory.GetDirectories(root, "*", SearchOption.AllDirectories);
-                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-                for (int i = dirs.Length - 1; i >= 0; i--)   // 深的先删
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root) || IsReparsePoint(root)) return;
+                string fullRoot = Path.GetFullPath(root).TrimEnd('\\', '/');
+                List<string> visited = new List<string>();
+                Stack<string> pending = new Stack<string>();
+                pending.Push(fullRoot);
+                while (pending.Count > 0)
+                {
+                    string directory = pending.Pop();
+                    if (!IsPathChainStable(fullRoot, directory)) continue;
+                    visited.Add(directory);
+                    string[] children;
+                    try { children = Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly); }
+                    catch { continue; }
+                    for (int i = 0; i < children.Length; i++)
+                        if (!IsReparsePoint(children[i])) pending.Push(children[i]);
+                }
+                for (int i = visited.Count - 1; i >= 0; i--)
                 {
                     try
                     {
-                        if (Directory.GetFiles(dirs[i]).Length == 0 && Directory.GetDirectories(dirs[i]).Length == 0)
-                            Directory.Delete(dirs[i]);
+                        string directory = visited[i];
+                        if (PathEquals(fullRoot, directory) || !IsPathChainStable(fullRoot, directory)) continue;
+                        if (Directory.GetFiles(directory).Length == 0 && Directory.GetDirectories(directory).Length == 0)
+                            Directory.Delete(directory);
                     }
                     catch { }
                 }
@@ -1292,13 +1604,6 @@ namespace NetGuard.Service
             try
             {
                 if (!_vaultAclOk) EnsureVaultSecured();
-                // v3.0.2: 暂存可写性低频自愈 (每 10 分钟) —— EnsureVaultSecured 成功后
-                // 不再进入, 管理员事后重置 data\screens ACL 的机器也能被重新修复。
-                if ((DateTime.Now - _lastStagingCheck).TotalMinutes >= 10)
-                {
-                    _lastStagingCheck = DateTime.Now;
-                    EnsureStagingWritable();
-                }
                 if ((DateTime.Now - _lastVaultMove).TotalSeconds >= 3)
                 {
                     _lastVaultMove = DateTime.Now;

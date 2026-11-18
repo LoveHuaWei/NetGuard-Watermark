@@ -69,6 +69,14 @@ internal static class WatchV1GuardTests
             Storage_DefaultsUseUserStagingAndMachineVault));
         tests.Add(new TestEntry("Storage_UserModeVaultFallsBackToStagingWithoutService", "Storage",
             Storage_UserModeVaultFallsBackToStagingWithoutService));
+        tests.Add(new TestEntry("Storage_UserStagingResolverUsesTokenAndNeverSystemProfile", "Storage",
+            Storage_UserStagingResolverUsesTokenAndNeverSystemProfile));
+        tests.Add(new TestEntry("Storage_UserStagingDirsAreIsolatedAndDeduped", "Storage",
+            Storage_UserStagingDirsAreIsolatedAndDeduped));
+        tests.Add(new TestEntry("Storage_EvidenceRelativePathRejectsTraversalAndReparse", "Storage",
+            Storage_EvidenceRelativePathRejectsTraversalAndReparse));
+        tests.Add(new TestEntry("Storage_CopyNgsVerifiedPreservesConflictsAndRetries", "Storage",
+            Storage_CopyNgsVerifiedPreservesConflictsAndRetries));
         // Task 13 (Watch v1): the Guard/Overlay local consumers and the full-bundle gate.
         tests.Add(new TestEntry("Guard_WatchModeNeverStartsIndependentPolicyHttp", "Bundle", Guard_WatchModeNeverStartsIndependentPolicyHttp));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
@@ -349,6 +357,353 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Storage_UserModeVaultFallsBackToStagingWithoutService");
+    }
+
+    private static void ResetStorageServiceSeams()
+    {
+        WatermarkWindowsService.QueryUserTokenOverride = null;
+        WatermarkWindowsService.UserLocalAppDataOverride = null;
+        WatermarkWindowsService.CloseUserTokenOverride = null;
+        WatermarkWindowsService.EnumerateUserSessionsOverride = null;
+        WatermarkWindowsService.CopyFileOverride = null;
+        WatermarkWindowsService.FileAttributesOverride = null;
+        WatermarkWindowsService.EnsureVaultSecuredOverride = null;
+        WatermarkWindowsService.DeleteSourceFileOverride = null;
+    }
+
+    private static void CreateJunction(string link, string target)
+    {
+        System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo();
+        start.FileName = Environment.GetEnvironmentVariable("ComSpec");
+        if (string.IsNullOrEmpty(start.FileName)) start.FileName = "cmd.exe";
+        start.Arguments = "/c mklink /J \"" + link + "\" \"" + target + "\"";
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(start))
+        {
+            process.WaitForExit();
+            string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            Expect(process.ExitCode == 0, "could not create the temporary junction fixture: " + output);
+        }
+    }
+
+    private static void Storage_UserStagingResolverUsesTokenAndNeverSystemProfile()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-resolver-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        IntPtr tokenB = new IntPtr(0x1234);
+        IntPtr tokenNoProfile = new IntPtr(0x2345);
+        List<IntPtr> closed = new List<IntPtr>();
+        int resolverCalls = 0;
+        try
+        {
+            string localB = Path.Combine(root, "UserB-Local");
+            WatermarkWindowsService.QueryUserTokenOverride = delegate(uint sessionId)
+            {
+                if (sessionId == 7) return tokenB;
+                if (sessionId == 9) return tokenNoProfile;
+                return IntPtr.Zero;
+            };
+            WatermarkWindowsService.UserLocalAppDataOverride = delegate(IntPtr token)
+            {
+                resolverCalls++;
+                if (token == tokenB) return localB;
+                if (token == tokenNoProfile) return "";
+                return null;
+            };
+            WatermarkWindowsService.CloseUserTokenOverride = delegate(IntPtr token) { closed.Add(token); };
+
+            Expect(WatermarkWindowsService.GetUserStagingDir(7)
+                == localB + "\\NetGuard\\Evidence\\Staging",
+                "the session resolver did not map the WTS token to that user's LocalApplicationData");
+            Expect(resolverCalls == 1 && closed.Count == 1 && closed[0] == tokenB,
+                "the resolved user token was not closed exactly once");
+            Expect(WatermarkWindowsService.GetUserStagingDir(8) == "" && resolverCalls == 1,
+                "a token-query failure fell back to a process-local or constructed profile path");
+            Expect(WatermarkWindowsService.GetUserStagingDir(9) == ""
+                && resolverCalls == 2 && closed.Count == 2 && closed[1] == tokenNoProfile,
+                "a profile-resolution failure did not skip the session and close its token");
+
+            string vault = Path.Combine(root, "MachineVault");
+            string logs = Path.Combine(root, "Logs");
+            string backup = Path.Combine(root, "Backup");
+            WatermarkWindowsService.EnsureDataDirs(root, vault, logs, backup);
+            string systemStaging = Path.Combine(root,
+                "systemprofile\\AppData\\Local\\NetGuard\\Evidence\\Staging");
+            Expect(Directory.Exists(Path.Combine(root, "data")) && Directory.Exists(vault)
+                && Directory.Exists(logs) && Directory.Exists(backup),
+                "the service did not create its machine-scoped data directories");
+            Expect(!Directory.Exists(systemStaging),
+                "service directory setup created a systemprofile evidence staging directory");
+            string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"));
+            Expect(serviceSource.IndexOf("NgStorage.StagingDir()", StringComparison.Ordinal) < 0,
+                "the service still depends on process-local NgStorage.StagingDir()");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_UserStagingResolverUsesTokenAndNeverSystemProfile");
+    }
+
+    private static void Storage_UserStagingDirsAreIsolatedAndDeduped()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-sessions-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        int acquired = 0;
+        int closed = 0;
+        try
+        {
+            string localB = Path.Combine(root, "UserB");
+            string localBDifferentCase = Path.Combine(root, "uSERb");
+            string localC = Path.Combine(root, "UserC");
+            WatermarkWindowsService.EnumerateUserSessionsOverride = delegate
+            {
+                return new uint[] { 10, 11, 12, 13 }; // active/disconnected ids are supplied by the existing WTS enumerator
+            };
+            WatermarkWindowsService.QueryUserTokenOverride = delegate(uint sessionId)
+            {
+                if (sessionId == 13) return IntPtr.Zero; // no logged-on token: skip, never fall back to SYSTEM
+                acquired++;
+                return new IntPtr((int)sessionId);
+            };
+            WatermarkWindowsService.UserLocalAppDataOverride = delegate(IntPtr token)
+            {
+                int session = token.ToInt32();
+                if (session == 10) return localB;
+                if (session == 11) return localBDifferentCase;
+                if (session == 12) return localC;
+                return null;
+            };
+            WatermarkWindowsService.CloseUserTokenOverride = delegate(IntPtr token) { closed++; };
+
+            string stagingB = localB + "\\NetGuard\\Evidence\\Staging";
+            string stagingC = localC + "\\NetGuard\\Evidence\\Staging";
+            string[] dirs = WatermarkWindowsService.EnumerateUserStagingDirs();
+            Expect(dirs.Length == 2
+                && string.Equals(dirs[0], stagingB, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(dirs[1], stagingC, StringComparison.OrdinalIgnoreCase),
+                "B/C staging directories were not isolated, or a case-variant B path was not deduped");
+            Expect(acquired == 3 && closed == 3, "session enumeration leaked a user token");
+
+            Directory.CreateDirectory(Path.Combine(stagingB, "2026\\11\\19"));
+            Directory.CreateDirectory(Path.Combine(stagingC, "2026\\11\\19"));
+            File.WriteAllText(Path.Combine(stagingB, "2026\\11\\19\\B.ngs"), "encrypted-B");
+            File.WriteAllText(Path.Combine(stagingC, "2026\\11\\19\\C.ngs"), "encrypted-C");
+            string vault = Path.Combine(root, "MachineVault");
+            int aclChecks = 0;
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path)
+            {
+                aclChecks++;
+                return false;
+            };
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 0 && aclChecks == 1
+                && File.Exists(Path.Combine(stagingB, "2026\\11\\19\\B.ngs"))
+                && File.Exists(Path.Combine(stagingC, "2026\\11\\19\\C.ngs")),
+                "evidence was collected before machine-vault ACL hardening succeeded");
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path)
+            {
+                aclChecks++;
+                return true;
+            };
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 2 && aclChecks == 2,
+                "the ACL-failure retry did not collect evidence from BOTH real user staging directories");
+            Expect(File.Exists(Path.Combine(vault, "2026\\11\\19\\B.ngs"))
+                && File.Exists(Path.Combine(vault, "2026\\11\\19\\C.ngs")),
+                "B/C evidence did not reach the machine vault");
+            Expect(!File.Exists(Path.Combine(stagingB, "2026\\11\\19\\B.ngs"))
+                && !File.Exists(Path.Combine(stagingC, "2026\\11\\19\\C.ngs")),
+                "verified B/C source files were not removed after the vault move");
+            Expect(acquired == closed, "B/C collection leaked a user token");
+            Expect(!Directory.Exists(Path.Combine(root,
+                "systemprofile\\AppData\\Local\\NetGuard\\Evidence\\Staging")),
+                "B/C collection created or scanned a systemprofile staging directory");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_UserStagingDirsAreIsolatedAndDeduped");
+    }
+
+    private static void Storage_EvidenceRelativePathRejectsTraversalAndReparse()
+    {
+        Expect(WatermarkWindowsService.IsEvidenceRelativePath("2026\\11\\19\\NG_good.ngs"),
+            "a valid yyyy\\MM\\dd\\*.ngs relative path was rejected");
+        string[] invalid = new string[] {
+            "", "2026\\11\\19.txt", "2026\\11\\19\\file.txt", "2026\\11\\19\\.ngs",
+            "2026\\1\\19\\file.ngs", "2026\\02\\30\\file.ngs", "2026\\11\\19\\extra\\file.ngs",
+            "..\\2026\\11\\19\\file.ngs", "2026\\11\\..\\file.ngs",
+            "2026\\11\\19\\..\\file.ngs", "C:\\2026\\11\\19\\file.ngs",
+            "\\\\server\\share\\2026\\11\\19\\file.ngs", "\\2026\\11\\19\\file.ngs",
+            "2026/11/19/file.ngs", "2026\\11\\19\\file.ngs:stream"
+        };
+        for (int i = 0; i < invalid.Length; i++)
+            Expect(!WatermarkWindowsService.IsEvidenceRelativePath(invalid[i]),
+                "an unsafe or non-date evidence path was accepted: " + invalid[i]);
+
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-reparse-" + Guid.NewGuid().ToString("N"));
+        string junction = null;
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            string staging = Path.Combine(root, "Staging");
+            string vault = Path.Combine(root, "Vault");
+            string outside = Path.Combine(root, "Outside");
+            Directory.CreateDirectory(Path.Combine(staging, "2026\\11\\19"));
+            Directory.CreateDirectory(Path.Combine(staging, "2026\\11"));
+            Directory.CreateDirectory(Path.Combine(outside, "2026\\11\\19"));
+            File.WriteAllText(Path.Combine(staging, "2026\\11\\19\\good.ngs"), "good");
+            File.WriteAllText(Path.Combine(outside, "2026\\11\\19\\outside.ngs"), "outside");
+            junction = Path.Combine(staging, "2026\\11\\20");
+            CreateJunction(junction, Path.Combine(outside, "2026\\11\\19"));
+
+            Expect(WatermarkWindowsService.MoveStagedShotsFrom(staging, vault) == 1,
+                "the safe staging walk did not move exactly the one non-linked evidence file");
+            Expect(File.Exists(Path.Combine(vault, "2026\\11\\19\\good.ngs")),
+                "the ordinary evidence file was not moved before/after rejecting the junction");
+            Expect(File.Exists(Path.Combine(outside, "2026\\11\\19\\outside.ngs"))
+                && !File.Exists(Path.Combine(vault, "2026\\11\\20\\outside.ngs")),
+                "the staging walk followed a junction and collected an outside file");
+
+            // Simulate a directory swapped to a reparse point AFTER the temporary copy.
+            // The source must survive and the unverified destination must not be published.
+            string raceDay = Path.Combine(staging, "2026\\11\\21");
+            Directory.CreateDirectory(raceDay);
+            string raceSource = Path.Combine(raceDay, "race.ngs");
+            string raceDest = Path.Combine(vault, "2026\\11\\21\\race.ngs");
+            File.WriteAllText(raceSource, "race-source");
+            bool replaced = false;
+            WatermarkWindowsService.CopyFileOverride = delegate(string source, string temp)
+            {
+                File.Copy(source, temp, false);
+                replaced = true;
+            };
+            WatermarkWindowsService.FileAttributesOverride = delegate(string path)
+            {
+                if (replaced && string.Equals(path, raceDay, StringComparison.OrdinalIgnoreCase))
+                    return FileAttributes.Directory | FileAttributes.ReparsePoint;
+                return File.GetAttributes(path);
+            };
+            Expect(WatermarkWindowsService.MoveStagedShotsFrom(staging, vault) == 0
+                && File.Exists(raceSource) && !File.Exists(raceDest),
+                "a post-copy directory replacement was not rechecked before atomic publish/source deletion");
+            Expect(Directory.GetFiles(root, "*.tmp", SearchOption.AllDirectories).Length == 0,
+                "the reparse-race rejection left a temporary destination file");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            if (junction != null) { try { Directory.Delete(junction); } catch { } }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_EvidenceRelativePathRejectsTraversalAndReparse");
+    }
+
+    private static void Storage_CopyNgsVerifiedPreservesConflictsAndRetries()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-copy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            string conflictSource = Path.Combine(root, "conflict-source.ngs");
+            string conflictDest = Path.Combine(root, "conflict-dest.ngs");
+            File.WriteAllText(conflictSource, "new-content");
+            File.WriteAllText(conflictDest, "old-content");
+            Expect(!WatermarkWindowsService.CopyNgsVerified(conflictSource, conflictDest),
+                "a different-hash destination was overwritten or reported as a successful move");
+            Expect(File.ReadAllText(conflictSource) == "new-content"
+                && File.ReadAllText(conflictDest) == "old-content",
+                "a name conflict did not preserve BOTH source and destination bytes");
+
+            string sameSource = Path.Combine(root, "same-source.ngs");
+            string sameDest = Path.Combine(root, "same-dest.ngs");
+            File.WriteAllText(sameSource, "identical");
+            File.WriteAllText(sameDest, "identical");
+            Expect(WatermarkWindowsService.CopyNgsVerified(sameSource, sameDest)
+                && !File.Exists(sameSource) && File.ReadAllText(sameDest) == "identical",
+                "an identical existing destination did not allow safe source removal");
+
+            string retrySource = Path.Combine(root, "retry-source.ngs");
+            string retryDest = Path.Combine(root, "retry-dest.ngs");
+            byte[] expected = new byte[] { 1, 2, 3, 4, 5 };
+            File.WriteAllBytes(retrySource, expected);
+            int copyCalls = 0;
+            WatermarkWindowsService.CopyFileOverride = delegate(string source, string temp)
+            {
+                copyCalls++;
+                File.Copy(source, temp, false);
+                // Same length, different SHA256: verification MUST fail and preserve the source.
+                File.WriteAllBytes(temp, new byte[] { 9, 9, 9, 9, 9 });
+            };
+            Expect(!WatermarkWindowsService.CopyNgsVerified(retrySource, retryDest),
+                "a same-length corrupted temporary copy passed SHA256 verification");
+            Expect(copyCalls == 1 && File.Exists(retrySource) && !File.Exists(retryDest),
+                "an unverified copy deleted its source or published an unverified destination");
+            Expect(Directory.GetFiles(root, "*.tmp", SearchOption.AllDirectories).Length == 0,
+                "a failed verified copy left temporary files behind");
+
+            WatermarkWindowsService.CopyFileOverride = null;
+            Expect(WatermarkWindowsService.CopyNgsVerified(retrySource, retryDest),
+                "the retry after a verification failure did not succeed");
+            Expect(!File.Exists(retrySource) && File.Exists(retryDest),
+                "the verified retry did not atomically publish and then remove the source");
+            byte[] actual = File.ReadAllBytes(retryDest);
+            Expect(actual.Length == expected.Length && Hex(actual) == Hex(expected),
+                "the verified retry changed the evidence bytes");
+
+            string targetRaceSource = Path.Combine(root, "target-race-source.ngs");
+            string targetRaceDest = Path.Combine(root, "target-race-dest.ngs");
+            File.WriteAllText(targetRaceSource, "incoming-evidence");
+            WatermarkWindowsService.CopyFileOverride = delegate(string source, string temp)
+            {
+                File.Copy(source, temp, false);
+                File.WriteAllText(targetRaceDest, "racing-destination");
+            };
+            Expect(!WatermarkWindowsService.CopyNgsVerified(targetRaceSource, targetRaceDest)
+                && File.ReadAllText(targetRaceSource) == "incoming-evidence"
+                && File.ReadAllText(targetRaceDest) == "racing-destination",
+                "a destination created during copy was overwritten or caused source deletion");
+            WatermarkWindowsService.CopyFileOverride = null;
+
+            string deleteSource = Path.Combine(root, "delete-retry-source.ngs");
+            string deleteDest = Path.Combine(root, "delete-retry-dest.ngs");
+            File.WriteAllText(deleteSource, "delete-retry-evidence");
+            int deleteAttempts = 0;
+            WatermarkWindowsService.DeleteSourceFileOverride = delegate(string source)
+            {
+                deleteAttempts++;
+                throw new IOException("simulated source lock");
+            };
+            Expect(!WatermarkWindowsService.CopyNgsVerified(deleteSource, deleteDest)
+                && deleteAttempts == 1 && File.Exists(deleteSource) && File.Exists(deleteDest),
+                "an atomic-publish/source-delete failure did not preserve the source for retry");
+            WatermarkWindowsService.DeleteSourceFileOverride = null;
+            Expect(WatermarkWindowsService.CopyNgsVerified(deleteSource, deleteDest)
+                && !File.Exists(deleteSource) && File.Exists(deleteDest),
+                "the existing-destination retry did not recheck the hash and idempotently remove the source");
+            Expect(File.ReadAllText(deleteDest) == "delete-retry-evidence"
+                && Directory.GetFiles(root, "*.tmp", SearchOption.AllDirectories).Length == 0,
+                "the delete retry duplicated evidence or left temporary files");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_CopyNgsVerifiedPreservesConflictsAndRetries");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
