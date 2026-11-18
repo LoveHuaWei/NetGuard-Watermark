@@ -433,6 +433,8 @@ function createConsole(options) {
         "buildDualPreviewEffectiveFlat: typeof buildDualPreviewEffectiveFlat === 'function' ? buildDualPreviewEffectiveFlat : null," +
         "reorderDualMonitorPreview: typeof reorderDualMonitorPreview === 'function' ? reorderDualMonitorPreview : null," +
         "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
+        "buildReadabilityPreviewModel: typeof buildReadabilityPreviewModel === 'function' ? buildReadabilityPreviewModel : null," +
+        "renderReadabilityPreview: typeof renderReadabilityPreview === 'function' ? renderReadabilityPreview : null," +
         "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null," +
         "refreshWatchStatus: typeof refreshWatchStatus === 'function' ? refreshWatchStatus : null," +
         "WORKSPACE_NAV: typeof WORKSPACE_NAV !== 'undefined' ? WORKSPACE_NAV : null," +
@@ -1200,6 +1202,178 @@ function ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality() {
     assert.ok(HTML.indexOf("确定性策略可视化") >= 0 && HTML.indexOf("GDI+") >= 0 && HTML.indexOf("像素") >= 0,
         "visible deterministic-policy/GDI+ pixel-equality disclaimer is missing");
     assert.ok(HTML.indexOf("getImageData") < 0, "preview attempts to read browser pixels");
+}
+
+function ReadabilityPreview_UsesCandidateStyleWithoutMutation() {
+    var c = createConsole();
+    requireDualPreviewApi(c);
+    requireFunction(c.api.buildReadabilityPreviewModel, "buildReadabilityPreviewModel");
+    requireFunction(c.api.renderReadabilityPreview, "renderReadabilityPreview");
+
+    var flat = dualPreviewFlat({
+        template: "READABILITY",
+        opacity: 173,
+        colorRgb: "10,20,30",
+        adaptiveStrength: 37,
+        adaptiveColor: true,
+        wmOutline: true,
+        wmOutlineWidth: 0,
+        wmOutlineColorRgb: "",
+        wmOutlineAlpha: 0
+    });
+    var flatBytes = JSON.stringify(flat);
+    var model = c.api.buildReadabilityPreviewModel(flat);
+    assert.strictEqual(JSON.stringify(flat), flatBytes, "readability model mutated the candidate flat");
+    assert.strictEqual(model.scenes.length, 3, "readability model must contain exactly three scenes");
+    var expected = [
+        { canvas: "readabilityBlackCanvas", background: "black", luminance: 20 },
+        { canvas: "readabilityWhiteCanvas", background: "white", luminance: 220 },
+        { canvas: "readabilityBlueCanvas", background: "blue", luminance: 96 }
+    ];
+    for (var i = 0; i < expected.length; i++) {
+        assert.strictEqual(model.scenes[i].canvas, expected[i].canvas, "scene canvas/order changed at " + i);
+        assert.strictEqual(model.scenes[i].background, expected[i].background, "scene background changed at " + i);
+        assert.strictEqual(model.scenes[i].luminance, expected[i].luminance, "fixed luminance was normalized at " + i);
+        assert.deepStrictEqual(clone(model.scenes[i].ink), clone(c.api.mixPreviewInk(flat, expected[i].luminance)),
+            "scene ink did not use mixPreviewInk at " + i);
+        assert.notStrictEqual(model.scenes[i].flat, flat, "scene flat was not isolated at " + i);
+        assert.deepStrictEqual(clone(model.scenes[i].flat), flat, "scene lost candidate style at " + i);
+        assert.ok(!Object.prototype.hasOwnProperty.call(model.scenes[i], "bucket"), "readability scene gained dual-screen bucket semantics");
+    }
+    flat.colorRgb = "200,201,202";
+    assert.strictEqual(model.scenes[0].flat.colorRgb, "10,20,30", "readability model retained caller flat by reference");
+    flat.colorRgb = "10,20,30";
+
+    var changed = c.api.buildReadabilityPreviewModel(dualPreviewFlat({
+        template: "READABILITY",
+        opacity: 71,
+        colorRgb: "90,100,110",
+        adaptiveColor: false,
+        wmOutline: true,
+        wmOutlineWidth: 5,
+        wmOutlineColorRgb: "1,2,3",
+        wmOutlineAlpha: 144
+    }));
+    assert.notStrictEqual(JSON.stringify(changed), JSON.stringify(model), "candidate style did not change readability model output");
+
+    c.api.applySmartWatermarkFlat(flat);
+    c.elements.f_template.value = "READABILITY";
+    c.elements.f_opacity.value = "173";
+    c.elements.f_colorRgb.value = "10,20,30";
+    c.elements.f_adaptStrength.value = "37";
+    c.elements.f_adaptive.value = "1";
+    c.elements.f_fontSize.value = "29";
+    c.elements.f_fontFamily.value = "Dual Preview Font";
+    c.elements.f_angle.value = "0";
+    var requestsBefore = c.server.requests.length;
+    c.api.renderReadabilityPreview();
+    assert.strictEqual(c.server.requests.length, requestsBefore, "readability rendering issued a request");
+    var automaticScenes = [];
+    for (var j = 0; j < expected.length; j++) {
+        var canvasId = expected[j].canvas;
+        assert.ok(c.elements[canvasId], "missing readability canvas #" + canvasId);
+        var operations = snapshotPreviewOperations(c, canvasId);
+        automaticScenes.push(operations);
+        var fills = textOperations(operations, "fillText", "READABILITY");
+        var strokes = textOperations(operations, "strokeText", "READABILITY");
+        assert.ok(fills.length > 0, canvasId + " rendered no candidate text");
+        assert.strictEqual(strokes.length, fills.length * 2, canvasId + " did not use automatic two-color outline");
+        var ink = c.api.mixPreviewInk(c.api.buildDualPreviewEffectiveFlat(), expected[j].luminance);
+        assert.ok(hasSetOperation(operations, "fillStyle", "rgb(" + ink.r + "," + ink.g + "," + ink.b + ")"),
+            canvasId + " ignored candidate color/adaptive mixing");
+        assert.ok(hasSetOperation(operations, "globalAlpha", 173 / 255), canvasId + " ignored candidate opacity");
+        assert.ok(hasSetOperation(operations, "globalAlpha", 103 / 255), canvasId + " ignored automatic outline alpha");
+    }
+    assert.notStrictEqual(JSON.stringify(automaticScenes[0]), JSON.stringify(automaticScenes[1]),
+        "black and white candidate rendering was identical");
+
+    c.elements.f_opacity.value = "71";
+    c.elements.f_colorRgb.value = "90,100,110";
+    c.elements.f_adaptive.value = "0";
+    c.elements.f_wmOutlineWidth.value = "5";
+    c.elements.f_wmOutlineColorRgb.value = "1,2,3";
+    c.elements.f_wmOutlineAlpha.value = "144";
+    c.api.renderReadabilityPreview();
+    assert.strictEqual(c.server.requests.length, requestsBefore, "candidate readability rerender issued a request");
+    for (var k = 0; k < expected.length; k++) {
+        var customOps = snapshotPreviewOperations(c, expected[k].canvas).slice(automaticScenes[k].length);
+        var customFills = textOperations(customOps, "fillText", "READABILITY");
+        var customStrokes = textOperations(customOps, "strokeText", "READABILITY");
+        assert.ok(customFills.length > 0, expected[k].canvas + " rendered no changed candidate text");
+        assert.strictEqual(customStrokes.length, customFills.length, "custom outline did not draw exactly one stroke per fill");
+        assert.ok(hasSetOperation(customOps, "fillStyle", "rgb(90,100,110)"), "changed fixed color was not rendered");
+        assert.ok(hasSetOperation(customOps, "globalAlpha", 71 / 255), "changed opacity was not rendered");
+        assert.ok(hasSetOperation(customOps, "globalAlpha", 144 / 255), "custom outline alpha was not rendered");
+        assert.ok(hasSetOperation(customOps, "lineWidth", 5), "custom outline width was not rendered");
+        assert.ok(hasSetOperation(customOps, "strokeStyle", "rgba(1,2,3,1)"), "custom outline color was not rendered");
+    }
+    assert.strictEqual(JSON.stringify(flat), flatBytes, "readability rendering mutated the model input fixture");
+    assert.ok(HTML.indexOf("固定亮度模拟") >= 0 && HTML.indexOf("不读取真实屏幕") >= 0 && HTML.indexOf("不保证手机实拍") >= 0,
+        "visible fixed-luminance/no-screen-read/no-phone-capture-guarantee disclaimer is missing");
+    assert.ok(HTML.indexOf("GDI+") >= 0 && HTML.indexOf("像素") >= 0, "GDI+ non-pixel-equivalence disclaimer was lost");
+    assert.ok(HTML.indexOf("getImageData") < 0 && HTML.indexOf("getDisplayMedia") < 0,
+        "readability preview introduced a screen/pixel read API");
+}
+
+function ZoomPreview_ReRendersWhileOpacityChanges() {
+    var c = createConsole();
+    var mask = c.elements.previewZoomMask;
+    assert.ok(mask, "missing zoom mask");
+    assert.strictEqual(mask.style.display, undefined, "VM fixture no longer starts with an empty style object");
+    var zoomCalls = 0;
+    var originalZoom = c.context.renderZoomPreview;
+    c.context.renderZoomPreview = function () {
+        zoomCalls++;
+        originalZoom();
+    };
+
+    c.api.applySmartWatermarkFlat(dualPreviewFlat({ template: "ZOOM", opacity: 90 }));
+    c.elements.f_template.value = "ZOOM";
+    c.elements.f_opacity.value = "90";
+    var flat = c.api.buildDualPreviewEffectiveFlat();
+    var signatureBefore = c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs()).signature;
+    resetDualCanvasOperations(c);
+    c.context.onStyleChange();
+    var dualBefore = [
+        snapshotPreviewOperations(c, "previewCanvas1"),
+        snapshotPreviewOperations(c, "previewCanvas2")
+    ];
+    assert.strictEqual(zoomCalls, 0, "initial non-block mask caused a zoom redraw");
+    resetDualCanvasOperations(c);
+    c.context.onStyleChange();
+    assert.strictEqual(zoomCalls, 0, "empty/non-block mask was treated as open");
+    assert.strictEqual(c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs()).signature, signatureBefore,
+        "same-flat dual signature changed during style rendering");
+    assert.deepStrictEqual(snapshotPreviewOperations(c, "previewCanvas1"), dualBefore[0],
+        "same-flat DISPLAY1 golden operations changed");
+    assert.deepStrictEqual(snapshotPreviewOperations(c, "previewCanvas2"), dualBefore[1],
+        "same-flat DISPLAY2 golden operations changed");
+
+    mask.style.display = "none";
+    c.elements.f_opacity.value = "91";
+    c.context.onStyleChange();
+    assert.strictEqual(zoomCalls, 0, "explicitly closed zoom mask caused a redraw");
+    c.elements.f_opacity.value = "90";
+    c.context.openZoomPreview();
+    assert.strictEqual(zoomCalls, 1, "opening zoom did not draw exactly once");
+    c.elements.f_opacity.value = "92";
+    c.context.onStyleChange();
+    assert.strictEqual(zoomCalls, 2, "opacity change did not redraw the open zoom layer");
+    c.context.closeZoomPreview();
+    assert.strictEqual(zoomCalls, 2, "closing zoom caused an extra redraw");
+    c.elements.f_opacity.value = "93";
+    c.context.onStyleChange();
+    assert.strictEqual(zoomCalls, 2, "closed zoom layer redrew after an opacity change");
+    c.elements.f_opacity.value = "90";
+    resetDualCanvasOperations(c);
+    c.context.onStyleChange();
+    assert.strictEqual(zoomCalls, 2, "same-flat closed zoom verification caused a redraw");
+    assert.strictEqual(c.api.buildDualMonitorPreviewModel(flat, dualMonitorInputs()).signature, signatureBefore,
+        "same-flat dual signature changed after zoom lifecycle");
+    assert.deepStrictEqual(snapshotPreviewOperations(c, "previewCanvas1"), dualBefore[0],
+        "DISPLAY1 operations changed under the same flat across zoom lifecycle");
+    assert.deepStrictEqual(snapshotPreviewOperations(c, "previewCanvas2"), dualBefore[1],
+        "DISPLAY2 operations changed under the same flat across zoom lifecycle");
 }
 
 function ConsoleDualPreview_PreviewKeepsPartialRgbEditing() {
@@ -3735,6 +3909,8 @@ var TESTS = [
     { name: "ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat", run: ConsoleDualPreview_OutlineFontColorStrengthUseSameEffectiveFlat },
     { name: "ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge", run: ConsoleDualPreview_AdaptiveFalseDoesNotRebucketOrAlterBadge },
     { name: "ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality", run: ConsoleDualPreview_IsDeterministicAndDisclaimsGdiEquality },
+    { name: "ReadabilityPreview_UsesCandidateStyleWithoutMutation", run: ReadabilityPreview_UsesCandidateStyleWithoutMutation },
+    { name: "ZoomPreview_ReRendersWhileOpacityChanges", run: ZoomPreview_ReRendersWhileOpacityChanges },
     { name: "ConsoleDualPreview_PreviewKeepsPartialRgbEditing", run: ConsoleDualPreview_PreviewKeepsPartialRgbEditing },
     { name: "ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing", run: ConsoleDualPreview_PreviewKeepsMultiDigitNumericEditing },
     { name: "ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns", run: ConsoleDualPreview_ModernEditorRichMultilineUsesCanvasRuns },

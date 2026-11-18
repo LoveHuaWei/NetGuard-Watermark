@@ -278,6 +278,12 @@ table.data tr:hover td { background: #f8fbff; }
 .dual-monitor-state { margin: 6px 0 0; color: #d9e2ec; }
 .preview-note { margin-top: 10px; font-size: 12px; color: #6c7d91; }
 .preview-deterministic-note { margin-top: 8px; padding: 7px 9px; border-left: 3px solid #2456e6; background: #eef3fb; color: #4d6179; font-size: 12px; }
+.readability-preview-title { margin: 14px 0 7px; font-size: 13px; font-weight: 700; color: #334155; }
+.readability-preview-grid { display: table; width: 100%; table-layout: fixed; border-spacing: 8px 0; margin-left: -8px; }
+.readability-preview-scene { display: table-cell; width: 33%; vertical-align: top; }
+.readability-preview-scene canvas { display: block; width: 100%; height: auto; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+.readability-preview-label { margin: 0 0 4px; color: #607188; font-size: 12px; text-align: center; }
+.readability-preview-note { margin-top: 7px; color: #607188; font-size: 12px; }
 
 /* ── 部署页 ── */
 .steps { counter-reset: step; list-style: none; margin: 0; padding: 0; }
@@ -743,6 +749,22 @@ table.data tr:hover td { background: #f8fbff; }
       </div></div>
       <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
       <div class="preview-deterministic-note" id="previewDeterministicNote">确定性策略可视化：仅使用固定模拟样本，不读取真实浏览器屏幕像素；不声称与客户端 GDI+ 像素完全一致。</div>
+      <div class="readability-preview-title">黑白蓝可读性预览 · 当前候选样式</div>
+      <div class="readability-preview-grid">
+        <div class="readability-preview-scene">
+          <div class="readability-preview-label">黑 · 固定亮度 20</div>
+          <canvas id="readabilityBlackCanvas" width="360" height="180"></canvas>
+        </div>
+        <div class="readability-preview-scene">
+          <div class="readability-preview-label">白 · 固定亮度 220</div>
+          <canvas id="readabilityWhiteCanvas" width="360" height="180"></canvas>
+        </div>
+        <div class="readability-preview-scene">
+          <div class="readability-preview-label">蓝 · 固定亮度 96</div>
+          <canvas id="readabilityBlueCanvas" width="360" height="180"></canvas>
+        </div>
+      </div>
+      <div class="readability-preview-note" id="readabilityPreviewNote">固定亮度模拟，不读取真实屏幕、不保证手机实拍效果；候选透明度、混色与描边会同步作用于三个场景。</div>
     </div>
     </div>
 
@@ -2398,6 +2420,8 @@ table.data tr:hover td { background: #f8fbff; }
     var op = parseInt($("f_opacity").value, 10) || 0;
     $("f_opacityPct").innerHTML = "≈" + (Math.round(op / 255 * 1000) / 10) + "% 不透明";
     renderPreview();
+    var zoomMask = $("previewZoomMask");
+    if (zoomMask && zoomMask.style.display === "block") renderZoomPreview();
   };
 
   /* ── 预览渲染 (与客户端 GDI+ 逻辑一致) ── */
@@ -3825,6 +3849,28 @@ table.data tr:hover td { background: #f8fbff; }
     return mixPreviewInkChannels(flat, luminance, rgb.r, rgb.g, rgb.b);
   }
 
+  function buildReadabilityPreviewModel(flat) {
+    var source = flat || {};
+    var definitions = [
+      { canvas: "readabilityBlackCanvas", background: "black", luminance: 20 },
+      { canvas: "readabilityWhiteCanvas", background: "white", luminance: 220 },
+      { canvas: "readabilityBlueCanvas", background: "blue", luminance: 96 }
+    ];
+    var scenes = [];
+    for (var i = 0; i < definitions.length; i++) {
+      var copy = {}, key;
+      for (key in source) if (Object.prototype.hasOwnProperty.call(source, key)) copy[key] = source[key];
+      scenes.push({
+        canvas: definitions[i].canvas,
+        background: definitions[i].background,
+        luminance: definitions[i].luminance,
+        ink: mixPreviewInk(copy, definitions[i].luminance),
+        flat: copy
+      });
+    }
+    return { scenes: scenes };
+  }
+
   function buildDualPreviewEffectiveFlat() {
     var vw = buildSmartWatermarkFields(true);
     return {
@@ -4094,6 +4140,46 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
 
+  function renderReadabilityPreview() {
+    var model = buildReadabilityPreviewModel(buildDualPreviewEffectiveFlat());
+    for (var i = 0; i < model.scenes.length; i++) {
+      var scene = model.scenes[i], canvas = $(scene.canvas);
+      if (!canvas || !canvas.getContext) continue;
+      var ctx = canvas.getContext("2d"), W = canvas.width, H = canvas.height;
+      var flat = scene.flat;
+      ctx.clearRect(0, 0, W, H);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W, H);
+      ctx.clip();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = scene.background === "blue" ? "rgb(42,82,150)" :
+        "rgb(" + scene.luminance + "," + scene.luminance + "," + scene.luminance + ")";
+      ctx.fillRect(0, 0, W, H);
+      if (flat.watermarkEnabled !== false && flat.watermarkEnabled !== "0") {
+        var fontFamily = String(flat.fontFamily || "Microsoft YaHei");
+        var lineSpacing = Number(flat.lineSpacing);
+        if (!isFinite(lineSpacing) || lineSpacing <= 0) lineSpacing = 1.45;
+        var expanded = expandTemplate(String(flat.template || ""), new Date(2026, 0, 2, 3, 4, 5, 6),
+          flat.dept || "核心业务研发部", flat.timeFormat || DEFAULT_TIME_FORMAT, flat.templateIsHtml === true);
+        var text = (flat.templateIsHtml === true ? dualPreviewRichHtmlToLegacy(expanded) : expanded).split("\\n").join("\n");
+        var layout = buildWatermarkLayout(ctx, text, fontFamily, lineSpacing, flat.fontSize, flat.isBold);
+        var spacingX = Math.max(1, dualPreviewNumber(flat.spacingX, 380));
+        var spacingY = Math.max(1, dualPreviewNumber(flat.spacingY, 240));
+        var tileOx = dualPreviewNumber(flat.tileOffsetX, -100), tileOy = dualPreviewNumber(flat.tileOffsetY, 40);
+        var radians = dualPreviewNumber(flat.angle, -22) * Math.PI / 180;
+        var row = 0;
+        for (var y = 20 + tileOy; y < H + spacingY; y += spacingY) {
+          for (var x = (row % 2) * spacingX / 2 - spacingX + tileOx; x < W + spacingX; x += spacingX) {
+            drawDualPreviewBlock(ctx, layout, x, y, radians, flat, scene);
+          }
+          row++;
+        }
+      }
+      ctx.restore();
+    }
+  }
+
   window.renderPreview = function () {
     var model = buildDualMonitorPreviewModel(buildDualPreviewEffectiveFlat(), dualPreviewControlInputs());
     updateDualMonitorPreviewLabels(model);
@@ -4105,6 +4191,7 @@ table.data tr:hover td { background: #f8fbff; }
       " · 起始 " + flat.tileOffsetX + "," + flat.tileOffsetY + " · 自适应变色 " +
       (flat.adaptiveColor ? "开(强度 " + flat.adaptiveStrength + ")" : "关(固定填充)") +
       " · 枚举已" + (_dualPreviewOrderReversed ? "反转" : "恢复"));
+    renderReadabilityPreview();
   };
 
   /* ── 1280×640 放大预览：同一 run 布局/绘制，另模拟桌面与右上角标语 ── */
