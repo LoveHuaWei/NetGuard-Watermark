@@ -125,6 +125,15 @@ internal static class WatchV1GuardTests
         // Task 4 (Task 3 review Minor follow-up): the vault security ancestor chain check.
         tests.Add(new TestEntry("Storage_VaultSecuredRefusesJunctionAncestor", "Storage",
             Storage_VaultSecuredRefusesJunctionAncestor));
+        // Final review Critical/Important/Minor fixes.
+        tests.Add(new TestEntry("Storage_VaultSecurityIsRecheckedEveryRound", "Storage",
+            Storage_VaultSecurityIsRecheckedEveryRound));
+        tests.Add(new TestEntry("Storage_LegacyMigrationBacksOffAfterFailure", "Storage",
+            Storage_LegacyMigrationBacksOffAfterFailure));
+        tests.Add(new TestEntry("ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent", "Storage",
+            ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent));
+        tests.Add(new TestEntry("Install_ParentTakeoverAndNormStayAligned", "Install",
+            Install_ParentTakeoverAndNormStayAligned));
         return tests;
     }
 
@@ -348,6 +357,9 @@ internal static class WatchV1GuardTests
         string vault = Path.Combine(root, "MachineVault");
         string legacyInstall = Path.Combine(root, "LegacyInstallVault");
         string legacy = Path.Combine(root, "LegacyVault");
+        // Final review Important: the user-mode legacy install roots (data\screens first,
+        // then data\Vault) are the export fallback while staging has not been created yet.
+        string legacyInstallStaging = Path.Combine(root, "LegacyInstallScreens");
         Directory.CreateDirectory(root);
         TempDirs.Add(root);
         try
@@ -356,19 +368,29 @@ internal static class WatchV1GuardTests
             Directory.CreateDirectory(vault);
             Directory.CreateDirectory(legacyInstall);
             Directory.CreateDirectory(legacy);
-            Expect(ScreenVault.VaultPath(true, staging, vault, legacyInstall, legacy) == staging,
+            Directory.CreateDirectory(legacyInstallStaging);
+            Expect(ScreenVault.VaultPath(true, staging, vault, legacyInstall, legacy, legacyInstallStaging) == staging,
                 "a no-service user-mode export did not return the current user's staging directory");
 
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == vault,
+            // User mode, staging not generated yet: the legacy install staging root
+            // (old data\screens) is preferred, then the legacy install vault root.
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy, legacyInstallStaging) == legacyInstallStaging,
+                "user mode did not fall back to the legacy install data\\screens root before staging exists");
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy, null) == legacyInstall,
+                "user mode did not fall back to the legacy install data\\Vault root when staging/screens are absent");
+            Expect(ScreenVault.VaultPath(true, null, vault, null, legacy, null) == null,
+                "user mode invented a root when neither staging nor a legacy root exists");
+
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == vault,
                 "admin mode did not prefer the machine vault");
             Directory.Delete(vault, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == legacyInstall,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == legacyInstall,
                 "admin mode lost the legacy install\\data\\Vault fallback");
             Directory.Delete(legacyInstall, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == legacy,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == legacy,
                 "admin mode lost the existing legacy vault fallback");
             Directory.Delete(legacy, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == vault,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == vault,
                 "admin mode did not default to the machine vault when no vault directory exists yet");
         }
         finally
@@ -391,8 +413,33 @@ internal static class WatchV1GuardTests
         WatermarkWindowsService.DeleteSourceFileOverride = null;
         WatermarkWindowsService.SourcePinnedForDeleteOverride = null;
         WatermarkWindowsService.ClearMigrationSourcePathOverride = null;
+        // Final review seams: vault readback/path overrides and the migration clock.
+        // Existence-checked: during the RED phase these fields do not exist yet, and the
+        // unrelated storage tests must not cascade-fail inside their finally blocks.
+        SetFieldIfExists(typeof(WatermarkWindowsService), "VaultAclReadbackOverride", null);
+        SetFieldIfExists(typeof(WatermarkWindowsService), "VaultHardenOverride", null);
+        SetFieldIfExists(typeof(WatermarkWindowsService), "VaultDirPathOverride", null);
+        SetFieldIfExists(typeof(WatermarkWindowsService), "LegacyMigrationNowOverride", null);
+        SetFieldIfExists(typeof(WatermarkWindowsService), "_nextLegacyMigrationAttempt", DateTime.MinValue);
+        SetFieldIfExists(typeof(ScreenVault), "UserModeInstallOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "UserLegacyRootsOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "UserLegacyMarkerClearOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "StagingDirOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "NowOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "_userLegacyMerged", false);
+        SetFieldIfExists(typeof(ScreenVault), "_nextUserLegacyAttempt", DateTime.MinValue);
+        SetFieldIfExists(typeof(ScreenVault), "UserLegacyMergeScans", 0);
         SetField(typeof(WatermarkWindowsService), "_legacyDataMigrated", false);
         SetField(typeof(WatermarkWindowsService), "_vaultAclOk", false);
+    }
+
+    /// <summary>SetField that silently skips a not-yet-implemented (RED phase) field.</summary>
+    private static void SetFieldIfExists(Type type, string name, object value)
+    {
+        FieldInfo field = type.GetField(name,
+            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null) return;
+        field.SetValue(null, value);
     }
 
     private static void CreateJunction(string link, string target)
@@ -1277,7 +1324,11 @@ internal static class WatchV1GuardTests
             leafJunction = null;
 
             // (3) Control: with the chain clean the same call still creates the vault
-            // (the ancestor check must not become a blanket refusal).
+            // (the ancestor check must not become a blanket refusal). The owner/DACL
+            // read-back is seam-simulated OK so the non-elevated test process can pass
+            // the final-review parent takeover step.
+            WatermarkWindowsService.VaultAclCheckDelegate aclOk = delegate(string path) { return true; };
+            SetField(typeof(WatermarkWindowsService), "VaultAclReadbackOverride", aclOk);
             Invoke(typeof(WatermarkWindowsService), "TryEnsureVaultSecured", vault);
             Expect(Directory.Exists(vault),
                 "a clean vault path chain was refused (the ancestor check became a blanket no)");
@@ -1291,6 +1342,367 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Storage_VaultSecuredRefusesJunctionAncestor");
+    }
+
+    /// <summary>
+    /// Final review Critical: the vault security check is re-evaluated EVERY round -
+    /// no one-shot _vaultAclOk latch, the ProgramData\NetGuard parent is taken over
+    /// before the vault is created, and a vault replaced by a junction (or a
+    /// degraded owner/DACL read-back) after a previously secured round must refuse
+    /// collection AND pruning without touching the replaced location.
+    /// </summary>
+    private static void Storage_VaultSecurityIsRecheckedEveryRound()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"));
+        // (1) The one-shot latch fast-path must be gone; every entry re-verifies.
+        Expect(serviceSource.IndexOf("if (_vaultAclOk) return true;", StringComparison.Ordinal) < 0,
+            "TryEnsureVaultSecured still trusts the one-shot _vaultAclOk latch instead of re-verifying every round");
+        // (2) The parent takeover runs BEFORE the vault directory is created.
+        int parentTakeoverAt = serviceSource.IndexOf("if (!TrySecureVaultParent(vault))", StringComparison.Ordinal);
+        int vaultCreateAt = serviceSource.IndexOf("Directory.CreateDirectory(vault)", StringComparison.Ordinal);
+        Expect(parentTakeoverAt >= 0 && vaultCreateAt > parentTakeoverAt,
+            "the vault parent (ProgramData\\NetGuard) is not taken over before the vault directory is created");
+        // (3) Prune (deletion!), auto-sync upload and forensic fetch upload are all gated
+        // on the security check BEFORE they touch vault files.
+        string pruneSection = ScriptSection(serviceSource, "private static void PruneVault()", "private static void DeleteShotSyncMarker");
+        Expect(pruneSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal) >= 0
+            && pruneSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal)
+                < pruneSection.IndexOf("GetFiles(vault", StringComparison.Ordinal),
+            "PruneVault deletes vault files without the per-round security gate running first");
+        string syncSection = ScriptSection(serviceSource, "private void AutoShotSyncTick()", "private static string JsonEscLocal");
+        Expect(syncSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal) >= 0
+            && syncSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal)
+                < syncSection.IndexOf("FindNextUnsyncedShot", StringComparison.Ordinal),
+            "AutoShotSyncTick uploads vault files without the per-round security gate running first");
+        string fetchSection = ScriptSection(serviceSource, "private void ForensicFetchTick()", "private static string FindNextUnsyncedShot");
+        Expect(fetchSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal) >= 0
+            && fetchSection.IndexOf("TryEnsureVaultSecured", StringComparison.Ordinal)
+                < fetchSection.IndexOf("File.ReadAllBytes", StringComparison.Ordinal),
+            "ForensicFetchTick uploads vault files without the per-round security gate running first");
+
+        // (4) REAL directories: a secured round collects into the real vault, then a
+        // degraded owner/DACL read-back and a junction-replaced vault must both refuse.
+        string root = JunctionCapableRoot();
+        TempDirs.Add(root);
+        string vaultJunction = null;
+        try
+        {
+            ResetStorageServiceSeams();
+            string programData = Path.Combine(root, "ProgramData");
+            string netGuard = Path.Combine(programData, "NetGuard");
+            string vault = Path.Combine(netGuard, "Vault");
+            string attackerHome = Path.Combine(root, "AttackerHome");
+            Directory.CreateDirectory(programData);
+            Directory.CreateDirectory(attackerHome);
+            File.WriteAllText(Path.Combine(attackerHome, "attacker-marker.txt"), "attacker");
+            string staging = Path.Combine(root, "StagingUser");
+            Directory.CreateDirectory(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19"));
+            WatermarkWindowsService.EnumerateUserSessionsOverride = delegate { return new uint[] { 41 }; };
+            WatermarkWindowsService.QueryUserTokenOverride = delegate(uint sessionId) { return new IntPtr(41); };
+            WatermarkWindowsService.UserLocalAppDataOverride = delegate(IntPtr token) { return staging; };
+            WatermarkWindowsService.CloseUserTokenOverride = delegate(IntPtr token) { };
+            WatermarkWindowsService.VaultAclCheckDelegate aclOk = delegate(string path) { return true; };
+            SetField(typeof(WatermarkWindowsService), "VaultAclReadbackOverride", aclOk);
+
+            // Round 1: ACL read-back simulated OK, chain checks REAL - collection works.
+            string fileOne = Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_one.ngs");
+            File.WriteAllText(fileOne, "evidence-one");
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 1
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_one.ngs")) == "evidence-one",
+                "the secured round did not verified-collect the staged evidence into the vault");
+            Expect((bool)Field(typeof(WatermarkWindowsService), "_vaultAclOk"),
+                "the vault latch was not set by the secured round");
+
+            // Round 2: owner/DACL read-back degraded (owner changed) - the failing
+            // read-back must trigger a re-harden attempt (seam-counted; the real ACL
+            // write is delegated because a non-privileged process cannot set
+            // owner=SYSTEM and a partial real write would lock the fixture away) and
+            // the round must refuse collection, preserving the source.
+            WatermarkWindowsService.VaultAclCheckDelegate aclBad = delegate(string path) { return false; };
+            SetField(typeof(WatermarkWindowsService), "VaultAclReadbackOverride", aclBad);
+            int hardenAttempts = 0;
+            WatermarkWindowsService.VaultHardenDelegate hardenCount = delegate(string directory) { hardenAttempts++; };
+            SetField(typeof(WatermarkWindowsService), "VaultHardenOverride", hardenCount);
+            Directory.CreateDirectory(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19"));
+            string fileTwo = Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_two.ngs");
+            File.WriteAllText(fileTwo, "evidence-two");
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 0 && hardenAttempts == 1,
+                "a degraded owner/DACL read-back neither refused collection nor re-attempted the hardening");
+            Expect(File.ReadAllText(fileTwo) == "evidence-two",
+                "the degraded-owner round lost the staged source");
+            Expect(!(bool)Field(typeof(WatermarkWindowsService), "_vaultAclOk"),
+                "the vault latch survived an owner/DACL degradation");
+
+            // Round 3: secure again (latch true), collect the third file into the real
+            // vault - the round-2 source (refused earlier) collects as well. No further
+            // harden attempt may run while the read-back is healthy.
+            SetField(typeof(WatermarkWindowsService), "VaultAclReadbackOverride", aclOk);
+            Directory.CreateDirectory(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19"));
+            string fileThree = Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_three.ngs");
+            File.WriteAllText(fileThree, "evidence-three");
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 2 && hardenAttempts == 1,
+                "the re-secured round did not collect both staged files");
+            Expect(File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_two.ngs")) == "evidence-two"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_three.ngs")) == "evidence-three",
+                "the re-secured round changed the collected evidence bytes");
+            Expect((bool)Field(typeof(WatermarkWindowsService), "_vaultAclOk"),
+                "the re-secured round did not set the latch");
+
+            // Round 4: the vault is REPLACED by a junction while the latch is true - the
+            // next round must refuse collection AND pruning (no file may land in, be
+            // deleted from or be uploaded from the replaced location).
+            Directory.Delete(vault, true);
+            vaultJunction = vault;
+            CreateJunction(vaultJunction, attackerHome);
+            Directory.CreateDirectory(Path.Combine(
+                staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19"));
+            string fileFour = Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_four.ngs");
+            File.WriteAllText(fileFour, "evidence-four");
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 0,
+                "evidence was collected into a junction-replaced vault while the latch was still set");
+            Expect(File.ReadAllText(fileFour) == "evidence-four",
+                "the junction-replaced round lost the staged source");
+            Expect(!(bool)Field(typeof(WatermarkWindowsService), "_vaultAclOk"),
+                "the latch survived a junction replacement of the vault");
+
+            // Pruning refuses too: stale junk planted at the junction target survives.
+            string junkDay = Path.Combine(attackerHome, "Vault\\2020\\01\\01");
+            Directory.CreateDirectory(junkDay);
+            string junk = Path.Combine(junkDay, "NG_junk.ngs");
+            File.WriteAllText(junk, "attacker-junk");
+            File.SetLastWriteTime(junk, new DateTime(2020, 1, 1));
+            WatermarkWindowsService.VaultDirDelegate vaultDir = delegate { return vault; };
+            SetField(typeof(WatermarkWindowsService), "VaultDirPathOverride", vaultDir);
+            Invoke(typeof(WatermarkWindowsService), "PruneVault");
+            Expect(File.Exists(junk) && File.ReadAllText(junk) == "attacker-junk",
+                "PruneVault deleted or touched files at the junction-replaced vault target");
+            Expect(File.ReadAllText(Path.Combine(attackerHome, "attacker-marker.txt")) == "attacker",
+                "the attacker junction target was disturbed by the refused rounds");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            if (vaultJunction != null) { try { Directory.Delete(vaultJunction); } catch { } }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_VaultSecurityIsRecheckedEveryRound");
+    }
+
+    /// <summary>
+    /// Final review Minor: a permanently conflicting/locked legacy root is not
+    /// rescanned on every 2s maintenance tick - the retry backs off at least 60s
+    /// (no scan, no delete attempts, no log line) while full success still latches
+    /// immediately.
+    /// </summary>
+    private static void Storage_LegacyMigrationBacksOffAfterFailure()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-backoff-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            ResetStorageServiceSeams();
+            string vault = Path.Combine(root, "Vault");
+            string legacyScreens = Path.Combine(root, "LegacyInstall\\data\\screens");
+            Directory.CreateDirectory(Path.Combine(legacyScreens, "2026\\11\\19"));
+            File.WriteAllText(Path.Combine(legacyScreens, "2026\\11\\19\\NG_lock.ngs"), "locked-evidence");
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path) { return true; };
+            int cleared = 0;
+            WatermarkWindowsService.ClearMigrationSourcePathOverride = delegate { cleared++; };
+
+            DateTime fakeNow = new DateTime(2026, 11, 19, 12, 0, 0);
+            WatermarkWindowsService.NowDelegate clock = delegate { return fakeNow; };
+            SetField(typeof(WatermarkWindowsService), "LegacyMigrationNowOverride", clock);
+            int logBefore = CountServiceLogLine("[Migrate] legacy migration incomplete");
+            int deleteAttempts = 0;
+            WatermarkWindowsService.DeleteSourceFileOverride = delegate(string source)
+            {
+                deleteAttempts++;
+                throw new IOException("simulated locked source");
+            };
+
+            // Round 1 (locked source): fails, one delete attempt, backoff armed >= 60s.
+            object round1 = Invoke(typeof(WatermarkWindowsService), "TryCompleteLegacyMigrationWithBackoff",
+                vault, Path.Combine(root, "LegacyExe\\screens"), Path.Combine(root, "LegacyInstall"),
+                Path.Combine(root, "PrevInstall"), vault);
+            Expect(!(bool)round1 && deleteAttempts == 1,
+                "the locked legacy round did not fail after exactly one delete attempt");
+            object nextAt = Field(typeof(WatermarkWindowsService), "_nextLegacyMigrationAttempt");
+            Expect(((DateTime)nextAt - fakeNow).TotalSeconds >= 60,
+                "the legacy migration retry backoff is below 60 seconds");
+            Expect(CountServiceLogLine("[Migrate] legacy migration incomplete") == logBefore + 1,
+                "the failed legacy round did not log its backoff exactly once");
+
+            // Round 2 (same clock time): skipped entirely - no rescan, no delete attempt,
+            // no log line.
+            object round2 = Invoke(typeof(WatermarkWindowsService), "TryCompleteLegacyMigrationWithBackoff",
+                vault, Path.Combine(root, "LegacyExe\\screens"), Path.Combine(root, "LegacyInstall"),
+                Path.Combine(root, "PrevInstall"), vault);
+            Expect(!(bool)round2 && deleteAttempts == 1,
+                "the legacy migration rescanned before the >= 60s backoff elapsed");
+            Expect(CountServiceLogLine("[Migrate] legacy migration incomplete") == logBefore + 1,
+                "the backoff window logged the migration failure again");
+
+            // Round 3 (clock advanced, lock released): completes via the REAL armed
+            // delete-on-close path (no override); success latches immediately and
+            // clears the marker exactly once.
+            WatermarkWindowsService.DeleteSourceFileOverride = null;
+            fakeNow = fakeNow.AddSeconds(91);
+            object round3 = Invoke(typeof(WatermarkWindowsService), "TryCompleteLegacyMigrationWithBackoff",
+                vault, Path.Combine(root, "LegacyExe\\screens"), Path.Combine(root, "LegacyInstall"),
+                Path.Combine(root, "PrevInstall"), vault);
+            Expect((bool)round3 && deleteAttempts == 1 && cleared == 1,
+                "the post-backoff retry did not complete the migration and clear the marker once");
+            Expect(!File.Exists(Path.Combine(legacyScreens, "2026\\11\\19\\NG_lock.ngs"))
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_lock.ngs")) == "locked-evidence",
+                "the post-backoff retry did not verified-move the locked evidence into the vault");
+
+            // Round 4: the success latch is immediate - a further call is a no-op.
+            fakeNow = fakeNow.AddSeconds(91);
+            object round4 = Invoke(typeof(WatermarkWindowsService), "TryCompleteLegacyMigrationWithBackoff",
+                vault, Path.Combine(root, "LegacyExe\\screens"), Path.Combine(root, "LegacyInstall"),
+                Path.Combine(root, "PrevInstall"), vault);
+            Expect((bool)round4 && deleteAttempts == 1 && cleared == 1,
+                "the completed migration did not stay latched as an idempotent no-op");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_LegacyMigrationBacksOffAfterFailure");
+    }
+
+    /// <summary>Counts needle occurrences in the test-bundle service log (throttle checks).</summary>
+    private static int CountServiceLogLine(string needle)
+    {
+        try
+        {
+            string log = Path.Combine(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data\\logs"),
+                "service_log.txt");
+            if (!File.Exists(log)) return 0;
+            string text = File.ReadAllText(log);
+            int count = 0, at = 0;
+            while ((at = text.IndexOf(needle, at, StringComparison.Ordinal)) >= 0) { count++; at += needle.Length; }
+            return count;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// Final review Important: the user-mode legacy merge in ScreenVault merges old
+    /// data\screens + data\Vault evidence into the current user staging with the
+    /// SHARED verified-copy algorithm - admin mode never migrates, a hash conflict
+    /// preserves both files and keeps the HKCU marker, retries back off (no rescan
+    /// within 60s), full success clears the marker exactly once and the merge stays
+    /// an idempotent no-op afterwards. No real HKCU is touched (seam overrides).
+    /// </summary>
+    private static void ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent()
+    {
+        string root = JunctionCapableRoot();
+        TempDirs.Add(root);
+        try
+        {
+            ResetStorageServiceSeams();
+            string staging = Path.Combine(root, "StagingUser\\NetGuard\\Evidence\\Staging");
+            string legacyRoot = Path.Combine(root, "OldUserInstall");
+            string legacyScreens = Path.Combine(legacyRoot, "data\\screens");
+            string legacyVault = Path.Combine(legacyRoot, "data\\Vault");
+            Directory.CreateDirectory(Path.Combine(legacyScreens, "2026\\11\\18"));
+            Directory.CreateDirectory(Path.Combine(legacyVault, "2026\\11\\17"));
+            Directory.CreateDirectory(Path.Combine(legacyScreens, "2026\\1\\8"));
+            string legacyA = Path.Combine(legacyScreens, "2026\\11\\18\\NG_a.ngs");
+            string legacyB = Path.Combine(legacyVault, "2026\\11\\17\\NG_b.ngs");
+            string junk = Path.Combine(legacyScreens, "2026\\1\\8\\junk.ngs");
+            File.WriteAllText(legacyA, "a-evidence");
+            File.WriteAllText(legacyB, "b-evidence");
+            File.WriteAllText(junk, "junk");
+            // A pre-existing conflicting staging copy blocks the full success.
+            string stagingA = Path.Combine(staging, "2026\\11\\18\\NG_a.ngs");
+            Directory.CreateDirectory(Path.GetDirectoryName(stagingA));
+            File.WriteAllText(stagingA, "different-content");
+
+            ScreenVault.StagingDirDelegate stagingDir = delegate { return staging; };
+            SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
+            ScreenVault.UserLegacyRootsDelegate roots = delegate { return new string[] { legacyRoot }; };
+            SetField(typeof(ScreenVault), "UserLegacyRootsOverride", roots);
+            int markerCleared = 0;
+            ScreenVault.UserLegacyMarkerClearedDelegate markerClear = delegate { markerCleared++; };
+            SetField(typeof(ScreenVault), "UserLegacyMarkerClearOverride", markerClear);
+            DateTime fakeNow = new DateTime(2026, 11, 19, 12, 0, 0);
+            ScreenVault.NowDelegate clock = delegate { return fakeNow; };
+            SetField(typeof(ScreenVault), "NowOverride", clock);
+
+            // (1) Admin mode never migrates (the SYSTEM service owns it there).
+            ScreenVault.UserModeCheckDelegate userModeFalse = delegate { return false; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", userModeFalse);
+            Invoke(typeof(ScreenVault), "RunUserLegacyMigration");
+            Expect(File.ReadAllText(legacyA) == "a-evidence" && File.ReadAllText(legacyB) == "b-evidence"
+                && markerCleared == 0 && (int)Field(typeof(ScreenVault), "UserLegacyMergeScans") == 0,
+                "an admin-mode process ran the user legacy merge");
+            Expect((bool)Field(typeof(ScreenVault), "_userLegacyMerged"),
+                "the admin-mode skip did not latch the user merge as done");
+
+            // (2) User mode, first round: the conflict blocks full success; the
+            // conflict-free file is verified-moved, junk stays, marker kept.
+            ScreenVault.UserModeCheckDelegate userModeTrue = delegate { return true; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", userModeTrue);
+            SetField(typeof(ScreenVault), "_userLegacyMerged", false);
+            bool round1 = (bool)Invoke(typeof(ScreenVault), "TryMergeUserLegacyEvidence");
+            Expect(!round1, "a user legacy round with a hash conflict reported complete success");
+            Expect(File.ReadAllText(stagingA) == "different-content"
+                && File.ReadAllText(legacyA) == "a-evidence",
+                "the conflicting pair was not BOTH preserved (no overwrite, no source loss)");
+            Expect(File.ReadAllText(Path.Combine(staging, "2026\\11\\17\\NG_b.ngs")) == "b-evidence"
+                && !File.Exists(legacyB),
+                "the conflict-free legacy vault file was not verified-moved into staging");
+            Expect(File.ReadAllText(junk) == "junk",
+                "non-evidence junk was moved or deleted instead of staying in place");
+            Expect(markerCleared == 0,
+                "the HKCU marker was cleared before the user merge fully succeeded");
+
+            // (3) The loop entry arms a >= 60s backoff; an immediate retry skips the scan.
+            Invoke(typeof(ScreenVault), "RunUserLegacyMigration");
+            int scansAfterFirst = (int)Field(typeof(ScreenVault), "UserLegacyMergeScans");
+            Expect(scansAfterFirst == 1, "the user legacy loop scanned more than once per attempt");
+            object nextAt = Field(typeof(ScreenVault), "_nextUserLegacyAttempt");
+            Expect(((DateTime)nextAt - fakeNow).TotalSeconds >= 60,
+                "the user legacy merge retry backoff is below 60 seconds");
+            Invoke(typeof(ScreenVault), "RunUserLegacyMigration");
+            Expect((int)Field(typeof(ScreenVault), "UserLegacyMergeScans") == scansAfterFirst,
+                "the user legacy merge rescanned before the backoff elapsed");
+
+            // (4) Conflict resolved; after the backoff the retry completes and clears the
+            // marker exactly once; the identical duplicate source is cleaned up.
+            File.WriteAllText(stagingA, "a-evidence");
+            fakeNow = fakeNow.AddSeconds(91);
+            Invoke(typeof(ScreenVault), "RunUserLegacyMigration");
+            Expect((int)Field(typeof(ScreenVault), "UserLegacyMergeScans") == scansAfterFirst + 1,
+                "the post-backoff user legacy retry did not scan exactly once");
+            Expect(markerCleared == 1 && !File.Exists(legacyA),
+                "the resolved retry did not complete, clear the marker once and clean the duplicate source");
+            Expect(File.ReadAllText(Path.Combine(staging, "2026\\11\\18\\NG_a.ngs")) == "a-evidence"
+                && File.ReadAllText(Path.Combine(staging, "2026\\11\\17\\NG_b.ngs")) == "b-evidence",
+                "the merged staging evidence changed content");
+            Expect(Directory.Exists(legacyScreens) && File.Exists(junk),
+                "the legacy root was recursively deleted instead of only moving evidence files");
+
+            // (5) The merge latch: a further loop pass is an idempotent no-op.
+            fakeNow = fakeNow.AddSeconds(91);
+            Invoke(typeof(ScreenVault), "RunUserLegacyMigration");
+            Expect((int)Field(typeof(ScreenVault), "UserLegacyMergeScans") == scansAfterFirst + 1
+                && markerCleared == 1,
+                "the completed user legacy merge did not stay latched as an idempotent no-op");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
@@ -2902,8 +3314,13 @@ internal static class WatchV1GuardTests
             "reg add \"HKLM\\SOFTWARE\\NetGuard\" /v MigrationSourcePath /t REG_SZ /d \"!MIG_SRC!\" /f /reg:32 >nul 2>&1",
             StringComparison.Ordinal) >= 0,
             "the 32-bit view MigrationSourcePath write is missing");
-        Expect(body.IndexOf("if /i not \"!MIG_SRC!\"==\"!DEST!\"", StringComparison.Ordinal) >= 0,
-            "the migration source is recorded without comparing it against the new DEST");
+        // Final review Minor: both sides of the comparison are trailing-backslash
+        // normalized (MIG_DEST), so a same-root path with a trailing slash does not
+        // produce a redundant MigrationSourcePath entry.
+        Expect(body.IndexOf("set \"MIG_DEST=!DEST!\"", StringComparison.Ordinal) >= 0
+            && body.IndexOf("if \"!MIG_DEST:~-1!\"==\"\\\" set \"MIG_DEST=!MIG_DEST:~0,-1!\"", StringComparison.Ordinal) >= 0
+            && body.IndexOf("if /i not \"!MIG_SRC!\"==\"!MIG_DEST!\"", StringComparison.Ordinal) >= 0,
+            "the migration source comparison does not normalize both sides via MIG_DEST");
 
         // The installer NEVER clears the marker (only the service does after full success):
         // every MigrationSourcePath line must be a comment or one of the reg add writes.
@@ -2923,6 +3340,53 @@ internal static class WatchV1GuardTests
         Expect(userBody.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v MigrationSourcePath", StringComparison.Ordinal) >= 0,
             "the user-mode install does not record its old root as HKCU MigrationSourcePath");
         Console.WriteLine("PASS Install_PreviousRootSavedForMigrationAndNoDefaultD");
+    }
+
+    /// <summary>
+    /// Final review Critical/Minor (installer side): install.cmd takes ownership of
+    /// ProgramData\NetGuard and hardens it BEFORE creating the vault, aborting
+    /// (never starting the service or the evidence move) when the takeover fails or
+    /// a reparse point is detected; uninstall.cmd prints the MigrationSourcePath
+    /// old root before deleting the HKLM NetGuard key so leftovers stay locatable.
+    /// </summary>
+    private static void Install_ParentTakeoverAndNormStayAligned()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string body = StripComments(ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK"));
+
+        // The ProgramData\NetGuard parent takeover: ownership + inheritance cut +
+        // SYSTEM/Administrators only, and it precedes the vault hardening.
+        string parentTakeowner = "icacls \"%ALLUSERSPROFILE%\\NetGuard\" /setowner *S-1-5-18";
+        string parentGrant = "icacls \"%ALLUSERSPROFILE%\\NetGuard\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F";
+        string vaultGrant = "icacls \"!MACHVAULT!\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F";
+        int takeownerAt = body.IndexOf(parentTakeowner, StringComparison.Ordinal);
+        int parentGrantAt = body.IndexOf(parentGrant, StringComparison.Ordinal);
+        int vaultGrantAt = body.IndexOf(vaultGrant, StringComparison.Ordinal);
+        Expect(takeownerAt >= 0 && parentGrantAt >= 0,
+            "install.cmd does not take ownership of and harden %ALLUSERSPROFILE%\\NetGuard before the machine vault");
+        Expect(vaultGrantAt > parentGrantAt,
+            "the machine vault is hardened before the ProgramData\\NetGuard parent takeover");
+        // A failing takeover (or a detected reparse point) aborts BEFORE the service is
+        // created/started: no move, evidence stays staged.
+        int abortAt = body.IndexOf("goto :VAULT_ACL_FAILED", StringComparison.Ordinal);
+        int serviceStartAt = body.IndexOf("sc start \"!NG_SVCNAME!\"", StringComparison.Ordinal);
+        Expect(abortAt >= 0 && serviceStartAt > abortAt
+            && body.IndexOf(":VAULT_ACL_FAILED", StringComparison.Ordinal) >= 0,
+            "a failing vault parent takeover does not abort before the service starts");
+        Expect(body.IndexOf("if \"!VAULT_SKIP!\"==\"1\" goto :VAULT_ACL_FAILED", StringComparison.Ordinal) >= 0,
+            "a detected reparse point at the vault path no longer aborts the install");
+        int exitAt = body.IndexOf("exit /b 11", abortAt, StringComparison.Ordinal);
+        Expect(exitAt >= 0 && exitAt < body.IndexOf("echo [2/7]", StringComparison.Ordinal),
+            "the vault takeover failure does not abort at the directory step with exit code 11");
+
+        // uninstall.cmd prints the MigrationSourcePath old root BEFORE deleting the
+        // HKLM NetGuard key (leftover evidence stays locatable after the uninstall).
+        string uninstall = ReadScript(RepoFile("templates\\uninstall.cmd"));
+        int queryAt = uninstall.IndexOf("reg query \"HKLM\\SOFTWARE\\NetGuard\" /v MigrationSourcePath", StringComparison.Ordinal);
+        int keyDeleteAt = uninstall.IndexOf("reg delete \"HKLM\\SOFTWARE\\NetGuard\" /f", StringComparison.Ordinal);
+        Expect(queryAt >= 0 && keyDeleteAt > queryAt,
+            "uninstall.cmd deletes the HKLM NetGuard key without printing MigrationSourcePath first");
+        Console.WriteLine("PASS Install_ParentTakeoverAndNormStayAligned");
     }
 
     /// <summary>

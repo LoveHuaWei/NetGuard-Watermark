@@ -267,6 +267,9 @@ reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded App
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkGuard.exe /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_OVERLAY!" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_GUARD!" /f >nul 2>&1
+:: v3.1(终审): 删键前留档迁移旧根 —— 卸载后按此提示定位残留证据目录。
+echo [i] 旧安装根记录 MigrationSourcePath 删除前留档:
+reg query "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath 2>nul
 :: FIX SRV-05/C5: 同时清理 64/32 位视图, 避免残留安装标记 (失败忽略)
 reg delete "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\NetGuard" /f /reg:32 >nul 2>&1

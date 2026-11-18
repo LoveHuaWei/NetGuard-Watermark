@@ -216,7 +216,7 @@ uninstall.cmd /silent /key:<卸载密码>
 
 关键点：**属主必须是 SYSTEM**。若属主是某个普通用户，他可凭"属主可改 ACL"的规则夺回权限再删除——所以服务会显式 `SetOwner(SYSTEM)`。服务还会在创建/加固前逐段检查保管库全路径（从盘符根到叶子）没有联接（junction）/重解析点：攻击者预埋在 `C:\ProgramData\NetGuard` 的联接会让加固与证据落入其目录，逐段检查把这类路径直接拒之门外。
 
-> 诚实说明：暂存目录在**当前用户可写**的 `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，从截图到被 SYSTEM 服务搬入机器保管库之间有**约 3 秒**窗口，此期间**用户可删除**暂存密文。真实防护在机器保管库；且服务端已先收到 `shotId`/`sha256` 元数据，即使文件被抢删也可从审计日志发现这一事实。
+> 诚实说明：暂存目录在**当前用户可写**的 `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，从截图到被 SYSTEM 服务搬入机器保管库之间**通常约 3 秒**窗口，此期间**用户可删除**暂存密文；**用户注销后**其会话暂存目录不再可解析，该窗口会延长到下次可解析会话（如重新登录）为止。真实防护在机器保管库；且服务端已先收到 `shotId`/`sha256` 元数据，即使文件被抢删也可从审计日志发现这一事实。
 
 ### 用户模式限制（诚实说明）
 用户模式（无管理员权限安装）没有 SYSTEM 服务：证据只写**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，没有搬入机器保管库这一步，**没有防删保护，用户可删除**；控制台"一键解密"也不可用（取件需要 SYSTEM 服务），请在终端右键以管理员运行 `export_shots.cmd` 从暂存目录导出。需要防删保护请让管理员以管理员模式重新安装。
@@ -435,7 +435,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ### 15.2 数据目录（v3.1 现行）
 | 数据 | 路径 |
 |---|---|
-| 截图暂存（加密 .ngs，当前用户，约 3 秒窗口） | `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\` |
+| 截图暂存（加密 .ngs，当前用户，通常约 3 秒窗口；用户注销后延长到下次可解析会话） | `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\` |
 | 机器保管库（SYSTEM 独占） | `%ALLUSERSPROFILE%\NetGuard\Vault\年\月\日\` |
 | 服务日志 | `<安装目录>\data\logs\service_log.txt` |
 | 自愈备份 | `<安装目录>\backup\` |

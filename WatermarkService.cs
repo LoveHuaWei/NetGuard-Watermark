@@ -259,6 +259,19 @@ namespace NetGuard.Service
         // Task 3: installer's PREV_INSTALL record; cleared only after the whole
         // legacy migration fully succeeded.
         internal static Action ClearMigrationSourcePathOverride;
+        // Final review seams (vault security re-check + migration backoff): production
+        // leaves them null; tests inject the vault owner/DACL read-back, the vault path
+        // and the migration clock. The delegate types live here so Guard tests compile
+        // against one shared source.
+        internal delegate bool VaultAclCheckDelegate(string path);
+        internal static VaultAclCheckDelegate VaultAclReadbackOverride = null;
+        internal delegate void VaultHardenDelegate(string directory);
+        internal static VaultHardenDelegate VaultHardenOverride = null;
+        internal delegate string VaultDirDelegate();
+        internal static VaultDirDelegate VaultDirPathOverride = null;
+        internal delegate DateTime NowDelegate();
+        internal static NowDelegate LegacyMigrationNowOverride = null;
+        private static DateTime _nextLegacyMigrationAttempt = DateTime.MinValue;
 
         private const int CsidlLocalAppData = 0x001c;
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -408,6 +421,15 @@ namespace NetGuard.Service
         {
             try
             {
+                if (VaultDirPathOverride != null)
+                {
+                    string overridden = VaultDirPathOverride();
+                    if (!string.IsNullOrEmpty(overridden)) return overridden;
+                }
+            }
+            catch { }
+            try
+            {
                 // 机器保管库固定在 CommonApplicationData\NetGuard\Vault。
                 string v = NgStorage.VaultDir();
                 if (!string.IsNullOrEmpty(v)) return v;
@@ -503,10 +525,44 @@ namespace NetGuard.Service
         {
             if (_legacyDataMigrated) return;
             string previousInstall = ReadMigrationSourcePath();
-            if (!TryCompleteLegacyMigration(NgStorage.VaultDir(), NgStorage.LegacyStagingDir(),
+            if (!TryCompleteLegacyMigrationWithBackoff(NgStorage.VaultDir(), NgStorage.LegacyStagingDir(),
                 NgStorage.InstallRoot(), previousInstall, NgStorage.LegacyVaultDir()))
                 return;
             MigrateLegacyBackupArtifacts();
+        }
+
+        /// <summary>
+        /// Final review Minor: a permanently conflicting/locked legacy root is not
+        /// rescanned on every 2s maintenance tick (full tree walk + re-hash + log
+        /// line). A failed round arms a >= 60s backoff; the skip produces no scan, no
+        /// log line and no marker touch. Full success still latches immediately.
+        /// </summary>
+        private const int LegacyMigrationRetrySeconds = 90;
+
+        private static DateTime LegacyMigrationNow()
+        {
+            try { if (LegacyMigrationNowOverride != null) return LegacyMigrationNowOverride(); } catch { }
+            return DateTime.Now;
+        }
+
+        internal static bool TryCompleteLegacyMigrationWithBackoff(string vaultDir, string legacyExeScreens,
+            string installRoot, string previousInstallRoot, string legacyProgramDataVault)
+        {
+            if (_legacyDataMigrated) return true;
+            if (LegacyMigrationNow() < _nextLegacyMigrationAttempt) return false;
+            bool complete = TryCompleteLegacyMigration(vaultDir, legacyExeScreens, installRoot,
+                previousInstallRoot, legacyProgramDataVault);
+            if (!complete)
+            {
+                _nextLegacyMigrationAttempt = LegacyMigrationNow().AddSeconds(LegacyMigrationRetrySeconds);
+                try
+                {
+                    ServiceLog.Write("[Migrate] legacy migration incomplete, next full retry in "
+                        + LegacyMigrationRetrySeconds.ToString() + "s (conflicts/locks preserved as-is)");
+                }
+                catch { }
+            }
+            return complete;
         }
 
         /// <summary>
@@ -767,11 +823,15 @@ namespace NetGuard.Service
 
         private static bool TryEnsureVaultSecured(string vault)
         {
+            bool previouslyOk = _vaultAclOk;
             try
             {
                 if (EnsureVaultSecuredOverride != null) return EnsureVaultSecuredOverride(vault);
-                if (_vaultAclOk) return true;
                 if (string.IsNullOrEmpty(vault)) return false;
+                // Final review Critical: NO one-shot latch. Every entry re-verifies the
+                // whole path chain, the parent takeover, the vault existence and the
+                // owner/DACL read-back; a failing verification re-hardens, a failing
+                // hardening refuses collection/pruning/upload for this round.
                 _vaultAclOk = false;
                 // Task 4 (Task 3 review Minor follow-up): EVERY component of the vault
                 // path - the drive root, every ancestor directory and the leaf itself -
@@ -781,7 +841,17 @@ namespace NetGuard.Service
                 // its junction target; checking only the leaf is not enough.
                 if (!IsPathChainReparseFree(vault))
                 {
-                    try { ServiceLog.Write("[Vault] vault path chain contains a reparse point, refusing to secure or move evidence: " + vault); } catch { }
+                    LogVaultRefusal("[Vault] vault path chain contains a reparse point, refusing to secure or move evidence: " + vault);
+                    return false;
+                }
+                // Final review Critical: the vault PARENT (C:\ProgramData\NetGuard) is
+                // taken over FIRST - owner=SYSTEM, inheritance cut, SYSTEM+Administrators
+                // only. A user-pre-created parent keeps WRITE_DAC (as owner) and could
+                // rename+replace the vault with a junction even after the vault itself
+                // was hardened; the takeover removes that handle from the attacker.
+                if (!TrySecureVaultParent(vault))
+                {
+                    LogVaultRefusal("[Vault] vault parent takeover failed, refusing to secure or move evidence: " + vault);
                     return false;
                 }
                 if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
@@ -791,37 +861,78 @@ namespace NetGuard.Service
                 // vault. Fail (and retry) until an administrator removes it.
                 if (IsReparsePoint(vault))
                 {
-                    try { ServiceLog.Write("[Vault] vault path is a reparse point, refusing to secure or move evidence: " + vault); } catch { }
+                    LogVaultRefusal("[Vault] vault path is a reparse point, refusing to secure or move evidence: " + vault);
                     return false;
                 }
 
-                System.Security.Principal.SecurityIdentifier sidSystem =
-                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
-                System.Security.Principal.SecurityIdentifier sidAdmins =
-                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
-                System.Security.AccessControl.InheritanceFlags inh =
-                    System.Security.AccessControl.InheritanceFlags.ContainerInherit |
-                    System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+                // Final review Critical: verify the owner/DACL by read-back EVERY round;
+                // only a failing verification re-hardens (no repeated ACL writes when
+                // the directory is already correct). A changed owner or a weakened DACL
+                // between rounds therefore re-harden instead of passing through.
+                if (!VaultAclReadbackOk(vault)) TryHardenDirectoryOwnerAndDacl(vault);
 
-                System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(vault);
-                sec.SetAccessRuleProtection(true, false);
-                ClearExplicitRules(sec);
-                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidSystem, System.Security.AccessControl.FileSystemRights.FullControl, inh,
-                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    sidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, inh,
-                    System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                sec.SetOwner(sidSystem);
-                Directory.SetAccessControl(vault, sec);
+                // Re-verify the whole chain AFTER hardening: a mid-flight ancestor swap
+                // must never leave a hardened-looking junction target behind as the
+                // destination for the next evidence move.
+                if (!IsPathChainReparseFree(vault)) return false;
+                if (!VaultAclReadbackOk(vault)) return false;
+                _vaultAclOk = true;
+                if (!previouslyOk)
+                {
+                    ServiceLog.Write("[Vault] protected store secured and verified (owner=SYSTEM): " + vault +
+                                     " -- users cannot read, write or delete; administrators can export.");
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _vaultAclOk = false;
+                LogVaultRefusal("[Vault] ACL setup/verification FAILED (will retry; collection paused): " + ex.Message);
+                return false;
+            }
+        }
 
-                // Do not trust a successful setter alone: read back owner, inheritance
-                // protection and the exact explicit allow set before moving any evidence.
-                System.Security.AccessControl.DirectorySecurity verify = Directory.GetAccessControl(vault);
+        private static readonly System.Security.Principal.SecurityIdentifier SidSystem =
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+        private static readonly System.Security.Principal.SecurityIdentifier SidAdmins =
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+        private static readonly System.Security.AccessControl.InheritanceFlags VaultInheritanceFlags =
+            System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+            System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+        private static DateTime _lastVaultRefusalLog = DateTime.MinValue;
+
+        /// <summary>
+        /// Refusal log throttle: at most one line per 60s. A junction-replaced vault
+        /// would otherwise be logged on every 2s maintenance tick from every gated path
+        /// (collection, prune, sync, fetch).
+        /// </summary>
+        private static void LogVaultRefusal(string message)
+        {
+            try
+            {
+                if ((DateTime.Now - _lastVaultRefusalLog).TotalSeconds < 60) return;
+                _lastVaultRefusalLog = DateTime.Now;
+                ServiceLog.Write(message);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Final review Critical: the owner/DACL read-back (vault AND its parent).
+        /// True only when inheritance is protected, the owner is SYSTEM and the
+        /// explicit allow set is exactly SYSTEM+Administrators FullControl. Tests may
+        /// inject the result via VaultAclReadbackOverride.
+        /// </summary>
+        private static bool VaultAclReadbackOk(string directory)
+        {
+            if (VaultAclReadbackOverride != null) return VaultAclReadbackOverride(directory);
+            try
+            {
+                System.Security.AccessControl.DirectorySecurity verify = Directory.GetAccessControl(directory);
                 if (!verify.AreAccessRulesProtected) return false;
                 System.Security.Principal.SecurityIdentifier owner = verify.GetOwner(
                     typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
-                if (owner == null || owner.Value != sidSystem.Value) return false;
+                if (owner == null || owner.Value != SidSystem.Value) return false;
                 int rules = 0;
                 foreach (System.Security.AccessControl.FileSystemAccessRule rule in
                     verify.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
@@ -831,26 +942,54 @@ namespace NetGuard.Service
                         return false;
                     System.Security.Principal.SecurityIdentifier id = rule.IdentityReference
                         as System.Security.Principal.SecurityIdentifier;
-                    if (id == null || (id.Value != sidSystem.Value && id.Value != sidAdmins.Value)) return false;
+                    if (id == null || (id.Value != SidSystem.Value && id.Value != SidAdmins.Value)) return false;
                     rules++;
                 }
-                if (rules != 2) return false;
-                // Re-verify the whole chain AFTER hardening: a mid-flight ancestor swap
-                // must never leave a hardened-looking junction target behind as the
-                // destination for the next evidence move.
-                if (!IsPathChainReparseFree(vault)) return false;
-                _vaultAclOk = true;
-                ServiceLog.Write("[Vault] protected store secured and verified (owner=SYSTEM): " + vault +
-                                 " -- users cannot read, write or delete; administrators can export.");
-                return true;
+                return rules == 2;
             }
-            catch (Exception ex)
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Final review Critical: (re)assert owner=SYSTEM + protected inheritance +
+        /// SYSTEM/Administrators-only FullControl on the vault or its parent. Tests may
+        /// delegate the write via VaultHardenOverride (a non-privileged process cannot
+        /// set owner=SYSTEM; a real partial write would lock the fixture away).
+        /// </summary>
+        private static void TryHardenDirectoryOwnerAndDacl(string directory)
+        {
+            if (VaultHardenOverride != null) { VaultHardenOverride(directory); return; }
+            System.Security.AccessControl.DirectorySecurity sec = Directory.GetAccessControl(directory);
+            sec.SetAccessRuleProtection(true, false);
+            ClearExplicitRules(sec);
+            sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                SidSystem, System.Security.AccessControl.FileSystemRights.FullControl, VaultInheritanceFlags,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                SidAdmins, System.Security.AccessControl.FileSystemRights.FullControl, VaultInheritanceFlags,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            sec.SetOwner(SidSystem);
+            Directory.SetAccessControl(directory, sec);
+        }
+
+        /// <summary>
+        /// Final review Critical: the vault PARENT (%ALLUSERSPROFILE%\NetGuard) is taken
+        /// over (owner=SYSTEM, inheritance cut, SYSTEM+Administrators FullControl only)
+        /// BEFORE the vault is created inside it, so a user-pre-created parent can never
+        /// keep owner rights and rename/replace the vault afterwards.
+        /// </summary>
+        private static bool TrySecureVaultParent(string vault)
+        {
+            try
             {
-                _vaultAclOk = false;
-                try { ServiceLog.Write("[Vault] ACL setup/verification FAILED (will retry; collection paused): " + ex.Message); }
-                catch { }
-                return false;
+                string full = Path.GetFullPath(vault).TrimEnd('\\', '/');
+                string parent = Path.GetDirectoryName(full);
+                if (string.IsNullOrEmpty(parent)) return false;
+                if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
+                if (!VaultAclReadbackOk(parent)) TryHardenDirectoryOwnerAndDacl(parent);
+                return VaultAclReadbackOk(parent);
             }
+            catch { return false; }
         }
 
         /// <summary>清空对象的显式 ACE (先收集再删, 避免边枚举边改)。</summary>
@@ -871,73 +1010,12 @@ namespace NetGuard.Service
             return TryNormalizeEvidenceRelativePath(relativePath, out normalized);
         }
 
+        // Final review Important: the evidence-relative-path validator (yyyy\MM\dd\*.ngs,
+        // no traversal, no reserved device names) now lives in NgStorage so the SYSTEM
+        // service legacy migration and the ScreenVault user-mode merge share one algorithm.
         private static bool TryNormalizeEvidenceRelativePath(string relativePath, out string normalized)
         {
-            normalized = "";
-            try
-            {
-                if (string.IsNullOrEmpty(relativePath) || relativePath != relativePath.Trim()) return false;
-                if (Path.IsPathRooted(relativePath)) return false;
-                if (relativePath[0] == '\\' || relativePath[0] == '/' || relativePath.IndexOf('/') >= 0) return false;
-                string candidate = relativePath;
-                if (candidate.IndexOf("..", StringComparison.Ordinal) >= 0
-                    || candidate.IndexOf(':') >= 0 || candidate.IndexOf('\0') >= 0) return false;
-                string[] parts = candidate.Split('\\');
-                if (parts.Length != 4) return false;
-                for (int i = 0; i < parts.Length; i++)
-                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
-                if (!IsDigits(parts[0], 4) || !IsDigits(parts[1], 2) || !IsDigits(parts[2], 2)) return false;
-                int year = DecimalValue(parts[0]);
-                int month = DecimalValue(parts[1]);
-                int day = DecimalValue(parts[2]);
-                if (year < 1 || month < 1 || month > 12 || day < 1 || day > DateTime.DaysInMonth(year, month))
-                    return false;
-                string name = parts[3];
-                if (name.Length <= 4 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
-                if (!string.Equals(Path.GetExtension(name), ".ngs", StringComparison.OrdinalIgnoreCase)) return false;
-                // Task 3 (review Minor): Windows reserved device names (CON, PRN, AUX,
-                // NUL, COM1-9, LPT1-9, any case, trailing-dot aliases) are never
-                // evidence - a CON.ngs under a real date layout is left where it is.
-                if (IsReservedDeviceName(Path.GetFileNameWithoutExtension(name))) return false;
-                normalized = parts[0] + "\\" + parts[1] + "\\" + parts[2] + "\\" + name;
-                return true;
-            }
-            catch { normalized = ""; return false; }
-        }
-
-        private static bool IsDigits(string value, int count)
-        {
-            if (value == null || value.Length != count) return false;
-            for (int i = 0; i < value.Length; i++) if (value[i] < '0' || value[i] > '9') return false;
-            return true;
-        }
-
-        /// <summary>Task 3: Windows reserved DOS device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9).</summary>
-        private static bool IsReservedDeviceName(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return false;
-            string baseName = name.TrimEnd('.', ' ');
-            if (baseName.Length == 0) return false;
-            if (baseName.Equals("CON", StringComparison.OrdinalIgnoreCase)
-                || baseName.Equals("PRN", StringComparison.OrdinalIgnoreCase)
-                || baseName.Equals("AUX", StringComparison.OrdinalIgnoreCase)
-                || baseName.Equals("NUL", StringComparison.OrdinalIgnoreCase))
-                return true;
-            if (baseName.Length == 4)
-            {
-                string head = baseName.Substring(0, 3);
-                if (!string.Equals(head, "COM", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(head, "LPT", StringComparison.OrdinalIgnoreCase)) return false;
-                return baseName[3] >= '1' && baseName[3] <= '9';
-            }
-            return false;
-        }
-
-        private static int DecimalValue(string value)
-        {
-            int result = 0;
-            for (int i = 0; i < value.Length; i++) result = result * 10 + (value[i] - '0');
-            return result;
+            return NgStorage.TryNormalizeEvidenceRelativePath(relativePath, out normalized);
         }
 
         private static FileAttributes ReadFileAttributes(string path)
@@ -983,25 +1061,10 @@ namespace NetGuard.Service
 
         private static bool IsPathChainStable(string root, string candidate)
         {
-            try
-            {
-                string fullRoot = Path.GetFullPath(root).TrimEnd('\\', '/');
-                string fullCandidate = Path.GetFullPath(candidate).TrimEnd('\\', '/');
-                if (!PathEquals(fullRoot, fullCandidate) && !IsPathWithinRoot(fullRoot, fullCandidate)) return false;
-                if ((ReadFileAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0) return false;
-                if (PathEquals(fullRoot, fullCandidate)) return true;
-                string relative = fullCandidate.Substring(fullRoot.Length).TrimStart('\\', '/');
-                string[] parts = relative.Split('\\');
-                string current = fullRoot;
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
-                    current = Path.Combine(current, parts[i]);
-                    if ((ReadFileAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
-                }
-                return true;
-            }
-            catch { return false; }
+            // Final review Important: the chain-stability walk is shared (NgStorage);
+            // this wrapper keeps the service's FileAttributesOverride reparse seam in
+            // charge so the Guard tests keep driving the exact service decisions.
+            return NgStorage.IsPathChainStable(root, candidate, IsReparsePoint);
         }
 
         private static bool IsPathWithinRoot(string root, string candidate)
@@ -1049,89 +1112,6 @@ namespace NetGuard.Service
                 && string.Equals(leftSha, rightSha, StringComparison.Ordinal);
         }
 
-        /// <summary>
-        /// True when the bytes reachable through an open source handle are exactly
-        /// the bytes of the destination file (length + SHA-256). Hashing the HANDLE
-        /// (never a fresh path lookup) is what makes the deletion below provably
-        /// hit the verified file object.
-        /// </summary>
-        private static bool StreamMatchesFile(FileStream probe, string destination)
-        {
-            long probeLength, destinationLength;
-            string probeSha, destinationSha;
-            try
-            {
-                probe.Seek(0, SeekOrigin.Begin);
-                using (System.Security.Cryptography.SHA256 sha =
-                    System.Security.Cryptography.SHA256.Create())
-                {
-                    byte[] hash = sha.ComputeHash(probe);
-                    StringBuilder text = new StringBuilder(hash.Length * 2);
-                    for (int i = 0; i < hash.Length; i++) text.Append(hash[i].ToString("x2"));
-                    probeSha = text.ToString();
-                    probeLength = probe.Length;
-                }
-                if (!TryFileDigest(destination, out destinationLength, out destinationSha)) return false;
-                return probeLength == destinationLength
-                    && string.Equals(probeSha, destinationSha, StringComparison.Ordinal);
-            }
-            catch { return false; }
-        }
-
-        private static bool DeleteSourceIfVerified(string source, string destination, string sourceRoot)
-        {
-            FileStream probe = null;
-            try
-            {
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
-                if (IsReparsePoint(source) || IsReparsePoint(destination)) return false;
-                if (DeleteSourceFileOverride != null)
-                {
-                    // Test seam: legacy pre-verify by path, then delegate the delete.
-                    if (!SameFileContent(source, destination)) return false;
-                    if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
-                    DeleteSourceFileOverride(source);
-                    return !File.Exists(source);
-                }
-
-                // Task 3 (review Minor): the final source deletion is HANDLE-BASED.
-                // 1) A plain probe handle pins the verified file WITHOUT arming any
-                //    deletion: while it is open, renaming the file's directory (or ANY
-                //    ancestor) fails, so the path chain cannot be replaced by a
-                //    junction from this point on - and an abort here deletes nothing.
-                probe = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                // 2) Recheck the complete chain WITH the probe held: a swap between
-                //    the check above and the open aborts harmlessly (probe disposal
-                //    never deletes).
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
-                // 3) Verify the PINNED bytes (never a fresh path read) against the
-                //    destination. Verification failure can never delete anything.
-                if (!StreamMatchesFile(probe, destination)) return false;
-                // 4) Recheck the chain once more AFTER hashing (hash I/O is the
-                //    largest window for a persistent junction replacement).
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
-                // 5) Armed pin: FileOptions.DeleteOnClose makes the OS delete exactly
-                //    this file object when the LAST handle closes. A parent directory
-                //    replaced by a junction after this point CANNOT redirect the
-                //    SYSTEM deletion onto another target. Closing the pin arms the
-                //    delete disposition; closing the probe (the last handle) then
-                //    performs the deletion of the PINNED file object.
-                using (FileStream pin = new FileStream(source, FileMode.Open, FileAccess.Read,
-                    FileShare.Read | FileShare.Delete, 1, FileOptions.DeleteOnClose))
-                {
-                    if (SourcePinnedForDeleteOverride != null) SourcePinnedForDeleteOverride(source);
-                }
-                probe.Dispose();
-                probe = null;
-                return !File.Exists(source);
-            }
-            catch { return false; }
-            finally
-            {
-                if (probe != null) { try { probe.Dispose(); } catch { } }
-            }
-        }
-
         internal static bool CopyNgsVerified(string source, string destination)
         {
             return CopyNgsVerified(source, destination, null);
@@ -1139,41 +1119,22 @@ namespace NetGuard.Service
 
         private static bool CopyNgsVerified(string source, string destination, string sourceRoot)
         {
-            string temp = "";
-            try
-            {
-                if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(destination)) return false;
-                string src = Path.GetFullPath(source);
-                string dst = Path.GetFullPath(destination);
-                if (PathEquals(src, dst) || IsReparsePoint(src) || IsReparsePoint(dst)) return false;
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
-                string destDir = Path.GetDirectoryName(dst);
-                if (string.IsNullOrEmpty(destDir)) return false;
-                Directory.CreateDirectory(destDir);
-
-                if (File.Exists(dst)) return DeleteSourceIfVerified(src, dst, sourceRoot);
-
-                temp = Path.Combine(destDir, Path.GetFileName(dst) + "." + Guid.NewGuid().ToString("N") + ".tmp");
-                if (CopyFileOverride != null) CopyFileOverride(src, temp);
-                else File.Copy(src, temp, false);
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
-                if (!SameFileContent(src, temp)) return false;
-                if (sourceRoot != null && !IsPathChainStable(sourceRoot, src)) return false;
-
-                // A racing destination is never overwritten. Identical bytes allow source
-                // cleanup; different bytes preserve both files for a later retry/inspection.
-                if (File.Exists(dst)) return DeleteSourceIfVerified(src, dst, sourceRoot);
-                File.Move(temp, dst); // same-directory temporary file: atomic rename
-                temp = "";
-                // If source deletion fails, the verified destination remains. The next pass
-                // takes the existing-destination Duplicate path and retries source cleanup.
-                return DeleteSourceIfVerified(src, dst, sourceRoot);
-            }
-            catch { return false; }
-            finally
-            {
-                if (!string.IsNullOrEmpty(temp)) { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
-            }
+            // Final review Important: the verified-copy algorithm (temporary copy,
+            // SHA-256 verify, atomic rename, handle-based delete-on-close source
+            // removal) lives in NgStorage.CopyVerifiedFile so the SYSTEM service legacy
+            // migration and the ScreenVault user-mode merge share EXACTLY one
+            // implementation. This wrapper injects the service's own reparse/chain
+            // decisions (FileAttributesOverride seam) and its IO test seams.
+            NgStorage.VerifiedCopyFileDelegate copyFile =
+                CopyFileOverride == null ? null : new NgStorage.VerifiedCopyFileDelegate(CopyFileOverride);
+            NgStorage.VerifiedDeleteFileDelegate deleteFile =
+                DeleteSourceFileOverride == null ? null : new NgStorage.VerifiedDeleteFileDelegate(DeleteSourceFileOverride);
+            NgStorage.SourcePinnedForDeleteDelegate sourcePinned =
+                SourcePinnedForDeleteOverride == null ? null : new NgStorage.SourcePinnedForDeleteDelegate(SourcePinnedForDeleteOverride);
+            return NgStorage.CopyVerifiedFile(source, destination, sourceRoot,
+                new NgStorage.ReparsePointCheck(IsReparsePoint),
+                new NgStorage.PathChainStableCheck(IsPathChainStable),
+                copyFile, deleteFile, sourcePinned);
         }
 
         /// <summary>
@@ -1289,6 +1250,10 @@ namespace NetGuard.Service
             {
                 string vault = VaultDirPath();
                 if (string.IsNullOrEmpty(vault) || !Directory.Exists(vault)) return;
+                // Final review Critical: pruning (DELETING!) never runs against a vault
+                // the per-round security check refuses - a junction-replaced vault would
+                // delete attacker-chosen files at the junction target.
+                if (!TryEnsureVaultSecured(vault)) return;
                 long budget = (long)_vaultMaxMb * 1024 * 1024;
                 if (budget <= 0) return;
                 string[] files = Directory.GetFiles(vault, "*.ngs", SearchOption.AllDirectories);
@@ -1386,6 +1351,9 @@ namespace NetGuard.Service
                 // FIX SVC-04: 规范化后必须仍位于保管库根目录之内
                 string vaultRoot = VaultDirPath();
                 if (string.IsNullOrEmpty(vaultRoot)) { ServiceLog.Write("[Fetch] vault path unavailable, skipped."); return; }
+                // Final review Critical: uploading vault files requires the per-round
+                // security check - a junction-replaced vault must never be uploaded from.
+                if (!TryEnsureVaultSecured(vaultRoot)) return;
                 string rootFull = Path.GetFullPath(vaultRoot);
                 string rootWithSep = rootFull.EndsWith("\\", StringComparison.Ordinal) ? rootFull : rootFull + "\\";
                 string full = Path.GetFullPath(Path.Combine(rootFull, rel));
@@ -1488,6 +1456,9 @@ namespace NetGuard.Service
 
                 string vault = VaultDirPath();
                 if (string.IsNullOrEmpty(vault) || !Directory.Exists(vault)) return;
+                // Final review Critical: uploading vault files requires the per-round
+                // security check - a junction-replaced vault must never be uploaded from.
+                if (!TryEnsureVaultSecured(vault)) return;
                 string stateDir = Path.Combine(NgStorage.DataRoot(), "syncstate");
                 Directory.CreateDirectory(stateDir);
                 string shotFile = FindNextUnsyncedShot(vault, stateDir);
@@ -1881,7 +1852,10 @@ namespace NetGuard.Service
         {
             try
             {
-                if (!_vaultAclOk) EnsureVaultSecured();
+                // Final review Critical: re-verify EVERY tick (the latch inside
+                // TryEnsureVaultSecured is no longer a fast-pass, so a junction/owner
+                // swap between ticks re-hardens or refuses here immediately).
+                EnsureVaultSecured();
                 if ((DateTime.Now - _lastVaultMove).TotalSeconds >= 3)
                 {
                     _lastVaultMove = DateTime.Now;

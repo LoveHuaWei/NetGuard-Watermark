@@ -69,6 +69,23 @@ namespace NetGuard.Guard
         private static DateTime _lastPruneAt = DateTime.MinValue;
         private static long _writtenSincePrune = 0;
 
+        // ── Final review seams (user legacy merge): production leaves them null; Guard
+        //    tests inject the user-mode decision, the legacy roots, the staging dir, the
+        //    marker clear and the clock so no real HKCU/production data is touched. ──
+        internal delegate bool UserModeCheckDelegate();
+        internal static UserModeCheckDelegate UserModeInstallOverride = null;
+        internal delegate string[] UserLegacyRootsDelegate();
+        internal static UserLegacyRootsDelegate UserLegacyRootsOverride = null;
+        internal delegate void UserLegacyMarkerClearedDelegate();
+        internal static UserLegacyMarkerClearedDelegate UserLegacyMarkerClearOverride = null;
+        internal delegate string StagingDirDelegate();
+        internal static StagingDirDelegate StagingDirOverride = null;
+        internal delegate DateTime NowDelegate();
+        internal static NowDelegate NowOverride = null;
+        private static bool _userLegacyMerged = false;
+        private static DateTime _nextUserLegacyAttempt = DateTime.MinValue;
+        internal static int UserLegacyMergeScans = 0;
+
         private sealed class ShotJob
         {
             public Image Img;
@@ -103,21 +120,34 @@ namespace NetGuard.Guard
         /// 管理员模式使用 CommonApplicationData\NetGuard\Vault；若新目录尚不存在，
         /// 依次回退到旧的 install\data\Vault 与既有 LegacyVaultDir。用户模式没有
         /// SYSTEM 服务搬运证据，导出直接返回该用户的暂存目录，避免查找机器 Vault。
+        /// Final review Important: 用户模式暂存目录尚未生成时 (升级后 Guard 首次
+        /// 运行前的窗口) 回退到旧用户安装根的 data\screens / data\Vault，让
+        /// /exportshots、/exportshotv 与 export_shots.cmd 仍能到达旧证据 (用户模式
+        /// 合并把旧根并入暂存后即回到暂存目录)。
         /// </summary>
         public static string VaultPath()
         {
             try
             {
                 return VaultPath(NgStorage.IsUserModeInstall(), RootDir(), NgStorage.VaultDir(),
-                    NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()), NgStorage.LegacyVaultDir());
+                    NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()), NgStorage.LegacyVaultDir(),
+                    NgStorage.LegacyInstallStagingDir(NgStorage.InstallRoot()));
             }
             catch { return ""; }
         }
 
         internal static string VaultPath(bool userMode, string stagingDir, string vaultDir,
-            string legacyInstallVaultDir, string legacyVaultDir)
+            string legacyInstallVaultDir, string legacyVaultDir, string legacyInstallStagingDir)
         {
-            if (userMode) return stagingDir;
+            if (userMode)
+            {
+                if (!string.IsNullOrEmpty(stagingDir) && Directory.Exists(stagingDir)) return stagingDir;
+                if (!string.IsNullOrEmpty(legacyInstallStagingDir) && Directory.Exists(legacyInstallStagingDir))
+                    return legacyInstallStagingDir;
+                if (!string.IsNullOrEmpty(legacyInstallVaultDir) && Directory.Exists(legacyInstallVaultDir))
+                    return legacyInstallVaultDir;
+                return stagingDir;
+            }
             if (!string.IsNullOrEmpty(vaultDir) && Directory.Exists(vaultDir)) return vaultDir;
             if (!string.IsNullOrEmpty(legacyInstallVaultDir) && Directory.Exists(legacyInstallVaultDir))
                 return legacyInstallVaultDir;
@@ -209,7 +239,188 @@ namespace NetGuard.Guard
                     ProcessJob(job); // 内部全包 try/catch, 异常不丢任务不杀线程
                 }
                 try { PruneIfDue(); } catch { } // 空闲兜底配额巡检
+                try { RunUserLegacyMigration(); } catch { }
+                // Final review Important: 用户模式旧证据合并 (幂等, 后台线程内执行)
             }
+        }
+
+        // ══════════════ Final review Important: 用户模式旧证据合并到当前用户暂存 ══════════════
+        // 用户模式没有 SYSTEM 服务: 旧安装根 (HKCU InstallPath) 与升级换盘根
+        // (HKCU MigrationSourcePath) 下的 data\screens / data\Vault 加密证据由 Guard
+        // 的落盘线程用与 SYSTEM 服务同一套校验复制算法 (NgStorage.CopyVerifiedFile)
+        // 合并进当前用户暂存目录; 完整成功才清 HKCU 标记, 失败保留源并 >= 60s 退避
+        // 重试, 绝不重复、绝不覆盖异哈希、绝不递归删除旧根。管理员模式的旧根迁移仍
+        // 由 SYSTEM 服务独占 (本合并只在用户模式执行)。
+
+        private static bool IsUserModeInstall()
+        {
+            try { if (UserModeInstallOverride != null) return UserModeInstallOverride(); } catch { }
+            return NgStorage.IsUserModeInstall();
+        }
+
+        private static string MigrationStagingDir()
+        {
+            try { if (StagingDirOverride != null) return StagingDirOverride(); } catch { }
+            return NgStorage.StagingDir();
+        }
+
+        private static DateTime VaultNow()
+        {
+            try { if (NowOverride != null) return NowOverride(); } catch { }
+            return DateTime.Now;
+        }
+
+        private static string HkcuNetGuardValue(string name)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k =
+                    Microsoft.Win32.Registry.CurrentUser.OpenSubKey("SOFTWARE\\NetGuard", false))
+                {
+                    if (k == null) return "";
+                    object v = k.GetValue(name);
+                    return v == null ? "" : v.ToString().Trim();
+                }
+            }
+            catch { return ""; }
+        }
+
+        private static void ClearUserMigrationMarker()
+        {
+            if (UserLegacyMarkerClearOverride != null) { UserLegacyMarkerClearOverride(); return; }
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k =
+                    Microsoft.Win32.Registry.CurrentUser.OpenSubKey("SOFTWARE\\NetGuard", true))
+                {
+                    if (k != null) k.DeleteValue("MigrationSourcePath", false);
+                }
+            }
+            catch { }
+        }
+
+        private static void CollectLegacyRoot(string value, List<string> into)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            string v = value.Trim();
+            while (v.Length > 3 && v.EndsWith("\\")) v = v.Substring(0, v.Length - 1);
+            if (v.Length < 3) return;
+            for (int i = 0; i < into.Count; i++)
+                if (string.Equals(into[i], v, StringComparison.OrdinalIgnoreCase)) return;
+            into.Add(v);
+        }
+
+        /// <summary>合并旧根下的合法证据; 完整成功才返回 true (标记由调用方清除)。</summary>
+        internal static bool TryMergeUserLegacyEvidence()
+        {
+            // 仅用户模式执行: 管理员模式的旧根迁移由 SYSTEM 服务独占。
+            if (!IsUserModeInstall()) return true;
+            string[] roots;
+            if (UserLegacyRootsOverride != null)
+            {
+                roots = UserLegacyRootsOverride();
+            }
+            else
+            {
+                List<string> read = new List<string>();
+                CollectLegacyRoot(HkcuNetGuardValue("MigrationSourcePath"), read);
+                CollectLegacyRoot(HkcuNetGuardValue("InstallPath"), read);
+                roots = read.ToArray();
+            }
+            string staging = MigrationStagingDir();
+            if (string.IsNullOrEmpty(staging)) return false;
+            bool all = true;
+            List<string> seen = new List<string>();
+            for (int i = 0; i < roots.Length; i++)
+            {
+                string rootPath = roots[i] == null ? "" : roots[i].Trim();
+                while (rootPath.Length > 3 && rootPath.EndsWith("\\")) rootPath = rootPath.Substring(0, rootPath.Length - 1);
+                if (rootPath.Length < 3) continue;
+                bool duplicate = false;
+                for (int s = 0; s < seen.Count; s++)
+                    if (string.Equals(seen[s], rootPath, StringComparison.OrdinalIgnoreCase)) { duplicate = true; break; }
+                if (duplicate) continue;
+                seen.Add(rootPath);
+                all = MoveLegacyTreeIntoStaging(Path.Combine(rootPath, "data\\screens"), staging) && all;
+                all = MoveLegacyTreeIntoStaging(Path.Combine(rootPath, "data\\Vault"), staging) && all;
+            }
+            // 不得删除"死标记": 仅在完整成功后才清 HKCU 标记。
+            if (all) ClearUserMigrationMarker();
+            return all;
+        }
+
+        private static bool IsReparseDir(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 走一棵旧证据树 (绝不跟随联接), 只接受合法 yyyy\MM\dd\*.ngs 相对名, 经
+        /// 共享校验复制并入暂存; 非证据留在原地, 读失败的目录保留为未完成待重试。
+        /// </summary>
+        private static bool MoveLegacyTreeIntoStaging(string legacyRoot, string stagingRoot)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(legacyRoot) || !Directory.Exists(legacyRoot) || IsReparseDir(legacyRoot)) return true;
+                string fullLegacy = Path.GetFullPath(legacyRoot).TrimEnd('\\', '/');
+                string fullStaging = Path.GetFullPath(stagingRoot).TrimEnd('\\', '/');
+                if (string.Equals(fullLegacy, fullStaging, StringComparison.OrdinalIgnoreCase)) return true;
+                NgStorage.ReparsePointCheck reparseCheck = IsReparseDir;
+                NgStorage.PathChainStableCheck chainStable = delegate(string root, string candidate)
+                {
+                    return NgStorage.IsPathChainStable(root, candidate, IsReparseDir);
+                };
+                bool all = true;
+                Stack<string> pending = new Stack<string>();
+                pending.Push(fullLegacy);
+                while (pending.Count > 0)
+                {
+                    string dir = pending.Pop();
+                    string[] files = new string[0];
+                    try { files = Directory.GetFiles(dir); }
+                    catch { all = false; continue; }
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string file = files[i];
+                        string rel = "";
+                        try { rel = file.Substring(fullLegacy.Length).TrimStart('\\', '/'); }
+                        catch { continue; }
+                        if (!NgStorage.IsEvidenceRelativePath(rel)) continue;   // 非证据留在原地
+                        string destination = Path.Combine(fullStaging, rel.Replace('/', '\\'));
+                        if (!NgStorage.CopyVerifiedFile(file, destination, fullLegacy,
+                            reparseCheck, chainStable, null, null, null))
+                            all = false;
+                    }
+                    string[] dirs = new string[0];
+                    try { dirs = Directory.GetDirectories(dir); }
+                    catch { all = false; continue; }
+                    for (int i = 0; i < dirs.Length; i++)
+                        if (!IsReparseDir(dirs[i])) pending.Push(dirs[i]);
+                }
+                return all;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 落盘线程每轮调用的幂等入口: 用户模式才扫描, 失败 >= 60s 退避 (与 SYSTEM
+        /// 服务端一致), 成功立即闩锁。UserLegacyMergeScans 只统计真实扫描轮数,
+        /// 供测试观察退避跳过。
+        /// </summary>
+        private static void RunUserLegacyMigration()
+        {
+            try
+            {
+                if (_userLegacyMerged) return;
+                if (!IsUserModeInstall()) { _userLegacyMerged = true; return; }   // 管理员模式: SYSTEM 服务负责迁移
+                if (VaultNow() < _nextUserLegacyAttempt) return;
+                UserLegacyMergeScans++;
+                if (TryMergeUserLegacyEvidence()) _userLegacyMerged = true;
+                else _nextUserLegacyAttempt = VaultNow().AddSeconds(90);
+            }
+            catch { }
         }
 
         private static void ProcessJob(ShotJob job)

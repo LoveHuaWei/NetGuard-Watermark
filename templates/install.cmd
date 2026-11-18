@@ -206,22 +206,45 @@ if errorlevel 1 cacls "%DEST%\audit" /e /g Users:C >nul 2>&1
 :: ±¸·Ý: ÆÕÍ¨ÓÃ»§²»¿É¶Á¡¢²»¿ÉÉ¾; SYSTEM+Administrators ÍêÈ«¿ØÖÆ
 icacls "%DEST%\backup" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
 if errorlevel 1 cacls "%DEST%\backup" /t /e /g System:F Administrators:F >nul 2>&1
-:: v3.1: »úÆ÷±£¹Ü¿â (%ALLUSERSPROFILE%\NetGuard\Vault) ÔÚ·þÎñÆô¶¯Ç°´´½¨²¢¼Ó¹Ì:
-::        ¶Ï¼Ì³Ð, ½ö SYSTEM+Administrators ÍêÈ«¿ØÖÆ (ÎÞ Users Modify); ²»Ô¤Ð´ÈÎºÎ
-::        ÓÃ»§ÔÝ´æÄ¿Â¼¡£Èô %ALLUSERSPROFILE%\NetGuard »ò Vault ÒÑÊÇ¹¥»÷ÕßÔ¤ÂñµÄ
-::        Áª½Ó/ÖØ½âÎöµã, Ìø¹ý´´½¨²¢¸æ¾¯ ¡ª¡ª ·þÎñ¶ËµÄ×æÏÈÁ´¼ì²éÔÙ¶µµ×, Ö¤¾Ý¾ø²»½øÈëÁª½ÓÄ¿±ê¡£
+:: v3.1(ÖÕÉó¼Ó¹Ì): »úÆ÷±£¹Ü¿â¸¸Ä¿Â¼ %ALLUSERSPROFILE%\NetGuard Óë±£¹Ü¿â±¾Ìå¾ùÓÉ
+::        °²×°Æ÷ÔÚ·þÎñÆô¶¯Ç°½Ó¹Ü²¢¼Ó¹Ì: ¸¸Ä¿Â¼ SetOwner(SYSTEM) + ¶Ï¼Ì³Ð, ½ö
+::        SYSTEM+Administrators ÍêÈ«¿ØÖÆ ¡ª¡ª ÆÕÍ¨ÓÃ»§Ô¤½¨¸¸Ä¿Â¼ºóÎÞ·¨±£Áô owner ÔÙ
+::        ¸ÄÃû/Ìæ»»±£¹Ü¿â¡£¸¸Ä¿Â¼»ò±£¹Ü¿âÒÑÊÇ¹¥»÷ÕßÔ¤ÂñµÄÁª½Ó/ÖØ½âÎöµã, »ò½Ó¹Ü/
+::        ¼Ó¹ÌÊ§°Ü, Ò»ÂÉÖÐÖ¹°²×° (exit 11): ²»¸´ÖÆÎÄ¼þ¡¢²»×¢²á·þÎñ¡¢²»Æô¶¯°áÒÆ,
+::        ½ØÍ¼Ö¤¾Ý±£ÁôÔÚ¸÷ÓÃ»§ÔÝ´æÄ¿Â¼, ÅÅ²éÐÞ¸´ºóÖØ×°¼´¿É¡£·þÎñ¶ËÃ¿ÂÖ»¹»áÈ«Á´
+::        ¸´¼ì owner/DACL ²¢ÔÙ¼Ó¹Ì¶µµ×¡£²»Ô¤Ð´ÈÎºÎÓÃ»§ÔÝ´æÄ¿Â¼¡£
 set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
 set "VAULT_SKIP=0"
 dir /al /b "%ALLUSERSPROFILE%" 2>nul | findstr /i /x "NetGuard" >nul 2>&1
 if not errorlevel 1 set "VAULT_SKIP=1"
 dir /al /b "%ALLUSERSPROFILE%\NetGuard" 2>nul | findstr /i /x "Vault" >nul 2>&1
 if not errorlevel 1 set "VAULT_SKIP=1"
-if "!VAULT_SKIP!"=="1" echo [WARN] %ALLUSERSPROFILE%\NetGuard »ò Vault ÊÇÁª½Ó/ÖØ½âÎöµã, ÒÑÌø¹ý»úÆ÷±£¹Ü¿â´´½¨, Çë¹ÜÀíÔ±ÅÅ²éºóÖØ×°¡£
-if "!VAULT_SKIP!"=="1" goto :VAULT_AFTER_CREATE
+if "!VAULT_SKIP!"=="1" goto :VAULT_ACL_FAILED
 if not exist "%ALLUSERSPROFILE%\NetGuard" mkdir "%ALLUSERSPROFILE%\NetGuard" >nul 2>&1
+if not exist "%ALLUSERSPROFILE%\NetGuard" goto :VAULT_ACL_FAILED
 if not exist "!MACHVAULT!" mkdir "!MACHVAULT!" >nul 2>&1
+if not exist "!MACHVAULT!" goto :VAULT_ACL_FAILED
+set "VAULT_ACL_OK=1"
+if exist "%SystemRoot%\system32\icacls.exe" goto :VAULT_ICACLS
+cacls "%ALLUSERSPROFILE%\NetGuard" /t /e /g System:F Administrators:F >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
+cacls "!MACHVAULT!" /t /e /g System:F Administrators:F >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
+goto :VAULT_ACL_CHECK
+:VAULT_ICACLS
+icacls "%ALLUSERSPROFILE%\NetGuard" /setowner *S-1-5-18 >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
+icacls "%ALLUSERSPROFILE%\NetGuard" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
 icacls "!MACHVAULT!" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
-if errorlevel 1 cacls "!MACHVAULT!" /t /e /g System:F Administrators:F >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
+:VAULT_ACL_CHECK
+if "!VAULT_ACL_OK!"=="1" goto :VAULT_AFTER_CREATE
+:VAULT_ACL_FAILED
+echo [X] »úÆ÷±£¹Ü¿â¸¸Ä¿Â¼/±£¹Ü¿â½Ó¹Ü»ò¼Ó¹ÌÊ§°Ü, »ò¼ì²âµ½Áª½Ó/ÖØ½âÎöµã¡£
+echo     Îª±£»¤½ØÍ¼Ö¤¾ÝÒÑÖÐÖ¹°²×°: Î´¸´ÖÆÎÄ¼þ¡¢Î´×¢²á·þÎñ¡¢Î´°áÒÆÖ¤¾Ý, Ö¤¾Ý±£ÁôÔÚ¸÷ÓÃ»§ÔÝ´æÄ¿Â¼¡£
+echo     Çë¹ÜÀíÔ±ÅÅ²é %ALLUSERSPROFILE%\NetGuard ºóÖØÐÂÔËÐÐ±¾½Å±¾¡£
+exit /b 11
 :VAULT_AFTER_CREATE
 :: v3.0 ¼Ó¹Ì: Ö÷Ä¿Â¼ÊÕ½ôÎª"ÓÃ»§Ö»¶Á", ·ÀÖ¹ÆÕÍ¨ÓÃ»§Ìæ»» exe ½è SYSTEM ·þÎñÌáÈ¨¡£
 :: ×ÓÄ¿Â¼ÒÑ¸÷×ÔÏÔÊ½ÊÚÈ¨, ²»ÊÜÓ°Ïì¡£XP ÎÞ icacls Ê±ÓÃ cacls »ØÍË; Ê§°Ü½ö¸æ¾¯²»×è¶Ï¡£
@@ -380,8 +403,10 @@ if errorlevel 1 echo [WARN] ¿ª»ú¼Æ»®ÈÎÎñ×¢²áÊ§°Ü (·þÎñ start= auto ±¾ÉíÈÔ»á¿ª»ú×
 ::        Óë data\Vault µÄ¼ÓÃÜÖ¤¾ÝÒ»´ÎÐÔÇ¨Èë»úÆ÷±£¹Ü¿â; ÍêÕûÇ¨ÒÆ³É¹¦²ÅÓÉ·þÎñÇå³ý,
 ::        °²×°Æ÷Óë»Ø¹öÂ·¾¶¶¼²»Çå³ý¸Ã±ê¼Ç¡£
 if defined MIG_SRC if "!MIG_SRC:~-1!"=="\" set "MIG_SRC=!MIG_SRC:~0,-1!"
-if defined MIG_SRC if /i not "!MIG_SRC!"=="!DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f >nul 2>&1
-if defined MIG_SRC if /i not "!MIG_SRC!"=="!DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f /reg:32 >nul 2>&1
+set "MIG_DEST=!DEST!"
+if "!MIG_DEST:~-1!"=="\" set "MIG_DEST=!MIG_DEST:~0,-1!"
+if defined MIG_SRC if /i not "!MIG_SRC!"=="!MIG_DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f >nul 2>&1
+if defined MIG_SRC if /i not "!MIG_SRC!"=="!MIG_DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ /d "admin" /f >nul 2>&1
