@@ -993,6 +993,12 @@ table.data tr:hover td { background: #f8fbff; }
     <div class="card" id="card-vault">
       <div class="card-title">截图存证与取回策略</div>
       <div class="card-desc">随策略一起下发，终端 ≤6 秒生效。自动同步默认关闭，避免默认集中传输屏幕内容并占用全网带宽/服务器空间；关闭自动同步不影响终端本地加密存证或管理员按需一键取回。启用时保持「shot_vault」开启，将「截图自动同步到服务端」设为开启，再点下方「保存存证策略并全网下发」。</div>
+      <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+        <span>🗄️ 截图存证：<b id="shotCount">0</b> 张 · 合计 <b id="shotSize">0 B</b> · 最新 <b id="shotLatest">—</b></span>
+        <span style="color:#5b7a63;">自动同步默认关闭；开启后受控上传至服务端，按终端/IP/类别检索，管理员按需预览原图</span>
+        <button class="btn" id="shotOnlyBtn" onclick="showShotsOnly()">只看存证</button>
+        <button class="btn" onclick="exportShotsHint()">取证导出方法</button>
+      </div>
       <div class="form-row">
         <div class="form-item">
           <label>存证开关 shot_vault</label>
@@ -1142,12 +1148,6 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="card-title">截图 / 防篡改审计事件</div>
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
       <div class="td-sub" style="margin:0 0 8px 2px;">点击表头可升/降序；表头第二行可按列筛选当前已加载结果；每页条数可选（50/100/200，翻页按钮浏览）。历史数据请先用日期/终端查询，再用上一页/下一页浏览。</div>
-      <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-        <span>🗄️ 截图存证：<b id="shotCount">0</b> 张 · 合计 <b id="shotSize">0 B</b> · 最新 <b id="shotLatest">—</b></span>
-        <span style="color:#5b7a63;">自动同步默认关闭；开启后受控上传至服务端，按终端/IP/类别检索，管理员按需预览原图</span>
-        <button class="btn" id="shotOnlyBtn" onclick="showShotsOnly()">只看存证</button>
-        <button class="btn" onclick="exportShotsHint()">取证导出方法</button>
-      </div>
       <div class="fleet-toolbar">
         <div class="ft-cell ft-search">
           <input type="text" id="auditQ" placeholder="🔍 搜索: 终端 / 用户 / IP / 截图类别 / 事件…" oninput="auditFilterChanged()">
@@ -1732,7 +1732,6 @@ table.data tr:hover td { background: #f8fbff; }
     if (view === "events") {
       state.nowMs = new Date().getTime();
       refreshAudit();
-      refreshShotStats();
       refreshEvidenceIndex();
     } else if (view === "client") {
       refreshClientErrors();
@@ -1772,6 +1771,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (skipRefresh) return;
     if (name === "overview") { loadSummary(); refreshFleet(); }
     if (name === "fleet") refreshFleet();
+    if (name === "capture") refreshShotStats();
     if (name === "audit" || name === "logs") loadAuditView(auditViewState.current, true);
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
     if (name === "policy") renderPreview();
@@ -5785,6 +5785,8 @@ table.data tr:hover td { background: #f8fbff; }
   window.refreshEvidenceIndex = refreshEvidenceIndex;
 
   function refreshShotStats() {
+    var capturePane = $("tab-capture");
+    if (pageHidden() || !capturePane || (" " + String(capturePane.className || "") + " ").indexOf(" active ") < 0) return;
     api("GET", "/api/shots?limit=1&t=" + new Date().getTime(), null, function (err, res) {
       if (err || !res || !res.stats) return;
       $("shotCount").innerHTML = res.stats.count || 0;
@@ -5795,6 +5797,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   function showShotsOnly() {
+    switchAuditView("events");
     $("auditType").value = "shot_archived";
     auditFilterChanged();
   }
@@ -6224,6 +6227,7 @@ table.data tr:hover td { background: #f8fbff; }
       if ($("tab-overview").className.indexOf("active") >= 0) refreshFleet();
       if ($("tab-fleet").className.indexOf("active") >= 0) { refreshFleet(); refreshGroups(); }
       if ($("tab-policy").className.indexOf("active") >= 0) loadTargeted();   // v2.8: 定向列表随轮询刷新
+      if ($("tab-capture").className.indexOf("active") >= 0) refreshShotStats();
       state.countdown = 10;   // FIX-B B-8: 5 秒 -> 10 秒
     }
     $("refreshCount").innerHTML = state.countdown;
@@ -6253,6 +6257,7 @@ table.data tr:hover td { background: #f8fbff; }
   function loadInitialWorkspaceRoute(route) {
     // loadData 已安排首屏公共 loader；审计族只加载当前可见子视图，避免隐藏预取和重复请求。
     if (route === "audit" || route === "logs") loadAuditView(auditViewState.current, true);
+    if (route === "capture") refreshShotStats();
     if (route === "deploy") refreshWatchStatus();
     if (route === "fleet") refreshGroups();
   }

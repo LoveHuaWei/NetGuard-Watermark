@@ -191,6 +191,12 @@ function fakeServer() {
         savedPolicies: [],
         targeted: [],
         history: [],
+        auditEvents: [],
+        auditStats: {},
+        shotItems: [],
+        shotStats: { count: 0, totalBytes: 0 },
+        evidence: [],
+        shotFetchAccepted: true,
         flat: flatFixture(),
         effective: null,
         clients: [],
@@ -211,6 +217,18 @@ function fakeServer() {
         respond: function (method, requestPath, body) {
             var parsedBody = body ? JSON.parse(body) : null;
             this.requests.push({ method: method, path: requestPath, body: parsedBody });
+            if (method === "GET" && requestPath.indexOf("/api/audit/events?") === 0) {
+                return { success: true, data: clone(this.auditEvents), stats: clone(this.auditStats) };
+            }
+            if (method === "GET" && requestPath.indexOf("/api/shots/evidence?") === 0) {
+                return { success: true, data: clone(this.evidence), stats: { count: this.evidence.length } };
+            }
+            if (method === "GET" && requestPath.indexOf("/api/shots/fetch?") === 0) {
+                return { success: this.shotFetchAccepted === true };
+            }
+            if (method === "GET" && requestPath.indexOf("/api/shots?") === 0) {
+                return { success: true, data: clone(this.shotItems), stats: clone(this.shotStats) };
+            }
             if (method === "POST" && requestPath.indexOf("/api/policies") === 0) {
                 if (parsedBody && !parsedBody.targetScope) this.upsert(parsedBody);
                 return { success: true };
@@ -1925,7 +1943,7 @@ function Audit_ParentAndSubviewsShareOneNavigationEntry() {
     assertAuditViewState(c, "events");
     assert.strictEqual(c.context.location.hash, "#audit");
     assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 1, "events did not load exactly once");
-    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "events did not retain screenshot stats");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "events refreshed capture-owned screenshot stats");
     assert.strictEqual(workspaceRequestCount(c, "/api/shots/evidence?"), 1, "events did not retain its evidence index");
     assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "events prefetched hidden client errors");
     assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "events prefetched hidden logs");
@@ -2012,7 +2030,7 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
     c.api.clientErrTick();
     c.api.logTick();
     assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 1, "events tick did not refresh audit events");
-    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "events tick did not refresh screenshot stats");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "events tick refreshed capture-owned screenshot stats");
     assert.strictEqual(workspaceRequestCount(c, "/api/shots/evidence?"), 1, "events tick did not refresh the evidence index");
     assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "events tick polled hidden client errors");
     assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "events tick polled hidden logs");
@@ -2104,8 +2122,8 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
     for (var eventRecoveryIndex = 0; eventRecoveryIndex < eventsRecoveries.length; eventRecoveryIndex++) {
         assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/audit/events?"), 1,
             "events recovery did not load exactly once");
-        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/shots?"), 1,
-            "events recovery did not load screenshot stats exactly once");
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/shots?"), 0,
+            "events recovery refreshed capture-owned screenshot stats");
         assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/shots/evidence?"), 1,
             "events recovery did not load the evidence index exactly once");
         assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/client/errors?"), 0,
@@ -2134,7 +2152,7 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
 
     var initialAudit = loadInitialWorkspace("audit");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/audit/events?"), 1, "initial #audit did not load events once");
-    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots?"), 1, "initial #audit lost screenshot stats");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots?"), 0, "initial #audit loaded capture-owned screenshot stats");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots/evidence?"), 1, "initial #audit lost its evidence index");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/client/errors?"), 0, "initial #audit prefetched client errors");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/logs?"), 0, "initial #audit prefetched logs");
@@ -2142,6 +2160,237 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/audit/events?"), 1, "initial #audit duplicated its deferred loader");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/client/errors?"), 0, "initial #audit deferred loader prefetched client errors");
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/logs?"), 0, "initial #audit deferred loader prefetched logs");
+}
+
+function Capture_VaultPollingAndEvidenceLinksSurviveMove() {
+    var captureSection = workspaceSection("capture");
+    var auditSection = workspaceSection("audit");
+    assert.strictEqual(textOccurrences(MARKUP, 'id="shotBanner"'), 1, "shotBanner must remain a singleton");
+    assert.ok(captureSection.indexOf('id="shotBanner"') >= 0, "shotBanner was not moved into capture");
+    assert.ok(auditSection.indexOf('id="shotBanner"') < 0, "audit retained the screenshot statistics banner");
+
+    var c = createConsole();
+    c.server.shotStats = { count: 12, totalBytes: 2048 };
+    c.server.shotItems = [{ recvTime: "2026-11-18 10:20:30" }];
+    c.context.switchTab("capture");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "capture did not load statistics exactly once");
+    assert.strictEqual(String(c.elements.shotCount.innerHTML), "12", "capture did not render the shots count fixture");
+    assert.strictEqual(String(c.elements.shotSize.innerHTML), "2.0 KB", "capture did not render the shots size fixture");
+    assert.strictEqual(String(c.elements.shotLatest.innerHTML), "2026-11-18 10:20:30", "capture did not render the latest shot fixture");
+
+    c.server.requests.length = 0;
+    c.api.auditTick();
+    c.api.clientErrTick();
+    c.api.logTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "audit-family timers refreshed capture statistics");
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "an expiring visible capture tick did not refresh statistics once");
+    c.server.requests.length = 0;
+    for (var quietTick = 0; quietTick < 9; quietTick++) c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "capture refreshed statistics before the countdown expired");
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "the next capture countdown expiry did not refresh statistics");
+
+    c.context.document.hidden = true;
+    c.server.requests.length = 0;
+    c.api.tick();
+    c.context.switchTab("capture");
+    c.api.auditTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "hidden capture refreshed statistics");
+    c.context.document.hidden = false;
+    c.server.requests.length = 0;
+    c.api.logOnShow();
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1,
+        "visibility recovery and the expiring countdown did not coalesce to one statistics request");
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "the tick after recovery duplicated statistics");
+    c.context.switchTab("audit");
+    c.server.requests.length = 0;
+    c.api.auditTick();
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 0, "audit polling or navigation still owns shots statistics");
+
+    var initialCapture = loadInitialWorkspace("capture");
+    assert.strictEqual(workspaceRequestCount(initialCapture, "/api/shots?"), 1,
+        "initial #capture did not load statistics exactly once");
+    initialCapture.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(initialCapture, "/api/shots?"), 1,
+        "initial #capture duplicated its deferred statistics request");
+    assertInitialWorkspaceRequests(initialCapture);
+    var initialAudit = loadInitialWorkspace("audit");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/audit/events?"), 1, "initial #audit lost events");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots/evidence?"), 1, "initial #audit lost its evidence index");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots?"), 0, "initial #audit still loads shots statistics");
+    initialAudit.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots?"), 0, "deferred #audit loaders restored shots statistics");
+    var hiddenCapture = createConsole({ authenticated: true });
+    hiddenCapture.context.location.hash = "#capture";
+    hiddenCapture.context.document.hidden = true;
+    hiddenCapture.emit("load");
+    assert.strictEqual(workspaceRequestCount(hiddenCapture, "/api/shots?"), 0, "hidden initial #capture prefetched statistics");
+
+    var evidenceConsole = createConsole();
+    var device = "PC-EVIDENCE-01";
+    var shotId = "SHOT-EVIDENCE-001";
+    var shotPath = "Vault\\2026\\11\\18\\NG Evidence.ngs";
+    evidenceConsole.server.auditEvents = [
+        {
+            recvTime: "2026-11-18 10:21:31", deviceId: device, username: "alice", type: "shot_archived",
+            detail: "archived", policy: "audit", shotId: shotId, shotPath: shotPath, shotBytes: 4096,
+            shotSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        { recvTime: "2026-11-18 10:21:30", deviceId: device, username: "alice", type: "screenshot_attempt", detail: "OTHER-EVENT", policy: "audit" }
+    ];
+    evidenceConsole.api.switchAuditView("client");
+    evidenceConsole.server.requests.length = 0;
+    var auditBody = evidenceConsole.elements.auditTableBody;
+    var renderedHtml = "";
+    var renders = [];
+    Object.defineProperty(auditBody, "innerHTML", {
+        configurable: true,
+        get: function () { return renderedHtml; },
+        set: function (value) {
+            renderedHtml = String(value);
+            renders.push({ html: renderedHtml, view: evidenceConsole.api.auditViewState.current, type: evidenceConsole.elements.auditType.value });
+        }
+    });
+    evidenceConsole.context.showShotsOnly();
+    assertAuditViewState(evidenceConsole, "events");
+    assert.strictEqual(evidenceConsole.elements.auditType.value, "shot_archived", "showShotsOnly did not select archived shots");
+    assert.strictEqual(workspaceRequestCount(evidenceConsole, "/api/audit/events?"), 1, "showShotsOnly did not load the events table first");
+    assert.strictEqual(workspaceRequestCount(evidenceConsole, "/api/shots/evidence?"), 1, "showShotsOnly lost the evidence index");
+    assert.strictEqual(workspaceRequestCount(evidenceConsole, "/api/shots?"), 0, "showShotsOnly refreshed capture statistics");
+    var showedWholeEventsTable = false;
+    for (var renderIndex = 0; renderIndex < renders.length; renderIndex++) {
+        if (renders[renderIndex].view === "events" && renders[renderIndex].type === "all" && renders[renderIndex].html.indexOf("OTHER-EVENT") >= 0) {
+            showedWholeEventsTable = true;
+        }
+    }
+    assert.ok(showedWholeEventsTable, "showShotsOnly filtered before displaying the events table");
+    var finalRender = renders[renders.length - 1];
+    assert.strictEqual(finalRender.view, "events", "the final archived-shot filter was applied outside events");
+    assert.strictEqual(finalRender.type, "shot_archived", "the final render did not use the archived-shot filter");
+    assert.ok(finalRender.html.indexOf(shotId) >= 0 && finalRender.html.indexOf("OTHER-EVENT") < 0,
+        "the archived-shot filter did not reduce the real event rows");
+    var expectedCommand = ".\\WatermarkGuard.exe /exportshotv \"" + shotPath + "\" " + shotId + ".png";
+    assert.strictEqual(evidenceConsole.context._shotCmds[0], expectedCommand, "the evidence row changed its copy command");
+    assert.ok(auditBody.innerHTML.indexOf("copyShotCmd(0)") >= 0, "the evidence row lost copyShotCmd");
+
+    var evidenceId = device + "__" + shotId + ".png";
+    var evidenceRecord = { id: evidenceId, ip: "10.20.30.40", category: "财务" };
+    evidenceConsole.server.evidence = [evidenceRecord];
+    evidenceConsole.context.refreshEvidenceIndex(true);
+    assert.ok(auditBody.innerHTML.indexOf('/api/shots/evidence/file?id=' + encodeURIComponent(evidenceId)) >= 0,
+        "EvidenceIndex did not redraw the evidence row with its preview link");
+    assert.ok(auditBody.innerHTML.indexOf("10.20.30.40") >= 0, "EvidenceIndex lost evidence metadata");
+    evidenceConsole.server.evidence = [];
+    evidenceConsole.context.refreshEvidenceIndex(true);
+    assert.ok(auditBody.innerHTML.indexOf("shotFetch(") >= 0, "the evidence row lost one-click retrieval");
+
+    var opened = [];
+    var copied = [];
+    evidenceConsole.context.open = function (url, target) { opened.push({ url: url, target: target }); };
+    evidenceConsole.context.navigator.clipboard = {
+        writeText: function (text) {
+            copied.push(text);
+            return { then: function (resolve) { resolve(); } };
+        }
+    };
+    evidenceConsole.context.shotFetch(device, shotPath, shotId);
+    var fetchRequests = requestsMatching(evidenceConsole.server, "GET", "/api/shots/fetch?");
+    assert.strictEqual(fetchRequests.length, 1, "one-click retrieval did not reach its explicit fakeServer route");
+    assert.ok(fetchRequests[0].path.indexOf("/api/shots/fetch?device=" + encodeURIComponent(device) + "&path=" + encodeURIComponent(shotPath) + "&t=") === 0,
+        "one-click retrieval did not preserve the original shotPath");
+    evidenceConsole.server.evidence = [evidenceRecord];
+    evidenceConsole.flushTimeouts();
+    assert.strictEqual(requestsMatching(evidenceConsole.server, "GET", "/api/shots/evidence?device=" + encodeURIComponent(device)).length, 1,
+        "evidence polling did not query the retrieving device");
+    assert.strictEqual(evidenceConsole.context._evidenceReady[shotId], evidenceId, "evidence polling did not map the ready file");
+    var previewUrl = "/api/shots/evidence/file?id=" + encodeURIComponent(evidenceId);
+    assert.ok(auditBody.innerHTML.indexOf('href="' + previewUrl + '"') >= 0, "the polled evidence row lacks its preview URL");
+    assert.deepStrictEqual(opened, [{ url: previewUrl, target: "_blank" }], "evidence polling did not open the decrypted preview");
+    evidenceConsole.context.copyShotCmd(0);
+    assert.deepStrictEqual(copied, [expectedCommand], "copyShotCmd changed the original export command");
+}
+
+function Capture_IndependentDispatchDoesNotIncludeWatermarkEdits() {
+    var captureSection = workspaceSection("capture");
+    var modes = ["block", "audit", "watermark", "allow"];
+    var c = createConsole();
+    for (var modeIndex = 0; modeIndex < modes.length; modeIndex++) {
+        var mode = modes[modeIndex];
+        assert.strictEqual(textOccurrences(captureSection, 'id="cap-' + mode + '"'), 1, "capture lost mode " + mode);
+        assert.ok(captureSection.indexOf('onclick="selectShot(\'' + mode + '\')"') >= 0, "mode lost its selector: " + mode);
+        c.context.selectShot(mode);
+        for (var selectedIndex = 0; selectedIndex < modes.length; selectedIndex++) {
+            var selected = modes[selectedIndex] === mode;
+            assert.strictEqual((" " + c.elements["cap-" + modes[selectedIndex]].className + " ").indexOf(" selected ") >= 0, selected,
+                "four-mode selection is inconsistent for " + mode);
+        }
+    }
+    assert.ok(c.elements.shotApplyTargeted && c.elements.shotApplyTargeted.tagName === "INPUT" && c.elements.shotApplyTargeted.getAttribute("type") === "checkbox",
+        "capture lost the targeted override checkbox");
+    assert.ok(captureSection.indexOf("同时覆盖所有定向策略的截图模式") >= 0, "the targeted override label changed");
+    var vaultControls = ["v_vault", "v_max", "v_days", "v_fetch", "v_sync"];
+    for (var controlIndex = 0; controlIndex < vaultControls.length; controlIndex++) {
+        assert.ok(c.elements[vaultControls[controlIndex]], "capture lost vault control " + vaultControls[controlIndex]);
+    }
+    assert.ok(captureSection.indexOf("shot_vault") >= 0, "capture lost the shot_vault parameter label");
+
+    dirtyTileFields(c, "CAPTURE_SCREENSHOT");
+    c.elements.b_on.value = "0";
+    c.elements.b_hover_action.value = "move";
+    c.elements.b_per_monitor.value = "0";
+    c.elements.b_text.value = "DIRTY_BADGE_SCREENSHOT";
+    c.elements.b_size.value = "37";
+    c.elements.b_color.value = "#010203";
+    c.elements.b_ta.value = "201";
+    c.elements.b_bg_mode.value = "custom";
+    c.elements.b_bg_color.value = "#040506";
+    c.elements.b_ba.value = "77";
+    c.elements.b_mr.value = "901";
+    c.elements.b_mt.value = "33";
+    c.elements.v_vault.value = "off";
+    c.elements.v_max.value = "9999";
+    c.elements.v_days.value = "456";
+    c.elements.v_fetch.value = "off";
+    c.elements.v_sync.value = "on";
+    c.context.selectShot("block");
+    c.elements.shotApplyTargeted.checked = false;
+    c.context.dispatchScreenshotPolicy();
+    assert.strictEqual(countPosts(c.server), 1, "screenshot dispatch did not issue its independent POST");
+    var screenshotRequest = lastPolicyPostRequest(c.server);
+    assert.strictEqual(screenshotRequest.path, "/api/policies", "screenshot dispatch changed its route");
+    assert.deepStrictEqual(screenshotRequest.body, {
+        screenshotPolicy: "block",
+        applyScreenshotToTargeted: false
+    }, "screenshot dispatch leaked dirty tile, badge, vault, or metadata fields");
+
+    dirtyTileFields(c, "CAPTURE_VAULT");
+    c.elements.b_text.value = "DIRTY_BADGE_VAULT";
+    c.context.selectShot("allow");
+    c.elements.v_vault.value = "on";
+    c.elements.v_max.value = "768";
+    c.elements.v_days.value = "0";
+    c.elements.v_fetch.value = "on";
+    c.elements.v_sync.value = "off";
+    c.context.dispatchVaultPolicy();
+    assert.strictEqual(countPosts(c.server), 2, "screenshot and vault no longer issue two independent POSTs");
+    var policyPosts = requestsMatching(c.server, "POST", "/api/policies");
+    assert.strictEqual(policyPosts.length, 2, "the two policy POSTs were merged or duplicated");
+    assert.deepStrictEqual(policyPosts[0].body, {
+        screenshotPolicy: "block",
+        applyScreenshotToTargeted: false
+    }, "the vault dispatch mutated the earlier screenshot request");
+    assert.strictEqual(policyPosts[1].path, "/api/policies", "vault dispatch changed its route");
+    assert.deepStrictEqual(policyPosts[1].body, {
+        shot_vault: "on",
+        shot_vault_max_mb: 768,
+        shot_vault_days: 0,
+        forensic_fetch: "on",
+        shot_auto_sync: "off"
+    }, "vault dispatch leaked dirty tile, badge, screenshot, or metadata fields");
 }
 
 function policyMarkupBetween(startId, endId) {
@@ -3193,6 +3442,8 @@ var TESTS = [
     { name: "Workspace_InitialDeepLinksLoadExactlyOnce", run: Workspace_InitialDeepLinksLoadExactlyOnce },
     { name: "Audit_ParentAndSubviewsShareOneNavigationEntry", run: Audit_ParentAndSubviewsShareOneNavigationEntry },
     { name: "Audit_PollingRunsOnlyForVisibleSubview", run: Audit_PollingRunsOnlyForVisibleSubview },
+    { name: "Capture_VaultPollingAndEvidenceLinksSurviveMove", run: Capture_VaultPollingAndEvidenceLinksSurviveMove },
+    { name: "Capture_IndependentDispatchDoesNotIncludeWatermarkEdits", run: Capture_IndependentDispatchDoesNotIncludeWatermarkEdits },
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
     { name: "Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues", run: Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues },
