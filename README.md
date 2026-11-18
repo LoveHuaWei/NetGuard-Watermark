@@ -200,15 +200,13 @@ uninstall.cmd /silent /key:<卸载密码>
 
 ## 六、截图本地加密存证（v2.19 受保护保管库）
 
-### 工作原理（三级：采集加密 → 搬入保管库 → 归档）
-1. **采集加密**：任何截图（含微信/QQ Alt+A、钉钉等 IM 内置截图，绕过 PrintScreen 键）写入剪贴板时，Guard 立即将图像取入内存，**PNG 编码 → GZip 压缩 → AES-256-CBC 加密**，先落到**暂存目录** `安装目录\data\screens\年\月\日\NG_时间戳_随机.ngs`。磁盘只存密文，明文图像绝不落盘。
-2. **搬入保管库**：SYSTEM 水印服务每 3 秒把暂存目录里的 `.ngs` 搬入**受保护保管库**
-   `安装目录\data\Vault\年\月\日\`（默认 `D:\NetGuardWatermark\data\Vault`）
-   （XP：`C:\Documents and Settings\All Users\Application Data\NetGuard\Vault`）。搬入后的文件**创建者与属主都是 SYSTEM**。
+### 工作原理（三级：采集加密 → 用户暂存 → 搬入机器保管库 → 归档）
+1. **采集加密**：任何截图（含微信/QQ Alt+A、钉钉等 IM 内置截图，绕过 PrintScreen 键）写入剪贴板时，Guard 立即将图像取入内存，**PNG 编码 → GZip 压缩 → AES-256-CBC 加密**，先落到**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\NG_时间戳_随机.ngs`。磁盘只存密文，明文图像绝不落盘。
+2. **搬入机器保管库**：SYSTEM 水印服务每 3 秒把各登录用户暂存目录里的 `.ngs` 经校验复制（复制后 SHA-256 比对一致才删源）搬入**机器保管库** `%ALLUSERSPROFILE%\NetGuard\Vault\年\月\日\`（XP：`C:\Documents and Settings\All Users\Application Data\NetGuard\Vault`）。搬入前服务会逐段检查保管库全路径（从盘符根到叶子）没有联接/重解析点，任何一级是联接都拒绝创建与搬入。搬入后的文件**创建者与属主都是 SYSTEM**。
 3. `block`（完全禁止截图）策略下：**先加密留痕，再清空剪贴板**，既阻断泄密又保留证据。
 
 ### 为什么用户删不掉
-保管库目录由 SYSTEM 服务加固（`SYSTEM` 拥有属主，ACL 仅 `SYSTEM` + `Administrators` 完全控制，**不含 Users**），并经实测验证普通用户三项操作全部被拒：
+机器保管库目录由 SYSTEM 服务创建并加固（`SYSTEM` 拥有属主，ACL 仅 `SYSTEM` + `Administrators` 完全控制，**不含 Users**），并经实测验证普通用户三项操作全部被拒：
 
 | 操作 | 普通用户 | 管理员 |
 |------|---------|--------|
@@ -216,9 +214,12 @@ uninstall.cmd /silent /key:<卸载密码>
 | 写入/新建文件 | 拒绝 | 允许 |
 | 删除文件 / 目录 | 拒绝 | 允许 |
 
-关键点：**属主必须是 SYSTEM**。若属主是某个普通用户，他可凭"属主可改 ACL"的规则夺回权限再删除——所以服务会显式 `SetOwner(SYSTEM)`。父目录 `NetGuard` 也被加固为"用户只读"，避免用户直接删掉 Vault 子目录绕过保护。
+关键点：**属主必须是 SYSTEM**。若属主是某个普通用户，他可凭"属主可改 ACL"的规则夺回权限再删除——所以服务会显式 `SetOwner(SYSTEM)`。服务还会在创建/加固前逐段检查保管库全路径（从盘符根到叶子）没有联接（junction）/重解析点：攻击者预埋在 `C:\ProgramData\NetGuard` 的联接会让加固与证据落入其目录，逐段检查把这类路径直接拒之门外。
 
-> 诚实说明：`screens\` 只是暂存区，从截图到被搬入保管库之间有**约 3 秒**窗口，此期间文件可被删除。真实防护在保管库；且服务端已先收到 `shotId`/`sha256` 元数据，即使文件被抢删也可从审计日志发现这一事实。
+> 诚实说明：暂存目录在**当前用户可写**的 `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，从截图到被 SYSTEM 服务搬入机器保管库之间有**约 3 秒**窗口，此期间**用户可删除**暂存密文。真实防护在机器保管库；且服务端已先收到 `shotId`/`sha256` 元数据，即使文件被抢删也可从审计日志发现这一事实。
+
+### 用户模式限制（诚实说明）
+用户模式（无管理员权限安装）没有 SYSTEM 服务：证据只写**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，没有搬入机器保管库这一步，**没有防删保护，用户可删除**；控制台"一键解密"也不可用（取件需要 SYSTEM 服务），请在终端右键以管理员运行 `export_shots.cmd` 从暂存目录导出。需要防删保护请让管理员以管理员模式重新安装。
 
 ### 磁盘配额
 - 默认 512MB，超出后由服务按日期从旧到新滚动清理（优先保留近期证据）。
@@ -363,7 +364,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 | install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动） |
 | uninstall.cmd | 管理员卸载（需输入卸载密码） |
 | diagnose.cmd | 一键诊断（服务状态/进程/策略/日志/存证目录统计） |
-| export_shots.cmd | 一键取证导出（把 screens 存证批量解密为 PNG） |
+| export_shots.cmd | 一键取证导出（机器保管库/用户暂存存证解密为 PNG，仅显式运行时产生明文） |
 
 ### 服务端 (release/server/)
 随盘分发文件：
@@ -421,32 +422,38 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 - **验证**：4 组件 .NET 3.5 csc 编译通过；服务端全量冒烟（含日志 API）全部 PASS；控制台日志页已用真实服务端数据做 headless 校验。Overlay 因会接管桌面，未在本机运行，需 XP/Win7 真机回归。
 - **注意**：release 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`）；生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。
 
-## 十五、v2.28：安装到 D 盘、截图/保管库不再默认写 C 盘
+## 十五、安装位置与数据目录（v2.28 历史；v3.1 起存储已取代为"用户暂存 + 机器保管库"）
+
+> **v3.1 现行**：截图暂存在**当前用户** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，机器保管库固定在 `%ALLUSERSPROFILE%\NetGuard\Vault`，不再使用 `<安装目录>\data\screens` 与 `<安装目录>\data\Vault`（历史段保留在下，仅作背景）。
 
 ### 15.1 安装位置
-- 默认优先安装到 `D:\NetGuardWatermark`（D 不可写时依次尝试 E:/F:/G:/H:/I:/J:，都不可写才回退 `%ALLUSERSPROFILE%\NetGuardWatermark`）。
+- 管理员模式默认优先安装到 `D:\NetGuardWatermark`（D 不可写时依次尝试 E:/F:/G:/H:/I:/J:，都不可写才回退 `%ALLUSERSPROFILE%\NetGuardWatermark`）。
+- 用户模式默认 `%LOCALAPPDATA%\NetGuardWatermark`，**不再探测数据盘**。
 - 可用参数指定：`install.cmd /dest:D:\NetGuardWatermark`（必须是盘符绝对路径）。
-- 安装目录主 ACL 为“用户只读”，普通用户不能替换 exe；`audit`、`data\screens` 仍允许当前用户写入；`data\Vault`、`backup` 仅 SYSTEM/Administrators 可访问。
+- 安装目录主 ACL 为"用户只读"，普通用户不能替换 exe；`audit` 仍允许当前用户写入；管理员安装会在服务启动前创建并加固机器保管库（断继承，仅 SYSTEM+Administrators 完全控制），且不预写任何用户暂存目录（暂存由 Guard 运行时创建）。
 
-### 15.2 数据目录
+### 15.2 数据目录（v3.1 现行）
 | 数据 | 路径 |
 |---|---|
-| 截图暂存（加密 .ngs） | `<安装目录>\data\screens\年\月\日\` |
-| 受保护保管库 | `<安装目录>\data\Vault\年\月\日\` |
+| 截图暂存（加密 .ngs，当前用户，约 3 秒窗口） | `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\` |
+| 机器保管库（SYSTEM 独占） | `%ALLUSERSPROFILE%\NetGuard\Vault\年\月\日\` |
 | 服务日志 | `<安装目录>\data\logs\service_log.txt` |
 | 自愈备份 | `<安装目录>\backup\` |
 | 客户端审计/错误日志 | `<安装目录>\audit\` |
 
-升级旧版时，服务启动后会把旧的 `安装目录\screens`、`C:\ProgramData\NetGuard\Vault` 和旧 `ProgramData\NetGuard\backup` 迁移到新目录（仅当新目录不存在同名数据）；若从 C: 安装迁移到 D:，旧 C: 下的 `screens` 不会自动搬（旧路径未记录），需要管理员手工复制后再删除。
+### 15.3 旧数据迁移规则（v3.1）
+- 服务启动后把旧根下的加密证据一次性迁入机器保管库：旧 `exe\screens`、当前安装根与**安装器记录的旧根**（`HKLM\SOFTWARE\NetGuard\MigrationSourcePath`——安装器在覆盖 `InstallPath` 前写入，两处注册表视图同写）下的 `data\screens` 与 `data\Vault`、旧 `ProgramData\NetGuard\Vault`。
+- 每个文件走**校验复制**（复制后 SHA-256 一致才删源）；同名不同内容的文件两边都保留待人工比对；联接/重解析点绝不跟随。
+- **迁移完整成功才由服务清除 `MigrationSourcePath` 标记**；安装器与回滚路径都不清除。任何一步失败下一轮幂等重试，绝不丢源、不重复。
 
-### 15.3 卸载
-`uninstall.cmd` 只删除程序、审计、备份、回滚目录，**保留 `<安装目录>\data`（含 Vault 截图证据）**；需要彻底清除时由管理员手动删除 `data`。旧版卸载会 `rd /s /q` 整个安装目录，v2.28 已修正。
+### 15.4 卸载
+`uninstall.cmd` 删除程序、注册表与服务，**保留**机器保管库、各用户暂存目录、安装目录 `data` 与旧根数据（含历史证据）；卸载结束会逐条提示残留位置，需要彻底清除时由管理员手动删除。
 
-### 15.4 升级事务
+### 15.5 升级事务
 - 升级前先备份旧程序到 `<安装目录>\rollback`；
 - 不再先 `sc delete`，改为保留服务注册、只 `sc config` 更新 binPath；
 - 复制/注册失败时还原旧程序、恢复旧 `InstallPath`、重启旧服务；
-- 安装目录从 C: 换到 D: 时，旧 C: 安装不会被覆盖，回滚会回到旧路径。
+- 安装目录从 C: 换到 D: 时，旧 C: 安装不会被覆盖，回滚会回到旧路径；换目录前的旧根通过 `MigrationSourcePath` 记录，证据由服务迁移（15.3）。
 
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
@@ -483,9 +490,9 @@ v2.29 的修复：
 - 新增 `EnsureStagingWritable()` 自愈：每次启动检查 `data\screens` 是否对 Users 有写权限，没有则补授显式 Modify ACE（幂等）——被旧版污染过的机器升级后自动恢复可写；
 - 该修复对正常 install.cmd 安装的机器无副作用（安装器本来就授予了 Users Modify）。
 
-### 17.3 截图存储位置（确认）
+### 17.3 截图存储位置（v2.29 历史，v3.1 已取代）
 
-v2.28 起 `.ngs` 加密截图就存储在**安装目录**而非 C 盘固定路径：暂存 `<安装目录>\data\screens`，SYSTEM 保管库 `<安装目录>\data\Vault`（优先装 D: 等非系统盘；旧 `C:\ProgramData\NetGuard` 数据由服务一次性迁移）。v2.29 的 ACL 自愈（17.2）保证这条链路在各类安装路径下都能真正写进去。如果安装目录本身在 C:（仅有单分区且未用 `/dest:` 指定），数据随安装目录在 C:——这是"跟随安装目录"语义的正常结果，可用 `install.cmd /dest:D:\NetGuardWatermark` 指定。
+v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\screens`，保管库 `<安装目录>\data\Vault`）。**v3.1 起已取代**：暂存固定在当前用户 `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，机器保管库固定在 `%ALLUSERSPROFILE%\NetGuard\Vault`，与安装目录位置解耦——安装目录在 C: 还是 D: 都不影响证据路径；旧数据由服务经校验复制一次性迁移（见第十五章 15.3）。v2.29 针对安装目录暂存的 ACL 自愈（17.2）随之退役，新暂存目录在用户 profile 内、用户天然可写。
 
 ### 17.4 构建注意（重要）
 

@@ -19,13 +19,22 @@ if not errorlevel 1 set "ELEVATED=1"
 :: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
 ::   单靠 net session 会误判: 它需要 SMB Server 服务在跑, 而加固过的内网机器
 ::   常把 Server 服务禁用 -> 真管理员被当成非管理员 -> 反复自提权 -> 疯狂弹窗。
-:: v3.0 先看本机是哪种安装: 用户模式安装的存证在用户目录下, 读它不需要管理员
+:: v3.1 先看本机是哪种安装: HKLM 管理员标记优先, 陈旧 HKCU=user 不得把管理员安装
+::        降级为用户模式; 仅无管理员标记时才按用户模式处理 (用户模式读当前用户暂存,
+::        不需要管理员; 机器保管库为 SYSTEM 独占, 需要管理员)。
+set "ADMININST=0"
+reg query "HKLM\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "admin" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
+reg query "HKLM\SOFTWARE\NetGuard" /v Installed 2>nul | findstr /i "0x1" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
 set "USERINST=0"
+if "!ADMININST!"=="0" reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
+if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
-if exist "%UDEST%\data\screens" set "USERINST=1"
-reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
-if not errorlevel 1 set "USERINST=1"
+if "!ADMININST!"=="0" if exist "!UDEST!\WatermarkOverlay.exe" set "USERINST=1"
+set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
+if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
 if "!USERINST!"=="1" goto :ADMIN_OK
 
 net session >nul 2>&1
@@ -75,7 +84,7 @@ set "TOOL=%~dp0WatermarkGuard.exe"
 if not exist "!TOOL!" (
     echo [X] 未找到 WatermarkGuard.exe
     echo     请把本脚本放在 NetGuard 安装目录下运行
-    echo     默认目录: D:\NetGuardWatermark
+    echo     默认目录: 管理员 %ALLUSERSPROFILE%\NetGuardWatermark, 用户 %LOCALAPPDATA%\NetGuardWatermark
     exit /b 1
 )
 
@@ -90,14 +99,15 @@ if not "!ARG2!"=="" set "VAULT=!ARG2!"
 if "!VAULT:~-1!"=="\" set "VAULT=!VAULT:~0,-1!"
 echo   受保护保管库: !VAULT!
 if not exist "!VAULT!" (
-    if exist "!UDEST!\data\screens" (
-        echo   [用户模式] 保管库不存在, 改用用户目录: !UDEST!\data\screens
-        set "VAULT=!UDEST!\data\screens"
-    ) else (
-        echo [X] 保管库不存在 —— 该终端还没有截图存证, 或水印服务未运行。
-        echo     若本机是用户模式安装, 存证应在: !UDEST!\data\screens
-        exit /b 1
+    if "!USERINST!"=="1" (
+        echo   [用户模式] 用户模式无机器保管库, 改用当前用户暂存目录: !USTAGING!
+        set "VAULT=!USTAGING!"
     )
+)
+if not exist "!VAULT!" (
+    echo [X] 保管库不存在 —— 该终端还没有截图存证, 或水印客户端尚未运行。
+    if "!USERINST!"=="1" echo     用户模式的存证应在当前用户暂存目录: !USTAGING!
+    exit /b 1
 )
 
 :: 注意: 必须用 for /f + dir, 不能用 for /r "!VAULT!" ——

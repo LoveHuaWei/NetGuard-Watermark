@@ -33,24 +33,37 @@ set "DEST=%ALLUSERSPROFILE%\NetGuardWatermark"
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "InstallPath"') do set "DEST=%%B"
 
 echo ===== 0. 安装模式识别 =====
+:: v3.1: HKLM 管理员标记优先, 陈旧 HKCU=user 不得把管理员安装降级为用户模式;
+::        机器保管库 V 与当前用户暂存 U 分开报告。
+set "ADMININST=0"
+reg query "HKLM\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "admin" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
+reg query "HKLM\SOFTWARE\NetGuard" /v Installed 2>nul | findstr /i "0x1" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
 set "USERINST=0"
-reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
-if not errorlevel 1 set "USERINST=1"
+if "!ADMININST!"=="0" reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
+if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
-if exist "%UDEST%\!NG_OVERLAY!" set "USERINST=1"
-if "!USERINST!"=="1" (
-    echo [用户模式安装] 未注册 SYSTEM 服务 —— 进程以当前用户身份运行, 可以被结束。
-    echo   用户安装目录: !UDEST!
-    if exist "!UDEST!" ( dir "!UDEST!" 2>nul )
-    echo   登录自启 HKCU Run:
-    reg query "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser 2>nul
-    echo   用户级标记 HKCU\\SOFTWARE\\NetGuard:
-    reg query "HKCU\SOFTWARE\NetGuard" 2>nul
-    echo   存证目录（用户模式无 SYSTEM 保管库, 明文目录即密文存放处）:
-    if exist "!UDEST!\data\screens" ( dir /b /s "!UDEST!\data\screens\*.ngs" 2>nul )
+if "!ADMININST!"=="0" if exist "!UDEST!\!NG_OVERLAY!" set "USERINST=1"
+set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
+if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
+set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
+if "!ADMININST!"=="1" (
+    echo [管理员模式安装] 机器保管库: !MACHVAULT!
+    echo   当前用户证据暂存: !USTAGING!  （约 3 秒搬入保管库, 详情见第 12 节）
 ) else (
-    echo [管理员模式安装] 或未安装 —— 继续按系统级安装检查（见下方各节）。
+    if "!USERINST!"=="1" (
+        echo [用户模式安装] 未注册 SYSTEM 服务 —— 进程以当前用户身份运行, 可以被结束。
+        echo   用户安装目录: !UDEST!
+        echo   用户证据暂存: !USTAGING!  （无服务搬运, 本人可读取/删除）
+        echo   登录自启 HKCU Run:
+        reg query "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser 2>nul
+        echo   用户级标记 HKCU\\SOFTWARE\\NetGuard:
+        reg query "HKCU\SOFTWARE\NetGuard" 2>nul
+    ) else (
+        echo [未安装或残留] 未检测到管理员标记与用户模式标记 —— 继续按系统级检查（见下方各节）。
+    )
 )
 if "!USERINST!"=="1" set "DEST=!UDEST!"
 
@@ -96,13 +109,16 @@ if exist "%DEST%\audit\guard_error.log" type "%DEST%\audit\guard_error.log"
 echo ===== 10. 服务端连通性 - 本机不监听 8888 是正常的 =====
 netstat -ano 2>nul | findstr ":8888" | findstr /i "ESTABLISHED"
 if errorlevel 1 echo [i] 未发现到 8888 的活动连接。请到服务端确认 8888/8889 监听, 或在客户端浏览器打开 http://服务器IP:8888 测试。
-echo ===== 11. 截图存证: 受保护保管库 (v3.0) =====
+echo ===== 11. 截图存证: 机器保管库 (v3.1) =====
+:: /vaultpath 在管理员模式解析机器保管库 V (旧安装回退 data\Vault), 用户模式返回当前用户暂存 U。
+set "VAULTTOOL=%~dp0!NG_GUARD!"
+if not exist "!VAULTTOOL!" set "VAULTTOOL=!DEST!\!NG_GUARD!"
 set "VAULT="
-for /f "delims=" %%P in ('"%DEST%\!NG_GUARD!" /vaultpath 2^>nul') do set "VAULT=%%P"
+if exist "!VAULTTOOL!" for /f "delims=" %%P in ('"!VAULTTOOL!" /vaultpath 2^>nul') do set "VAULT=%%P"
 if "!VAULT!"=="" (
     echo [X] 无法解析保管库路径 - WatermarkGuard.exe 缺失或为旧版
 ) else (
-    echo 保管库路径: !VAULT!
+    echo 保管库路径（管理员=机器保管库, 用户模式=当前用户暂存）: !VAULT!
     set /a VN_N=0
     set "VN_LATEST="
     set "VN_LASTFILE="
@@ -124,13 +140,16 @@ if "!VAULT!"=="" (
         echo 取证导出: 右键以管理员运行 export_shots.cmd 一键解密为 PNG
     )
 )
-echo ===== 12. 截图存证: 暂存目录 (用户可写, 服务每 3 秒搬入保管库) =====
-if exist "%DEST%\data\screens" (
+echo ===== 12. 截图存证: 当前用户暂存目录 (v3.1, 约 3 秒搬运窗口) =====
+:: 暂存固定在当前用户 %LOCALAPPDATA%\NetGuard\Evidence\Staging (安装目录 data\screens 已退役)。
+if exist "!USTAGING!" (
     set /a SHOT_N=0
-    for /f "delims=" %%F in ('dir /b /s "%DEST%\data\screens\*.ngs" 2^>nul') do set /a SHOT_N+=1
-    echo 暂存待搬文件数: !SHOT_N! （正常应接近 0, 持续不降说明水印服务未运行）
+    for /f "delims=" %%F in ('dir /b /s "!USTAGING!\*.ngs" 2^>nul') do set /a SHOT_N+=1
+    echo 暂存待搬文件数: !SHOT_N! （正常应接近 0; 持续不降说明服务未搬运, 或为用户模式）
 ) else (
-    echo [X] 暂存目录不存在 - 安装未完成或为旧版
+    echo [i] 当前用户暂存目录尚未生成: !USTAGING!
+    echo     首次截图后生成; 管理员模式下 SYSTEM 服务约 3 秒搬入机器保管库。
+    echo     用户模式无服务搬运, 证据一直留在暂存目录, 本人可读取/删除。
 )
 echo.
 echo 诊断完成。请把本窗口全部内容复制或截图反馈给管理员。

@@ -194,22 +194,35 @@ if not exist "%DEST%" (
     exit /b 11
 )
 if not exist "%DEST%\audit" mkdir "%DEST%\audit" >nul 2>&1
-:: v3.0: ╫ьм╪/╠ё╧э©Б/хуж╬мЁр╩обЁа╣╫╟╡в╟д©б╪ data об (╟╡в╟д©б╪д╛хо D:)
+:: v3.1: ╫ьм╪тщ╢Ф╧л╤╗тз╣╠г╟сц╩╖ %LOCALAPPDATA%\NetGuard\Evidence\Staging (си Guard ткппй╠
+::        ╢╢╫╗), ╩ЗфВ╠ё╧э©Б╧л╤╗тз %ALLUSERSPROFILE%\NetGuard\Vault ║╙║╙ ╟╡в╟д©б╪╡╩ты╢╢╫╗
+::        р╡╡╩ты╪с╧л data\screens сК data\Vault║ё
 if not exist "%DEST%\data" mkdir "%DEST%\data" >nul 2>&1
-if not exist "%DEST%\data\screens" mkdir "%DEST%\data\screens" >nul 2>&1
-if not exist "%DEST%\data\Vault" mkdir "%DEST%\data\Vault" >nul 2>&1
 if not exist "%DEST%\data\logs" mkdir "%DEST%\data\logs" >nul 2>&1
 if not exist "%DEST%\backup" mkdir "%DEST%\backup" >nul 2>&1
-:: иС╪ф/тщ╢Фвсд©б╪: Users ©ип╢ (Guard ртсц╩╖иМ╥щп╢иС╪фсКтщ╢Ф)
+:: иС╪фд©б╪: Users ©ип╢ (Guard ртсц╩╖иМ╥щп╢иС╪ф)
 icacls "%DEST%\audit" /grant *S-1-5-32-545:(OI)(CI)M >nul 2>&1
 if errorlevel 1 cacls "%DEST%\audit" /e /g Users:C >nul 2>&1
-icacls "%DEST%\data\screens" /grant *S-1-5-32-545:(OI)(CI)M >nul 2>&1
-if errorlevel 1 cacls "%DEST%\data\screens" /e /g Users:C >nul 2>&1
-:: ╠ё╧э©Б/╠╦╥щ: фум╗сц╩╖╡╩©и╤а║╒╡╩©ии╬; SYSTEM+Administrators мЙх╚©ьжф
-icacls "%DEST%\data\Vault" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
-if errorlevel 1 cacls "%DEST%\data\Vault" /t /e /g System:F Administrators:F >nul 2>&1
+:: ╠╦╥щ: фум╗сц╩╖╡╩©и╤а║╒╡╩©ии╬; SYSTEM+Administrators мЙх╚©ьжф
 icacls "%DEST%\backup" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
 if errorlevel 1 cacls "%DEST%\backup" /t /e /g System:F Administrators:F >nul 2>&1
+:: v3.1: ╩ЗфВ╠ё╧э©Б (%ALLUSERSPROFILE%\NetGuard\Vault) тз╥ЧнЯфТ╤╞г╟╢╢╫╗╡╒╪с╧л:
+::        ╤о╪лЁп, ╫Ж SYSTEM+Administrators мЙх╚©ьжф (нч Users Modify); ╡╩т╓п╢хн╨н
+::        сц╩╖тщ╢Фд©б╪║ёхТ %ALLUSERSPROFILE%\NetGuard ╩Р Vault ряйг╧╔╩Вуът╓бЯ╣д
+::        а╙╫с/жь╫БнЖ╣Ц, лЬ╧Щ╢╢╫╗╡╒╦Ф╬╞ ║╙║╙ ╥ЧнЯ╤к╣двФоха╢╪Л╡Иты╤╣╣в, ж╓╬щ╬Ь╡╩╫ЬхКа╙╫сд©╠Й║ё
+set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
+set "VAULT_SKIP=0"
+dir /al /b "%ALLUSERSPROFILE%" 2>nul | findstr /i /x "NetGuard" >nul 2>&1
+if not errorlevel 1 set "VAULT_SKIP=1"
+dir /al /b "%ALLUSERSPROFILE%\NetGuard" 2>nul | findstr /i /x "Vault" >nul 2>&1
+if not errorlevel 1 set "VAULT_SKIP=1"
+if "!VAULT_SKIP!"=="1" echo [WARN] %ALLUSERSPROFILE%\NetGuard ╩Р Vault йга╙╫с/жь╫БнЖ╣Ц, рялЬ╧Щ╩ЗфВ╠ё╧э©Б╢╢╫╗, гК╧эюМт╠ее╡И╨Сжьв╟║ё
+if "!VAULT_SKIP!"=="1" goto :VAULT_AFTER_CREATE
+if not exist "%ALLUSERSPROFILE%\NetGuard" mkdir "%ALLUSERSPROFILE%\NetGuard" >nul 2>&1
+if not exist "!MACHVAULT!" mkdir "!MACHVAULT!" >nul 2>&1
+icacls "!MACHVAULT!" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
+if errorlevel 1 cacls "!MACHVAULT!" /t /e /g System:F Administrators:F >nul 2>&1
+:VAULT_AFTER_CREATE
 :: v3.0 ╪с╧л: жВд©б╪йу╫Тн╙"сц╩╖ж╩╤а", ╥юж╧фум╗сц╩╖лФ╩╩ exe ╫Х SYSTEM ╥ЧнЯлАх╗║ё
 :: всд©б╪ря╦Ввтотй╫йзх╗, ╡╩йэс╟оЛ║ёXP нч icacls й╠сц cacls ╩ьмк; й╖╟э╫Ж╦Ф╬╞╡╩вХ╤о║ё
 icacls "%DEST%" /inheritance:r >nul 2>&1
@@ -246,6 +259,9 @@ for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2
 if not defined PREV_INSTALL for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath /reg:32 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_INSTALL=%%B"
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Version 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_VERSION=%%B"
 if not defined PREV_VERSION for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Version /reg:32 2^>nul ^| findstr /i "REG_SZ"') do set "PREV_VERSION=%%B"
+:: v3.1: ох╡╤╩Я╬и╟╡в╟╦ЫвВн╙ж╓╬щг╗рфт╢ ║╙║╙ обцФ╩ь╧Жсц╣д exe еп╤огЕ©у PREV_INSTALL
+::        ╡╩с╟оЛ MIG_SRC, г╗рфт╢╬Ь╡╩тз╟╡в╟╡Ю╠╩╤╙фЗ║ё
+set "MIG_SRC=!PREV_INSTALL!"
 if defined PREV_INSTALL if not exist "!PREV_INSTALL!\!NG_SERVICE!" set "PREV_INSTALL="
 :: v3.0 иЩ╪╤йбнЯ: ох╠╦╥щ╬иЁлпР, ╦╢жф/в╒╡Ай╖╟эй╠╩╧т╜╡╒жьфТ╬и╥ЧнЯ
 set "ROLLBACK_READY=0"
@@ -301,7 +317,8 @@ taskkill /f /im Guard.exe     >nul 2>&1
 :: рт SYSTEM мфкмй╠уБюОгЕ╣дйг SYSTEM ╣д HKCU, ╦Всц╩╖╡паТпХси╧эюМт╠аМппгЕюМ)
 reg delete "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser /f >nul 2>&1
 reg delete "HKCU\SOFTWARE\NetGuard" /f >nul 2>&1
-if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\NetGuardWatermark" rd /s /q "%LOCALAPPDATA%\NetGuardWatermark" >nul 2>&1
+:: v3.1: ╡╩тыуШлЕи╬ЁЩ╣╠г╟сц╩╖╣д %LOCALAPPDATA%\NetGuardWatermark ║╙║╙ ╬исц╩╖дёй╫╟╡в╟╣д
+::        data\ об©идэаТсп╪сцэж╓╬щ, ╠ёаТ╢Щг╗рф/х║ж╓; фДткпп╡паТрясииоцФ╣д HKCU гЕюМрфЁЩ║ё
 
 echo [4/7] в╒╡А SYSTEM ╥ЧнЯ (╥юи╠╨кпд, ╠ююё 1 цКвт╤╞жьфТ) ...
 reg add "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
@@ -358,6 +375,13 @@ if errorlevel 1 echo [WARN] ©╙╩З╪ф╩╝хннЯв╒╡Ай╖╟э (╥ЧнЯ start= auto ╠╬иМхт╩А©╙╩Зв
 
 :: v3.0: ╠ьпКтз╥ЧнЯ/Guard фТ╤╞г╟п╢хК InstallPath ║╙║╙ StoragePaths сцкЭ╟я
 ::        ╫ьм╪/╠ё╧э©Б/хуж╬╤╗н╩╣╫ DEST\data; иЩ╪╤й╠хТхтйг╬и C: б╥╬╤╩Ап╢╩ь C:║ё
+:: v3.1: ╦╡╦г InstallPath г╟, ╟я"╥г©угр╧Ф╥╤╩╞╨С╡╩м╛сзпб DEST"╣д╬и╦Ы╪гн╙
+::        MigrationSourcePath (64/32 н╩м╛йсм╪) ║╙║╙ SYSTEM ╥ЧнЯ╩А╟я╬и╦Ыоб data\screens
+::        сК data\Vault ╣д╪сцэж╓╬щр╩╢нптг╗хК╩ЗфВ╠ё╧э©Б; мЙуШг╗рфЁи╧╕╡еси╥ЧнЯгЕЁЩ,
+::        ╟╡в╟фВсК╩ь╧Жб╥╬╤╤╪╡╩гЕЁЩ╦ц╠Й╪г║ё
+if defined MIG_SRC if "!MIG_SRC:~-1!"=="\" set "MIG_SRC=!MIG_SRC:~0,-1!"
+if defined MIG_SRC if /i not "!MIG_SRC!"=="!DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f >nul 2>&1
+if defined MIG_SRC if /i not "!MIG_SRC!"=="!DEST!" reg add "HKLM\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!MIG_SRC!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ /d "admin" /f >nul 2>&1
@@ -416,7 +440,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 
 :: ╟╡в╟╠╗╦Ф (╧эюМт╠©и╪Ш, ╠ЦсзожЁ║╨к╤т)
 > "!DEST!\install_report.txt" echo Install OK %DATE% %TIME% user=%USERNAME% mode=!MODE!
->> "!DEST!\install_report.txt" echo dest=!DEST! service=!NG_SVCNAME! overlay=!NG_OVERLAY!
+>> "!DEST!\install_report.txt" echo dest=!DEST! service=!NG_SVCNAME! overlay=!NG_OVERLAY! vault=!MACHVAULT!
 ver >> "!DEST!\install_report.txt"
 
 echo [OK] ╟╡в╟мЙЁи║ё
@@ -466,8 +490,8 @@ exit /b 40
 :PickDrive
 :: v3.0: сеох D:/E:/F: ╣х╥го╣мЁ╧л╤╗ел; нчх╗оч/нчелй╠╩ьмк C:║ё
 :: сц mkdir + п╢╡Бйтнд╪Чеп╤о©ип╢, ╡╩рюю╣ WMIC/PowerShell (XP р╡╪Фхщ)║ё
+:: v3.1: ╫Ж╧эюМт╠дёй╫сцфДл╫╡БЁлпРд©б╪; сц╩╖дёй╫╧л╤╗ %LOCALAPPDATA%, ╡╩тыл╫╡БйЩ╬щел║ё
 set "PD_SUFFIX=NetGuardWatermark"
-if /i "%~1"=="user" set "PD_SUFFIX=NetGuardWatermarkUser"
 for %%D in (D E F G H I J) do (
     if not defined DEST (
         if /i not "%%D"=="%SystemDrive:~0,1%" (
@@ -495,9 +519,11 @@ exit /b 40
 ::         нч SafeBoot/╥ЧнЯ DACL/╟╡в╟д©б╪ ACL ╣х╪с╧л║ё
 :USER_BODY
 
-if not defined DEST call :PickDrive user
+:: v3.1: сц╩╖дёй╫╧л╤╗╟╡в╟╣╫╣╠г╟сц╩╖ %LOCALAPPDATA% (нч /dest й╠), ╡╩тыл╫╡БйЩ╬щел;
+::        ╡╩т╓╫╗хн╨нж╓╬щд©б╪ ║╙║╙ ╫ьм╪тщ╢Фси Guard ткппй╠╢╢╫╗сз
+::        %LOCALAPPDATA%\NetGuard\Evidence\Staging, сц╩╖дёй╫ц╩сп╩ЗфВ╠ё╧э©Б║ё
+if not defined LOCALAPPDATA if not defined DEST set "DEST=%USERPROFILE%\NetGuardWatermark"
 if not defined DEST set "DEST=%LOCALAPPDATA%\NetGuardWatermark"
-if not defined LOCALAPPDATA set "DEST=%USERPROFILE%\NetGuardWatermark"
 if not exist "%DEST%" mkdir "%DEST%" >nul 2>&1
 if not exist "%DEST%" (
     echo [X] нч╥╗╢╢╫╗сц╩╖╟╡в╟д©б╪: %DEST%
@@ -505,8 +531,6 @@ if not exist "%DEST%" (
 )
 if not exist "%DEST%\audit" mkdir "%DEST%\audit" >nul 2>&1
 if not exist "%DEST%\data" mkdir "%DEST%\data" >nul 2>&1
-if not exist "%DEST%\data\screens" mkdir "%DEST%\data\screens" >nul 2>&1
-if not exist "%DEST%\data\Vault" mkdir "%DEST%\data\Vault" >nul 2>&1
 if not exist "%DEST%\data\logs" mkdir "%DEST%\data\logs" >nul 2>&1
 :: FIX OPS-01: сц╩╖дёй╫иЩ╪╤╠ьпКохмё╬и╫ЬЁлты╦╢жф ║╙║╙ ╬и╟Ф Guard/Overlay уЩтзткппй╠
 ::             copy /y ╩АрРнд╪Чу╪сцй╖╟э, ╤Ьд©╠Й╬инд╪Чхт╢Фтзгр >4096 вж╫з, ╬ибъ╪╜
@@ -556,6 +580,12 @@ reg add "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermar
 if errorlevel 1 echo [WARN] HKCU Run втфТп╢хКй╖╟э (╣гб╪╨С©идэпХр╙йж╧╓фТ╤╞р╩╢н)║ё
 
 echo [4/5] п╢хКсц╩╖╪╤╟╡в╟╠Й╪г ...
+:: v3.1: ╦╡╦г HKCU InstallPath г╟, ╟я╬исц╩╖╦Ы╪гн╙ HKCU MigrationSourcePath (╩╩д©б╪й╠),
+::        сК╧эюМт╠дёй╫╣д HKLM ╪гб╪╣х╪ш║ё
+set "UMIG_SRC="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "UMIG_SRC=%%B"
+if defined UMIG_SRC if "!UMIG_SRC:~-1!"=="\" set "UMIG_SRC=!UMIG_SRC:~0,-1!"
+if defined UMIG_SRC if /i not "!UMIG_SRC!"=="!DEST!" reg add "HKCU\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!UMIG_SRC!" /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1        /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"   /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "user"   /f >nul 2>&1
@@ -588,7 +618,8 @@ echo.
 echo  ╠╬дёй╫╣д╧лспочжф (хГй╣к╣цВ):
 echo    * н╢в╒╡А SYSTEM ╥ЧнЯ ║З ╫ЬЁлртдЦ╣диМ╥щткпп, тзхннЯ╧эюМфВюО©ирт╟якЭцг╫АйЬ;
 echo      а╫╦Ж╫ЬЁл╤╪╠╩╫АйЬ╨С, к╝с║╩Ар╩ж╠оШй╖╣╫об╢н╣гб╪║ё
-echo    * нч SYSTEM ╠ё╧э©Б ║З ╫ьм╪╢Фж╓╬мтз %DEST% об, дЦ╠╬хк©ирти╬ЁЩ║ё
+echo    * нч SYSTEM ╠ё╧э©Б ║З ╫ьм╪╢Фж╓аТтз╣╠г╟сц╩╖тщ╢Фд©б╪, дЦ╠╬хк©ирти╬ЁЩ║ё
+echo      тщ╢Фд©б╪: %LOCALAPPDATA%\NetGuard\Evidence\Staging
 echo    * н╢п╢хКо╣мЁ╪╤╪с╧лоН (╟╡х╚дёй╫в╒╡А / ╥ЧнЯх╗оч / ╟╡в╟д©б╪х╗оч)║ё
 echo.
 echo  хГпХ"и╠╡╩╣Т + ╢Фж╓сц╩╖╡╩©ии╬"╣д╥юи╠дёй╫:

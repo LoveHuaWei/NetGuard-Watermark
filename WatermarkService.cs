@@ -773,6 +773,17 @@ namespace NetGuard.Service
                 if (_vaultAclOk) return true;
                 if (string.IsNullOrEmpty(vault)) return false;
                 _vaultAclOk = false;
+                // Task 4 (Task 3 review Minor follow-up): EVERY component of the vault
+                // path - the drive root, every ancestor directory and the leaf itself -
+                // is reparse-checked BEFORE anything is created or hardened. A junction
+                // planted at ANY ancestor (for example C:\ProgramData\NetGuard) would
+                // otherwise receive both the hardening and every evidence copy inside
+                // its junction target; checking only the leaf is not enough.
+                if (!IsPathChainReparseFree(vault))
+                {
+                    try { ServiceLog.Write("[Vault] vault path chain contains a reparse point, refusing to secure or move evidence: " + vault); } catch { }
+                    return false;
+                }
                 if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
                 // Task 3 (review Minor): a vault path that is itself a reparse point
                 // must never be hardened or receive evidence - the owner/DACL would
@@ -824,6 +835,10 @@ namespace NetGuard.Service
                     rules++;
                 }
                 if (rules != 2) return false;
+                // Re-verify the whole chain AFTER hardening: a mid-flight ancestor swap
+                // must never leave a hardened-looking junction target behind as the
+                // destination for the next evidence move.
+                if (!IsPathChainReparseFree(vault)) return false;
                 _vaultAclOk = true;
                 ServiceLog.Write("[Vault] protected store secured and verified (owner=SYSTEM): " + vault +
                                  " -- users cannot read, write or delete; administrators can export.");
@@ -933,6 +948,36 @@ namespace NetGuard.Service
         private static bool IsReparsePoint(string path)
         {
             try { return (ReadFileAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Task 4 (Task 3 review Minor follow-up): true only when NO existing component
+        /// of the vault path - the drive root, every ancestor and the leaf itself - is a
+        /// reparse point. Missing components pass (nothing hijacked yet; the leaf is
+        /// re-checked after creation by the caller). A junction at ANY ancestor would
+        /// otherwise redirect both the ACL hardening and every evidence copy into its
+        /// target, so the whole chain from the drive root down is verified.
+        /// </summary>
+        private static bool IsPathChainReparseFree(string vault)
+        {
+            try
+            {
+                string full = Path.GetFullPath(vault).TrimEnd('\\', '/');
+                string root = Path.GetPathRoot(full);
+                if (string.IsNullOrEmpty(root)) return false;
+                string relative = full.Substring(root.Length).TrimStart('\\', '/');
+                if (relative.Length == 0) return false;
+                string[] parts = relative.Split('\\');
+                string current = root.TrimEnd('\\', '/');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Length == 0 || parts[i] == "." || parts[i] == "..") return false;
+                    current = Path.Combine(current, parts[i]);
+                    if (IsReparsePoint(current)) return false;
+                }
+                return true;
+            }
             catch { return false; }
         }
 

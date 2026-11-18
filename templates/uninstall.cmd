@@ -38,13 +38,23 @@ for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2
 set "DEST=%ALLUSERSPROFILE%\NetGuardWatermark"
 if defined DESTREG set "DEST=!DESTREG!"
 
-:: v3.0 是否"用户模式"安装 (无管理员权限时装在 %LOCALAPPDATA% 下)
+:: v3.1 检测安装模式: HKLM 管理员标记优先, 陈旧 HKCU=user 不得把管理员安装降级为
+::        用户模式; 仅无管理员标记时才按用户模式卸载。同时记录机器保管库与当前用户
+::        暂存路径 —— 卸载一律保留证据, 结尾提示残留位置。
+set "ADMININST=0"
+reg query "HKLM\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "admin" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
+reg query "HKLM\SOFTWARE\NetGuard" /v Installed 2>nul | findstr /i "0x1" >nul 2>&1
+if not errorlevel 1 set "ADMININST=1"
 set "USERINST=0"
-reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
-if not errorlevel 1 set "USERINST=1"
-if exist "%LOCALAPPDATA%\NetGuardWatermark\!NG_OVERLAY!" set "USERINST=1"
+if "!ADMININST!"=="0" reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | findstr /i "user" >nul 2>&1
+if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
+if "!ADMININST!"=="0" if exist "!UDEST!\!NG_OVERLAY!" set "USERINST=1"
+set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
+if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
+set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
 
 pushd "%~dp0"
 
@@ -201,11 +211,17 @@ ping -n 2 127.0.0.1 >nul
 echo [3/4] 清理用户级安装标记 ...
 reg delete "HKCU\SOFTWARE\NetGuard" /f >nul 2>&1
 
-echo [4/4] 删除用户安装目录 ...
+echo [4/4] 清理用户安装目录 (保留 data\ 历史证据与用户暂存) ...
 ping -n 2 127.0.0.1 >nul
-rd /s /q "!UDEST!" >nul 2>&1
+:: v3.1: 不再 rd /s /q 整个用户安装目录 —— 其 data\ 下可能留有旧模式加密证据;
+::        当前用户暂存目录也一律保留 (结尾统一提示)。
+if exist "!UDEST!\audit" rd /s /q "!UDEST!\audit" >nul 2>&1
+del /q "!UDEST!\*.exe" "!UDEST!\*.config" "!UDEST!\*.cmd" "!UDEST!\*.txt" >nul 2>&1
 
 echo [OK] 已卸载【用户模式】安装 (本机没有 SYSTEM 服务可移除)。
+echo 提示: 截图证据默认保留, 需要时手动删除:
+echo   - 当前用户暂存: !USTAGING!
+echo   - 用户安装目录数据: !UDEST!\data
 if "!SILENT!"=="0" (
     echo 提示: 若管理员模式也曾安装过, 请再以管理员身份运行本脚本清理服务与系统级加固项。
     ping -n 3 127.0.0.1 >nul
@@ -220,7 +236,8 @@ taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 reg delete "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser /f >nul 2>&1
 reg delete "HKCU\SOFTWARE\NetGuard" /f >nul 2>&1
-if exist "!UDEST!" rd /s /q "!UDEST!" >nul 2>&1
+:: v3.1: 不再整体删除当前用户的用户模式安装目录 —— 其 data\ 下可能留有加密证据,
+::        其 HKCU 运行残留已由上面清除; 目录数据与用户暂存在结尾统一提示。
 
 echo [1/5] 通知管理端把本终端标记为已卸载 ...
 "!TOOL!" /notify-offline >nul 2>&1
@@ -254,10 +271,10 @@ reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded App
 reg delete "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\NetGuard" /f /reg:32 >nul 2>&1
 
-echo [4/5] 删除程序目录（保留 data\Vault 截图证据）...
+echo [4/5] 删除程序目录（保留 data\ 历史数据）...
 ping -n 2 127.0.0.1 >nul
-:: v2.28: 保管库/暂存已下沉到 !DEST!\data，不能 rd /s /q 整个 DEST，
-::        否则会删除用户历史截图证据。只清程序与审计/备份/回滚目录。
+:: v2.28/v3.1: 机器保管库已移至 %ALLUSERSPROFILE%\NetGuard\Vault, 但安装目录
+::        data\ 仍可能留有旧版证据 —— 只清程序与审计/备份/回滚目录, 绝不递归删除 DEST。
 if exist "!DEST!\audit"    rd /s /q "!DEST!\audit"    >nul 2>&1
 if exist "!DEST!\backup"   rd /s /q "!DEST!\backup"   >nul 2>&1
 if exist "!DEST!\rollback" rd /s /q "!DEST!\rollback" >nul 2>&1
@@ -272,8 +289,8 @@ taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 taskkill /f /im "!NG_SERVICE!" >nul 2>&1
 
-:: 保管库 (!DEST!\data\Vault) 含历史截图证据, 默认保留;
-:: 需要彻底清除时, 管理员直接删除该目录即可 (管理员有完全控制权)。
+:: v3.1: 机器保管库 (!MACHVAULT!) 与各用户暂存目录含历史证据, 默认保留;
+:: 需要彻底清除时, 管理员直接删除对应目录即可 (管理员有完全控制权)。
 :: FIX SVC-03: 管理员模式卸载成功后清掉自愈备份 (不删 Vault 存证); 失败忽略
 if exist "%ProgramData%\NetGuard\backup" rd /s /q "%ProgramData%\NetGuard\backup" >nul 2>&1
 if exist "%ALLUSERSPROFILE%\Application Data\NetGuard\backup" rd /s /q "%ALLUSERSPROFILE%\Application Data\NetGuard\backup" >nul 2>&1
@@ -282,10 +299,14 @@ if exist "%ALLUSERSPROFILE%\Application Data\NetGuard\backup" rd /s /q "%ALLUSER
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /f /reg:32 >nul 2>&1
 
-echo [OK] 水印客户端已卸载 (截图存证保管库默认保留)。
+echo [OK] 水印客户端已卸载 (截图证据默认保留)。
 if "!SILENT!"=="1" goto :EXIT_OK
-echo 提示: 截图存证保管库仍在 !DEST!\data\Vault, 需要时请管理员手动删除。
-ping -n 4 127.0.0.1 >nul
+echo 提示: 以下证据位置默认保留, 需要时请管理员手动删除:
+echo   - 机器保管库: !MACHVAULT!
+echo   - 当前用户暂存: !USTAGING!
+echo   - 安装目录数据: !DEST!\data
+echo   - 旧安装根的 data 子目录（迁移标记 MigrationSourcePath 已随注册表清除）
+ping -n 6 127.0.0.1 >nul
 goto :EXIT_OK
 
 :EXIT_NOTOOL

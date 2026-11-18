@@ -115,6 +115,16 @@ internal static class WatchV1GuardTests
         // Final close-out (D1/D1b regression lock, e562c1f): install.cmd's in-block echo text.
         tests.Add(new TestEntry("InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen", "Bundle",
             InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen));
+        // Task 4: the delivery scripts aligned with the user-evidence storage model.
+        tests.Add(new TestEntry("Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure", "Install",
+            Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure));
+        tests.Add(new TestEntry("Install_PreviousRootSavedForMigrationAndNoDefaultD", "Install",
+            Install_PreviousRootSavedForMigrationAndNoDefaultD));
+        tests.Add(new TestEntry("Install_BatchParenthesesAndEvidenceDocsStayConsistent", "Install",
+            Install_BatchParenthesesAndEvidenceDocsStayConsistent));
+        // Task 4 (Task 3 review Minor follow-up): the vault security ancestor chain check.
+        tests.Add(new TestEntry("Storage_VaultSecuredRefusesJunctionAncestor", "Storage",
+            Storage_VaultSecuredRefusesJunctionAncestor));
         return tests;
     }
 
@@ -382,6 +392,7 @@ internal static class WatchV1GuardTests
         WatermarkWindowsService.SourcePinnedForDeleteOverride = null;
         WatermarkWindowsService.ClearMigrationSourcePathOverride = null;
         SetField(typeof(WatermarkWindowsService), "_legacyDataMigrated", false);
+        SetField(typeof(WatermarkWindowsService), "_vaultAclOk", false);
     }
 
     private static void CreateJunction(string link, string target)
@@ -1125,6 +1136,161 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Storage_SourceDeletionIsHandleBasedAndPathStable");
+    }
+
+    /// <summary>
+    /// A fixture root under which directory creation through a REAL junction works.
+    /// Some Windows 11 builds block creating directories through a junction whose
+    /// tree lives under the user's Temp folder - the fixture would silently refuse
+    /// to create into the junction target and turn the junction-ancestor test into
+    /// a false pass. The probe verifies an actual create-through-junction before
+    /// returning the candidate root (the caller registers it in TempDirs).
+    /// </summary>
+    private static string JunctionCapableRoot()
+    {
+        List<string> candidates = new List<string>();
+        candidates.Add(Path.GetTempPath());
+        try
+        {
+            string tempRoot = Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()));
+            string[] drives = Environment.GetLogicalDrives();
+            for (int i = 0; i < drives.Length; i++)
+            {
+                try
+                {
+                    string root = Path.GetPathRoot(Path.GetFullPath(drives[i]));
+                    if (!string.Equals(root, tempRoot, StringComparison.OrdinalIgnoreCase)) candidates.Add(root);
+                }
+                catch { }
+            }
+        }
+        catch { }
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string root = null;
+            try { root = Path.Combine(candidates[i], "ng-task4-jcap-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root); }
+            catch { continue; }
+            string target = Path.Combine(root, "Target");
+            string link = Path.Combine(Path.Combine(root, "LinkParent"), "Link");
+            try
+            {
+                Directory.CreateDirectory(target);
+                Directory.CreateDirectory(Path.GetDirectoryName(link));
+                CreateJunction(link, target);
+                Directory.CreateDirectory(Path.Combine(link, "Inside"));
+                if (Directory.Exists(Path.Combine(target, "Inside"))) return root;
+            }
+            catch { }
+            finally
+            {
+                try { if (Directory.Exists(link)) Directory.Delete(link); } catch { }
+                try { Directory.Delete(root, true); } catch { }
+            }
+        }
+        throw new Exception("no writable root allows directory creation through a junction (cannot test the junction ancestor scenario)");
+    }
+
+    /// <summary>
+    /// Task 4 (Task 3 review Minor follow-up): TryEnsureVaultSecured must reparse-check
+    /// EVERY component of the vault path - the drive root, every ancestor and the leaf
+    /// itself - BEFORE anything is created or hardened. A REAL junction planted at an
+    /// ANCESTOR (the classic C:\ProgramData\NetGuard pre-placement) must leave the vault
+    /// unsecurable: nothing is created inside the junction target, the gated staged
+    /// collection and the legacy migration move nothing (every source stays in place,
+    /// the latch and the marker stay clear), a junction at the LEAF alone is refused
+    /// as well, and a clean chain is still allowed to create the vault.
+    /// </summary>
+    private static void Storage_VaultSecuredRefusesJunctionAncestor()
+    {
+        string root = JunctionCapableRoot();
+        TempDirs.Add(root);
+        string ancestorJunction = null;
+        string leafJunction = null;
+        try
+        {
+            ResetStorageServiceSeams();
+
+            // (1) A REAL junction at an ANCESTOR of the vault: the vault path is
+            // <root>\ProgramData\NetGuard\Vault and the attacker pre-created
+            // <root>\ProgramData\NetGuard as a junction into <root>\AttackerHome.
+            string programData = Path.Combine(root, "ProgramData");
+            string attackerHome = Path.Combine(root, "AttackerHome");
+            string vault = Path.Combine(programData, "NetGuard\\Vault");
+            Directory.CreateDirectory(attackerHome);
+            File.WriteAllText(Path.Combine(attackerHome, "attacker-marker.txt"), "attacker");
+            Directory.CreateDirectory(programData);
+            ancestorJunction = Path.Combine(programData, "NetGuard");
+            CreateJunction(ancestorJunction, attackerHome);
+
+            object refused = Invoke(typeof(WatermarkWindowsService), "TryEnsureVaultSecured", vault);
+            Expect(!(bool)refused,
+                "TryEnsureVaultSecured secured a vault whose ancestor is a junction (only the leaf was checked)");
+            Expect(!Directory.Exists(Path.Combine(attackerHome, "Vault")),
+                "the vault was created inside the attacker's junction target instead of refusing");
+            Expect(!(bool)Field(typeof(WatermarkWindowsService), "_vaultAclOk"),
+                "the vault ACL latch was set while an ancestor junction was in place");
+            Expect(File.ReadAllText(Path.Combine(attackerHome, "attacker-marker.txt")) == "attacker",
+                "the attacker junction target was disturbed by the securing attempt");
+
+            // No staged evidence moves into the unsecurable vault (the gated
+            // MoveStagedShots path): sources stay put.
+            string staging = Path.Combine(root, "UserA");
+            Directory.CreateDirectory(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19"));
+            File.WriteAllText(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_keep.ngs"), "keep-me");
+            WatermarkWindowsService.EnumerateUserSessionsOverride = delegate { return new uint[] { 31 }; };
+            WatermarkWindowsService.QueryUserTokenOverride = delegate(uint sessionId) { return new IntPtr(31); };
+            WatermarkWindowsService.UserLocalAppDataOverride = delegate(IntPtr token) { return staging; };
+            WatermarkWindowsService.CloseUserTokenOverride = delegate(IntPtr token) { };
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 0,
+                "staged evidence was collected into a vault whose ancestor is a junction");
+            Expect(File.ReadAllText(Path.Combine(staging, "NetGuard\\Evidence\\Staging\\2026\\11\\19\\NG_keep.ngs")) == "keep-me"
+                && !File.Exists(Path.Combine(attackerHome, "Vault\\2026\\11\\19\\NG_keep.ngs")),
+                "the staged evidence was moved or lost while the vault was unsecurable");
+
+            // The legacy migration refuses the same way and keeps the marker set.
+            int cleared = 0;
+            WatermarkWindowsService.ClearMigrationSourcePathOverride = delegate { cleared++; };
+            string legacyScreens = Path.Combine(root, "LegacyInstall\\data\\screens");
+            Directory.CreateDirectory(Path.Combine(legacyScreens, "2026\\11\\18"));
+            File.WriteAllText(Path.Combine(legacyScreens, "2026\\11\\18\\NG_old.ngs"), "old-evidence");
+            Expect(!WatermarkWindowsService.TryCompleteLegacyMigration(vault,
+                Path.Combine(root, "LegacyExe\\screens"), Path.Combine(root, "LegacyInstall"),
+                Path.Combine(root, "PrevInstall"), vault),
+                "the legacy migration completed into a vault whose ancestor is a junction");
+            Expect(cleared == 0 && File.Exists(Path.Combine(legacyScreens, "2026\\11\\18\\NG_old.ngs")),
+                "the legacy migration lost a source or cleared the marker while the vault was unsecurable");
+
+            // (2) A junction at the LEAF itself is also refused: the hardening must
+            // never land on the junction target even when only the leaf is hostile.
+            Directory.Delete(ancestorJunction);   // removes the junction link only
+            ancestorJunction = null;
+            string vaultParent = Path.Combine(programData, "NetGuard");
+            Directory.CreateDirectory(vaultParent);
+            leafJunction = vault;
+            CreateJunction(leafJunction, attackerHome);
+            refused = Invoke(typeof(WatermarkWindowsService), "TryEnsureVaultSecured", vault);
+            Expect(!(bool)refused, "TryEnsureVaultSecured accepted a vault leaf that is a junction");
+            Expect(File.ReadAllText(Path.Combine(attackerHome, "attacker-marker.txt")) == "attacker"
+                && !Directory.Exists(Path.Combine(attackerHome, "Vault")),
+                "the leaf-junction target was hardened, created into or otherwise disturbed");
+            Directory.Delete(leafJunction);
+            leafJunction = null;
+
+            // (3) Control: with the chain clean the same call still creates the vault
+            // (the ancestor check must not become a blanket refusal).
+            Invoke(typeof(WatermarkWindowsService), "TryEnsureVaultSecured", vault);
+            Expect(Directory.Exists(vault),
+                "a clean vault path chain was refused (the ancestor check became a blanket no)");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            if (ancestorJunction != null) { try { Directory.Delete(ancestorJunction); } catch { } }
+            if (leafJunction != null) { try { Directory.Delete(leafJunction); } catch { } }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_VaultSecuredRefusesJunctionAncestor");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
@@ -2548,6 +2714,258 @@ internal static class WatchV1GuardTests
             "install.cmd has echo lines inside parenthesized blocks carrying a RAW unescaped ')' - cmd parses block text even when the branch is skipped, so the whole batch chain dies on this shape (D1/D1b, fixed in e562c1f): "
             + string.Join(" | ", violations.ToArray()));
         Console.WriteLine("PASS InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen");
+    }
+
+    // ===================== Task 4: install/export/diagnose/uninstall =====================
+
+    /// <summary>Reads a delivery .cmd script (UTF-8 first, then the system code page - the GBK templates).</summary>
+    private static string ReadScript(string path)
+    {
+        try { return File.ReadAllText(path, Encoding.UTF8); }
+        catch (DecoderFallbackException) { return File.ReadAllText(path, Encoding.Default); }
+    }
+
+    /// <summary>Extracts one label-delimited section of a cmd script (all assertions are ASCII-only).</summary>
+    private static string ScriptSection(string script, string startMarker, string endMarker)
+    {
+        int start = script.IndexOf(startMarker, StringComparison.Ordinal);
+        Expect(start >= 0, "the script does not contain the section marker " + startMarker);
+        int end = script.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal);
+        if (end < 0) end = script.Length;
+        return script.Substring(start, end - start);
+    }
+
+    /// <summary>
+    /// The D1/D1b block scan (see InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen) over any
+    /// cmd script: returns the final block depth and appends "script:line: text" for every echo
+    /// line inside a parenthesized block carrying a RAW unescaped ')'.
+    /// </summary>
+    private static int ScanBatchBlocksForRawEchoCloseParen(string content, string name, List<string> violations)
+    {
+        string[] lines = content.Split('\n');
+        int depth = 0;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
+            bool opens = line[line.Length - 1] == '(';
+            bool closes = line[0] == ')';
+            if (!opens && !closes && depth > 0
+                && line.StartsWith("echo", StringComparison.OrdinalIgnoreCase))
+            {
+                for (int c = 0; c < line.Length; c++)
+                {
+                    if (line[c] != ')') continue;
+                    bool escaped = c > 0 && line[c - 1] == '^';
+                    if (!escaped)
+                    {
+                        violations.Add(name + ":" + (i + 1).ToString(CultureInfo.InvariantCulture) + ": " + line);
+                        break;
+                    }
+                }
+            }
+            if (closes && depth > 0) depth--;
+            if (opens) depth++;
+        }
+        return depth;
+    }
+
+    /// <summary>The script text with rem/:: comment lines removed (content assertions).</summary>
+    private static string StripComments(string script)
+    {
+        string[] lines = script.Split('\n');
+        StringBuilder kept = new StringBuilder();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
+            if (line.StartsWith("::")) continue;
+            kept.Append(lines[i]).Append('\n');
+        }
+        return kept.ToString();
+    }
+
+    /// <summary>
+    /// True when NO line of the section creates, hardens or deletes the given path (echo text
+    /// and comments mentioning the path are fine - only mkdir/icacls/cacls/rd/md are not).
+    /// </summary>
+    private static bool NoLineCreates(string section, string needle)
+    {
+        string[] lines = section.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.IndexOf(needle, StringComparison.Ordinal) < 0) continue;
+            if (line.IndexOf("mkdir", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (line.IndexOf(" icacls ", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (line.IndexOf(" cacls ", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (line.IndexOf(" rd ", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Task 4: the user-mode install defaults to %LOCALAPPDATA%\NetGuardWatermark (no data-drive
+    /// probing, no pre-created evidence directories) and the admin install creates + hardens the
+    /// machine vault (%ALLUSERSPROFILE%\NetGuard\Vault, SYSTEM+Administrators only) before the
+    /// service starts, without pre-writing any per-user staging directory.
+    /// </summary>
+    private static void Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string userBody = StripComments(ScriptSection(install, "\r\n:USER_BODY\r\n", "rem ================= Task 14"));
+        string body = StripComments(ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK"));
+
+        // User mode: no data-drive probing, the default is %LOCALAPPDATA%\NetGuardWatermark.
+        Expect(install.IndexOf("PickDrive user", StringComparison.Ordinal) < 0,
+            "install.cmd still probes data drives for the USER-mode install (PickDrive user)");
+        Expect(install.IndexOf("PD_SUFFIX=NetGuardWatermarkUser", StringComparison.Ordinal) < 0,
+            "install.cmd still carries the user-mode data-drive directory name NetGuardWatermarkUser");
+        Expect(userBody.IndexOf("LOCALAPPDATA%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
+            "the user-mode body no longer defaults to %LOCALAPPDATA%\\NetGuardWatermark");
+        Expect(install.IndexOf("call :PickDrive admin", StringComparison.Ordinal) >= 0,
+            "the admin install no longer resolves its program directory via PickDrive admin");
+        // User mode never pre-creates evidence directories (the retired data\screens /
+        // data\Vault or the per-user staging root NetGuard\Evidence).
+        Expect(userBody.IndexOf("data\\screens", StringComparison.Ordinal) < 0,
+            "the user-mode install still pre-creates the retired data\\screens staging directory");
+        Expect(userBody.IndexOf("data\\Vault", StringComparison.Ordinal) < 0,
+            "the user-mode install still pre-creates the retired data\\Vault vault directory");
+        Expect(NoLineCreates(userBody, "NetGuard\\Evidence"),
+            "the user-mode install pre-writes the per-user evidence staging root");
+
+        // Admin mode: creates and hardens the machine vault before the service starts.
+        string vaultGrant = "icacls \"!MACHVAULT!\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F";
+        int grantAt = body.IndexOf(vaultGrant, StringComparison.Ordinal);
+        Expect(body.IndexOf("%ALLUSERSPROFILE%\\NetGuard\\Vault", StringComparison.Ordinal) >= 0 && grantAt >= 0,
+            "the admin install does not create and harden the machine vault (ProgramData\\NetGuard\\Vault, SYSTEM+Administrators only)");
+        int grantLineEnd = body.IndexOf("\n", grantAt, StringComparison.Ordinal);
+        string grantLine = body.Substring(grantAt, grantLineEnd - grantAt);
+        Expect(grantLine.IndexOf("*S-1-5-32-545", StringComparison.Ordinal) < 0,
+            "the machine vault grant still includes the Users SID");
+        int serviceStartAt = body.IndexOf("sc start \"!NG_SVCNAME!\"", StringComparison.Ordinal);
+        Expect(serviceStartAt > grantAt,
+            "the machine vault is not hardened before the service starts collecting evidence");
+        // The admin install must not pre-create the retired in-install evidence directories
+        // or any per-user staging root either.
+        Expect(body.IndexOf("data\\screens", StringComparison.Ordinal) < 0
+            && body.IndexOf("data\\Vault", StringComparison.Ordinal) < 0,
+            "the admin install still pre-creates the retired data\\screens / data\\Vault directories");
+        Expect(NoLineCreates(body, "NetGuard\\Evidence"),
+            "the admin install pre-writes a per-user evidence staging root");
+        Console.WriteLine("PASS Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure");
+    }
+
+    /// <summary>
+    /// Task 4: the previous install root is captured as the migration source BEFORE the
+    /// rollback exe check clears PREV_INSTALL, is written to MigrationSourcePath (both HKLM
+    /// views) before InstallPath is overwritten, and the installer never clears the marker -
+    /// only the service does after the whole legacy migration succeeded. The user mode records
+    /// its old root into HKCU the same way, and no user-mode D-drive default remains.
+    /// </summary>
+    private static void Install_PreviousRootSavedForMigrationAndNoDefaultD()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string body = StripComments(ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK"));
+        string userBody = StripComments(ScriptSection(install, "\r\n:USER_BODY\r\n", "rem ================= Task 14"));
+
+        // No data-drive default for the user-mode install: %LOCALAPPDATA% first,
+        // %USERPROFILE% only as the fallback for a missing LOCALAPPDATA.
+        Expect(userBody.IndexOf("if not defined DEST set \"DEST=%LOCALAPPDATA%\\NetGuardWatermark\"",
+            StringComparison.Ordinal) >= 0,
+            "the user-mode body does not default DEST to %LOCALAPPDATA%\\NetGuardWatermark first");
+        Expect(userBody.IndexOf("%USERPROFILE%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
+            "the user-mode body lost the %USERPROFILE% fallback for a missing LOCALAPPDATA");
+
+        // The old install root is captured for migration BEFORE the rollback exe check
+        // clears PREV_INSTALL.
+        int captureAt = body.IndexOf("set \"MIG_SRC=!PREV_INSTALL!\"", StringComparison.Ordinal);
+        int exeClearAt = body.IndexOf(
+            "if not exist \"!PREV_INSTALL!\\!NG_SERVICE!\" set \"PREV_INSTALL=\"", StringComparison.Ordinal);
+        Expect(captureAt >= 0 && exeClearAt > captureAt,
+            "the migration source is not captured before the rollback exe check clears PREV_INSTALL");
+
+        // MigrationSourcePath is written BEFORE the InstallPath reg add overwrites the old
+        // root, in both views, and only when the old root differs from DEST.
+        int migrationAt = body.IndexOf("MigrationSourcePath", StringComparison.Ordinal);
+        int installPathAt = body.IndexOf(
+            "reg add \"HKLM\\SOFTWARE\\NetGuard\" /v InstallPath", StringComparison.Ordinal);
+        Expect(migrationAt >= 0 && installPathAt > migrationAt,
+            "MigrationSourcePath is not recorded before InstallPath is overwritten");
+        Expect(body.IndexOf(
+            "reg add \"HKLM\\SOFTWARE\\NetGuard\" /v MigrationSourcePath /t REG_SZ /d \"!MIG_SRC!\" /f >nul 2>&1",
+            StringComparison.Ordinal) >= 0,
+            "the 64-bit view MigrationSourcePath write is missing");
+        Expect(body.IndexOf(
+            "reg add \"HKLM\\SOFTWARE\\NetGuard\" /v MigrationSourcePath /t REG_SZ /d \"!MIG_SRC!\" /f /reg:32 >nul 2>&1",
+            StringComparison.Ordinal) >= 0,
+            "the 32-bit view MigrationSourcePath write is missing");
+        Expect(body.IndexOf("if /i not \"!MIG_SRC!\"==\"!DEST!\"", StringComparison.Ordinal) >= 0,
+            "the migration source is recorded without comparing it against the new DEST");
+
+        // The installer NEVER clears the marker (only the service does after full success):
+        // every MigrationSourcePath line must be a comment or one of the reg add writes.
+        string[] lines = install.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            if (line.IndexOf("MigrationSourcePath", StringComparison.Ordinal) < 0) continue;
+            Expect(line.StartsWith("rem", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("::", StringComparison.Ordinal)
+                || line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0,
+                "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
+                + " touches MigrationSourcePath outside the reg add write: " + line);
+        }
+
+        // The user mode records its old root into HKCU the same way.
+        Expect(userBody.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v MigrationSourcePath", StringComparison.Ordinal) >= 0,
+            "the user-mode install does not record its old root as HKCU MigrationSourcePath");
+        Console.WriteLine("PASS Install_PreviousRootSavedForMigrationAndNoDefaultD");
+    }
+
+    /// <summary>
+    /// Task 4: all four delivery scripts keep the D1/D1b block shape (no RAW ')' in echo
+    /// lines inside parenthesized blocks, blocks balanced), and README.md / 使用手册.md
+    /// document the current storage model: the per-user staging directory, the machine
+    /// vault, the ~3 second staging deletion window, the honest user-mode limitation
+    /// (evidence the user can delete) and the MigrationSourcePath migration rule.
+    /// </summary>
+    private static void Install_BatchParenthesesAndEvidenceDocsStayConsistent()
+    {
+        string[] scripts = new string[] {
+            "templates\\install.cmd", "templates\\export_shots.cmd",
+            "templates\\diagnose.cmd", "templates\\uninstall.cmd"
+        };
+        List<string> violations = new List<string>();
+        for (int s = 0; s < scripts.Length; s++)
+        {
+            int depth = ScanBatchBlocksForRawEchoCloseParen(ReadScript(RepoFile(scripts[s])), scripts[s], violations);
+            Expect(depth == 0, scripts[s] + " has an unclosed parenthesized block");
+        }
+        Expect(violations.Count == 0,
+            "delivery scripts have echo lines inside parenthesized blocks carrying a RAW unescaped ')' - cmd parses block text even when the branch is skipped, so the whole batch chain dies on this shape: "
+            + string.Join(" | ", violations.ToArray()));
+
+        string[] docs = new string[] { "README.md", "使用手册.md" };
+        for (int d = 0; d < docs.Length; d++)
+        {
+            string doc = File.ReadAllText(RepoFile(docs[d]), Encoding.UTF8);
+            Expect(doc.IndexOf("NetGuard\\Evidence\\Staging", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not document the per-user evidence staging directory");
+            Expect(doc.IndexOf("NetGuard\\Vault", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not document the machine vault directory");
+            Expect(doc.IndexOf("LOCALAPPDATA%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not document the user-mode default install directory");
+            Expect(doc.IndexOf("约 3 秒", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not state the staging deletion window (about 3 seconds)");
+            Expect(doc.IndexOf("用户可删除", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not state honestly that user-mode evidence can be deleted by the user");
+            Expect(doc.IndexOf("MigrationSourcePath", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not document the migration source rule");
+        }
+        Console.WriteLine("PASS Install_BatchParenthesesAndEvidenceDocsStayConsistent");
     }
 
     private static int Main(string[] args)
