@@ -344,9 +344,9 @@ function createConsole(options) {
         return pending;
     }
     var deferredRequests = [];
-    function deliverRequest(xhr, body) {
+    function deliverRequest(xhr, body, status) {
         var response = server.respond(xhr.method, xhr.requestPath, body);
-        xhr.status = 200;
+        xhr.status = status === undefined ? 200 : status;
         xhr.responseText = JSON.stringify(response);
         xhr.readyState = 4;
         if (xhr.onreadystatechange) xhr.onreadystatechange();
@@ -357,7 +357,18 @@ function createConsole(options) {
         deliverRequest(pending.xhr, pending.body);
         return true;
     }
+    function flushXHRAt(index, status) {
+        if (index < 0 || index >= deferredRequests.length) return false;
+        var pending = deferredRequests.splice(index, 1)[0];
+        deliverRequest(pending.xhr, pending.body, status);
+        return true;
+    }
     function pendingXHRCount() { return deferredRequests.length; }
+    function pendingXHRPaths() {
+        var paths = [];
+        for (var i = 0; i < deferredRequests.length; i++) paths.push(deferredRequests[i].xhr.requestPath);
+        return paths;
+    }
     var context = {
         document: document,
         navigator: {},
@@ -427,6 +438,7 @@ function createConsole(options) {
         "serializeGroupEditor: typeof serializeGroupEditor === 'function' ? serializeGroupEditor : null," +
         "tick: typeof tick === 'function' ? tick : null," +
         "auditViewState: typeof auditViewState !== 'undefined' ? auditViewState : null," +
+        "auditState: typeof auditState !== 'undefined' ? auditState : null," +
         "switchAuditView: typeof switchAuditView === 'function' ? switchAuditView : null," +
         "auditTick: typeof auditTick === 'function' ? auditTick : null," +
         "clientErrTick: typeof clientErrTick === 'function' ? clientErrTick : null," +
@@ -448,7 +460,9 @@ function createConsole(options) {
         emit: emit,
         flushTimeouts: flushTimeouts,
         flushNextXHR: flushNextXHR,
-        pendingXHRCount: pendingXHRCount
+        flushXHRAt: flushXHRAt,
+        pendingXHRCount: pendingXHRCount,
+        pendingXHRPaths: pendingXHRPaths
     };
 }
 
@@ -2162,6 +2176,106 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
     assert.strictEqual(workspaceRequestCount(initialAudit, "/api/logs?"), 0, "initial #audit deferred loader prefetched logs");
 }
 
+function auditRaceFixture() {
+    var c = createConsole({ deferredXHR: true });
+    var device = "PC-HISTORY-01";
+    var oldEvent = {
+        recvTime: "2026-11-18 09:00:00", deviceId: device, username: "history.user",
+        type: "screenshot_attempt", detail: "OLD-HISTORY-RESPONSE", policy: "audit"
+    };
+    var newEvent = {
+        recvTime: "2026-11-18 10:00:00", deviceId: device, username: "history.user",
+        type: "shot_archived", detail: "NEW-SHOT-RESPONSE", policy: "audit",
+        shotId: "SHOT-NEWEST", shotPath: "Vault\\2026\\11\\18\\newest.ngs", shotBytes: 2048,
+        shotSha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    };
+    c.elements.auditDevice.value = device;
+    c.elements.auditDate.value = "20261118";
+    c.elements.auditType.value = "screenshot_attempt";
+    c.context.queryAuditHistory(true);
+    assert.strictEqual(c.pendingXHRCount(), 1, "history setup did not issue exactly one request");
+    c.server.auditEvents = [oldEvent];
+    c.server.auditStats = { total: 1, hasMore: false };
+    assert.strictEqual(c.flushNextXHR(), true, "history setup response was not delivered");
+    assert.strictEqual(c.api.auditState.history, true, "history fixture did not enter history mode");
+    assert.strictEqual(c.api.auditState.cache.length, 1, "history fixture did not load its old event");
+    assert.strictEqual(c.api.auditState.cache[0].type, "screenshot_attempt", "history fixture loaded the wrong old event");
+    assert.ok(c.elements.auditTableBody.innerHTML.indexOf("OLD-HISTORY-RESPONSE") >= 0, "history fixture did not render its old event");
+    activateAuditViewWithoutRefresh(c, "events");
+    return { c: c, oldEvent: oldEvent, newEvent: newEvent, shotId: "SHOT-NEWEST" };
+}
+
+function pendingAuditTypeIndex(c, type) {
+    var paths = c.pendingXHRPaths();
+    var needle = "type=" + encodeURIComponent(type);
+    for (var i = 0; i < paths.length; i++) {
+        if (paths[i].indexOf("/api/audit/events?") === 0 && paths[i].indexOf(needle) >= 0) return i;
+    }
+    return -1;
+}
+
+function assertNewestAuditResult(c, shotId, message) {
+    assert.strictEqual(c.api.auditState.cache.length, 1, message + ": cache length changed");
+    assert.strictEqual(c.api.auditState.cache[0].shotId, shotId, message + ": cache was replaced by a superseded response");
+    assert.strictEqual(c.api.auditState.cache[0].type, "shot_archived", message + ": cache has the wrong event type");
+    var html = c.elements.auditTableBody.innerHTML;
+    assert.ok(html.indexOf(shotId) >= 0, message + ": newest evidence row is not rendered");
+    assert.ok(html.indexOf("暂无匹配结果") < 0, message + ": newest evidence was filtered out by stale cache");
+    assert.ok(html.indexOf("读取失败") < 0, message + ": a superseded failure replaced the newest table");
+}
+
+function flushPendingEvidenceRequests(c) {
+    var paths = c.pendingXHRPaths();
+    for (var i = paths.length - 1; i >= 0; i--) {
+        if (paths[i].indexOf("/api/shots/evidence?") === 0) assert.strictEqual(c.flushXHRAt(i), true, "evidence cleanup response was not delivered");
+    }
+}
+
+function Capture_ShowShotsOnlyRejectsSupersededHistoryResponses() {
+    var fixture = auditRaceFixture();
+    var c = fixture.c;
+    c.context.showShotsOnly();
+    assert.strictEqual(c.api.auditViewState.current, "events", "showShotsOnly left the events view");
+    assert.strictEqual(c.elements.auditType.value, "shot_archived", "showShotsOnly changed its required filter order");
+    c.flushTimeouts();
+    var oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    var newIndex = pendingAuditTypeIndex(c, "shot_archived");
+    assert.ok(oldIndex >= 0, "showShotsOnly did not issue the old-type history request before filtering");
+    assert.ok(newIndex >= 0, "showShotsOnly did not issue its debounced shot_archived history request");
+
+    c.server.auditEvents = [fixture.newEvent];
+    assert.strictEqual(c.flushXHRAt(newIndex), true, "new shot_archived response was not delivered first");
+    assertNewestAuditResult(c, fixture.shotId, "before stale success");
+    oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    c.server.auditEvents = [fixture.oldEvent];
+    assert.strictEqual(c.flushXHRAt(oldIndex), true, "superseded old-type success was not delivered last");
+    assertNewestAuditResult(c, fixture.shotId, "after stale success");
+    flushPendingEvidenceRequests(c);
+    assert.strictEqual(c.pendingXHRCount(), 0, "showShotsOnly race left unexpected requests");
+}
+
+function Audit_FilterAndTickRejectSupersededResponses() {
+    var fixture = auditRaceFixture();
+    var c = fixture.c;
+    c.api.auditTick();
+    c.elements.auditType.value = "shot_archived";
+    c.context.auditFilterChanged();
+    c.flushTimeouts();
+    var oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    var newIndex = pendingAuditTypeIndex(c, "shot_archived");
+    assert.ok(oldIndex >= 0, "auditTick did not issue the old-type history request");
+    assert.ok(newIndex >= 0, "the history filter change did not issue its shot_archived request");
+
+    c.server.auditEvents = [fixture.newEvent];
+    assert.strictEqual(c.flushXHRAt(newIndex), true, "new filter response was not delivered first");
+    assertNewestAuditResult(c, fixture.shotId, "before stale tick failure");
+    oldIndex = pendingAuditTypeIndex(c, "screenshot_attempt");
+    assert.strictEqual(c.flushXHRAt(oldIndex, 500), true, "superseded auditTick failure was not delivered last");
+    assertNewestAuditResult(c, fixture.shotId, "after stale tick failure");
+    flushPendingEvidenceRequests(c);
+    assert.strictEqual(c.pendingXHRCount(), 0, "auditTick/filter race left unexpected requests");
+}
+
 function Capture_VaultPollingAndEvidenceLinksSurviveMove() {
     var captureSection = workspaceSection("capture");
     var auditSection = workspaceSection("audit");
@@ -3442,6 +3556,8 @@ var TESTS = [
     { name: "Workspace_InitialDeepLinksLoadExactlyOnce", run: Workspace_InitialDeepLinksLoadExactlyOnce },
     { name: "Audit_ParentAndSubviewsShareOneNavigationEntry", run: Audit_ParentAndSubviewsShareOneNavigationEntry },
     { name: "Audit_PollingRunsOnlyForVisibleSubview", run: Audit_PollingRunsOnlyForVisibleSubview },
+    { name: "Audit_FilterAndTickRejectSupersededResponses", run: Audit_FilterAndTickRejectSupersededResponses },
+    { name: "Capture_ShowShotsOnlyRejectsSupersededHistoryResponses", run: Capture_ShowShotsOnlyRejectsSupersededHistoryResponses },
     { name: "Capture_VaultPollingAndEvidenceLinksSurviveMove", run: Capture_VaultPollingAndEvidenceLinksSurviveMove },
     { name: "Capture_IndependentDispatchDoesNotIncludeWatermarkEdits", run: Capture_IndependentDispatchDoesNotIncludeWatermarkEdits },
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },

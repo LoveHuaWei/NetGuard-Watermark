@@ -5605,7 +5605,9 @@ table.data tr:hover td { background: #f8fbff; }
     tbody.innerHTML = html;
   }
 
+  var _auditRequestGeneration = 0;
   function refreshAudit() {
+    var requestGeneration = ++_auditRequestGeneration;
     var date = $("auditDate") ? String($("auditDate").value || "").replace(/[^0-9]/g, "") : "";
     var device = $("auditDevice") ? String($("auditDevice").value || "").replace(/^\s+|\s+$/g, "") : "";
     auditState.history = date.length === 8 || !!device;
@@ -5621,6 +5623,7 @@ table.data tr:hover td { background: #f8fbff; }
       url = "/api/audit/events?limit=300&t=" + new Date().getTime();
     }
     api("GET", url, null, function (err, res) {
+      if (requestGeneration !== _auditRequestGeneration) return;
       var tbody = $("auditTableBody");
       if (err || !res) { tbody.innerHTML = '<tr class="empty-row"><td colspan="6">读取失败: ' + esc(String(err)) + "</td></tr>"; return; }
       auditState.cache = res.data || [];
