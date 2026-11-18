@@ -9,6 +9,7 @@ var ROOT = path.resolve(__dirname, "..");
 var HTML = fs.readFileSync(path.join(ROOT, "console", "index.html"), "utf8");
 var SCRIPT_MATCH = /<script>([\s\S]*?)<\/script>/.exec(HTML);
 if (!SCRIPT_MATCH) throw new Error("console inline script was not found");
+var MARKUP = HTML.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
 
 function clone(value) {
     return JSON.parse(JSON.stringify(value));
@@ -114,15 +115,19 @@ function element(tagName, source) {
 
 function parseElements() {
     var elements = {};
-    var pattern = /<([A-Za-z][A-Za-z0-9]*)\b[^>]*\bid="([^"]+)"[^>]*>/g;
+    var tags = {};
+    var pattern = /<([A-Za-z][A-Za-z0-9]*)\b[^>]*>/g;
     var match;
-    while ((match = pattern.exec(HTML))) {
+    while ((match = pattern.exec(MARKUP))) {
         var tag = match[1];
         var source = match[0];
         var el = element(tag, source);
-        if (tag.toLowerCase() === "select" || tag.toLowerCase() === "datalist") {
-            var close = HTML.toLowerCase().indexOf("</" + tag.toLowerCase() + ">", pattern.lastIndex);
-            var body = close >= 0 ? HTML.substring(pattern.lastIndex, close) : "";
+        var tagName = tag.toLowerCase();
+        if (!tags[tagName]) tags[tagName] = [];
+        tags[tagName].push(el);
+        if (tagName === "select" || tagName === "datalist") {
+            var close = MARKUP.toLowerCase().indexOf("</" + tagName + ">", pattern.lastIndex);
+            var body = close >= 0 ? MARKUP.substring(pattern.lastIndex, close) : "";
             var optionPattern = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
             var optionMatch;
             var selected = null;
@@ -135,14 +140,14 @@ function parseElements() {
                 el.options.push(option);
                 if (/\bselected\b/.test(optionSource) && selected === null) selected = option.value;
             }
-            if (tag.toLowerCase() === "select" && el.options.length) {
+            if (tagName === "select" && el.options.length) {
                 el.value = selected !== null ? selected : el.options[0].value;
             }
         }
-        elements[el.id] = el;
+        if (el.id) elements[el.id] = el;
     }
     if (elements.f_template) elements.f_template.value = "{username} | {empId} | {dept} | {ip} | {time}";
-    return elements;
+    return { elements: elements, tags: tags };
 }
 
 function fakeServer() {
@@ -179,6 +184,13 @@ function fakeServer() {
             if (method === "GET" && requestPath.indexOf("/api/version?") === 0) return { build: "test" };
             if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: [] };
             if (method === "GET" && requestPath.indexOf("/api/fleet") === 0) return { data: [], stats: {} };
+            if (method === "GET" && requestPath.indexOf("/api/clients?") === 0) {
+                return {
+                    data: [],
+                    metrics: { totalManaged: 7, onlineGuarded: 5, alerts: 2, policyCompliant: 4 }
+                };
+            }
+            if (method === "GET" && requestPath.indexOf("/api/admin/list") === 0) return { users: ["admin"] };
             if (method === "GET" && requestPath.indexOf("/api/policy/history?") === 0) return { data: [] };
             if (method === "GET" && requestPath.indexOf("/api/watch/status") === 0) {
                 return {
@@ -208,14 +220,15 @@ function fakeServer() {
 
 function createConsole(options) {
     options = options || {};
-    var elements = parseElements();
+    var parsed = parseElements();
+    var elements = parsed.elements;
     var server = fakeServer();
     var document = {
         hidden: false,
         documentElement: options.modernEditor ? { contentEditable: "" } : {},
         body: element("body", ""),
         getElementById: function (id) { return elements[id] || null; },
-        getElementsByTagName: function () { return []; },
+        getElementsByTagName: function (tagName) { return parsed.tags[String(tagName).toLowerCase()] || []; },
         createElement: function (tag) { return element(tag, ""); },
         createTextNode: function (text) {
             return { nodeType: 3, nodeValue: String(text), parentNode: null, previousSibling: null, nextSibling: null };
@@ -236,7 +249,7 @@ function createConsole(options) {
     var context = {
         document: document,
         navigator: {},
-        location: { replace: function () {} },
+        location: { replace: function () {}, hash: "" },
         localStorage: localStorage,
         console: { log: function () {} },
         setTimeout: function () { timerId++; return timerId; },
@@ -282,7 +295,11 @@ function createConsole(options) {
         "reorderDualMonitorPreview: typeof reorderDualMonitorPreview === 'function' ? reorderDualMonitorPreview : null," +
         "mixPreviewInk: typeof mixPreviewInk === 'function' ? mixPreviewInk : null," +
         "renderDualMonitorPreview: typeof renderDualMonitorPreview === 'function' ? renderDualMonitorPreview : null," +
-        "refreshWatchStatus: typeof refreshWatchStatus === 'function' ? refreshWatchStatus : null" +
+        "refreshWatchStatus: typeof refreshWatchStatus === 'function' ? refreshWatchStatus : null," +
+        "WORKSPACE_NAV: typeof WORKSPACE_NAV !== 'undefined' ? WORKSPACE_NAV : null," +
+        "workspaceForTab: typeof workspaceForTab === 'function' ? workspaceForTab : null," +
+        "restoreTabFromHash: typeof restoreTabFromHash === 'function' ? restoreTabFromHash : null," +
+        "tick: typeof tick === 'function' ? tick : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
     var end = script.lastIndexOf("})();");
@@ -1399,7 +1416,202 @@ function Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges() {
         "the Watch status view dispatched an unsaved policy save");
 }
 
+function workspaceSection(name) {
+    var match = new RegExp('<section\\b[^>]*\\bid="tab-' + name + '"[^>]*>[\\s\\S]*?</section>', "i").exec(MARKUP);
+    return match ? match[0] : "";
+}
+
+function workspaceRequestCount(c, prefix) {
+    var count = 0;
+    for (var i = 0; i < c.server.requests.length; i++) {
+        if (c.server.requests[i].path.indexOf(prefix) === 0) count++;
+    }
+    return count;
+}
+
+function workspaceActiveNav(c) {
+    var buttons = c.context.document.getElementsByTagName("button");
+    var active = [];
+    for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].className.indexOf("tab-btn") >= 0 && buttons[i].className.indexOf("active") >= 0) {
+            active.push(buttons[i].getAttribute("data-tab"));
+        }
+    }
+    return active;
+}
+
+function Workspace_InventoryHasUniqueCardsAndSingletons() {
+    var allIds = {};
+    var idPattern = /<([A-Za-z][A-Za-z0-9]*)\b[^>]*\bid="([^"]+)"[^>]*>/g;
+    var match;
+    var businessCards = [];
+    while ((match = idPattern.exec(MARKUP))) {
+        var id = match[2];
+        allIds[id] = (allIds[id] || 0) + 1;
+        var classes = " " + attribute(match[0], "class") + " ";
+        if (classes.indexOf(" card ") >= 0) businessCards.push(id);
+    }
+    for (var uniqueId in allIds) {
+        if (Object.prototype.hasOwnProperty.call(allIds, uniqueId)) {
+            assert.strictEqual(allIds[uniqueId], 1, "DOM id is not unique: " + uniqueId);
+        }
+    }
+
+    var expectations = [
+        ["overview", ["card-shotcur"]],
+        ["policy", ["card-basic", "card-tile", "badgeCard", "card-preview", "card-saved", "card-targeted", "card-effprev", "card-history"]],
+        ["capture", ["card-shotctrl", "card-vault"]],
+        ["fleet", ["card-fleet", "card-groups"]],
+        ["audit", ["card-audit", "clientErrCard"]],
+        ["logs", ["card-logs"]],
+        ["deploy", ["card-deploy", "card-watchops", "card-protect"]],
+        ["settings", ["card-admins", "card-faq"]]
+    ];
+    var expectedCards = [];
+    for (var i = 0; i < expectations.length; i++) {
+        var pane = expectations[i][0];
+        var source = workspaceSection(pane);
+        assert.ok(source, "missing pane #tab-" + pane);
+        for (var j = 0; j < expectations[i][1].length; j++) {
+            var cardId = expectations[i][1][j];
+            expectedCards.push(cardId);
+            assert.ok(source.indexOf('id="' + cardId + '"') >= 0,
+                cardId + " is not owned by #tab-" + pane);
+            assert.strictEqual(allIds[cardId], 1, cardId + " was cloned or removed");
+        }
+    }
+    expectedCards.sort();
+    businessCards.sort();
+    assert.strictEqual(businessCards.length, 21, "the console must contain exactly 21 business cards");
+    assert.deepStrictEqual(businessCards, expectedCards, "a business card has no unique workspace owner");
+
+    var singletons = ["bootGate", "banner", "previewZoomMask", "loginMask"];
+    var sections = ["overview", "policy", "capture", "fleet", "audit", "logs", "deploy", "settings"];
+    for (var k = 0; k < singletons.length; k++) {
+        assert.strictEqual(allIds[singletons[k]], 1, singletons[k] + " must be a global singleton");
+        for (var s = 0; s < sections.length; s++) {
+            assert.ok(workspaceSection(sections[s]).indexOf('id="' + singletons[k] + '"') < 0,
+                singletons[k] + " was moved inside #tab-" + sections[s]);
+        }
+    }
+    var overview = workspaceSection("overview");
+    var fleet = workspaceSection("fleet");
+    var metrics = ["mTotal", "mOnline", "mAlert", "mCompliant"];
+    for (var m = 0; m < metrics.length; m++) {
+        assert.ok(overview.indexOf('id="' + metrics[m] + '"') >= 0, metrics[m] + " is not in overview");
+        assert.ok(fleet.indexOf('id="' + metrics[m] + '"') < 0, metrics[m] + " remains duplicated in fleet");
+    }
+}
+
+function Workspace_ShellRoutesOverviewAndSettings() {
+    var c = createConsole();
+    requireFunction(c.api.workspaceForTab, "workspaceForTab");
+    requireFunction(c.api.restoreTabFromHash, "restoreTabFromHash");
+    requireFunction(c.api.tick, "tick");
+    assert.ok(c.api.WORKSPACE_NAV && c.api.WORKSPACE_NAV.length === 7,
+        "WORKSPACE_NAV must describe exactly seven primary workspaces");
+    var navIds = [];
+    for (var i = 0; i < c.api.WORKSPACE_NAV.length; i++) navIds.push(c.api.WORKSPACE_NAV[i].id);
+    assert.deepStrictEqual(navIds, ["overview", "policy", "capture", "fleet", "audit", "deploy", "settings"]);
+    assert.strictEqual(c.api.workspaceForTab("logs"), "audit", "logs must share the audit workspace");
+    assert.strictEqual(c.api.workspaceForTab("audit"), "audit");
+    assert.strictEqual(c.api.workspaceForTab("settings"), "settings");
+
+    assert.ok(workspaceSection("overview").indexOf("<button") < 0, "overview contains a business action button");
+    assert.ok(workspaceSection("overview").indexOf("<input") < 0, "overview contains a business input");
+    assert.ok(workspaceSection("overview").indexOf("<select") < 0, "overview contains a business selector");
+    c.context.switchTab("overview");
+    assert.ok(c.elements["tab-overview"].className.indexOf("active") >= 0, "overview pane did not activate");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["overview"], "overview nav did not activate uniquely");
+    assert.strictEqual(workspaceRequestCount(c, "/api/summary?"), 1, "overview did not call the existing summary source");
+    assert.strictEqual(workspaceRequestCount(c, "/api/clients?"), 1, "overview did not call the existing fleet source");
+    assert.strictEqual(String(c.elements.mTotal.innerHTML), "7", "overview did not render loaded managed count");
+    assert.strictEqual(String(c.elements.mOnline.innerHTML), "5", "overview did not render loaded online count");
+    assert.strictEqual(String(c.elements.mAlert.innerHTML), "2", "overview did not render loaded alert count");
+    assert.strictEqual(String(c.elements.mCompliant.innerHTML), "4", "overview did not render loaded compliant count");
+    assert.strictEqual(c.elements.currentShotChip.innerHTML, "截图强制水印", "overview did not render the loaded screenshot policy");
+    for (var p = 0; p < c.server.requests.length; p++) {
+        assert.notStrictEqual(c.server.requests[p].method, "POST", "overview dispatched a business mutation");
+    }
+
+    c.context.switchTab("settings");
+    assert.ok(c.elements["tab-settings"].className.indexOf("active") >= 0, "settings pane did not activate");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["settings"], "settings nav did not activate uniquely");
+    assert.strictEqual(workspaceRequestCount(c, "/api/admin/list"), 1, "settings did not call refreshAdmins");
+    assert.ok(c.elements.adminList.innerHTML.indexOf("admin") >= 0, "settings did not render the loaded admin account");
+    assert.ok(workspaceSection("settings").indexOf('id="card-faq"') >= 0, "settings lost the FAQ");
+
+    var auditSection = workspaceSection("audit");
+    var logsSection = workspaceSection("logs");
+    assert.ok(auditSection.indexOf("switchTab('audit')") >= 0 && auditSection.indexOf("switchTab('logs')") >= 0,
+        "audit pane lacks navigation to both audit and logs");
+    assert.ok(logsSection.indexOf("switchTab('audit')") >= 0 && logsSection.indexOf("switchTab('logs')") >= 0,
+        "logs pane lacks navigation back to audit");
+    c.context.switchTab("logs");
+    assert.ok(c.elements["tab-logs"].className.indexOf("active") >= 0, "logs sub-route did not activate its pane");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "logs did not highlight 审计与日志");
+    c.context.switchTab("audit");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "audit did not highlight 审计与日志");
+
+    c.context.switchTab("overview");
+    c.server.requests.length = 0;
+    c.api.tick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/summary?"), 1, "overview tick did not refresh summary");
+    assert.strictEqual(workspaceRequestCount(c, "/api/clients?"), 1, "overview tick did not refresh fleet");
+    c.server.requests.length = 0;
+    c.context.document.hidden = true;
+    c.api.tick();
+    assert.strictEqual(c.server.requests.length, 0, "hidden overview continued polling");
+}
+
+function Workspace_HashRestoreNeverIncludesSensitiveFilters() {
+    var c = createConsole();
+    requireFunction(c.api.restoreTabFromHash, "restoreTabFromHash");
+    var valid = ["overview", "policy", "fleet", "audit", "logs", "capture", "deploy", "settings"];
+    for (var i = 0; i < valid.length; i++) {
+        c.context.location.hash = "#" + valid[i];
+        assert.strictEqual(c.api.restoreTabFromHash(), valid[i], "valid route was rejected: " + valid[i]);
+        assert.strictEqual(c.context.location.hash, "#" + valid[i], "valid route hash was changed");
+        assert.ok(c.elements["tab-" + valid[i]].className.indexOf("active") >= 0,
+            "valid route did not activate #tab-" + valid[i]);
+        assert.deepStrictEqual(workspaceActiveNav(c), [c.api.workspaceForTab(valid[i])],
+            "valid route activated the wrong primary workspace: " + valid[i]);
+    }
+
+    c.elements.fleetQ.value = "device-query-secret";
+    c.elements.auditQ.value = "evidence-query-secret";
+    c.elements.logQ.value = "log-query-secret";
+    c.context.switchTab("fleet");
+    assert.strictEqual(c.context.location.hash, "#fleet", "switchTab serialized a fleet filter into the hash");
+
+    var rejected = [
+        "fleet?deviceId=PC-SECRET-01",
+        "audit?user=alice@example.com",
+        "fleet?ip=172.16.91.29",
+        "logs?q=password-reset",
+        "audit?evidenceId=NG_SECRET_EVIDENCE",
+        "overview?query=confidential",
+        "settings?admin=root",
+        "policy/fleet"
+    ];
+    for (var j = 0; j < rejected.length; j++) {
+        c.context.location.hash = "#" + rejected[j];
+        assert.strictEqual(c.api.restoreTabFromHash(), "overview", "sensitive/invalid hash was accepted: " + rejected[j]);
+        assert.strictEqual(c.context.location.hash, "#overview", "sensitive hash was not replaced: " + rejected[j]);
+        assert.ok(c.elements["tab-overview"].className.indexOf("active") >= 0, "invalid hash did not fall back to overview");
+        assert.strictEqual(c.elements.fleetQ.value, "device-query-secret", "hash restore changed the fleet filter");
+        assert.strictEqual(c.elements.auditQ.value, "evidence-query-secret", "hash restore changed the audit filter");
+        assert.strictEqual(c.elements.logQ.value, "log-query-secret", "hash restore changed the log filter");
+    }
+    c.context.location.hash = "";
+    assert.strictEqual(c.api.restoreTabFromHash(), "overview", "empty hash did not select overview");
+    assert.strictEqual(c.context.location.hash, "#overview");
+}
+
 var TESTS = [
+    { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
+    { name: "Workspace_ShellRoutesOverviewAndSettings", run: Workspace_ShellRoutesOverviewAndSettings },
+    { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
     { name: "Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues", run: Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues },

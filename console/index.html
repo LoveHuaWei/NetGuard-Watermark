@@ -51,19 +51,23 @@ a { color: #2456e6; text-decoration: none; }
 .dot-bad { background: #d64545; }
 .top-status .muted { font-size: 12px; color: #8798ad; }
 
-/* ── 页签 ── */
-.tabs { background: #ffffff; border-bottom: 1px solid #d9e2ec; }
-.tabs-inner { max-width: 1280px; margin: 0 auto; padding: 0 32px; }
-.tab-btn {
-  display: inline-block; padding: 14px 26px; font-size: 15px; color: #51637a;
-  border: none; background: transparent; cursor: pointer; font-family: inherit;
-  border-bottom: 3px solid transparent; margin-bottom: -1px;
+/* ── 七工作区左侧导航 ── */
+.tabs {
+  float: left; width: 184px; background: #ffffff; border: 1px solid #d9e2ec;
+  border-radius: 10px; box-shadow: 0 1px 3px rgba(16, 42, 83, 0.06);
 }
-.tab-btn:hover { color: #2456e6; }
-.tab-btn.active { color: #2456e6; font-weight: 700; border-bottom-color: #2456e6; }
+.tabs-inner { padding: 8px; }
+.tab-btn {
+  display: block; width: 100%; padding: 12px 14px; margin: 0 0 4px; font-size: 15px;
+  color: #51637a; border: none; border-left: 3px solid transparent; border-radius: 6px;
+  background: transparent; cursor: pointer; font-family: inherit; text-align: left;
+}
+.tab-btn:hover { color: #2456e6; background: #f5f8fc; }
+.tab-btn.active { color: #2456e6; font-weight: 700; border-left-color: #2456e6; background: #e8f0fe; }
 
 /* ── 内容区 ── */
-.content { max-width: 1280px; margin: 0 auto; padding: 26px 32px 60px 32px; }
+.content { max-width: 1440px; margin: 0 auto; padding: 26px 32px 60px 32px; }
+.workspace-main { margin-left: 208px; }
 .tab-pane { display: none; }
 .tab-pane.active { display: block; }
 
@@ -359,22 +363,42 @@ table.data tr:hover td { background: #f8fbff; }
   </div>
 </div>
 
-<div class="tabs">
-  <div class="tabs-inner">
-    <button class="tab-btn active" data-tab="policy" onclick="switchTab('policy')">策略中心</button>
-    <button class="tab-btn" data-tab="capture" onclick="switchTab('capture')">截图管控</button>
-    <button class="tab-btn" data-tab="fleet" onclick="switchTab('fleet')">终端管理</button>
-    <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">审计日志</button>
-    <button class="tab-btn" data-tab="deploy" onclick="switchTab('deploy')">部署与安全</button>
-    <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')">运行日志</button>
-  </div>
-</div>
-
 <div class="content">
+  <div class="tabs" id="workspaceNav">
+    <div class="tabs-inner">
+      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">概览</button>
+      <button class="tab-btn" data-tab="policy" onclick="switchTab('policy')">策略中心</button>
+      <button class="tab-btn" data-tab="capture" onclick="switchTab('capture')">截图管控</button>
+      <button class="tab-btn" data-tab="fleet" onclick="switchTab('fleet')">终端管理</button>
+      <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">审计与日志</button>
+      <button class="tab-btn" data-tab="deploy" onclick="switchTab('deploy')">部署与安全</button>
+      <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">管理员设置</button>
+    </div>
+  </div>
+
+  <div class="workspace-main">
   <div id="banner" class="err"></div>
 
+  <!-- ============ 概览：仅展示已加载的真实接口数据 ============ -->
+  <section id="tab-overview" class="tab-pane active">
+    <div class="metrics">
+      <div class="metric-box"><div class="metric-num blue" id="mTotal">—</div><div class="metric-label">纳管终端</div></div>
+      <div class="metric-box"><div class="metric-num green" id="mOnline">—</div><div class="metric-label">在线守护中</div></div>
+      <div class="metric-box"><div class="metric-num red" id="mAlert">—</div><div class="metric-label">防篡改告警</div></div>
+      <div class="metric-box"><div class="metric-num" id="mCompliant">—</div><div class="metric-label">策略达标终端</div></div>
+    </div>
+    <div class="card" id="card-shotcur">
+      <div class="card-title">当前全网生效的截图管控策略</div>
+      <div class="card-desc">策略随心跳 (≤6 秒) 同步到所有在线终端；v2.26 起取消 TCP 长连，旧客户端仍兼容。修改后立即自增版本号并广播通知。</div>
+      <div style="font-size:15px;">
+        当前模式：<span id="currentShotChip" class="chip chip-watermark">读取中…</span>&nbsp;&nbsp;
+        <span style="color:#8798ad;font-size:13px;">策略版本 <span id="shotRev">-</span> · 更新于 <span id="shotUpdatedAt">-</span></span>
+      </div>
+    </div>
+  </section>
+
   <!-- ============ 策略中心 ============ -->
-  <section id="tab-policy" class="tab-pane active">
+  <section id="tab-policy" class="tab-pane">
     <!-- v3.0 策略中心分区快捷导航: 点击跳到对应卡片(跨页签自动切换)并短暂高亮 -->
     <div class="policy-nav" id="policyNav">
       <span class="pn-label">快捷导航</span>
@@ -881,15 +905,6 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 截图管控 ============ -->
   <section id="tab-capture" class="tab-pane">
-    <div class="card" id="card-shotcur">
-      <div class="card-title">当前全网生效的截图管控策略</div>
-      <div class="card-desc">策略随心跳 (≤6 秒) 同步到所有在线终端；v2.26 起取消 TCP 长连，旧客户端仍兼容。修改后立即自增版本号并广播通知。</div>
-      <div style="font-size:15px;">
-        当前模式：<span id="currentShotChip" class="chip chip-watermark">读取中…</span>&nbsp;&nbsp;
-        <span style="color:#8798ad;font-size:13px;">策略版本 <span id="shotRev">-</span> · 更新于 <span id="shotUpdatedAt">-</span></span>
-      </div>
-    </div>
-
     <div class="card" id="card-shotctrl">
       <div class="card-title">选择管控模式</div>
       <div class="card-desc">四种模式覆盖"从完全放开到完全禁止"的全部管控强度，可随时热切换，无需重启终端。</div>
@@ -988,12 +1003,6 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 终端管理 ============ -->
   <section id="tab-fleet" class="tab-pane">
-    <div class="metrics">
-      <div class="metric-box"><div class="metric-num blue" id="mTotal">0</div><div class="metric-label">纳管终端</div></div>
-      <div class="metric-box"><div class="metric-num green" id="mOnline">0</div><div class="metric-label">在线守护中</div></div>
-      <div class="metric-box"><div class="metric-num red" id="mAlert">0</div><div class="metric-label">防篡改告警</div></div>
-      <div class="metric-box"><div class="metric-num" id="mCompliant">0</div><div class="metric-label">策略达标终端</div></div>
-    </div>
     <div class="card" id="card-fleet">
       <div class="card-title">终端列表 <span class="chip chip-evt-blue">v2.21 分组</span></div>
       <div class="card-desc">每 5 秒自动刷新；"策略版本"列展示终端已应用的版本，与其应得版本不一致即为滞后 (橙色)。
@@ -1073,6 +1082,11 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 审计日志 ============ -->
   <section id="tab-audit" class="tab-pane">
+    <div class="policy-nav">
+      <span class="pn-label">审计与日志</span>
+      <button type="button" class="pn-btn" onclick="switchTab('audit')">审计事件</button>
+      <button type="button" class="pn-btn" onclick="switchTab('logs')">运行日志</button>
+    </div>
     <div class="card" id="card-audit">
       <div class="card-title">截图 / 防篡改审计事件</div>
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
@@ -1249,53 +1263,15 @@ table.data tr:hover td { background: #f8fbff; }
         <b>合规提示：</b>屏幕水印监控与截图管控属于员工可感知的监控措施。请在《员工保密协议》/《信息安全管理制度》中明示本系统的部署范围与审计口径，并经法务 / 合规部门评审后启用，避免侵犯员工合法权益。
       </div>
     </div>
-
-    <div class="card" id="card-admins">
-      <div class="card-title">管理员账户 <span class="hint">存储于服务器本地 admins.json · 密码加盐哈希 · 支持多账户</span></div>
-      <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;">
-        <div class="form-item">
-          <label>账户列表 (至少保留一个)</label>
-          <div id="adminList" style="min-height:32px;"></div>
-        </div>
-        <div class="form-item">
-          <label>添加账户 (密码至少 6 位)</label>
-          <input id="adminNewUser" placeholder="用户名" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;">
-          <input id="adminNewPass" type="password" placeholder="密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;margin-left:6px;">
-          <button class="btn" style="margin-left:6px;" onclick="adminAdd()">添加</button>
-        </div>
-        <div class="form-item">
-          <label>修改当前登录账户密码</label>
-          <input id="pwOld" type="password" placeholder="旧密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;">
-          <input id="pwNew" type="password" placeholder="新密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;margin-left:6px;">
-          <button class="btn" style="margin-left:6px;" onclick="adminChangePw()">修改密码</button>
-        </div>
-      </div>
-      <div class="save-msg" id="adminMsg"></div>
-      <div class="callout">
-        首次登录请使用安装人员提供的管理员账户；上线前务必在下方“修改当前登录账户密码”中修改默认密码。
-        终端心跳 / 截图上报接口不受登录保护, 不影响终端无人值守运行; 其他电脑通过 <span class="inline-code">http://服务器IP:8888/</span> 访问时同样需要登录。
-      </div>
-    </div>
-    <div class="card" id="card-faq">
-      <div class="card-title">常见问题</div>
-      <div class="table-wrap">
-        <table class="data">
-          <tbody>
-            <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性（v3.0 起登录页同步兼容）。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
-            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端管理"查看每台终端的版本达标情况。</td></tr>
-            <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
-            <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
-            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
-            <tr><td>截图管控四级策略在哪里改？</td><td>"截图管控"页签，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
-            <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
   </section>
 
   <!-- ============ 运行日志 (v2.27 新增) ============ -->
   <section id="tab-logs" class="tab-pane">
+    <div class="policy-nav">
+      <span class="pn-label">审计与日志</span>
+      <button type="button" class="pn-btn" onclick="switchTab('audit')">审计事件</button>
+      <button type="button" class="pn-btn" onclick="switchTab('logs')">运行日志</button>
+    </div>
     <div class="card" id="card-logs">
       <div class="card-title">服务端运行日志 <span class="chip chip-evt-blue">v2.27 新增</span></div>
       <div class="card-desc">读取服务端 <span class="inline-code">logs\server_yyyyMMdd.log</span> 的最近内容（<span class="inline-code">GET /api/logs</span>）。v2.29 起只按天创建一个文件、不设单日大小上限，保留 90 天；默认 CMD 窗口只显示启动过程与警告/错误，完整日志在本页查看。筛选项：级别 / 类别 / 日期（8 位 yyyymmdd，留空=今天）/ 关键字 / 重点操作；本页签激活且页面可见时每 10 秒自动刷新，页面切到后台自动暂停，切回立即刷新。</div>
@@ -1370,7 +1346,55 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
   </section>
 
+  <!-- ============ 管理员设置 ============ -->
+  <section id="tab-settings" class="tab-pane">
+    <div class="card" id="card-admins">
+      <div class="card-title">管理员账户 <span class="hint">存储于服务器本地 admins.json · 密码加盐哈希 · 支持多账户</span></div>
+      <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;">
+        <div class="form-item">
+          <label>账户列表 (至少保留一个)</label>
+          <div id="adminList" style="min-height:32px;"></div>
+        </div>
+        <div class="form-item">
+          <label>添加账户 (密码至少 6 位)</label>
+          <input id="adminNewUser" placeholder="用户名" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;">
+          <input id="adminNewPass" type="password" placeholder="密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;margin-left:6px;">
+          <button class="btn" style="margin-left:6px;" onclick="adminAdd()">添加</button>
+        </div>
+        <div class="form-item">
+          <label>修改当前登录账户密码</label>
+          <input id="pwOld" type="password" placeholder="旧密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;">
+          <input id="pwNew" type="password" placeholder="新密码" style="width:120px;padding:7px 9px;border:1px solid #d8dee6;border-radius:6px;margin-left:6px;">
+          <button class="btn" style="margin-left:6px;" onclick="adminChangePw()">修改密码</button>
+        </div>
+      </div>
+      <div class="save-msg" id="adminMsg"></div>
+      <div class="callout">
+        首次登录请使用安装人员提供的管理员账户；上线前务必在下方“修改当前登录账户密码”中修改默认密码。
+        终端心跳 / 截图上报接口不受登录保护, 不影响终端无人值守运行; 其他电脑通过 <span class="inline-code">http://服务器IP:8888/</span> 访问时同样需要登录。
+      </div>
+    </div>
+    <div class="card" id="card-faq">
+      <div class="card-title">常见问题</div>
+      <div class="table-wrap">
+        <table class="data">
+          <tbody>
+            <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性（v3.0 起登录页同步兼容）。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
+            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端管理"查看每台终端的版本达标情况。</td></tr>
+            <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
+            <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
+            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
+            <tr><td>截图管控四级策略在哪里改？</td><td>"截图管控"页签，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
+            <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <div class="footer">NetGuard Enterprise Watermark &amp; DLP Console v3.0 · 账户登录 · XP/Win7/Win10 客户端兼容 · 截图本地加密存证 + 零输入部署 + 定向策略 + 终端检索版</div>
+  </div>
+  <div class="clear"></div>
 </div>
 
 <script>
@@ -1582,24 +1606,70 @@ table.data tr:hover td { background: #f8fbff; }
     return '<span class="badge badge-offline">' + esc(st || "-") + "</span>";
   }
 
+  /* ── 七工作区路由：audit/logs 共用“审计与日志”一级导航 ── */
+  var WORKSPACE_NAV = [
+    { id: "overview", label: "概览", tabs: ["overview"] },
+    { id: "policy", label: "策略中心", tabs: ["policy"] },
+    { id: "capture", label: "截图管控", tabs: ["capture"] },
+    { id: "fleet", label: "终端管理", tabs: ["fleet"] },
+    { id: "audit", label: "审计与日志", tabs: ["audit", "logs"] },
+    { id: "deploy", label: "部署与安全", tabs: ["deploy"] },
+    { id: "settings", label: "管理员设置", tabs: ["settings"] }
+  ];
+  var WORKSPACE_ROUTE_NAMES = {
+    overview: true, policy: true, fleet: true, audit: true,
+    logs: true, capture: true, deploy: true, settings: true
+  };
+  function isWorkspaceRoute(name) {
+    return typeof name === "string" && Object.prototype.hasOwnProperty.call(WORKSPACE_ROUTE_NAMES, name);
+  }
+  function workspaceForTab(name) {
+    for (var i = 0; i < WORKSPACE_NAV.length; i++) {
+      for (var j = 0; j < WORKSPACE_NAV[i].tabs.length; j++) {
+        if (WORKSPACE_NAV[i].tabs[j] === name) return WORKSPACE_NAV[i].id;
+      }
+    }
+    return "overview";
+  }
+  window.WORKSPACE_NAV = WORKSPACE_NAV;
+  window.workspaceForTab = workspaceForTab;
+
   /* ── 页签 ── */
-  window.switchTab = function (name) {
+  window.switchTab = function (name, skipRefresh) {
+    if (!isWorkspaceRoute(name)) name = "overview";
+    var workspace = workspaceForTab(name);
     var panes = document.getElementsByTagName("section");
     for (var i = 0; i < panes.length; i++) panes[i].className = "tab-pane";
     var btns = document.getElementsByTagName("button");
     for (var j = 0; j < btns.length; j++) {
       if (btns[j].className.indexOf("tab-btn") >= 0) {
-        btns[j].className = (btns[j].getAttribute("data-tab") === name) ? "tab-btn active" : "tab-btn";
+        btns[j].className = (btns[j].getAttribute("data-tab") === workspace) ? "tab-btn active" : "tab-btn";
       }
     }
     $("tab-" + name).className = "tab-pane active";
+    // hash 只保存白名单路由，不携带设备、用户、IP、查询词、证据或任何筛选值。
+    try {
+      var nextHash = "#" + name;
+      if (location.hash !== nextHash) location.hash = nextHash;
+    } catch (e) {}
+    if (skipRefresh) return;
+    if (name === "overview") { loadSummary(); refreshFleet(); }
     if (name === "fleet") refreshFleet();
     if (name === "audit") { refreshAudit(); refreshShotStats(); refreshEvidenceIndex(); refreshClientErrors(); }   // FIX-B 2.3
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
     if (name === "policy") renderPreview();
     if (name === "logs") { refreshLogs(); }   // v2.27: 运行日志页签打开即刷新(手动操作, 不受自动刷新开关限制)
     if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
+    if (name === "settings") { refreshAdmins(); }
   };
+  function restoreTabFromHash(skipRefresh) {
+    var route = "";
+    try { route = String(location.hash || "").replace(/^#/, ""); } catch (e) {}
+    if (!isWorkspaceRoute(route)) route = "overview";
+    switchTab(route, skipRefresh === true);
+    return route;
+  }
+  window.restoreTabFromHash = restoreTabFromHash;
 
   /* ── v3.1 Task 14: Watch 实时策略状态 (只读) ──
      GET /api/watch/status (管理员会话专用)。本视图只读: 只发起 GET 请求, 绝不
@@ -5724,6 +5794,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (state.countdown <= 0) {
       state.nowMs = new Date().getTime() + 500;
       loadSummary();
+      if ($("tab-overview").className.indexOf("active") >= 0) refreshFleet();
       if ($("tab-fleet").className.indexOf("active") >= 0) { refreshFleet(); refreshGroups(); }
       if ($("tab-policy").className.indexOf("active") >= 0) loadTargeted();   // v2.8: 定向列表随轮询刷新
       state.countdown = 10;   // FIX-B B-8: 5 秒 -> 10 秒
@@ -5766,6 +5837,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (_a && _a.token) {
       var _boot = document.getElementById("bootGate");
       if (_boot) _boot.style.display = "none";
+      restoreTabFromHash(true);
       loadData();
     } else {
       location.replace("/login.html");
