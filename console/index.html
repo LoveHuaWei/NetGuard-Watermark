@@ -414,10 +414,18 @@ table.data tr:hover td { background: #f8fbff; }
       <button type="button" class="pn-btn" onclick="pnGo('card-targeted','policy')">定向策略</button>
       <button type="button" class="pn-btn" onclick="pnGo('card-groups','fleet')">终端分组</button>
     </div>
+    <div class="action-bar" id="policyActions">
+      <button class="btn btn-primary" onclick="dispatchPolicy()">保存并全网下发</button>
+      <button class="btn" onclick="savePolicyOnly()">仅保存 (不下发)</button>
+      <button class="btn" onclick="reloadFromServer()">撤销修改 (重读服务器)</button>
+      <span class="save-msg" id="policyMsg"></span>
+    </div>
     <div class="policy-nav policy-view-nav" id="policyViewNav" role="tablist" aria-label="策略内部视图">
       <span class="pn-label">策略视图</span>
       <button type="button" id="policy-style-tab" class="pn-btn policy-view-btn active" data-policy-view="style" role="tab" aria-controls="policy-style" aria-selected="true" onclick="switchPolicyView('style')">平铺水印与预览</button>
       <button type="button" id="policy-badge-tab" class="pn-btn policy-view-btn" data-policy-view="badge" role="tab" aria-controls="policy-badge" aria-selected="false" onclick="switchPolicyView('badge')">独立标语</button>
+      <button type="button" id="policy-saved-tab" class="pn-btn policy-view-btn" data-policy-view="saved" role="tab" aria-controls="policy-saved" aria-selected="false" onclick="switchPolicyView('saved')">策略库 / 定向 / 有效策略</button>
+      <button type="button" id="policy-history-tab" class="pn-btn policy-view-btn" data-policy-view="history" role="tab" aria-controls="policy-history" aria-selected="false" onclick="switchPolicyView('history')">变更历史</button>
     </div>
     <div id="policy-style" class="policy-view active" role="tabpanel" aria-labelledby="policy-style-tab" aria-hidden="false">
     <div class="card" id="card-basic">
@@ -819,6 +827,7 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
     </div>
 
+    <div id="policy-saved" class="policy-view" role="tabpanel" aria-labelledby="policy-saved-tab" aria-hidden="true">
     <div class="card" id="card-saved">
       <div class="card-title">已保存策略</div>
       <div class="card-desc">「载入」只把策略填入上方编辑器，需再点"保存并全网下发"才生效；「载入并下发」会立即载入并全网下发。
@@ -828,12 +837,6 @@ table.data tr:hover td { background: #f8fbff; }
           <thead><tr><th style="width:26%">策略名称</th><th>部门</th><th>水印模板</th><th>截图管控</th><th>更新时间</th><th style="width:170px">操作</th></tr></thead>
           <tbody id="policyTableBody"><tr class="empty-row"><td colspan="6">加载中…</td></tr></tbody>
         </table>
-      </div>
-      <div class="action-bar">
-        <button class="btn btn-primary" onclick="dispatchPolicy()">保存并全网下发</button>
-        <button class="btn" onclick="savePolicyOnly()">仅保存 (不下发)</button>
-        <button class="btn" onclick="reloadFromServer()">撤销修改 (重读服务器)</button>
-        <span class="save-msg" id="policyMsg"></span>
       </div>
     </div>
 
@@ -901,7 +904,9 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
       <div id="effResult" style="margin-top:12px;"></div>
     </div>
+    </div>
 
+    <div id="policy-history" class="policy-view" role="tabpanel" aria-labelledby="policy-history-tab" aria-hidden="true">
     <div class="card" id="card-history">
       <div class="card-title">策略变更历史 <span class="chip chip-evt-blue">v2.26</span></div>
       <div class="card-desc">记录每次全网/定向策略变更的操作人、时间、版本；可一键回滚到历史版本（回滚会生成一个新版本并重新下发）。</div>
@@ -912,6 +917,7 @@ table.data tr:hover td { background: #f8fbff; }
         </table>
       </div>
       <div class="action-bar"><button class="btn" onclick="loadPolicyHistory()">刷新历史</button><span class="save-msg" id="historyMsg"></span></div>
+    </div>
     </div>
   </section>
 
@@ -1835,8 +1841,8 @@ table.data tr:hover td { background: #f8fbff; }
     el.className = out.join(" ");
   }
   function switchPolicyView(view) {
-    if (view !== "style" && view !== "badge") return;
-    var views = ["style", "badge"];
+    if (view !== "style" && view !== "badge" && view !== "saved" && view !== "history") return;
+    var views = ["style", "badge", "saved", "history"];
     for (var i = 0; i < views.length; i++) {
       var selected = views[i] === view;
       var panel = $("policy-" + views[i]);
@@ -1848,7 +1854,7 @@ table.data tr:hover td { background: #f8fbff; }
     var buttons = document.getElementsByTagName("button");
     for (var j = 0; j < buttons.length; j++) {
       var buttonView = buttons[j].getAttribute("data-policy-view");
-      if (buttonView !== "style" && buttonView !== "badge") continue;
+      if (buttonView !== "style" && buttonView !== "badge" && buttonView !== "saved" && buttonView !== "history") continue;
       var buttonSelected = buttonView === view;
       setPolicyViewActive(buttons[j], buttonSelected);
       buttons[j].setAttribute("aria-selected", buttonSelected ? "true" : "false");
@@ -1861,6 +1867,8 @@ table.data tr:hover td { background: #f8fbff; }
     if (sec && String(sec.className || "").indexOf("active") < 0) switchTab(tabName);
     if (cardId === "card-basic" || cardId === "card-tile" || cardId === "card-preview") switchPolicyView("style");
     else if (cardId === "badgeCard") switchPolicyView("badge");
+    else if (cardId === "card-saved" || cardId === "card-targeted" || cardId === "card-effprev") switchPolicyView("saved");
+    else if (cardId === "card-history") switchPolicyView("history");
     var el = $(cardId);
     if (!el) return;
     if (String(el.className || "").indexOf("collapsed") >= 0) cardSetCollapsed(el, false, true);   // 折叠时自动展开并记忆
@@ -4326,6 +4334,7 @@ table.data tr:hover td { background: #f8fbff; }
         fillFormFromFlat(flat);
         $("f_name").value = p.name || "";   // 共用回填默认显示“当前生效策略”，载入时恢复保存名。
         if (p.screenshotPolicy) { state.screenshotPolicy = p.screenshotPolicy; selectShotUI(p.screenshotPolicy); }
+        switchPolicyView("style");
         setMsg("policyMsg", "已载入策略「" + (p.name || p.id) + "」" + (dispatchAfter ? "，正在下发…" : "，修改后点击下发生效"), true);
         if (dispatchAfter) window.setTimeout(function () { dispatchPolicy(); }, 80);
         return;
@@ -4693,9 +4702,12 @@ table.data tr:hover td { background: #f8fbff; }
   // 一键把某组匹配式填进"定向策略"清单 —— 复用既有定向下发流程
   function groupToPolicy(name, type, pattern) {
     switchTab("policy");
+    switchPolicyView("saved");
     var token = (type === "host" ? "host:" : "ip:") + String(pattern || "").replace(/\*+$/, "") + "*";
     var el = $("tgtScope");
-    if (el) { el.value = token; try { el.focus(); } catch (e) {} }
+    if (el) el.value = token;
+    pnGo("card-targeted", "policy");
+    if (el) { try { el.focus(); } catch (e) {} }
     showBanner('已把分组「' + name + '」的匹配式填入"定向策略"清单：' + token + ' —— 选择一条策略后点"定向下发"，该组终端将在 6 秒内切换策略');
   }
   window.groupToPolicy = groupToPolicy;
@@ -4823,6 +4835,12 @@ table.data tr:hover td { background: #f8fbff; }
     if (!pol) { setMsg("tgtMsg", "策略原件未找到, 请刷新页面重试", false); return; }
     var obj = {};
     for (var k in pol) if (Object.prototype.hasOwnProperty.call(pol, k)) obj[k] = pol[k];
+    if (pol.visibleWatermark) {
+      obj.visibleWatermark = {};
+      for (var vwKey in pol.visibleWatermark) {
+        if (Object.prototype.hasOwnProperty.call(pol.visibleWatermark, vwKey)) obj.visibleWatermark[vwKey] = pol.visibleWatermark[vwKey];
+      }
+    }
     obj.id = pid;
     obj.targetScope = scope;
     var wmOverride = $("tgtWatermarkOverride").value;

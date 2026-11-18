@@ -103,7 +103,8 @@ function element(tagName, source) {
         }
         child.parentNode = null;
     };
-    el.focus = function () {};
+    el.focusCalls = [];
+    el.focus = function () { this.focusCalls.push(Array.prototype.slice.call(arguments)); };
     el.select = function () {};
     el.scrollIntoViewCalls = [];
     el.scrollIntoView = function () {
@@ -161,6 +162,8 @@ function parseElements() {
 function fakeServer() {
     return {
         savedPolicies: [],
+        targeted: [],
+        history: [],
         flat: flatFixture(),
         effective: null,
         requests: [],
@@ -190,7 +193,7 @@ function fakeServer() {
                 return { policyRev: 1, policyHash: "hash", policyUpdatedAt: "now", screenshotPolicy: "watermark" };
             }
             if (method === "GET" && requestPath.indexOf("/api/version?") === 0) return { build: "test" };
-            if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: [] };
+            if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: clone(this.targeted) };
             if (method === "GET" && requestPath.indexOf("/api/fleet") === 0) return { data: [], stats: {} };
             if (method === "GET" && requestPath.indexOf("/api/clients?") === 0) {
                 return {
@@ -199,7 +202,7 @@ function fakeServer() {
                 };
             }
             if (method === "GET" && requestPath.indexOf("/api/admin/list") === 0) return { users: ["admin"] };
-            if (method === "GET" && requestPath.indexOf("/api/policy/history?") === 0) return { data: [] };
+            if (method === "GET" && requestPath.indexOf("/api/policy/history?") === 0) return { data: clone(this.history) };
             if (method === "GET" && requestPath.indexOf("/api/watch/status") === 0) {
                 return {
                     success: true,
@@ -271,6 +274,7 @@ function createConsole(options) {
         var pending = timeouts.slice();
         timeouts.length = 0;
         for (var i = 0; i < pending.length; i++) pending[i].callback();
+        return pending;
     }
     var context = {
         document: document,
@@ -318,6 +322,8 @@ function createConsole(options) {
         "buildPolicyObject: typeof buildPolicyObject === 'function' ? buildPolicyObject : null," +
         "buildSmartWatermarkFields: typeof buildSmartWatermarkFields === 'function' ? buildSmartWatermarkFields : null," +
         "buildBadgeFields: typeof buildBadgeFields === 'function' ? buildBadgeFields : null," +
+        "loadPolicies: typeof loadPolicies === 'function' ? loadPolicies : null," +
+        "loadTargeted: typeof loadTargeted === 'function' ? loadTargeted : null," +
         "fillFormFromFlat: typeof fillFormFromFlat === 'function' ? fillFormFromFlat : null," +
         "applySmartWatermarkFlat: typeof applySmartWatermarkFlat === 'function' ? applySmartWatermarkFlat : null," +
         "normalizeOutlineColorInput: typeof normalizeOutlineColorInput === 'function' ? normalizeOutlineColorInput : null," +
@@ -1784,7 +1790,7 @@ function policyViewButton(c, view) {
 }
 
 function assertPolicyViewState(c, activeView) {
-    var views = ["style", "badge"];
+    var views = ["style", "badge", "saved", "history"];
     for (var i = 0; i < views.length; i++) {
         var view = views[i];
         var selected = view === activeView;
@@ -1814,6 +1820,38 @@ function lastPolicyPostRequest(server) {
     return null;
 }
 
+function requestsMatching(server, method, pathPrefix) {
+    var matches = [];
+    for (var i = 0; i < server.requests.length; i++) {
+        if (server.requests[i].method === method && server.requests[i].path.indexOf(pathPrefix) === 0) {
+            matches.push(server.requests[i]);
+        }
+    }
+    return matches;
+}
+
+function textOccurrences(source, needle) {
+    return String(source).split(needle).length - 1;
+}
+
+function assertExactKeys(value, expectedKeys, message) {
+    var actualKeys = [];
+    for (var key in value) if (Object.prototype.hasOwnProperty.call(value, key)) actualKeys.push(key);
+    actualKeys.sort();
+    var sortedExpected = expectedKeys.slice().sort();
+    assert.deepStrictEqual(actualKeys, sortedExpected, message);
+}
+
+function dirtyTileFields(c, marker) {
+    c.elements.f_name.value = marker + " dirty name";
+    c.elements.f_dept.value = marker + " dirty dept";
+    c.elements.f_template.value = marker + " dirty tile";
+    c.elements.f_fontFamily.value = marker + " Dirty Font";
+    c.elements.f_adaptiveScope.value = "global";
+    c.elements.f_adaptivePerf.value = "eco";
+    c.elements.f_watermark_enabled.value = "0";
+}
+
 function assertPolicyAnchor(c, cardId, expectedView) {
     var el = c.elements[cardId];
     assert.ok(el, "missing policy anchor #" + cardId);
@@ -1836,7 +1874,7 @@ function Policy_EditorAndBadgeViewsKeepIndependentDispatch() {
     assertPolicyViewState(c, "style");
 
     var styleMarkup = policyMarkupBetween("policy-style", "policy-badge");
-    var badgeMarkup = policyMarkupBetween("policy-badge", "card-saved");
+    var badgeMarkup = policyMarkupBetween("policy-badge", "policy-saved");
     var policyMarkup = workspaceSection("policy");
     var styleCards = ["card-basic", "card-tile", "card-preview"];
     for (var i = 0; i < styleCards.length; i++) {
@@ -1877,7 +1915,7 @@ function Policy_EditorAndBadgeViewsKeepIndependentDispatch() {
     assert.strictEqual(countPosts(c.server), 0, "internal policy navigation dispatched a POST");
     assert.strictEqual(renderCalls, 0, "internal policy navigation called renderPreview");
 
-    var rejectedViews = ["saved", "history", "preview", "", null, "style/extra"];
+    var rejectedViews = ["preview", "", null, "style/extra"];
     for (var k = 0; k < rejectedViews.length; k++) {
         c.api.switchPolicyView(rejectedViews[k]);
         assertPolicyViewState(c, "badge");
@@ -1902,8 +1940,9 @@ function Policy_EditorAndBadgeViewsKeepIndependentDispatch() {
     assert.strictEqual(countPosts(c.server), 0, "cross-workspace pnGo dispatched a POST");
 
     renderCalls = 0;
+    var externalViews = ["saved", "saved", "saved", "history"];
     for (var e = 0; e < externalCards.length; e++) {
-        assertPolicyAnchor(c, externalCards[e], "badge");
+        assertPolicyAnchor(c, externalCards[e], externalViews[e]);
         assert.strictEqual(c.context.location.hash, "#policy", "external policy anchor changed the primary hash");
     }
     for (var s = 0; s < styleCards.length; s++) {
@@ -2017,6 +2056,357 @@ function Policy_EditorAndBadgeViewsKeepIndependentDispatch() {
     }
 }
 
+function Policy_LibraryTargetedHistoryUseExistingRoutes() {
+    var c = createConsole();
+    requireFunction(c.api.switchPolicyView, "switchPolicyView");
+    requireFunction(c.api.loadPolicies, "loadPolicies");
+    requireFunction(c.api.loadTargeted, "loadTargeted");
+
+    var styleMarkup = policyMarkupBetween("policy-style", "policy-badge");
+    var badgeMarkup = policyMarkupBetween("policy-badge", "policy-saved");
+    var savedMarkup = policyMarkupBetween("policy-saved", "policy-history");
+    var historyMarkup = policyMarkupBetween("policy-history", "tab-capture");
+    var savedCards = ["card-saved", "card-targeted", "card-effprev"];
+    for (var i = 0; i < savedCards.length; i++) {
+        assert.ok(savedMarkup.indexOf('id="' + savedCards[i] + '"') >= 0,
+            savedCards[i] + " is not owned by #policy-saved");
+        assert.ok(historyMarkup.indexOf('id="' + savedCards[i] + '"') < 0,
+            savedCards[i] + " leaked into #policy-history");
+        assert.ok(styleMarkup.indexOf('id="' + savedCards[i] + '"') < 0 &&
+            badgeMarkup.indexOf('id="' + savedCards[i] + '"') < 0,
+            savedCards[i] + " leaked into an editor view");
+    }
+    assert.ok(historyMarkup.indexOf('id="card-history"') >= 0,
+        "card-history is not owned by #policy-history");
+    assert.ok(savedMarkup.indexOf('id="card-history"') < 0 &&
+        styleMarkup.indexOf('id="card-history"') < 0 && badgeMarkup.indexOf('id="card-history"') < 0,
+        "card-history leaked outside #policy-history");
+    assertPolicyViewState(c, "style");
+
+    c.context.switchTab("policy");
+    var originalRenderPreview = c.context.renderPreview;
+    var renderCalls = 0;
+    c.context.renderPreview = function () { renderCalls++; return originalRenderPreview(); };
+    c.server.requests.length = 0;
+    renderCalls = 0;
+    var hash = c.context.location.hash;
+    c.api.switchPolicyView("saved");
+    assertPolicyViewState(c, "saved");
+    c.api.switchPolicyView("history");
+    assertPolicyViewState(c, "history");
+    assert.strictEqual(c.context.location.hash, hash, "library/history navigation changed the primary hash");
+    assert.strictEqual(countPosts(c.server), 0, "library/history navigation dispatched a POST");
+    assert.strictEqual(renderCalls, 0, "library/history navigation refreshed the tile preview");
+    c.api.switchPolicyView("saved/extra");
+    assertPolicyViewState(c, "history");
+    assert.strictEqual(countPosts(c.server), 0, "an invalid library view dispatched a POST");
+
+    var anchors = [
+        ["card-saved", "saved"],
+        ["card-targeted", "saved"],
+        ["card-effprev", "saved"],
+        ["card-history", "history"]
+    ];
+    for (var a = 0; a < anchors.length; a++) assertPolicyAnchor(c, anchors[a][0], anchors[a][1]);
+    assert.strictEqual(renderCalls, 0, "policy anchors triggered an extra tile preview");
+    assert.strictEqual(countPosts(c.server), 0, "policy anchors dispatched a POST");
+    assert.strictEqual(requestsMatching(c.server, "GET", "/api/effective?").length, 0,
+        "navigating to effective preview autoqueried a terminal");
+
+    c.context.switchTab("fleet");
+    c.api.switchPolicyView("history");
+    c.server.requests.length = 0;
+    var targetedScrollsBeforeGroup = c.elements["card-targeted"].scrollIntoViewCalls.length;
+    c.context.groupToPolicy("财务组", "host", "PC-FIN-*");
+    assertPolicyViewState(c, "saved");
+    assert.strictEqual(c.elements.tgtScope.value, "host:PC-FIN-*", "group cross-link did not prefill its scope");
+    assert.strictEqual(c.elements["card-targeted"].scrollIntoViewCalls.length, targetedScrollsBeforeGroup + 1,
+        "group cross-link did not reveal the targeted card");
+    assert.strictEqual(c.elements.tgtScope.focusCalls.length, 1, "group cross-link did not focus the scope editor");
+    c.flushTimeouts();
+    assert.strictEqual(countPosts(c.server), 0, "group cross-link dispatched an unsaved policy");
+    assert.strictEqual(requestsMatching(c.server, "GET", "/api/effective?").length, 0,
+        "group cross-link autoqueried effective policy");
+
+    var routes = createConsole();
+    var saved = rawPolicyFixture();
+    saved.id = "pol/A'B\\C";
+    saved.name = "Route fixture";
+    routes.server.savedPolicies = [saved];
+    routes.server.targeted = [{
+        id: "tgt/A'B\\C",
+        name: "Target route fixture",
+        scope: "host:PC-FIN-*",
+        scopeCount: 1,
+        screenshotPolicy: "watermark",
+        rev: 3,
+        hits: 0,
+        updatedAt: "now"
+    }];
+    routes.server.history = [
+        { idx: 7, time: "2026-11-17 10:00:00", admin: "admin", action: "targeted", name: "older", scope: "host:PC-*", rev: 8 },
+        { idx: 41, time: "2026-11-18 10:00:00", admin: "admin", action: "global", name: "newest", rev: 9 }
+    ];
+    routes.api.loadPolicies();
+    routes.api.loadTargeted();
+    routes.context.loadPolicyHistory();
+    assert.ok(routes.elements.policyTableBody.innerHTML.indexOf("pol/A\\'B\\\\C") >= 0,
+        "saved-policy inline actions did not preserve jsArgEsc ID encoding");
+    assert.ok(routes.elements.targetedTableBody.innerHTML.indexOf("tgt/A\\'B\\\\C") >= 0,
+        "targeted inline actions did not preserve jsArgEsc ID encoding");
+    var historyHtml = routes.elements.policyHistoryBody.innerHTML;
+    assert.ok(historyHtml.indexOf("rollbackPolicy(41)") >= 0 && historyHtml.indexOf("rollbackPolicy(7)") >= 0,
+        "history actions stopped using the server idx");
+    assert.ok(historyHtml.indexOf("rollbackPolicy(41)") < historyHtml.indexOf("rollbackPolicy(7)"),
+        "history rendering no longer follows server order");
+
+    routes.api.switchPolicyView("saved");
+    var postsBeforeLoad = countPosts(routes.server);
+    routes.context.applySavedPolicy(saved.id, false);
+    assertPolicyViewState(routes, "style");
+    assert.strictEqual(routes.elements.f_template.value, saved.visibleWatermark.contentPattern,
+        "saved policy did not load through the existing editor mapping");
+    assert.strictEqual(countPosts(routes.server), postsBeforeLoad, "ordinary saved-policy load auto dispatched");
+    routes.flushTimeouts();
+    assert.strictEqual(countPosts(routes.server), postsBeforeLoad, "ordinary saved-policy load dispatched later");
+    var policyGets = requestsMatching(routes.server, "GET", "/api/policies?t=");
+    assert.ok(policyGets.length >= 2, "saved-policy load stopped using GET /api/policies");
+    assert.ok(/^\/api\/policies\?t=[0-9]+$/.test(policyGets[policyGets.length - 1].path),
+        "saved-policy load changed its request path");
+
+    routes.context.applySavedPolicy(saved.id, true);
+    assert.strictEqual(countPosts(routes.server), postsBeforeLoad,
+        "explicit load-and-dispatch posted before its existing delay");
+    var loadTimers = routes.flushTimeouts();
+    var delayedDispatches = 0;
+    for (var timerIndex = 0; timerIndex < loadTimers.length; timerIndex++) {
+        if (loadTimers[timerIndex].delay === 80) delayedDispatches++;
+    }
+    assert.strictEqual(delayedDispatches, 1, "explicit load-and-dispatch did not retain exactly one 80ms timer");
+    assert.strictEqual(countPosts(routes.server), postsBeforeLoad + 1,
+        "explicit load-and-dispatch did not dispatch exactly once");
+    assert.strictEqual(lastPolicyPostRequest(routes.server).path, "/api/policies",
+        "explicit load-and-dispatch changed its POST route");
+
+    var confirmCalls = 0;
+    routes.context.confirm = function () { confirmCalls++; return false; };
+    routes.context.deleteSavedPolicy(saved.id);
+    routes.context.untargetPolicy(routes.server.targeted[0].id);
+    assert.strictEqual(confirmCalls, 0, "delete or untarget gained a confirmation");
+    var deleteRequests = requestsMatching(routes.server, "DELETE", "/api/policies/");
+    assert.strictEqual(deleteRequests.length, 1, "saved-policy delete did not issue one DELETE");
+    assert.strictEqual(deleteRequests[0].path, "/api/policies/pol%2FA'B%5CC",
+        "saved-policy delete did not encode its ID");
+    var untargetRequests = requestsMatching(routes.server, "DELETE", "/api/targeted/");
+    assert.strictEqual(untargetRequests.length, 1, "untarget did not issue one DELETE");
+    assert.strictEqual(untargetRequests[0].path, "/api/targeted/tgt%2FA'B%5CC",
+        "untarget did not encode its ID");
+
+    routes.context.rollbackPolicy(41);
+    assert.strictEqual(confirmCalls, 1, "rollback no longer asks for confirmation");
+    assert.strictEqual(requestsMatching(routes.server, "POST", "/api/policy/rollback").length, 0,
+        "cancelled rollback still posted");
+    routes.context.confirm = function () { confirmCalls++; return true; };
+    routes.context.rollbackPolicy(41);
+    var rollbackRequests = requestsMatching(routes.server, "POST", "/api/policy/rollback");
+    assert.strictEqual(rollbackRequests.length, 1, "confirmed rollback did not post once");
+    assert.strictEqual(rollbackRequests[0].path, "/api/policy/rollback", "rollback route changed");
+    assert.deepStrictEqual(rollbackRequests[0].body, { idx: 41 }, "rollback body no longer contains only server idx");
+
+    var rich = createConsole();
+    var richSaved = rawPolicyFixture({ contentPattern: "<b>Rich route</b>" });
+    rich.server.savedPolicies = [richSaved];
+    rich.api.loadPolicies();
+    var richConfirms = 0;
+    rich.context.confirm = function () { richConfirms++; return false; };
+    rich.context.applySavedPolicy(richSaved.id, true);
+    rich.flushTimeouts();
+    assert.strictEqual(richConfirms, 1, "rich saved-policy dispatch lost its confirmation");
+    assert.strictEqual(countPosts(rich.server), 0, "cancelled rich saved-policy dispatch still posted");
+    rich.elements.tgtPolicy.value = richSaved.id;
+    rich.elements.tgtScope.value = "PC-RICH";
+    rich.elements.tgtWatermarkOverride.value = "inherit";
+    rich.context.dispatchTargeted();
+    assert.strictEqual(richConfirms, 2, "rich targeted dispatch lost its confirmation");
+    assert.strictEqual(countPosts(rich.server), 0, "cancelled rich targeted dispatch still posted");
+
+    var effective = createConsole();
+    effective.server.effective = {
+        source: "global",
+        policyName: "Effective route",
+        policyId: "pol-effective",
+        rev: 2,
+        hash: "abc",
+        flat: flatFixture()
+    };
+    effective.elements.effDevice.value = "PC / 01";
+    effective.elements.effUser.value = "alice@example.com";
+    effective.elements.effIp.value = "172.16.91.29";
+    effective.context.previewEffective();
+    var effectiveRequests = requestsMatching(effective.server, "GET", "/api/effective?");
+    assert.strictEqual(effectiveRequests.length, 1, "effective preview did not issue one GET");
+    assert.strictEqual(effectiveRequests[0].path,
+        "/api/effective?deviceId=PC%20%2F%2001&username=alice%40example.com&ip=172.16.91.29",
+        "effective preview changed its route or query encoding");
+    assert.ok(effective.elements.effResult.innerHTML.indexOf("Effective route") >= 0,
+        "effective preview did not render the server result");
+    assert.strictEqual(countPosts(effective.server), 0, "effective preview dispatched a mutation");
+}
+
+function Policy_UnifiedActionsDoNotLeakDirtyFields() {
+    var c = createConsole();
+    var headerMarkup = policyMarkupBetween("policyNav", "policyViewNav");
+    var policyMarkup = workspaceSection("policy");
+    assert.ok(c.elements.policyActions, "missing unified page-level #policyActions");
+    assert.ok(headerMarkup.indexOf('id="policyActions"') >= 0,
+        "unified policy actions were not raised into the page header");
+    var directActions = [
+        'onclick="dispatchPolicy()"',
+        'onclick="savePolicyOnly()"',
+        'onclick="reloadFromServer()"'
+    ];
+    for (var i = 0; i < directActions.length; i++) {
+        assert.strictEqual(textOccurrences(headerMarkup, directActions[i]), 1,
+            "unified header does not directly retain " + directActions[i]);
+        assert.strictEqual(textOccurrences(policyMarkup, directActions[i]), 1,
+            "policy workspace duplicated or wrapped " + directActions[i]);
+    }
+    assert.strictEqual(textOccurrences(policyMarkup, 'id="policyMsg"'), 1, "policyMsg is not a singleton");
+    assert.ok(headerMarkup.indexOf('id="policyMsg"') >= 0, "policyMsg was not raised with the unified actions");
+    var savedCardMarkup = policyMarkupBetween("card-saved", "card-targeted");
+    assert.ok(savedCardMarkup.indexOf('id="policyActions"') < 0 && savedCardMarkup.indexOf('id="policyMsg"') < 0,
+        "saved-policy card retained a duplicate unified action group");
+
+    dirtyTileFields(c, "UNIFIED");
+    var fullPolicyKeys = [
+        "id", "name", "dept", "enabled", "visibleWatermark", "watermarkEnabled", "screenshotPolicy",
+        "adaptiveColor", "adaptiveScope", "adaptivePerf", "source", "updatedAt", "shot_vault",
+        "shot_vault_max_mb", "shot_vault_days", "forensic_fetch", "shot_auto_sync", "badgeEnabled",
+        "badgeHoverAction", "badgePerMonitor", "badgeText", "badgeFontSize", "badgeColorRgb",
+        "badgeTextAlpha", "badgeBgColorRgb", "badgeBgAlpha", "badgePosX", "badgePosY"
+    ];
+    c.context.dispatchPolicy();
+    var dispatchRequest = lastPolicyPostRequest(c.server);
+    assert.ok(dispatchRequest, "unified dispatch did not POST");
+    assert.strictEqual(dispatchRequest.path, "/api/policies", "unified dispatch changed its route");
+    assertExactKeys(dispatchRequest.body, fullPolicyKeys, "unified dispatch changed the full-policy field set");
+    assert.strictEqual(dispatchRequest.body.name, "UNIFIED dirty name", "unified dispatch ignored the editor");
+    assert.strictEqual(dispatchRequest.body.visibleWatermark.contentPattern, "UNIFIED dirty tile",
+        "unified dispatch ignored the dirty tile template");
+    assert.strictEqual(dispatchRequest.body.adaptiveScope, "global", "unified dispatch lost adaptiveScope");
+    assert.strictEqual(dispatchRequest.body.adaptivePerf, "eco", "unified dispatch lost adaptivePerf");
+
+    c.context.savePolicyOnly();
+    var saveRequest = lastPolicyPostRequest(c.server);
+    assert.strictEqual(saveRequest.path, "/api/policies?saveOnly=1", "save-only lost saveOnly=1");
+    assertExactKeys(saveRequest.body, fullPolicyKeys, "save-only changed the full-policy field set");
+    assert.strictEqual(saveRequest.body.visibleWatermark.contentPattern, "UNIFIED dirty tile",
+        "save-only ignored the dirty tile template");
+
+    c.server.flat = flatFixture({ dept: "SERVER_DEPT", template: "SERVER_TEMPLATE", fontFamily: "Server Font" });
+    var postsBeforeReload = countPosts(c.server);
+    c.context.reloadFromServer();
+    assert.strictEqual(countPosts(c.server), postsBeforeReload, "reload-from-server posted a policy");
+    var reloadRequests = requestsMatching(c.server, "GET", "/api/policy/get?t=");
+    assert.strictEqual(reloadRequests.length, 1, "reload-from-server stopped using GET /api/policy/get");
+    assert.ok(/^\/api\/policy\/get\?t=[0-9]+$/.test(reloadRequests[0].path), "reload-from-server changed its route");
+    assert.strictEqual(c.elements.f_dept.value, "SERVER_DEPT", "reload-from-server did not restore department");
+    assert.strictEqual(c.elements.f_template.value, "SERVER_TEMPLATE", "reload-from-server did not restore template");
+    assert.strictEqual(c.elements.f_fontFamily.value, "Server Font", "reload-from-server did not restore font");
+
+    dirtyTileFields(c, "DECOUPLED");
+    c.elements.b_on.value = "1";
+    c.elements.b_hover_action.value = "move";
+    c.elements.b_per_monitor.value = "0";
+    c.elements.b_text.value = "BADGE_ONLY";
+    c.elements.b_size.value = "29";
+    c.elements.b_color.value = "#0a141e";
+    c.elements.b_ta.value = "201";
+    c.elements.b_bg_mode.value = "custom";
+    c.elements.b_bg_color.value = "#28323c";
+    c.elements.b_ba.value = "77";
+    c.elements.b_mr.value = "901";
+    c.elements.b_mt.value = "33";
+    var expectedBadge = {
+        badgeEnabled: true,
+        badgeHoverAction: "move",
+        badgePerMonitor: false,
+        badgeText: "BADGE_ONLY",
+        badgeFontSize: 29,
+        badgeColorRgb: "10,20,30",
+        badgeTextAlpha: 201,
+        badgeBgColorRgb: "40,50,60",
+        badgeBgAlpha: 77,
+        badgePosX: 901,
+        badgePosY: 33
+    };
+    c.context.dispatchBadgePolicy();
+    assert.deepStrictEqual(lastPolicyPostRequest(c.server).body, expectedBadge,
+        "badge dispatch leaked dirty tile or vault fields");
+    c.context.toggleBadge();
+    var expectedToggledBadge = clone(expectedBadge);
+    expectedToggledBadge.badgeEnabled = false;
+    assert.deepStrictEqual(lastPolicyPostRequest(c.server).body, expectedToggledBadge,
+        "toggleBadge stopped using its independent badge-only POST");
+
+    dirtyTileFields(c, "SCREENSHOT");
+    c.context.selectShot("block");
+    c.elements.shotApplyTargeted.checked = false;
+    c.context.dispatchScreenshotPolicy();
+    assert.deepStrictEqual(lastPolicyPostRequest(c.server).body, {
+        screenshotPolicy: "block",
+        applyScreenshotToTargeted: false
+    }, "screenshot dispatch leaked dirty tile, badge, vault, or metadata fields");
+
+    dirtyTileFields(c, "VAULT");
+    c.elements.v_vault.value = "off";
+    c.elements.v_max.value = "777";
+    c.elements.v_days.value = "45";
+    c.elements.v_fetch.value = "off";
+    c.elements.v_sync.value = "on";
+    c.context.dispatchVaultPolicy();
+    assert.deepStrictEqual(lastPolicyPostRequest(c.server).body, {
+        shot_vault: "off",
+        shot_vault_max_mb: 777,
+        shot_vault_days: 45,
+        forensic_fetch: "off",
+        shot_auto_sync: "on"
+    }, "vault dispatch leaked dirty tile, badge, screenshot, or metadata fields");
+
+    var targetedConsole = createConsole();
+    var saved = rawPolicyFixture();
+    saved.id = "pol-target-source";
+    saved.name = "Saved targeted source";
+    saved.adaptiveScope = "global";
+    saved.adaptivePerf = "fast";
+    saved.source = "saved-source";
+    saved.updatedAt = "saved-time";
+    targetedConsole.server.savedPolicies = [saved];
+    targetedConsole.api.loadPolicies();
+    dirtyTileFields(targetedConsole, "TARGETED");
+    targetedConsole.elements.b_text.value = "DIRTY_BADGE";
+    targetedConsole.elements.v_max.value = "9999";
+    targetedConsole.elements.tgtPolicy.value = saved.id;
+    targetedConsole.elements.tgtScope.value = "host:PC-FIN-*";
+    targetedConsole.elements.tgtWatermarkOverride.value = "off";
+    targetedConsole.context.dispatchTargeted();
+    var expectedTargeted = clone(saved);
+    expectedTargeted.targetScope = "host:PC-FIN-*";
+    expectedTargeted.watermarkEnabled = false;
+    expectedTargeted.visibleWatermark.enabled = false;
+    assert.deepStrictEqual(lastPolicyPostRequest(targetedConsole.server).body, expectedTargeted,
+        "targeted dispatch did not clone the saved policy plus only scope/watermark overrides");
+
+    targetedConsole.elements.tgtPolicy.value = saved.id;
+    targetedConsole.elements.tgtScope.value = "PC-INHERIT";
+    targetedConsole.elements.tgtWatermarkOverride.value = "inherit";
+    targetedConsole.context.dispatchTargeted();
+    var expectedInherited = clone(saved);
+    expectedInherited.targetScope = "PC-INHERIT";
+    assert.deepStrictEqual(lastPolicyPostRequest(targetedConsole.server).body, expectedInherited,
+        "targeted watermark override mutated the saved policy used by a later dispatch");
+}
+
 function Policy_DualMonitorPreviewRemainsAvailable() {
     var c = createConsole();
     requireFunction(c.api.switchPolicyView, "switchPolicyView");
@@ -2101,6 +2491,8 @@ function Policy_DualMonitorPreviewRemainsAvailable() {
 }
 
 var TESTS = [
+    { name: "Policy_LibraryTargetedHistoryUseExistingRoutes", run: Policy_LibraryTargetedHistoryUseExistingRoutes },
+    { name: "Policy_UnifiedActionsDoNotLeakDirtyFields", run: Policy_UnifiedActionsDoNotLeakDirtyFields },
     { name: "Policy_EditorAndBadgeViewsKeepIndependentDispatch", run: Policy_EditorAndBadgeViewsKeepIndependentDispatch },
     { name: "Policy_DualMonitorPreviewRemainsAvailable", run: Policy_DualMonitorPreviewRemainsAvailable },
     { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
