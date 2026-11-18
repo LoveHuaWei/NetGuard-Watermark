@@ -4412,8 +4412,8 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 终端管理 (v2.8: 搜索 + 筛选 + 分页, 支持 5000+ 终端) ── */
-  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", page: 1, pageSize: 100, selectedDeviceId: "", deptDirty: false };
-  var groupState = { list: [], ungrouped: { total: 0, online: 0, lag: 0 }, editor: [], editorDirty: false };   // v2.21 分组
+  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", page: 1, pageSize: 100, selectedDeviceId: "", deptDirty: false, deptRevision: 0 };
+  var groupState = { list: [], ungrouped: { total: 0, online: 0, lag: 0 }, editor: [], editorDirty: false, editorRevision: 0, editorSource: "", editorRawLines: [], editorRowLines: [] };   // v2.21 分组
 
   function fleetDeviceById(deviceId) {
     var id = String(deviceId === null || deviceId === undefined ? "" : deviceId);
@@ -4453,10 +4453,14 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.openFleetDetail = openFleetDetail;
 
-  function fleetDeptChanged() { fleetState.deptDirty = true; }
+  function fleetDeptChanged() {
+    fleetState.deptRevision++;
+    fleetState.deptDirty = true;
+  }
   window.fleetDeptChanged = fleetDeptChanged;
 
   function saveDept(deviceId, dept) {
+    var revision = fleetState.deptRevision;
     var id = String(deviceId === null || deviceId === undefined ? "" : deviceId);
     var v = String(dept === null || dept === undefined ? "" : dept).replace(/^\s+|\s+$/g, "").substring(0, 32);
     api("POST", "/api/clients/" + encodeURIComponent(id) + "/dept", { dept: v }, function (err, res) {
@@ -4466,7 +4470,7 @@ table.data tr:hover td { background: #f8fbff; }
         return;
       }
       showBanner("");
-      if (fleetState.selectedDeviceId === id) fleetState.deptDirty = false;
+      if (fleetState.selectedDeviceId === id && fleetState.deptRevision === revision) fleetState.deptDirty = false;
       if ($("fleetDetailMsg")) $("fleetDetailMsg").innerHTML = "已保存 ✓";
       refreshFleet();
     });
@@ -4660,7 +4664,7 @@ table.data tr:hover td { background: #f8fbff; }
     return String(value === null || value === undefined ? "" : value).replace(/^\s+|\s+$/g, "");
   }
 
-  function parseGroupEditor(raw) {
+  function parseGroupEditor(raw, rowLines) {
     var rows = [];
     var lines = String(raw === null || raw === undefined ? "" : raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     for (var i = 0; i < lines.length; i++) {
@@ -4673,6 +4677,7 @@ table.data tr:hover td { background: #f8fbff; }
       var pattern = groupEditorFieldValue(parts[2]);
       if (!name || !pattern) continue;
       if (type !== "ip" && type !== "host") type = "ip";
+      if (rowLines) rowLines.push(i);
       rows.push({
         name: name,
         type: type,
@@ -4716,8 +4721,11 @@ table.data tr:hover td { background: #f8fbff; }
 
   function syncGroupEditorFromRaw(raw) {
     var text = String(raw === null || raw === undefined ? "" : raw);
-    groupState.editor = parseGroupEditor(text);
+    groupState.editorRawLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    groupState.editorRowLines = [];
+    groupState.editor = parseGroupEditor(text, groupState.editorRowLines);
     groupState.editorDirty = false;
+    groupState.editorSource = "";
     var t = $("grpText");
     if (t && t.value !== text) t.value = text;
     renderGroupEditor();
@@ -4725,27 +4733,53 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.syncGroupEditorFromRaw = syncGroupEditorFromRaw;
 
+  function serializeGroupEditorRow(row) {
+    validateGroupEditorRow(row);
+    var name = groupEditorFieldValue(row.name);
+    var pattern = groupEditorFieldValue(row.pattern);
+    if (!name || !pattern) return null;
+    var type = groupEditorFieldValue(row.type).toLowerCase();
+    if (type !== "ip" && type !== "host") type = "ip";
+    return name + "|" + type + "|" + pattern + "|" +
+      groupEditorFieldValue(row.color) + "|" + groupEditorFieldValue(row.note);
+  }
+
   function serializeGroupEditor() {
     var lines = [];
     for (var i = 0; i < groupState.editor.length; i++) {
-      var row = groupState.editor[i];
-      validateGroupEditorRow(row);
-      var name = groupEditorFieldValue(row.name);
-      var pattern = groupEditorFieldValue(row.pattern);
-      if (!name || !pattern) continue;
-      var type = groupEditorFieldValue(row.type).toLowerCase();
-      if (type !== "ip" && type !== "host") type = "ip";
-      lines.push(name + "|" + type + "|" + pattern + "|" +
-        groupEditorFieldValue(row.color) + "|" + groupEditorFieldValue(row.note));
+      var line = serializeGroupEditorRow(groupState.editor[i]);
+      if (line !== null) lines.push(line);
     }
     return lines.join("\n");
   }
   window.serializeGroupEditor = serializeGroupEditor;
 
+  // 表格编辑只替换对应有效分组行；注释、空行、短行和额外竖线段保留，
+  // 避免把 BASE 的 raw 文本在无提示情况下规范化掉。
+  function serializeGroupEditorPreservingRaw() {
+    if (groupState.editorRowLines.length !== groupState.editor.length) return serializeGroupEditor();
+    var lines = groupState.editorRawLines.slice(0);
+    for (var i = 0; i < groupState.editor.length; i++) {
+      var lineIndex = groupState.editorRowLines[i];
+      var line = serializeGroupEditorRow(groupState.editor[i]);
+      if (line === null) { lines[lineIndex] = ""; continue; }
+      var originalParts = String(lines[lineIndex] || "").split("|");
+      if (originalParts.length > 5) {
+        var extra = [];
+        for (var j = 5; j < originalParts.length; j++) extra.push(groupEditorFieldValue(originalParts[j]));
+        line += "|" + extra.join("|");
+      }
+      lines[lineIndex] = line;
+    }
+    return lines.join("\n");
+  }
+
   function groupRawChanged() {
     var t = $("grpText");
     if (!t) return;
     syncGroupEditorFromRaw(t.value);
+    groupState.editorRevision++;
+    groupState.editorSource = "raw";
     groupState.editorDirty = true;
   }
   window.groupRawChanged = groupRawChanged;
@@ -4757,8 +4791,10 @@ table.data tr:hover td { background: #f8fbff; }
     var previous = row[field];
     row[field] = String(value === null || value === undefined ? "" : value);
     var text;
-    try { text = serializeGroupEditor(); }
+    try { text = serializeGroupEditorPreservingRaw(); }
     catch (e) { row[field] = previous; throw e; }
+    groupState.editorRevision++;
+    groupState.editorSource = "table";
     groupState.editorDirty = true;
     var t = $("grpText");
     if (t) t.value = text;
@@ -4862,13 +4898,18 @@ table.data tr:hover td { background: #f8fbff; }
   window.fleetGroupChanged = fleetGroupChanged;
 
   function saveGroups() {
+    var revision = groupState.editorRevision;
+    var raw = $("grpText");
     var t;
-    try { t = serializeGroupEditor(); }
+    try {
+      if (groupState.editorSource === "table" && document.activeElement !== raw) t = serializeGroupEditorPreservingRaw();
+      else t = raw.value || "";
+    }
     catch (e) { $("grpMsg").innerHTML = "保存失败: " + esc(e.message || String(e)); return; }
-    $("grpText").value = t;
+    raw.value = t;
     api("POST", "/api/groups", { groups: t }, function (err, res) {
       if (err || !res || res.success === false) { $("grpMsg").innerHTML = "保存失败: " + esc(String(err || "未知错误")); return; }
-      groupState.editorDirty = false;
+      if (groupState.editorRevision === revision) groupState.editorDirty = false;
       $("grpMsg").innerHTML = "已保存 ✓";
       refreshGroups();
       setTimeout(function () { var m = $("grpMsg"); if (m) m.innerHTML = ""; }, 2500);

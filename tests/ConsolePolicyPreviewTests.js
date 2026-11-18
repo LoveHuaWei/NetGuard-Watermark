@@ -325,6 +325,21 @@ function createConsole(options) {
         for (var i = 0; i < pending.length; i++) pending[i].callback();
         return pending;
     }
+    var deferredRequests = [];
+    function deliverRequest(xhr, body) {
+        var response = server.respond(xhr.method, xhr.requestPath, body);
+        xhr.status = 200;
+        xhr.responseText = JSON.stringify(response);
+        xhr.readyState = 4;
+        if (xhr.onreadystatechange) xhr.onreadystatechange();
+    }
+    function flushNextXHR() {
+        if (!deferredRequests.length) return false;
+        var pending = deferredRequests.shift();
+        deliverRequest(pending.xhr, pending.body);
+        return true;
+    }
+    function pendingXHRCount() { return deferredRequests.length; }
     var context = {
         document: document,
         navigator: {},
@@ -359,11 +374,11 @@ function createConsole(options) {
         };
         this.setRequestHeader = function () {};
         this.send = function (body) {
-            var response = server.respond(this.method, this.requestPath, body);
-            this.status = 200;
-            this.responseText = JSON.stringify(response);
-            this.readyState = 4;
-            if (this.onreadystatechange) this.onreadystatechange();
+            if (options.deferredXHR) {
+                deferredRequests.push({ xhr: this, body: body });
+                return;
+            }
+            deliverRequest(this, body);
         };
     };
     vm.createContext(context);
@@ -406,7 +421,9 @@ function createConsole(options) {
         server: server,
         listeners: listeners,
         emit: emit,
-        flushTimeouts: flushTimeouts
+        flushTimeouts: flushTimeouts,
+        flushNextXHR: flushNextXHR,
+        pendingXHRCount: pendingXHRCount
     };
 }
 
@@ -2749,7 +2766,116 @@ function Fleet_CrossLinksDoNotDispatchUnsavedPolicy() {
     assert.strictEqual(mutationCount(c.server), 0, "navigation/prefill produced a mutation request");
 }
 
+function deferredFleetConsole(clients, groupsRaw) {
+    var c = createConsole({ deferredXHR: true });
+    c.server.clients = clients || [];
+    c.server.groupsRaw = groupsRaw || "";
+    c.context.switchTab("fleet");
+    assert.strictEqual(c.pendingXHRCount(), 2, "deferred fleet setup did not queue clients and groups");
+    assert.strictEqual(c.flushNextXHR(), true, "deferred clients response was not delivered");
+    assert.strictEqual(c.flushNextXHR(), true, "deferred groups response was not delivered");
+    assert.strictEqual(c.pendingXHRCount(), 0, "deferred fleet setup left unexpected requests");
+    return c;
+}
+
+function Fleet_DeferredDeptSavePreservesLaterEdits() {
+    var deviceId = "deferred-device";
+    var c = deferredFleetConsole([fleetClientFixture(deviceId)], "");
+    c.api.openFleetDetail(deviceId);
+    var input = c.elements.fleetDetailDept;
+    input.value = "first-saved";
+    c.context.saveFleetDept();
+    assert.strictEqual(c.pendingXHRCount(), 1, "department POST was not deferred");
+
+    c.context.document.activeElement = input;
+    input.value = "second-unsaved";
+    c.context.fleetDeptChanged();
+    c.context.document.activeElement = null;
+    assert.strictEqual(c.flushNextXHR(), true, "department POST response was not delivered");
+    assert.strictEqual(c.server.clients[0].department, "first-saved", "deferred POST did not save the first value");
+    assert.strictEqual(c.pendingXHRCount(), 1, "department success did not queue refreshFleet");
+    assert.strictEqual(c.flushNextXHR(), true, "deferred fleet refresh was not delivered");
+    assert.strictEqual(c.pendingXHRCount(), 0, "department refresh left unexpected requests");
+    assert.strictEqual(input.value, "second-unsaved",
+        "POST/GET completion overwrote a later edited and blurred department");
+}
+
+function assertDeferredGroupEditPreserves(mode) {
+    var raw = "Alpha|ip|10.0.|#010203|first\nBeta|host|PC-|#a0b0c0|second host";
+    var c = deferredFleetConsole([], raw);
+    c.context.groupEditorField(0, "note", "first-saved");
+    var submitted = c.elements.grpText.value;
+    c.context.saveGroups();
+    assert.strictEqual(c.pendingXHRCount(), 1, mode + ": groups POST was not deferred");
+
+    var expected;
+    if (mode === "raw") {
+        c.context.document.activeElement = c.elements.grpText;
+        c.elements.grpText.value = submitted.replace("second host", "second-unsaved");
+        c.context.groupRawChanged();
+        expected = c.elements.grpText.value;
+    } else {
+        c.context.document.activeElement = c.elements.groupEditorTable;
+        c.context.groupEditorField(1, "note", "second-unsaved");
+        expected = c.elements.grpText.value;
+    }
+    c.context.document.activeElement = null;
+    assert.strictEqual(c.flushNextXHR(), true, mode + ": groups POST response was not delivered");
+    assert.strictEqual(c.server.groupsRaw, submitted, mode + ": deferred POST did not save the first snapshot");
+    assert.strictEqual(c.pendingXHRCount(), 1, mode + ": groups success did not queue refreshGroups");
+    assert.strictEqual(c.flushNextXHR(), true, mode + ": deferred groups refresh was not delivered");
+    assert.strictEqual(c.pendingXHRCount(), 0, mode + ": groups refresh left unexpected requests");
+    assert.strictEqual(c.elements.grpText.value, expected,
+        mode + ": POST/GET completion overwrote a later edited and blurred group editor");
+}
+
+function Fleet_DeferredGroupSavePreservesLaterEdits() {
+    assertDeferredGroupEditPreserves("raw");
+    assertDeferredGroupEditPreserves("table");
+}
+
+function lastGroupSaveRequest(server) {
+    for (var i = server.requests.length - 1; i >= 0; i--) {
+        if (server.requests[i].method === "POST" && server.requests[i].path === "/api/groups") return server.requests[i];
+    }
+    return null;
+}
+
+function Fleet_GroupRawSavePreservesOriginalText() {
+    var raw = "# keep comment\n\n Alpha | ip | 10.0. | #abc | note | extra | tail\nshort\nBeta|host|PC-|#def|";
+    var clean = createConsole();
+    clean.server.groupsRaw = raw;
+    clean.context.refreshGroups();
+    clean.context.saveGroups();
+    assert.deepStrictEqual(lastGroupSaveRequest(clean.server).body, { groups: raw },
+        "clean load to save dropped comments, blank/short lines, or extra pipe segments");
+
+    var active = createConsole();
+    active.server.groupsRaw = raw;
+    active.context.refreshGroups();
+    var rawEdited = raw.replace("| note |", "| raw edited |") + "\n# trailing comment";
+    active.elements.grpText.value = rawEdited;
+    active.context.groupRawChanged();
+    active.context.saveGroups();
+    assert.deepStrictEqual(lastGroupSaveRequest(active.server).body, { groups: rawEdited },
+        "raw-active save did not preserve the textarea text exactly");
+
+    var table = createConsole();
+    table.server.groupsRaw = raw;
+    table.context.refreshGroups();
+    table.context.groupEditorField(0, "note", "table edited");
+    var tableExpected = "# keep comment\n\nAlpha|ip|10.0.|#abc|table edited|extra|tail\nshort\nBeta|host|PC-|#def|";
+    assert.strictEqual(table.elements.grpText.value, tableExpected,
+        "table serialization silently dropped original non-group text or extra pipe segments");
+    table.context.saveGroups();
+    assert.deepStrictEqual(lastGroupSaveRequest(table.server).body, { groups: tableExpected },
+        "table save did not retain preserved raw scaffolding");
+}
+
 var TESTS = [
+    { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
+    { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
+    { name: "Fleet_GroupRawSavePreservesOriginalText", run: Fleet_GroupRawSavePreservesOriginalText },
     { name: "Fleet_DetailInlineDeptUsesExistingEndpoint", run: Fleet_DetailInlineDeptUsesExistingEndpoint },
     { name: "Fleet_GroupEditorRoundTripPreservesOrderAndScope", run: Fleet_GroupEditorRoundTripPreservesOrderAndScope },
     { name: "Fleet_CrossLinksDoNotDispatchUnsavedPolicy", run: Fleet_CrossLinksDoNotDispatchUnsavedPolicy },
