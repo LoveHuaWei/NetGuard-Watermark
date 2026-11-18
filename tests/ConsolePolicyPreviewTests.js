@@ -328,6 +328,7 @@ function createConsole(options) {
     };
     var timerId = 0;
     var timeouts = [];
+    var intervals = [];
     var listeners = {};
     function addListener(name, callback) {
         if (!listeners[name]) listeners[name] = [];
@@ -383,8 +384,14 @@ function createConsole(options) {
         clearTimeout: function (id) {
             for (var i = timeouts.length - 1; i >= 0; i--) if (timeouts[i].id === id) timeouts.splice(i, 1);
         },
-        setInterval: function () { timerId++; return timerId; },
-        clearInterval: function () {},
+        setInterval: function (callback, delay) {
+            timerId++;
+            intervals.push({ id: timerId, callback: callback, delay: delay });
+            return timerId;
+        },
+        clearInterval: function (id) {
+            for (var i = intervals.length - 1; i >= 0; i--) if (intervals[i].id === id) intervals.splice(i, 1);
+        },
         addEventListener: function (name, callback) { addListener(name, callback); },
         attachEvent: function (name, callback) { addListener(name, callback); },
         confirm: function () { return true; },
@@ -458,6 +465,7 @@ function createConsole(options) {
         server: server,
         listeners: listeners,
         emit: emit,
+        intervals: intervals,
         flushTimeouts: flushTimeouts,
         flushNextXHR: flushNextXHR,
         flushXHRAt: flushXHRAt,
@@ -1878,6 +1886,162 @@ function Workspace_InitialDeepLinksLoadExactlyOnce() {
     assert.strictEqual(workspaceRequestCount(fleet, "/api/groups?"), 1,
         "initial #fleet repeated the groups request");
     assertInitialWorkspaceRequests(fleet);
+}
+
+function workspaceCard(pane, cardId) {
+    var section = workspaceSection(pane);
+    var needle = '<div class="card" id="' + cardId + '">';
+    var start = section.indexOf(needle);
+    if (start < 0) return "";
+    var next = section.indexOf('<div class="card" id="', start + needle.length);
+    var end = section.indexOf("</section>", start + needle.length);
+    if (next >= 0 && next < end) end = next;
+    return section.substring(start, end);
+}
+
+function assertWatchOnlyRequests(c, expected, label) {
+    assert.strictEqual(c.server.requests.length, expected,
+        label + " issued an unexpected request count: " + JSON.stringify(c.server.requests));
+    for (var i = 0; i < c.server.requests.length; i++) {
+        assert.strictEqual(c.server.requests[i].method, "GET", label + " issued a mutation");
+        assert.strictEqual(c.server.requests[i].path, "/api/watch/status",
+            label + " read a route other than /api/watch/status");
+    }
+}
+
+function assertWatchStatusRendered(c, label) {
+    var html = String(c.elements.watchOpsBody.innerHTML || "");
+    assert.ok(html.indexOf("pol-default-01") >= 0, label + " did not render the effective policy id");
+    assert.ok(html.indexOf("sha256:4f1d") >= 0, label + " did not render the effective hash");
+    assert.ok(html.indexOf("pendingDevices") >= 0, label + " did not render Watch pending metrics");
+    assert.ok(html.indexOf("identity-pending") >= 0, label + " did not render identity-pending state");
+    assert.ok(html.indexOf("replay") >= 0, label + " did not render replay state");
+}
+
+function fireThirtySecondIntervals(c) {
+    var timers = c.intervals.slice();
+    var fired = 0;
+    for (var i = 0; i < timers.length; i++) {
+        if (timers[i].delay === 30000) {
+            assert.ok(typeof timers[i].callback === "function", "a 30-second interval did not retain its callback");
+            fired++;
+            timers[i].callback();
+        }
+    }
+    assert.ok(fired > 0, "no executable 30-second interval was registered");
+}
+
+function Deploy_WatchReadonlyAndAdminActionsRemainSeparated() {
+    var deploy = workspaceSection("deploy");
+    var settings = workspaceSection("settings");
+    assert.ok(deploy, "deploy workspace is missing");
+    assert.ok(settings, "settings workspace is missing");
+
+    var deployCards = ["card-deploy", "card-watchops", "card-protect"];
+    var previous = -1;
+    for (var i = 0; i < deployCards.length; i++) {
+        var id = deployCards[i];
+        var position = deploy.indexOf('id="' + id + '"');
+        assert.ok(position > previous, "deploy cards are missing or out of order at " + id);
+        previous = position;
+        assert.strictEqual((MARKUP.match(new RegExp('id="' + id + '"', "g")) || []).length, 1,
+            id + " was cloned or removed");
+    }
+    assert.strictEqual((deploy.match(/<div class="card" id="/g) || []).length, 3,
+        "deploy owns cards beyond deployment, Watch, and protection");
+    assert.strictEqual((settings.match(/<div class="card" id="/g) || []).length, 2,
+        "settings must own only administrator and FAQ cards");
+    assert.ok(settings.indexOf('id="card-admins"') >= 0 && settings.indexOf('id="card-faq"') >= 0,
+        "settings lost administrator or FAQ ownership");
+    assert.strictEqual((MARKUP.match(/id="card-admins"/g) || []).length, 1,
+        "administrator card was cloned");
+    assert.strictEqual((MARKUP.match(/id="card-faq"/g) || []).length, 1,
+        "FAQ card was cloned");
+    var adminControls = ["adminAdd(", "adminChangePw(", "refreshAdmins(", "adminNewUser", "adminNewPass", "pwOld", "pwNew"];
+    for (var a = 0; a < adminControls.length; a++) {
+        assert.ok(deploy.indexOf(adminControls[a]) < 0,
+            "deploy exposes administrator action or identity control " + adminControls[a]);
+    }
+
+    var deploymentCard = workspaceCard("deploy", "card-deploy");
+    var steps = /<ol class="steps">([\s\S]*?)<\/ol>/.exec(deploymentCard);
+    assert.ok(steps, "deployment instructions are not a semantic numbered timeline");
+    assert.strictEqual((steps[1].match(/<li>/g) || []).length, 4,
+        "deployment timeline must contain compile, start, install, and verify steps");
+    var deploymentText = ["编译服务端与客户端", "启动服务端", "终端安装", "验证",
+        "build_all.bat", "start_server.cmd", "install.cmd", "WatermarkServer.exe",
+        "WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe"];
+    for (var d = 0; d < deploymentText.length; d++) {
+        assert.ok(deploymentCard.indexOf(deploymentText[d]) >= 0,
+            "deployment timeline lost " + deploymentText[d]);
+    }
+    assert.ok(deploymentCard.indexOf('<a href="#fleet">终端与分组</a>') >= 0,
+        "deployment verification does not link to the fleet workspace");
+    assert.ok(deploy.indexOf("终端管理") < 0, "deploy retains the old 终端管理 workspace name");
+    assert.ok(deploy.indexOf("截图管控") < 0, "deploy retains the old 截图管控 workspace name");
+
+    var watchCard = workspaceCard("deploy", "card-watchops");
+    assert.ok(watchCard.indexOf("只读") >= 0, "Watch is not identified as a read-only status block");
+    assert.ok(watchCard.indexOf('<tbody id="watchOpsBody">') >= 0, "Watch lost its real render target");
+    assert.strictEqual((watchCard.match(/<button\b/g) || []).length, 1,
+        "Watch must expose only the immediate refresh button");
+    assert.ok(/<button\b[^>]*id="watchOpsRefreshBtn"[^>]*onclick="refreshWatchStatus\(\)"[^>]*>立即刷新<\/button>/.test(watchCard),
+        "Watch immediate refresh button does not invoke the existing read-only loader");
+    assert.ok(!/<(?:input|select|textarea|form|a)\b/i.test(watchCard),
+        "Watch contains an edit, dispatch, or identity control");
+    assert.ok(watchCard.toLowerCase().indexOf("contenteditable") < 0,
+        "Watch contains an editable status region");
+
+    var protectCard = workspaceCard("deploy", "card-protect");
+    var protectionText = ["WatermarkService.exe", "WatermarkOverlay.exe", "WatermarkGuard.exe",
+        "卸载保护", "uninstall.cmd", "合规提示", "法务"];
+    for (var p = 0; p < protectionText.length; p++) {
+        assert.ok(protectCard.indexOf(protectionText[p]) >= 0,
+            "bottom protection card lost " + protectionText[p]);
+    }
+    assert.ok(settings.indexOf('<a href="#fleet">终端与分组</a>') >= 0,
+        "FAQ does not link to #fleet with the new workspace name");
+    assert.ok(settings.indexOf('<a href="#capture">截图与存证</a>') >= 0,
+        "FAQ does not link to #capture with the new workspace name");
+    assert.ok(settings.indexOf("终端管理") < 0, "settings retains the old 终端管理 workspace name");
+    assert.ok(settings.indexOf("截图管控") < 0, "settings retains the old 截图管控 workspace name");
+
+    var c = loadInitialWorkspace("deploy");
+    assert.strictEqual(workspaceRequestCount(c, "/api/watch/status"), 1,
+        "initial deploy route did not refresh Watch exactly once");
+    for (var initial = 0; initial < c.server.requests.length; initial++) {
+        assert.strictEqual(c.server.requests[initial].method, "GET", "initial deploy route dispatched a mutation");
+    }
+    assertWatchStatusRendered(c, "initial deploy refresh");
+
+    c.context.switchTab("overview");
+    c.server.requests.length = 0;
+    c.context.switchTab("deploy");
+    assertWatchOnlyRequests(c, 1, "opening deploy");
+    assertWatchStatusRendered(c, "opening deploy");
+
+    c.server.requests.length = 0;
+    var refreshHandler = c.elements.watchOpsRefreshBtn.getAttribute("onclick");
+    assert.ok(refreshHandler, "Watch immediate refresh has no executable onclick handler");
+    vm.runInContext(refreshHandler, c.context);
+    assertWatchOnlyRequests(c, 1, "immediate Watch refresh");
+    assertWatchStatusRendered(c, "immediate Watch refresh");
+
+    c.server.requests.length = 0;
+    fireThirtySecondIntervals(c);
+    assertWatchOnlyRequests(c, 1, "visible deploy 30-second polling");
+    assertWatchStatusRendered(c, "visible deploy 30-second polling");
+
+    c.context.document.hidden = true;
+    c.server.requests.length = 0;
+    fireThirtySecondIntervals(c);
+    assertWatchOnlyRequests(c, 0, "hidden deploy 30-second polling");
+
+    c.context.document.hidden = false;
+    c.context.switchTab("overview");
+    c.server.requests.length = 0;
+    fireThirtySecondIntervals(c);
+    assertWatchOnlyRequests(c, 0, "inactive deploy 30-second polling");
 }
 
 function auditHasActiveClass(el) {
@@ -3554,6 +3718,7 @@ var TESTS = [
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
     { name: "Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh", run: Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh },
     { name: "Workspace_InitialDeepLinksLoadExactlyOnce", run: Workspace_InitialDeepLinksLoadExactlyOnce },
+    { name: "Deploy_WatchReadonlyAndAdminActionsRemainSeparated", run: Deploy_WatchReadonlyAndAdminActionsRemainSeparated },
     { name: "Audit_ParentAndSubviewsShareOneNavigationEntry", run: Audit_ParentAndSubviewsShareOneNavigationEntry },
     { name: "Audit_PollingRunsOnlyForVisibleSubview", run: Audit_PollingRunsOnlyForVisibleSubview },
     { name: "Audit_FilterAndTickRejectSupersededResponses", run: Audit_FilterAndTickRejectSupersededResponses },

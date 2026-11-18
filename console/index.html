@@ -280,7 +280,7 @@ table.data tr:hover td { background: #f8fbff; }
 .preview-deterministic-note { margin-top: 8px; padding: 7px 9px; border-left: 3px solid #2456e6; background: #eef3fb; color: #4d6179; font-size: 12px; }
 
 /* ── 部署页 ── */
-.steps { counter-reset: step; list-style: none; }
+.steps { counter-reset: step; list-style: none; margin: 0; padding: 0; }
 .steps li { position: relative; padding: 0 0 18px 52px; }
 .steps li:before {
   counter-increment: step; content: counter(step);
@@ -1255,7 +1255,7 @@ table.data tr:hover td { background: #f8fbff; }
   <section id="tab-deploy" class="tab-pane">
     <div class="card" id="card-deploy">
       <div class="card-title">服务端部署 (Windows)</div>
-      <div class="steps">
+      <ol class="steps">
         <li>
           <h4>编译服务端与客户端</h4>
           <p>在 Windows 服务器上双击 <span class="inline-code">build_all.bat</span>，自动定位 .NET 离线编译器 csc.exe 完成编译。</p>
@@ -1276,9 +1276,9 @@ table.data tr:hover td { background: #f8fbff; }
         </li>
         <li>
           <h4>验证</h4>
-          <p>终端全屏出现水印 → 控制台"终端管理"出现新设备 → 修改任意策略 6 秒内终端变化。</p>
+          <p>终端全屏出现水印 → 控制台<a href="#fleet">终端与分组</a>出现新设备 → 修改任意策略 6 秒内终端变化。</p>
         </li>
-      </div>
+      </ol>
     </div>
 
     <div class="card" id="card-watchops">
@@ -1314,7 +1314,7 @@ table.data tr:hover td { background: #f8fbff; }
         卸载保护：<span class="inline-code">uninstall.cmd</span> 需要管理员权限并输入安装时设置的卸载密码 (默认 <span class="inline-code">666888</span>，安装脚本可修改)。普通用户无法停止服务、无法卸载。
       </div>
       <div class="callout danger">
-        <b>合规提示：</b>屏幕水印监控与截图管控属于员工可感知的监控措施。请在《员工保密协议》/《信息安全管理制度》中明示本系统的部署范围与审计口径，并经法务 / 合规部门评审后启用，避免侵犯员工合法权益。
+        <b>合规提示：</b>屏幕水印监控与「<a href="#capture">截图与存证</a>」功能属于员工可感知的监控措施。请在《员工保密协议》/《信息安全管理制度》中明示本系统的部署范围与审计口径，并经法务 / 合规部门评审后启用，避免侵犯员工合法权益。
       </div>
     </div>
   </section>
@@ -1435,11 +1435,11 @@ table.data tr:hover td { background: #f8fbff; }
         <table class="data">
           <tbody>
             <tr><td style="width:36%">控制台在 Win7 奇安信浏览器上排版异常？</td><td>本控制台已针对旧内核重写：纯原生 ES5 与基础 CSS，不依赖新版浏览器特性（v3.0 起登录页同步兼容）。若仍异常，请把浏览器切到"极速模式" (非 IE 兼容内核)。</td></tr>
-            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在"终端与分组"查看每台终端的版本达标情况。</td></tr>
+            <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在<a href="#fleet">终端与分组</a>查看每台终端的版本达标情况。</td></tr>
             <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
             <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
             <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
-            <tr><td>截图与存证四级策略在哪里改？</td><td>"截图与存证"工作区，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
+            <tr><td>截图与存证四级策略在哪里改？</td><td><a href="#capture">截图与存证</a>工作区，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
             <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
           </tbody>
         </table>
