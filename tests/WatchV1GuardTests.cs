@@ -132,6 +132,10 @@ internal static class WatchV1GuardTests
             Storage_LegacyMigrationBacksOffAfterFailure));
         tests.Add(new TestEntry("ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent", "Storage",
             ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent));
+        // Final review Important (targeted re-check): the user-mode export fallback reaches
+        // the HKCU MigrationSourcePath roots while staging is absent and the merge is blocked.
+        tests.Add(new TestEntry("ScreenVault_UserModeExportFallbackReachesMigrationRoots", "Storage",
+            ScreenVault_UserModeExportFallbackReachesMigrationRoots));
         tests.Add(new TestEntry("Install_ParentTakeoverAndNormStayAligned", "Install",
             Install_ParentTakeoverAndNormStayAligned));
         return tests;
@@ -357,9 +361,12 @@ internal static class WatchV1GuardTests
         string vault = Path.Combine(root, "MachineVault");
         string legacyInstall = Path.Combine(root, "LegacyInstallVault");
         string legacy = Path.Combine(root, "LegacyVault");
-        // Final review Important: the user-mode legacy install roots (data\screens first,
-        // then data\Vault) are the export fallback while staging has not been created yet.
-        string legacyInstallStaging = Path.Combine(root, "LegacyInstallScreens");
+        // Final review Important (定向复验): the explicit user-mode legacy roots for the
+        // fallback core - data\screens first, then data\Vault, per root, in root order.
+        string legacyUserRoot = Path.Combine(root, "LegacyUserRoot");
+        string legacyUserScreens = Path.Combine(legacyUserRoot, "data\\screens");
+        string legacyVaultRoot = Path.Combine(root, "LegacyVaultRoot");
+        string legacyUserVault = Path.Combine(legacyVaultRoot, "data\\Vault");
         Directory.CreateDirectory(root);
         TempDirs.Add(root);
         try
@@ -368,29 +375,49 @@ internal static class WatchV1GuardTests
             Directory.CreateDirectory(vault);
             Directory.CreateDirectory(legacyInstall);
             Directory.CreateDirectory(legacy);
-            Directory.CreateDirectory(legacyInstallStaging);
-            Expect(ScreenVault.VaultPath(true, staging, vault, legacyInstall, legacy, legacyInstallStaging) == staging,
+            Directory.CreateDirectory(legacyUserScreens);
+            Directory.CreateDirectory(legacyUserVault);
+
+            // User mode: the existing current staging always wins.
+            Expect(ScreenVault.VaultPath(true, staging, vault, legacyInstall, legacy,
+                new string[] { legacyUserRoot }) == staging,
                 "a no-service user-mode export did not return the current user's staging directory");
 
-            // User mode, staging not generated yet: the legacy install staging root
-            // (old data\screens) is preferred, then the legacy install vault root.
-            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy, legacyInstallStaging) == legacyInstallStaging,
-                "user mode did not fall back to the legacy install data\\screens root before staging exists");
-            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy, null) == legacyInstall,
-                "user mode did not fall back to the legacy install data\\Vault root when staging/screens are absent");
-            Expect(ScreenVault.VaultPath(true, null, vault, null, legacy, null) == null,
-                "user mode invented a root when neither staging nor a legacy root exists");
+            // Staging not created yet: each root's data\screens wins before its data\Vault.
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy,
+                new string[] { legacyUserRoot }) == legacyUserScreens,
+                "user mode did not fall back to the root's legacy data\\screens before staging exists");
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy,
+                new string[] { legacyVaultRoot }) == legacyUserVault,
+                "user mode did not fall back to the root's legacy data\\Vault when data\\screens is absent");
 
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == vault,
+            // Root order wins: the first root's screens shadows the second root's vault.
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy,
+                new string[] { legacyUserRoot, legacyVaultRoot }) == legacyUserScreens,
+                "user mode did not prefer the first legacy root in order");
+
+            // Trailing backslash and case-variant duplicates dedupe to a single resolution.
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy,
+                new string[] { legacyUserRoot + "\\", legacyUserRoot.ToUpper() }) == legacyUserScreens,
+                "user mode did not normalize trailing backslashes and case-variant roots");
+
+            // Only EXISTING directories qualify as fallbacks; the default stays the staging.
+            Expect(ScreenVault.VaultPath(true, null, vault, legacyInstall, legacy,
+                new string[] { Path.Combine(root, "DoesNotExist") }) == null,
+                "user mode invented a root when neither staging nor a legacy root exists");
+            Expect(ScreenVault.VaultPath(true, null, vault, null, legacy, null) == null,
+                "user mode invented a root when no roots were supplied");
+
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, null) == vault,
                 "admin mode did not prefer the machine vault");
             Directory.Delete(vault, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == legacyInstall,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, null) == legacyInstall,
                 "admin mode lost the legacy install\\data\\Vault fallback");
             Directory.Delete(legacyInstall, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == legacy,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, null) == legacy,
                 "admin mode lost the existing legacy vault fallback");
             Directory.Delete(legacy, true);
-            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, legacyInstallStaging) == vault,
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy, null) == vault,
                 "admin mode did not default to the machine vault when no vault directory exists yet");
         }
         finally
@@ -429,6 +456,7 @@ internal static class WatchV1GuardTests
         SetFieldIfExists(typeof(ScreenVault), "_userLegacyMerged", false);
         SetFieldIfExists(typeof(ScreenVault), "_nextUserLegacyAttempt", DateTime.MinValue);
         SetFieldIfExists(typeof(ScreenVault), "UserLegacyMergeScans", 0);
+        SetField(typeof(ScreenVault), "_root", "");   // RootDir caches the staging path (seam-aware since the export-fallback round)
         SetField(typeof(WatermarkWindowsService), "_legacyDataMigrated", false);
         SetField(typeof(WatermarkWindowsService), "_vaultAclOk", false);
     }
@@ -1703,6 +1731,67 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS ScreenVault_UserLegacyMergeIsVerifiedAndIdempotent");
+    }
+
+    /// <summary>
+    /// Final review Important (targeted re-check): after a change-root USER-mode upgrade the
+    /// current staging has not been created yet and the merge may be permanently blocked by
+    /// a conflict/lock. The user-mode export fallback must then walk the HKCU
+    /// MigrationSourcePath roots so the old data\screens / data\Vault evidence stays
+    /// reachable via /exportshots, /exportshotv and export_shots.cmd (all resolve through
+    /// ScreenVault.VaultPath). Roots are trailing-backslash trimmed and case-insensitively
+    /// deduped; only existing directories qualify; an existing current staging always wins.
+    /// No real HKCU is read (seam overrides).
+    /// </summary>
+    private static void ScreenVault_UserModeExportFallbackReachesMigrationRoots()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-vaultpath-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            ResetStorageServiceSeams();
+            string oldRoot = Path.Combine(root, "OldInstall");
+            string oldScreens = Path.Combine(oldRoot, "data\\screens");
+            string oldVault = Path.Combine(oldRoot, "data\\Vault");
+            Directory.CreateDirectory(Path.Combine(oldScreens, "2026\\11\\18"));
+            File.WriteAllText(Path.Combine(oldScreens, "2026\\11\\18\\NG_old.ngs"), "old-evidence");
+            Directory.CreateDirectory(Path.Combine(oldVault, "2026\\11\\17"));
+            File.WriteAllText(Path.Combine(oldVault, "2026\\11\\17\\NG_oldv.ngs"), "old-vault-evidence");
+            string staging = Path.Combine(root, "NewStaging");
+
+            ScreenVault.UserModeCheckDelegate userMode = delegate { return true; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", userMode);
+            ScreenVault.StagingDirDelegate stagingDir = delegate { return staging; };
+            SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
+            // The recorded migration root with a trailing backslash plus a case-variant
+            // duplicate: the resolution must trim and dedupe both forms.
+            ScreenVault.UserLegacyRootsDelegate roots = delegate
+            {
+                return new string[] { oldRoot + "\\", oldRoot.ToUpper() };
+            };
+            SetField(typeof(ScreenVault), "UserLegacyRootsOverride", roots);
+
+            // (1) Staging absent + merge blocked: the fallback resolves the OLD root's
+            // data\screens - the old evidence stays exportable.
+            Expect(string.Equals(ScreenVault.VaultPath(), oldScreens, StringComparison.OrdinalIgnoreCase),
+                "user mode did not fall back to the MigrationSourcePath root's data\\screens while staging is absent");
+            // (2) The old vault subtree is reached when the old screens root is absent.
+            Directory.Delete(oldScreens, true);
+            Expect(string.Equals(ScreenVault.VaultPath(), oldVault, StringComparison.OrdinalIgnoreCase),
+                "user mode did not fall back to the migration root's data\\Vault when screens is absent");
+            // (3) An existing current staging always wins over the migration roots.
+            Directory.CreateDirectory(staging);
+            Expect(string.Equals(ScreenVault.VaultPath(), staging, StringComparison.OrdinalIgnoreCase),
+                "user mode did not prefer the existing current staging over the migration roots");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS ScreenVault_UserModeExportFallbackReachesMigrationRoots");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
@@ -3339,6 +3428,13 @@ internal static class WatchV1GuardTests
         // The user mode records its old root into HKCU the same way.
         Expect(userBody.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v MigrationSourcePath", StringComparison.Ordinal) >= 0,
             "the user-mode install does not record its old root as HKCU MigrationSourcePath");
+        // Final review Minor (targeted re-check): the USER-mode comparison normalizes both
+        // sides too (UMIG_DEST), so a same-root /user /dest with a trailing backslash does
+        // not write a redundant HKCU MigrationSourcePath.
+        Expect(userBody.IndexOf("set \"UMIG_DEST=!DEST!\"", StringComparison.Ordinal) >= 0
+            && userBody.IndexOf("if \"!UMIG_DEST:~-1!\"==\"\\\" set \"UMIG_DEST=!UMIG_DEST:~0,-1!\"", StringComparison.Ordinal) >= 0
+            && userBody.IndexOf("if /i not \"!UMIG_SRC!\"==\"!UMIG_DEST!\"", StringComparison.Ordinal) >= 0,
+            "the user-mode HKCU MigrationSourcePath comparison does not normalize both sides via UMIG_DEST");
         Console.WriteLine("PASS Install_PreviousRootSavedForMigrationAndNoDefaultD");
     }
 
@@ -3375,6 +3471,18 @@ internal static class WatchV1GuardTests
             "a failing vault parent takeover does not abort before the service starts");
         Expect(body.IndexOf("if \"!VAULT_SKIP!\"==\"1\" goto :VAULT_ACL_FAILED", StringComparison.Ordinal) >= 0,
             "a detected reparse point at the vault path no longer aborts the install");
+        // Final review Minor (targeted re-check): the NetGuard parent is created and taken
+        // over BEFORE the machine vault is created inside it - the vault must never exist
+        // inside a not-yet-hardened parent, and a failing parent takeover aborts first.
+        int parentMkdirAt = body.IndexOf("mkdir \"%ALLUSERSPROFILE%\\NetGuard\"", StringComparison.Ordinal);
+        int vaultMkdirAt = body.IndexOf("mkdir \"!MACHVAULT!\"", StringComparison.Ordinal);
+        int vaultCreateGateAt = body.IndexOf("if \"!VAULT_ACL_OK!\"==\"0\" goto :VAULT_ACL_FAILED", StringComparison.Ordinal);
+        Expect(parentMkdirAt >= 0 && takeownerAt > parentMkdirAt,
+            "install.cmd does not take ownership of the NetGuard parent right after creating it");
+        Expect(vaultCreateGateAt > takeownerAt && vaultMkdirAt > vaultCreateGateAt,
+            "install.cmd creates the machine vault before the parent takeover has been verified");
+        Expect(vaultGrantAt > vaultMkdirAt,
+            "install.cmd hardens the machine vault before creating it");
         int exitAt = body.IndexOf("exit /b 11", abortAt, StringComparison.Ordinal);
         Expect(exitAt >= 0 && exitAt < body.IndexOf("echo [2/7]", StringComparison.Ordinal),
             "the vault takeover failure does not abort at the directory step with exit code 11");

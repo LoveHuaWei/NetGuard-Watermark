@@ -220,22 +220,29 @@ if not errorlevel 1 set "VAULT_SKIP=1"
 dir /al /b "%ALLUSERSPROFILE%\NetGuard" 2>nul | findstr /i /x "Vault" >nul 2>&1
 if not errorlevel 1 set "VAULT_SKIP=1"
 if "!VAULT_SKIP!"=="1" goto :VAULT_ACL_FAILED
+:: v3.1(定向复验): 先创建 NetGuard 父目录, 紧接着完成父目录接管, 再创建/加固保管库
+::        本体 —— 保管库绝不先于父目录接管而存在, 攻击者无法在接管前用联接替换。
 if not exist "%ALLUSERSPROFILE%\NetGuard" mkdir "%ALLUSERSPROFILE%\NetGuard" >nul 2>&1
 if not exist "%ALLUSERSPROFILE%\NetGuard" goto :VAULT_ACL_FAILED
-if not exist "!MACHVAULT!" mkdir "!MACHVAULT!" >nul 2>&1
-if not exist "!MACHVAULT!" goto :VAULT_ACL_FAILED
 set "VAULT_ACL_OK=1"
-if exist "%SystemRoot%\system32\icacls.exe" goto :VAULT_ICACLS
+if exist "%SystemRoot%\system32\icacls.exe" goto :VAULT_PARENT_ICACLS
 cacls "%ALLUSERSPROFILE%\NetGuard" /t /e /g System:F Administrators:F >nul 2>&1
 if errorlevel 1 set "VAULT_ACL_OK=0"
-cacls "!MACHVAULT!" /t /e /g System:F Administrators:F >nul 2>&1
-if errorlevel 1 set "VAULT_ACL_OK=0"
-goto :VAULT_ACL_CHECK
-:VAULT_ICACLS
+goto :VAULT_CREATE_CHECK
+:VAULT_PARENT_ICACLS
 icacls "%ALLUSERSPROFILE%\NetGuard" /setowner *S-1-5-18 >nul 2>&1
 if errorlevel 1 set "VAULT_ACL_OK=0"
 icacls "%ALLUSERSPROFILE%\NetGuard" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
 if errorlevel 1 set "VAULT_ACL_OK=0"
+:VAULT_CREATE_CHECK
+if "!VAULT_ACL_OK!"=="0" goto :VAULT_ACL_FAILED
+if not exist "!MACHVAULT!" mkdir "!MACHVAULT!" >nul 2>&1
+if not exist "!MACHVAULT!" goto :VAULT_ACL_FAILED
+if exist "%SystemRoot%\system32\icacls.exe" goto :VAULT_ICACLS
+cacls "!MACHVAULT!" /t /e /g System:F Administrators:F >nul 2>&1
+if errorlevel 1 set "VAULT_ACL_OK=0"
+goto :VAULT_ACL_CHECK
+:VAULT_ICACLS
 icacls "!MACHVAULT!" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1
 if errorlevel 1 set "VAULT_ACL_OK=0"
 :VAULT_ACL_CHECK
@@ -610,7 +617,9 @@ echo [4/5] 写入用户级安装标记 ...
 set "UMIG_SRC="
 for /f "tokens=2,*" %%A in ('reg query "HKCU\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "UMIG_SRC=%%B"
 if defined UMIG_SRC if "!UMIG_SRC:~-1!"=="\" set "UMIG_SRC=!UMIG_SRC:~0,-1!"
-if defined UMIG_SRC if /i not "!UMIG_SRC!"=="!DEST!" reg add "HKCU\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!UMIG_SRC!" /f >nul 2>&1
+set "UMIG_DEST=!DEST!"
+if "!UMIG_DEST:~-1!"=="\" set "UMIG_DEST=!UMIG_DEST:~0,-1!"
+if defined UMIG_SRC if /i not "!UMIG_SRC!"=="!UMIG_DEST!" reg add "HKCU\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!UMIG_SRC!" /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1        /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"   /f >nul 2>&1
 reg add "HKCU\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "user"   /f >nul 2>&1

@@ -99,7 +99,9 @@ namespace NetGuard.Guard
             {
                 // 暂存目录位于当前用户 LocalApplicationData，Guard 以普通用户
                 // 身份即可写入；长期 Vault 永不放到普通用户 home。
-                _root = NgStorage.StagingDir();
+                // Final review (export-fallback round): tests redirect the resolved staging
+                // through StagingDirOverride (production stays null => NgStorage.StagingDir()).
+                _root = StagingDirOverride != null ? StagingDirOverride() : NgStorage.StagingDir();
                 if (string.IsNullOrEmpty(_root))
                     _root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screens");
             }
@@ -129,23 +131,53 @@ namespace NetGuard.Guard
         {
             try
             {
-                return VaultPath(NgStorage.IsUserModeInstall(), RootDir(), NgStorage.VaultDir(),
+                bool userMode = IsUserModeInstall();
+                string[] userRoots = null;
+                if (userMode)
+                {
+                    // Final review Important (定向复验): 换根升级后当前暂存尚未创建且合并被
+                    // 锁/冲突永久阻塞时, 回退顺序为 当前安装根 → HKCU MigrationSourcePath 根
+                    // (升级换根前由安装器记录); 根去尾反斜杠、大小写去重, 仅存在的目录才回退。
+                    // 测试经 UserLegacyRootsOverride 注入迁移根, 不读真实 HKCU。
+                    List<string> roots = new List<string>();
+                    CollectLegacyRoot(NgStorage.InstallRoot(), roots);
+                    if (UserLegacyRootsOverride != null)
+                    {
+                        string[] extra = UserLegacyRootsOverride();
+                        for (int i = 0; i < extra.Length; i++) CollectLegacyRoot(extra[i], roots);
+                    }
+                    else
+                    {
+                        CollectLegacyRoot(HkcuNetGuardValue("MigrationSourcePath"), roots);
+                    }
+                    userRoots = roots.ToArray();
+                }
+                return VaultPath(userMode, RootDir(), NgStorage.VaultDir(),
                     NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()), NgStorage.LegacyVaultDir(),
-                    NgStorage.LegacyInstallStagingDir(NgStorage.InstallRoot()));
+                    userRoots);
             }
             catch { return ""; }
         }
 
         internal static string VaultPath(bool userMode, string stagingDir, string vaultDir,
-            string legacyInstallVaultDir, string legacyVaultDir, string legacyInstallStagingDir)
+            string legacyInstallVaultDir, string legacyVaultDir, string[] userLegacyRoots)
         {
             if (userMode)
             {
                 if (!string.IsNullOrEmpty(stagingDir) && Directory.Exists(stagingDir)) return stagingDir;
-                if (!string.IsNullOrEmpty(legacyInstallStagingDir) && Directory.Exists(legacyInstallStagingDir))
-                    return legacyInstallStagingDir;
-                if (!string.IsNullOrEmpty(legacyInstallVaultDir) && Directory.Exists(legacyInstallVaultDir))
-                    return legacyInstallVaultDir;
+                if (userLegacyRoots != null)
+                {
+                    for (int i = 0; i < userLegacyRoots.Length; i++)
+                    {
+                        string root = userLegacyRoots[i] == null ? "" : userLegacyRoots[i].Trim();
+                        while (root.Length > 3 && root.EndsWith("\\")) root = root.Substring(0, root.Length - 1);
+                        if (root.Length < 3) continue;
+                        string screens = Path.Combine(root, "data\\screens");
+                        if (Directory.Exists(screens)) return screens;
+                        string legacyVault = Path.Combine(root, "data\\Vault");
+                        if (Directory.Exists(legacyVault)) return legacyVault;
+                    }
+                }
                 return stagingDir;
             }
             if (!string.IsNullOrEmpty(vaultDir) && Directory.Exists(vaultDir)) return vaultDir;
