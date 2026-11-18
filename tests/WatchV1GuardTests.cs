@@ -136,6 +136,10 @@ internal static class WatchV1GuardTests
         // the HKCU MigrationSourcePath roots while staging is absent and the merge is blocked.
         tests.Add(new TestEntry("ScreenVault_UserModeExportFallbackReachesMigrationRoots", "Storage",
             ScreenVault_UserModeExportFallbackReachesMigrationRoots));
+        // Final review (multi-root round): aggregation + per-root resolution while the
+        // staging exists and the merge is permanently blocked.
+        tests.Add(new TestEntry("ScreenVault_UserModeExportAggregatesBlockedMergeRoots", "Storage",
+            ScreenVault_UserModeExportAggregatesBlockedMergeRoots));
         tests.Add(new TestEntry("Install_ParentTakeoverAndNormStayAligned", "Install",
             Install_ParentTakeoverAndNormStayAligned));
         return tests;
@@ -453,6 +457,7 @@ internal static class WatchV1GuardTests
         SetFieldIfExists(typeof(ScreenVault), "UserLegacyMarkerClearOverride", null);
         SetFieldIfExists(typeof(ScreenVault), "StagingDirOverride", null);
         SetFieldIfExists(typeof(ScreenVault), "NowOverride", null);
+        SetFieldIfExists(typeof(ScreenVault), "HkcuNetGuardValueOverride", null);
         SetFieldIfExists(typeof(ScreenVault), "_userLegacyMerged", false);
         SetFieldIfExists(typeof(ScreenVault), "_nextUserLegacyAttempt", DateTime.MinValue);
         SetFieldIfExists(typeof(ScreenVault), "UserLegacyMergeScans", 0);
@@ -1748,9 +1753,11 @@ internal static class WatchV1GuardTests
         string root = Path.Combine(Path.GetTempPath(), "ng-vaultpath-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         TempDirs.Add(root);
+        string previousEnv = Environment.GetEnvironmentVariable("NG_INSTALL_ROOT");
         try
         {
             ResetStorageServiceSeams();
+            string currentRoot = Path.Combine(root, "CurInstall");
             string oldRoot = Path.Combine(root, "OldInstall");
             string oldScreens = Path.Combine(oldRoot, "data\\screens");
             string oldVault = Path.Combine(oldRoot, "data\\Vault");
@@ -1760,17 +1767,21 @@ internal static class WatchV1GuardTests
             File.WriteAllText(Path.Combine(oldVault, "2026\\11\\17\\NG_oldv.ngs"), "old-vault-evidence");
             string staging = Path.Combine(root, "NewStaging");
 
+            // Environment isolation instead of UserLegacyRootsOverride: NG_INSTALL_ROOT
+            // points at a temporary current root WITHOUT legacy data, and the HKCU
+            // MigrationSourcePath read is intercepted at the registry boundary - the
+            // public path runs its real HKCU branch, UserLegacyRootsOverride stays null.
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", currentRoot);
             ScreenVault.UserModeCheckDelegate userMode = delegate { return true; };
             SetField(typeof(ScreenVault), "UserModeInstallOverride", userMode);
             ScreenVault.StagingDirDelegate stagingDir = delegate { return staging; };
             SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
-            // The recorded migration root with a trailing backslash plus a case-variant
-            // duplicate: the resolution must trim and dedupe both forms.
-            ScreenVault.UserLegacyRootsDelegate roots = delegate
+            ScreenVault.HkcuValueDelegate hkcu = delegate(string name)
             {
-                return new string[] { oldRoot + "\\", oldRoot.ToUpper() };
+                // trailing backslash + case variant of the same root: trimmed and deduped
+                return name == "MigrationSourcePath" ? oldRoot + "\\" : "";
             };
-            SetField(typeof(ScreenVault), "UserLegacyRootsOverride", roots);
+            SetField(typeof(ScreenVault), "HkcuNetGuardValueOverride", hkcu);
 
             // (1) Staging absent + merge blocked: the fallback resolves the OLD root's
             // data\screens - the old evidence stays exportable.
@@ -1787,11 +1798,180 @@ internal static class WatchV1GuardTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", previousEnv);
             ResetStorageServiceSeams();
             try { Directory.Delete(root, true); } catch { }
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS ScreenVault_UserModeExportFallbackReachesMigrationRoots");
+    }
+
+    /// <summary>Creates the date dirs and writes an encrypted fixture via ScreenVault's own cipher.</summary>
+    private static void WriteEncryptedFixture(string rootDir, string relative, byte[] plain)
+    {
+        string path = Path.Combine(rootDir, relative.Replace('/', '\\'));
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        byte[] blob = (byte[])Invoke(typeof(ScreenVault), "Encrypt", plain);
+        File.WriteAllBytes(path, blob);
+    }
+
+    private static bool SameBytes(byte[] left, byte[] right)
+    {
+        if (left == null || right == null || left.Length != right.Length) return false;
+        for (int i = 0; i < left.Length; i++) if (left[i] != right[i]) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Final review (multi-root round): a single preferred root is not enough - while the
+    /// staging EXISTS and the merge is permanently blocked by a conflict/lock, the old
+    /// roots' unique files must stay exportable. /exportshots (default, no explicit
+    /// srcDir) aggregates ALL active roots into one merged output (staging first: a same-name
+    /// conflict exports the NEW staging copy, never the old one); /exportshotv resolves a
+    /// relative path across roots until an actual file is found. The public path runs the
+    /// REAL HKCU-reading branch via the HkcuNetGuardValue seam + NG_INSTALL_ROOT
+    /// isolation (UserLegacyRootsOverride stays NULL); the current install root precedes
+    /// the migration root. Admin/explicit-dir semantics stay single-root.
+    /// </summary>
+    private static void ScreenVault_UserModeExportAggregatesBlockedMergeRoots()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-multiroot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string previousEnv = Environment.GetEnvironmentVariable("NG_INSTALL_ROOT");
+        try
+        {
+            ResetStorageServiceSeams();
+            string staging = Path.Combine(root, "Staging");
+            string currentRoot = Path.Combine(root, "CurrentInstall");
+            string oldRoot = Path.Combine(root, "OldInstall");
+            string currentScreens = Path.Combine(currentRoot, "data\\screens");
+            string oldScreens = Path.Combine(oldRoot, "data\\screens");
+            string oldVault = Path.Combine(oldRoot, "data\\Vault");
+
+            // New evidence in staging; the same-name conflict file exists in BOTH staging
+            // and the old root with DIFFERENT content (the merge is permanently blocked);
+            // unique old files stay in the old roots.
+            byte[] newPng = new byte[] { 1, 2, 3, 4 };
+            byte[] newConflictPng = new byte[] { 5, 5, 5 };
+            byte[] oldConflictPng = new byte[] { 9, 9, 9, 9 };
+            byte[] curPng = new byte[] { 7, 7 };
+            byte[] oldPng = new byte[] { 8, 8, 8, 8, 8 };
+            byte[] oldVaultPng = new byte[] { 6, 6 };
+            WriteEncryptedFixture(staging, "2026\\11\\20\\NG_new.ngs", newPng);
+            WriteEncryptedFixture(staging, "2026\\11\\21\\NG_conflict.ngs", newConflictPng);
+            WriteEncryptedFixture(currentScreens, "2026\\11\\19\\NG_cur.ngs", curPng);
+            WriteEncryptedFixture(oldScreens, "2026\\11\\18\\NG_old.ngs", oldPng);
+            WriteEncryptedFixture(oldScreens, "2026\\11\\21\\NG_conflict.ngs", oldConflictPng);
+            WriteEncryptedFixture(oldVault, "2026\\11\\17\\NG_oldv.ngs", oldVaultPng);
+
+            // Environment isolation: NG_INSTALL_ROOT points at the temporary current root
+            // and the HKCU MigrationSourcePath read is intercepted at the registry boundary.
+            // UserLegacyRootsOverride stays NULL so the real HKCU branch of the public path runs.
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", currentRoot);
+            ScreenVault.UserModeCheckDelegate userMode = delegate { return true; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", userMode);
+            ScreenVault.StagingDirDelegate stagingDir = delegate { return staging; };
+            SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
+            ScreenVault.HkcuValueDelegate hkcu = delegate(string name)
+            {
+                return name == "MigrationSourcePath" ? oldRoot : "";
+            };
+            SetField(typeof(ScreenVault), "HkcuNetGuardValueOverride", hkcu);
+
+            // (1) All active roots, in order: staging -> current root data\screens ->
+            // migration root data\screens -> migration root data\Vault.
+            string[] paths = (string[])Invoke(typeof(ScreenVault), "VaultPaths");
+            Expect(paths.Length == 4
+                && string.Equals(paths[0], staging, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(paths[1], currentScreens, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(paths[2], oldScreens, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(paths[3], oldVault, StringComparison.OrdinalIgnoreCase),
+                "the user-mode active root order is not staging -> current root -> migration root (screens before Vault)");
+
+            // (2) /exportshotv resolves per root until a real file is found: new evidence,
+            // current-root evidence and both old-root subtrees all resolve.
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\20\\NG_new.ngs"),
+                Path.Combine(staging, "2026\\11\\20\\NG_new.ngs"), StringComparison.OrdinalIgnoreCase),
+                "the staging was not resolved first for new evidence");
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\19\\NG_cur.ngs"),
+                Path.Combine(currentScreens, "2026\\11\\19\\NG_cur.ngs"), StringComparison.OrdinalIgnoreCase),
+                "the current install root's data\\screens was not resolved");
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\18\\NG_old.ngs"),
+                Path.Combine(oldScreens, "2026\\11\\18\\NG_old.ngs"), StringComparison.OrdinalIgnoreCase),
+                "the migration root's data\\screens was not resolved while staging exists");
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\17\\NG_oldv.ngs"),
+                Path.Combine(oldVault, "2026\\11\\17\\NG_oldv.ngs"), StringComparison.OrdinalIgnoreCase),
+                "the migration root's data\\Vault was not resolved while staging exists");
+
+            // (3) Staging priority: the same-name conflict resolves to the NEW staging
+            // copy, never to the old root's (no sacrificing fresh evidence).
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\21\\NG_conflict.ngs"),
+                Path.Combine(staging, "2026\\11\\21\\NG_conflict.ngs"), StringComparison.OrdinalIgnoreCase),
+                "the same-name conflict resolved to the old root instead of the staging copy");
+
+            // (4) /exportshotv cross-root single export works end to end on a resolved old file.
+            string resolvedOld = (string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\18\\NG_old.ngs");
+            string singleOut = Path.Combine(root, "single\\NG_old.png");
+            Directory.CreateDirectory(Path.GetDirectoryName(singleOut));
+            Expect(ScreenVault.ExportShot(resolvedOld, singleOut) == 0
+                && SameBytes(File.ReadAllBytes(singleOut), oldPng),
+                "the cross-root single export did not decrypt the old-root evidence");
+
+            // (5) /exportshots (default, no explicit srcDir) aggregates every root into ONE
+            // merged output; the conflict exports the staging copy, old unique files export too.
+            string out1 = Path.Combine(root, "out1");
+            Expect((int)Invoke(typeof(ScreenVault), "ExportShotsAllRoots", out1) == 0,
+                "the aggregated multi-root export failed");
+            Expect(SameBytes(File.ReadAllBytes(Path.Combine(out1, "2026\\11\\20\\NG_new.png")), newPng)
+                && SameBytes(File.ReadAllBytes(Path.Combine(out1, "2026\\11\\19\\NG_cur.png")), curPng)
+                && SameBytes(File.ReadAllBytes(Path.Combine(out1, "2026\\11\\18\\NG_old.png")), oldPng)
+                && SameBytes(File.ReadAllBytes(Path.Combine(out1, "2026\\11\\17\\NG_oldv.png")), oldVaultPng),
+                "the aggregated export lost a root's unique evidence");
+            Expect(SameBytes(File.ReadAllBytes(Path.Combine(out1, "2026\\11\\21\\NG_conflict.png")), newConflictPng),
+                "the aggregated export wrote the old root's conflict copy instead of the staging copy");
+
+            // (6) Admin semantics stay single-root: plain path combine against the machine vault.
+            ScreenVault.UserModeCheckDelegate adminMode = delegate { return false; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", adminMode);
+            Expect(string.Equals((string)Invoke(typeof(ScreenVault), "ResolveEvidencePath", "2026\\11\\18\\NG_old.ngs"),
+                Path.Combine(NgStorage.VaultDir(), "2026\\11\\18\\NG_old.ngs"), StringComparison.OrdinalIgnoreCase),
+                "admin mode lost the single-root path-combine semantics");
+            string[] adminPaths = (string[])Invoke(typeof(ScreenVault), "VaultPaths");
+            Expect(adminPaths.Length == 1
+                && string.Equals(adminPaths[0], NgStorage.VaultDir(), StringComparison.OrdinalIgnoreCase),
+                "admin mode did not stay a single machine-vault root");
+
+            // (7) Guard dispatch wiring (source assertions): the default /exportshots
+            // aggregates all roots, an explicit srcDir keeps ExportShots, /exportshotv
+            // resolves per root and /vaultpaths lists every active root.
+            string guard = File.ReadAllText(RepoFile("WatermarkGuard.cs"));
+            Expect(guard.IndexOf("src == null ? ScreenVault.ExportShotsAllRoots(dst) : ScreenVault.ExportShots(src, dst)",
+                StringComparison.Ordinal) >= 0,
+                "Guard default /exportshots does not aggregate all roots (explicit srcDir must keep ExportShots)");
+            Expect(guard.IndexOf("ScreenVault.ResolveEvidencePath(args[xi + 1])", StringComparison.Ordinal) >= 0,
+                "/exportshotv does not resolve the relative path across roots");
+            int vaultpathsAt = guard.IndexOf("\"/vaultpaths\"", StringComparison.Ordinal);
+            Expect(vaultpathsAt >= 0 && guard.IndexOf("ScreenVault.VaultPaths()", vaultpathsAt, StringComparison.Ordinal) >= 0,
+                "Guard does not expose the multi-root list via /vaultpaths");
+
+            // (8) export_shots.cmd wiring: user mode without an explicit source dir uses the
+            // Guard default aggregate export and searches single shots across every root.
+            string cmd = ReadScript(RepoFile("templates\\export_shots.cmd"));
+            Expect(cmd.IndexOf("if \"!MULTIROOT!\"==\"1\"", StringComparison.Ordinal) >= 0
+                && cmd.IndexOf("\"!TOOL!\" /exportshots \"\" \"!OUT!\"", StringComparison.Ordinal) >= 0,
+                "export_shots.cmd user mode does not use the Guard default aggregate export");
+            Expect(cmd.IndexOf("\"!TOOL!\" /vaultpaths", StringComparison.Ordinal) >= 0,
+                "export_shots.cmd single-shot search does not enumerate all roots");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", previousEnv);
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS ScreenVault_UserModeExportAggregatesBlockedMergeRoots");
     }
 
     private static void Guard_RunnerMatchesCommandContract()

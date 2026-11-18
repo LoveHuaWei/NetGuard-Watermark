@@ -339,6 +339,14 @@ namespace NetGuard.Guard
                     Console.WriteLine(ScreenVault.VaultPath());
                     return;
                 }
+                // 终审(多根轮): /vaultpaths —— 列出全部有效证据根 (用户模式 staging 优先 +
+                // 旧根; 供 export_shots.cmd 跨根单查)。管理员模式即单一机器根。
+                if (Array.IndexOf(args, "/vaultpaths") >= 0)
+                {
+                    string[] roots = ScreenVault.VaultPaths();
+                    for (int i = 0; i < roots.Length; i++) Console.WriteLine(roots[i]);
+                    return;
+                }
                 // v2.19: /exportshotv <保管库相对路径> <out.png> —— 控制台"复制解密命令"
                 // 用: 自动拼接保管库根, 管理员在任意目录执行即可命中, 无需先 cd 到保管库
                 if (Array.IndexOf(args, "/exportshotv") >= 0)
@@ -346,9 +354,10 @@ namespace NetGuard.Guard
                     int xi = Array.IndexOf(args, "/exportshotv");
                     if (xi + 2 < args.Length)
                     {
-                        string rel = (args[xi + 1] == null ? "" : args[xi + 1]).Replace('/', '\\').TrimStart('\\');
-                        if (rel.StartsWith("Vault\\", StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(6);
-                        string src = Path.Combine(ScreenVault.VaultPath(), rel);
+                        // 终审(多根轮): 相对路径在全部有效根中逐根定位实际文件 (用户模式
+                        // staging 优先 —— 暂存已存在且合并被阻塞时旧独有文件仍可命中);
+                        // 管理员模式保持单一机器根拼路径语义。
+                        string src = ScreenVault.ResolveEvidencePath(args[xi + 1]);
                         Environment.ExitCode = ScreenVault.ExportShot(src, args[xi + 2]);
                     }
                     else
@@ -363,13 +372,16 @@ namespace NetGuard.Guard
                 if (Array.IndexOf(args, "/exportshots") >= 0)
                 {
                     int xi = Array.IndexOf(args, "/exportshots");
+                    // 终审(多根轮): 无显式 srcDir 时聚合全部有效根合并导出 (用户模式
+                    // staging 优先 + 旧根 —— 暂存已存在且合并被永久阻塞时旧独有文件
+                    // 仍可导出); 显式 srcDir 保持 ExportShots 单根语义。
                     string src = (xi + 1 < args.Length && !string.IsNullOrEmpty(args[xi + 1]))
-                        ? args[xi + 1] : ScreenVault.VaultPath();
+                        ? args[xi + 1] : null;
                     string dst = (xi + 2 < args.Length && !string.IsNullOrEmpty(args[xi + 2]))
                         ? args[xi + 2]
                         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                                        "NetGuard取证_" + DateTime.Now.ToString("yyyyMMdd"));
-                    Environment.ExitCode = ScreenVault.ExportShots(src, dst);
+                    Environment.ExitCode = src == null ? ScreenVault.ExportShotsAllRoots(dst) : ScreenVault.ExportShots(src, dst);
                     return;
                 }
             }

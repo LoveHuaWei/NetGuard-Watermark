@@ -82,6 +82,8 @@ namespace NetGuard.Guard
         internal static StagingDirDelegate StagingDirOverride = null;
         internal delegate DateTime NowDelegate();
         internal static NowDelegate NowOverride = null;
+        internal delegate string HkcuValueDelegate(string name);
+        internal static HkcuValueDelegate HkcuNetGuardValueOverride = null;
         private static bool _userLegacyMerged = false;
         private static DateTime _nextUserLegacyAttempt = DateTime.MinValue;
         internal static int UserLegacyMergeScans = 0;
@@ -135,26 +137,97 @@ namespace NetGuard.Guard
                 string[] userRoots = null;
                 if (userMode)
                 {
-                    // Final review Important (定向复验): 换根升级后当前暂存尚未创建且合并被
-                    // 锁/冲突永久阻塞时, 回退顺序为 当前安装根 → HKCU MigrationSourcePath 根
-                    // (升级换根前由安装器记录); 根去尾反斜杠、大小写去重, 仅存在的目录才回退。
-                    // 测试经 UserLegacyRootsOverride 注入迁移根, 不读真实 HKCU。
-                    List<string> roots = new List<string>();
-                    CollectLegacyRoot(NgStorage.InstallRoot(), roots);
-                    if (UserLegacyRootsOverride != null)
-                    {
-                        string[] extra = UserLegacyRootsOverride();
-                        for (int i = 0; i < extra.Length; i++) CollectLegacyRoot(extra[i], roots);
-                    }
-                    else
-                    {
-                        CollectLegacyRoot(HkcuNetGuardValue("MigrationSourcePath"), roots);
-                    }
-                    userRoots = roots.ToArray();
+                    // Final review (multi-root round): the root list resolution runs its REAL
+                    // branch (NG_INSTALL_ROOT/InstallRoot first, then the HKCU
+                    // MigrationSourcePath read intercepted only at the registry boundary by
+                    // tests); UserLegacyRootsOverride is NOT consulted on the public path.
+                    userRoots = UserLegacyRootList().ToArray();
                 }
                 return VaultPath(userMode, RootDir(), NgStorage.VaultDir(),
                     NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()), NgStorage.LegacyVaultDir(),
                     userRoots);
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// Final review (multi-root round): the user-mode legacy evidence ROOTS (not the
+        /// per-root data subdirs) in priority order - the current install root first, then
+        /// the HKCU MigrationSourcePath root recorded before a change-root upgrade. Trailing
+        /// backslashes trimmed, case-insensitively deduped. The HKCU read runs its real
+        /// branch (tests intercept at HkcuNetGuardValue; UserLegacyRootsOverride stays a
+        /// merge-only seam).
+        /// </summary>
+        private static List<string> UserLegacyRootList()
+        {
+            List<string> roots = new List<string>();
+            CollectLegacyRoot(NgStorage.InstallRoot(), roots);
+            CollectLegacyRoot(HkcuNetGuardValue("MigrationSourcePath"), roots);
+            return roots;
+        }
+
+        /// <summary>
+        /// Final review (multi-root round): 用户模式当前全部有效证据根 —— staging 优先,
+        /// 再按当前 InstallRoot、HKCU MigrationSourcePath 顺序各取 data\screens 与
+        /// data\Vault (仅存在的目录, 大小写去重)。管理员模式保持单一机器保管库根。
+        /// </summary>
+        public static string[] VaultPaths()
+        {
+            List<string> paths = new List<string>();
+            try
+            {
+                if (!IsUserModeInstall())
+                {
+                    string adminRoot = VaultPath();
+                    if (!string.IsNullOrEmpty(adminRoot)) paths.Add(adminRoot);
+                    return paths.ToArray();
+                }
+                string staging = RootDir();
+                if (!string.IsNullOrEmpty(staging) && Directory.Exists(staging)) paths.Add(staging);
+                List<string> roots = UserLegacyRootList();
+                for (int i = 0; i < roots.Count; i++)
+                {
+                    string screens = Path.Combine(roots[i], "data\\screens");
+                    if (Directory.Exists(screens) && !ContainsPath(paths, screens)) paths.Add(screens);
+                    string legacyVault = Path.Combine(roots[i], "data\\Vault");
+                    if (Directory.Exists(legacyVault) && !ContainsPath(paths, legacyVault)) paths.Add(legacyVault);
+                }
+            }
+            catch { }
+            return paths.ToArray();
+        }
+
+        private static bool ContainsPath(List<string> list, string path)
+        {
+            for (int i = 0; i < list.Count; i++)
+                if (string.Equals(list[i], path, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Final review (multi-root round): 按保管库相对路径在全部有效根中定位第一个实际
+        /// 存在的文件。用户模式从 staging (新证据) 逐根向下找 —— 合并被永久冲突/锁阻塞时
+        /// 旧独有文件仍可命中, 同名文件由先根 (staging) 胜出, 不牺牲新证据。管理员模式保持
+        /// 单一机器根拼路径语义 (缺失文件交由 ExportShot 报错, 与既有行为一致)。
+        /// </summary>
+        public static string ResolveEvidencePath(string relative)
+        {
+            try
+            {
+                string rel = relative == null ? "" : relative.Replace('/', '\\').TrimStart('\\');
+                if (rel.StartsWith("Vault\\", StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(6);
+                if (rel.Length == 0) return "";
+                if (!IsUserModeInstall())
+                {
+                    return Path.Combine(VaultPath(), rel);
+                }
+                string[] roots = VaultPaths();
+                for (int i = 0; i < roots.Length; i++)
+                {
+                    string candidate = Path.Combine(roots[i], rel);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                return "";
             }
             catch { return ""; }
         }
@@ -304,6 +377,10 @@ namespace NetGuard.Guard
 
         private static string HkcuNetGuardValue(string name)
         {
+            // Final review (multi-root round): tests intercept the registry read here so
+            // the REAL HKCU-reading branch of the public path runs without touching the
+            // real registry (UserLegacyRootsOverride stays null for public-path tests).
+            try { if (HkcuNetGuardValueOverride != null) return HkcuNetGuardValueOverride(name); } catch { }
             try
             {
                 using (Microsoft.Win32.RegistryKey k =
@@ -671,6 +748,67 @@ namespace NetGuard.Guard
                 Console.WriteLine("       保管库为 SYSTEM 独占 —— 请以【管理员身份】运行");
                 Console.WriteLine("       (或直接右键以管理员运行 export_shots.cmd)。");
                 return 1;
+            }
+            catch (Exception ex) { Console.WriteLine("[FAIL] " + ex.Message); return 1; }
+        }
+
+        /// <summary>
+        /// Final review (multi-root round): 默认 /exportshots 的多根合并导出 —— 聚合全部
+        /// 有效根到同一输出树 (保留 年\月\日 结构与 .png 扩展名): 同名相对路径由先根
+        /// (staging) 胜出, 旧根独有文件照常导出; 一个根的访问失败不影响其余根。
+        /// 显式 srcDir 仍走 ExportShots 单根语义; 管理员模式只有一个根, 行为不变。
+        /// </summary>
+        public static int ExportShotsAllRoots(string outDir)
+        {
+            try
+            {
+                string[] roots = VaultPaths();
+                List<string> merged = new List<string>();
+                List<string> mergedRoots = new List<string>();
+                List<string> seen = new List<string>();
+                for (int r = 0; r < roots.Length; r++)
+                {
+                    if (!Directory.Exists(roots[r])) continue;
+                    string root = roots[r].TrimEnd('\\', '/');
+                    string[] files = new string[0];
+                    try { files = Directory.GetFiles(root, "*.ngs", SearchOption.AllDirectories); }
+                    catch { continue; }   // one unreadable root never blocks the others
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string rel = files[i].Substring(root.Length).TrimStart('\\', '/');
+                        bool duplicate = false;
+                        for (int s = 0; s < seen.Count; s++)
+                            if (string.Equals(seen[s], rel, StringComparison.OrdinalIgnoreCase)) { duplicate = true; break; }
+                        if (duplicate) continue;   // the earlier root (staging) wins the name
+                        seen.Add(rel);
+                        merged.Add(files[i]);
+                        mergedRoots.Add(root);
+                    }
+                }
+                Console.WriteLine("active roots: " + roots.Length + "  merged shots: " + merged.Count);
+                if (merged.Count == 0)
+                {
+                    Console.WriteLine("no .ngs files under the active roots");
+                    Console.WriteLine("提示: 截图存证在受保护保管库中, 需以【管理员】运行才能读取。");
+                    return 0;
+                }
+                int ok = 0, fail = 0;
+                for (int i = 0; i < merged.Count; i++)
+                {
+                    string rel = merged[i].Substring(mergedRoots[i].Length).TrimStart('\\', '/');
+                    string dest = Path.Combine(outDir, Path.ChangeExtension(rel, ".png"));
+                    try { Directory.CreateDirectory(Path.GetDirectoryName(dest)); } catch { }
+                    string sha, err;
+                    byte[] png = DecryptFile(merged[i], out sha, out err);
+                    if (png == null) { fail++; Console.WriteLine("[FAIL] " + rel + ": " + err); continue; }
+                    File.WriteAllBytes(dest, png);
+                    ok++;
+                    Console.WriteLine("[OK]   " + rel + "  sha256=" + sha);
+                }
+                Console.WriteLine("");
+                Console.WriteLine("total=" + merged.Count + "  ok=" + ok + "  fail=" + fail + "  -> " + outDir);
+                Console.WriteLine("每张 PNG 即一次截图取证; sha256 可用于比对图像未被篡改。");
+                return fail == 0 ? 0 : 1;
             }
             catch (Exception ex) { Console.WriteLine("[FAIL] " + ex.Message); return 1; }
         }

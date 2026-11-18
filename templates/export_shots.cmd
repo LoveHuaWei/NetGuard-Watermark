@@ -109,12 +109,24 @@ if not exist "!VAULT!" (
     if "!USERINST!"=="1" echo     用户模式的存证应在当前用户暂存目录: !USTAGING!
     exit /b 1
 )
+:: 终审(多根轮): 用户模式无显式源目录时改走多根流程 —— 单查跨根搜索, 全部导出由
+::        Guard 默认聚合 (staging 优先 + 迁移旧根, 合并被永久阻塞时旧独有文件仍
+::        可导出)。管理员模式/显式源目录流程保持单根语义不变。
+set "MULTIROOT=0"
+if "!USERINST!"=="1" if "!ARG2!"=="" set "MULTIROOT=1"
+if "!MULTIROOT!"=="1" echo   多根模式: 首选根 !VAULT!, 单查与全部导出会聚合全部有效证据根。
 
 :: 注意: 必须用 for /f + dir, 不能用 for /r "!VAULT!" ——
 :: for /r 的路径参数在解析阶段求值, !延迟展开! 取不到值, 会静默枚举到 0 个文件
 :: (实测: for /r "!V!" = 0 个, for /f + dir "!V!\*.ngs" = 正确数量)。
 set /a ALL_N=0
-for /f "delims=" %%F in ('dir /b /s "!VAULT!\*.ngs" 2^>nul') do set /a ALL_N+=1
+if "!MULTIROOT!"=="1" (
+    for /f "delims=" %%R in ('"!TOOL!" /vaultpaths 2^>nul') do (
+        for /f "delims=" %%F in ('dir /b /s "%%R\*.ngs" 2^>nul') do set /a ALL_N+=1
+    )
+) else (
+    for /f "delims=" %%F in ('dir /b /s "!VAULT!\*.ngs" 2^>nul') do set /a ALL_N+=1
+)
 echo   库内存证总数: !ALL_N! 个
 if !ALL_N!==0 (
     echo.
@@ -144,9 +156,16 @@ if "!WANT!"=="" goto :EXPORT_ALL
 :: ── 单张导出 ──
 set "ONE="
 if exist "!WANT!" set "ONE=!WANT!"
-if "!ONE!"=="" if exist "!VAULT!\!WANT!" set "ONE=!VAULT!\!WANT!"
+if "!MULTIROOT!"=="1" (
+    for /f "delims=" %%R in ('"!TOOL!" /vaultpaths 2^>nul') do (
+        if "!ONE!"=="" if exist "%%R\!WANT!" set "ONE=%%R\!WANT!"
+        if "!ONE!"=="" for /f "delims=" %%F in ('dir /b /s "%%R\*!WANT!*.ngs" 2^>nul') do if "!ONE!"=="" set "ONE=%%F"
+    )
+) else (
+    if "!ONE!"=="" if exist "!VAULT!\!WANT!" set "ONE=!VAULT!\!WANT!"
+    if "!ONE!"=="" for /f "delims=" %%F in ('dir /b /s "!VAULT!\*!WANT!*.ngs" 2^>nul') do if "!ONE!"=="" set "ONE=%%F"
+)
 :: 单张搜索同样避开 for /r 的延迟展开陷阱
-if "!ONE!"=="" for /f "delims=" %%F in ('dir /b /s "!VAULT!\*!WANT!*.ngs" 2^>nul') do if "!ONE!"=="" set "ONE=%%F"
 if "!ONE!"=="" (
     echo.
     echo [X] 未找到匹配的存证: !WANT!
@@ -173,8 +192,13 @@ exit /b 0
 :: ── 全部导出 ──
 :EXPORT_ALL
 echo.
-echo [*] 导出全部 !ALL_N! 张 (数量多时会慢一些) ...
-"!TOOL!" /exportshots "!VAULT!" "!OUT!"
+if "!MULTIROOT!"=="1" (
+    echo [*] 用户模式多根合并导出: 当前暂存优先, 旧根独有文件一并导出 ...
+    "!TOOL!" /exportshots "" "!OUT!"
+) else (
+    echo [*] 导出全部 !ALL_N! 张 （数量多时会慢一些） ...
+    "!TOOL!" /exportshots "!VAULT!" "!OUT!"
+)
 echo.
 echo [OK] 完成。目录: !OUT!
 start "" "!OUT!" >nul 2>&1
