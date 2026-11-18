@@ -2303,9 +2303,13 @@ function Workspace_InitialDeepLinksLoadExactlyOnce() {
         }));
     assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
         "initial #settings displayed ready before the admin response");
+    assert.ok(flushWorkspaceXHRPath(settings, "/api/admin/list"), "immediate admin response was not delivered");
+    assert.strictEqual(workspaceTotalRequestCount(settings, "/api/admin/list"), 1);
+    assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "initial #settings did not become ready after the immediate admin response");
     settings.flushTimeouts();
     assert.strictEqual(workspaceTotalRequestCount(settings, "/api/admin/list"), 1,
-        "initial #settings duplicated the delayed admin load");
+        "initial #settings duplicated the delayed admin load after the immediate response");
     flushAllWorkspaceXHR(settings);
     assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
         "initial #settings did not become ready after the real admin response");
@@ -4353,6 +4357,18 @@ function Workspace_LoadingEmptyAndErrorStatesNeverInventData() {
     assert.strictEqual(String(capture.elements.shotSize.innerHTML), "—", "failed capture stats displayed a simulated byte count");
 }
 
+function flushWorkspaceXHRPath(c, requestPath) {
+    var pending = c.pendingXHRPaths();
+    var index = pending.indexOf(requestPath);
+    if (index < 0) {
+        for (var i = 0; i < pending.length; i++) {
+            if (pending[i].indexOf(requestPath) === 0) { index = i; break; }
+        }
+    }
+    assert.ok(index >= 0, "pending request was not found: " + requestPath + " in " + JSON.stringify(pending));
+    return c.flushXHRAt(index);
+}
+
 function flushAllWorkspaceXHR(c) {
     var guard = 0;
     while (c.pendingXHRCount() > 0) {
@@ -4497,6 +4513,82 @@ function Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses() {
     assert.strictEqual(String(capture.elements.shotCount.innerHTML), "1");
 }
 
+function Workspace_CollectionResponseOrderPreservesEmpty() {
+    var c = createConsole({ deferredXHR: true });
+    c.server.clients = [{ deviceId: "ordered-device", hostname: "ORDERED-01", status: "online", policySynced: true }];
+    c.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    c.context.switchTab("overview");
+    flushAllWorkspaceXHR(c);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0);
+    c.server.clients = [];
+    c.server.stats = { totalManaged: 0, onlineGuarded: 0, alerts: 0, policyCompliant: 0 };
+    pollWorkspaceNow(c);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0);
+    assert.ok(flushWorkspaceXHRPath(c, "/api/clients?"), "clients-first response was not delivered");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "empty was displayed while summary was still pending");
+    assert.ok(flushWorkspaceXHRPath(c, "/api/summary?"), "summary response was not delivered after clients");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "summary/version reset the empty clients observation");
+    flushAllWorkspaceXHR(c);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "clients-before-summary/version ended in stale ready");
+}
+
+function Workspace_NonCollectionResponseCannotResetEmptyPolicy() {
+    var c = createConsole({ deferredXHR: true });
+    c.context.retryWorkspace("policy");
+    flushAllWorkspaceXHR(c);
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0);
+    c.server.effective = flatFixture();
+    c.context.previewEffective();
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "independent effective request changed the settled visual state before response");
+    assert.ok(flushWorkspaceXHRPath(c, "/api/effective?"), "independent effective response was not delivered");
+    assert.ok(String(c.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "independent non-collection response reset empty policy to ready");
+}
+
+function Workspace_MultiCollectionAggregationIgnoresResponseOrder() {
+    var targetedOnly = createConsole({ deferredXHR: true });
+    targetedOnly.server.targeted = [{ id: "target-one", scope: "host:ISO-*", scopeCount: 1, rev: 1 }];
+    targetedOnly.context.retryWorkspace("policy");
+    assert.ok(flushWorkspaceXHRPath(targetedOnly, "/api/targeted"), "nonempty targeted response was not delivered first");
+    assert.ok(flushWorkspaceXHRPath(targetedOnly, "/api/policies?"), "empty policies response was not delivered last");
+    flushAllWorkspaceXHR(targetedOnly);
+    assert.ok(String(targetedOnly.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "last empty collection hid a nonempty targeted collection");
+
+    var policiesOnly = createConsole({ deferredXHR: true });
+    policiesOnly.server.savedPolicies = [rawPolicyFixture()];
+    policiesOnly.context.retryWorkspace("policy");
+    assert.ok(flushWorkspaceXHRPath(policiesOnly, "/api/policies?"), "nonempty policies response was not delivered first");
+    assert.ok(flushWorkspaceXHRPath(policiesOnly, "/api/targeted"), "empty targeted response was not delivered last");
+    flushAllWorkspaceXHR(policiesOnly);
+    assert.ok(String(policiesOnly.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "last empty collection hid a nonempty policy collection");
+
+    var allEmpty = createConsole({ deferredXHR: true });
+    allEmpty.context.retryWorkspace("policy");
+    flushAllWorkspaceXHR(allEmpty);
+    assert.ok(String(allEmpty.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "all observed collections empty was not empty");
+}
+
+function Workspace_FreshRouteWithoutRequestsStaysLoading() {
+    var c = createConsole();
+    c.context.location.hash = "#settings";
+    var transitions = [];
+    transitions.push(String(c.elements.workspaceStatusText.innerHTML));
+    c.api.restoreTabFromHash(true);
+    transitions.push(String(c.elements.workspaceStatusText.innerHTML));
+    assert.strictEqual(workspaceTotalRequestCount(c, "/api/admin/list"), 0);
+    assert.ok(transitions[transitions.length - 1].indexOf("正在加载") >= 0,
+        "fresh no-request cycle displayed ready: " + JSON.stringify(transitions));
+    assert.ok(transitions[transitions.length - 1].indexOf("数据已更新") < 0,
+        "fresh no-request cycle manufactured ready: " + JSON.stringify(transitions));
+}
+
 function Workspace_LogAutoOffDoesNotOpenEmptyCycle() {
     var c = createConsole();
     c.elements.logAuto.checked = false;
@@ -4583,6 +4675,10 @@ var TESTS = [
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },
     { name: "Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers", run: Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers },
     { name: "Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses", run: Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses },
+    { name: "Workspace_CollectionResponseOrderPreservesEmpty", run: Workspace_CollectionResponseOrderPreservesEmpty },
+    { name: "Workspace_NonCollectionResponseCannotResetEmptyPolicy", run: Workspace_NonCollectionResponseCannotResetEmptyPolicy },
+    { name: "Workspace_MultiCollectionAggregationIgnoresResponseOrder", run: Workspace_MultiCollectionAggregationIgnoresResponseOrder },
+    { name: "Workspace_FreshRouteWithoutRequestsStaysLoading", run: Workspace_FreshRouteWithoutRequestsStaysLoading },
     { name: "Workspace_LogAutoOffDoesNotOpenEmptyCycle", run: Workspace_LogAutoOffDoesNotOpenEmptyCycle },
     { name: "Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad", run: Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad },
     { name: "Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency", run: Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency },

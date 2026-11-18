@@ -1861,7 +1861,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (!workspaceStatusStates[workspace]) {
       workspaceStatusStates[workspace] = {
         cycle: 0, pending: 0, failed: false, offline: false, success: false,
-        sawCollection: false, nonEmptyCollection: false, kind: "loading"
+        sawCollection: false, nonEmptyCollection: false, collections: {}, kind: "loading"
       };
     }
     return workspaceStatusStates[workspace];
@@ -1904,7 +1904,7 @@ table.data tr:hover td { background: #f8fbff; }
     var resetPlaceholders = !previous || !previous.success;
     workspaceStatusStates[workspace] = {
       cycle: ++workspaceCycleSerial, pending: 0, failed: false, offline: false, success: false,
-      sawCollection: false, nonEmptyCollection: false, kind: "loading"
+      sawCollection: false, nonEmptyCollection: false, collections: {}, kind: "loading"
     };
     if (workspace === "overview" && resetPlaceholders) {
       var ids = ["mTotal", "mOnline", "mAlert", "mCompliant"];
@@ -1931,22 +1931,41 @@ table.data tr:hover td { background: #f8fbff; }
     var workspace = workspaceStatusPath(path);
     if (!workspace) return null;
     var s = workspaceStateFor(workspace);
-    if (s.pending === 0) {
-      // 新响应批次重新观察集合，但保留 settled visual kind 与 last-known 值，完成前不提前显示 empty。
-      s.sawCollection = false;
-      s.nonEmptyCollection = false;
-    }
     s.pending++;
     renderWorkspaceState(workspace);
     return { workspace: workspace, cycle: s.cycle, path: path };
   }
+  function workspaceCollectionKey(path) {
+    if (path.indexOf("/api/clients") === 0) return "clients";
+    if (path.indexOf("/api/groups") === 0) return "groups";
+    if (path.indexOf("/api/policies") === 0) return "policies";
+    if (path.indexOf("/api/targeted") === 0) return "targeted";
+    if (path.indexOf("/api/policy/history") === 0) return "history";
+    if (path.indexOf("/api/audit/events") === 0) return "auditEvents";
+    if (path.indexOf("/api/shots/evidence") === 0) return "evidence";
+    if (path.indexOf("/api/client/errors") === 0) return "clientErrors";
+    if (path.indexOf("/api/logs") === 0) return "logs";
+    if (path.indexOf("/api/admin/list") === 0) return "admins";
+    if (path.indexOf("/api/shots?") === 0) return "shots";
+    return null;
+  }
   function workspaceCollectionResult(path, data, s) {
+    var key = workspaceCollectionKey(path);
+    if (!key) return;
     var value = null;
     if (data && Object.prototype.toString.call(data.data) === "[object Array]") value = data.data;
-    else if (path.indexOf("/api/admin/list") === 0 && data && Object.prototype.toString.call(data.users) === "[object Array]") value = data.users;
+    else if (key === "admins" && data && Object.prototype.toString.call(data.users) === "[object Array]") value = data.users;
     if (value === null) return;
-    s.sawCollection = true;
-    if (value.length > 0) s.nonEmptyCollection = true;
+    if (!s.collections) s.collections = {};
+    // 仅成功集合响应原子更新自己的逻辑键；非集合响应和其它集合不能清除它。
+    s.collections[key] = value.length > 0;
+    s.sawCollection = false;
+    s.nonEmptyCollection = false;
+    for (var name in s.collections) {
+      if (!Object.prototype.hasOwnProperty.call(s.collections, name)) continue;
+      s.sawCollection = true;
+      if (s.collections[name]) { s.nonEmptyCollection = true; break; }
+    }
   }
   function workspaceRequestFinish(token, err, data) {
     if (!token) return;
