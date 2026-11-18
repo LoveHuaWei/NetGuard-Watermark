@@ -1993,6 +1993,13 @@ function workspaceRequestCount(c, prefix) {
     return count;
 }
 
+function workspaceTotalRequestCount(c, prefix) {
+    var count = workspaceRequestCount(c, prefix);
+    var pending = c.pendingXHRPaths();
+    for (var i = 0; i < pending.length; i++) if (pending[i].indexOf(prefix) === 0) count++;
+    return count;
+}
+
 function workspaceActiveNav(c) {
     var buttons = c.context.document.getElementsByTagName("button");
     var active = [];
@@ -2249,8 +2256,8 @@ function assertInitialWorkspaceRequests(c) {
     }
 }
 
-function loadInitialWorkspace(route) {
-    var c = createConsole({ authenticated: true });
+function loadInitialWorkspace(route, deferredXHR) {
+    var c = createConsole({ authenticated: true, deferredXHR: deferredXHR === true });
     c.context.location.hash = "#" + route;
     requireFunction(c.listeners.load && c.listeners.load[0], "window load listener");
     c.emit("load");
@@ -2285,6 +2292,24 @@ function Workspace_InitialDeepLinksLoadExactlyOnce() {
     assert.strictEqual(workspaceRequestCount(fleet, "/api/groups?"), 1,
         "initial #fleet repeated the groups request");
     assertInitialWorkspaceRequests(fleet);
+
+    var settings = loadInitialWorkspace("settings", true);
+    assert.strictEqual(workspaceTotalRequestCount(settings, "/api/admin/list"), 1,
+        "initial #settings did not immediately load administrators: " + JSON.stringify({
+            hash: settings.context.location.hash,
+            status: settings.elements.workspaceStatusText.innerHTML,
+            requests: settings.server.requests,
+            pending: settings.pendingXHRPaths()
+        }));
+    assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
+        "initial #settings displayed ready before the admin response");
+    settings.flushTimeouts();
+    assert.strictEqual(workspaceTotalRequestCount(settings, "/api/admin/list"), 1,
+        "initial #settings duplicated the delayed admin load");
+    flushAllWorkspaceXHR(settings);
+    assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "initial #settings did not become ready after the real admin response");
+    assertInitialWorkspaceRequests(settings);
 }
 
 function workspaceCard(pane, cardId) {
@@ -4379,18 +4404,97 @@ function Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers() {
         "healthy capture polling changed empty to loading");
     flushAllWorkspaceXHR(capture);
 
-    var policy = createConsole();
+    var policy = createConsole({ deferredXHR: true });
     policy.context.switchTab("policy");
+    flushAllWorkspaceXHR(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0);
     policy.server.failPaths["/api/targeted"] = 503;
     pollWorkspaceNow(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "healthy policy tick changed the settled visual state before the failed response");
+    flushAllWorkspaceXHR(policy);
     assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("部分接口失败") >= 0);
     policy.server.failPaths = {};
     pollWorkspaceNow(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
+        "policy failure recovery tick did not enter loading before its response");
+    flushAllWorkspaceXHR(policy);
     assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
         "policy polling did not recover a failed targeted refresh");
     pollWorkspaceNow(policy);
     assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
-        "healthy policy polling manufactured a new loading cycle");
+        "healthy policy polling manufactured a new loading cycle before its response");
+    flushAllWorkspaceXHR(policy);
+    assert.ok(String(policy.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "healthy policy polling did not settle back to empty");
+}
+
+function Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses() {
+    var overview = createConsole({ deferredXHR: true });
+    overview.server.clients = [{ deviceId: "collection-device", hostname: "COLLECTION-01", status: "online", policySynced: true }];
+    overview.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    overview.context.switchTab("overview");
+    flushAllWorkspaceXHR(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0);
+
+    overview.server.clients = [];
+    overview.server.stats = { totalManaged: 0, onlineGuarded: 0, alerts: 0, policyCompliant: 0 };
+    pollWorkspaceNow(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "ready→empty pending flickered away from ready");
+    assert.strictEqual(String(overview.elements.mTotal.innerHTML), "1", "ready→empty pending blanked the last-known KPI");
+    assert.ok(overview.flushNextXHR(), "summary response was not delivered");
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "ready→empty displayed empty before the collection response completed");
+    flushAllWorkspaceXHR(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "ready→empty retained stale nonempty observations");
+    assert.strictEqual(String(overview.elements.mTotal.innerHTML), "0");
+
+    overview.server.clients = [{ deviceId: "collection-device", hostname: "COLLECTION-01", status: "online", policySynced: true }];
+    overview.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    pollWorkspaceNow(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "empty→ready pending flickered away from empty");
+    assert.ok(overview.flushNextXHR(), "empty→ready summary response was not delivered");
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "empty→ready displayed ready before the collection response completed");
+    flushAllWorkspaceXHR(overview);
+    assert.ok(String(overview.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "empty→ready did not compute the latest nonempty collection");
+
+    var capture = createConsole({ deferredXHR: true });
+    capture.server.shotItems = [{ shotId: "shot-one", recvTime: "2026-11-18 01:02:03" }];
+    capture.server.shotStats = { count: 1, totalBytes: 128 };
+    capture.context.retryWorkspace("capture");
+    flushAllWorkspaceXHR(capture);
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0);
+    capture.server.shotItems = [];
+    capture.server.shotStats = { count: 0, totalBytes: 0 };
+    pollWorkspaceNow(capture);
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "capture ready→empty pending flickered");
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "1");
+    assert.ok(capture.flushNextXHR(), "capture summary response was not delivered");
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "capture displayed empty before its stats response");
+    flushAllWorkspaceXHR(capture);
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "capture retained stale nonempty observations");
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "0");
+
+    capture.server.shotItems = [{ shotId: "shot-two", recvTime: "2026-11-18 02:03:04" }];
+    capture.server.shotStats = { count: 1, totalBytes: 256 };
+    pollWorkspaceNow(capture);
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "capture empty→ready pending flickered");
+    assert.ok(capture.flushNextXHR(), "capture recovery summary response was not delivered");
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "capture displayed ready before its stats response");
+    flushAllWorkspaceXHR(capture);
+    assert.ok(String(capture.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "capture empty→ready did not recover");
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "1");
 }
 
 function Workspace_LogAutoOffDoesNotOpenEmptyCycle() {
@@ -4478,6 +4582,7 @@ var TESTS = [
     { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },
     { name: "Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers", run: Workspace_HealthyPollingKeepsLastKnownValuesAndFailureRecovers },
+    { name: "Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses", run: Workspace_HealthyPollingRecomputesEmptyAfterLatestResponses },
     { name: "Workspace_LogAutoOffDoesNotOpenEmptyCycle", run: Workspace_LogAutoOffDoesNotOpenEmptyCycle },
     { name: "Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad", run: Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad },
     { name: "Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency", run: Fleet_GroupEditorInvalidInputRestoresDomAndSaveConsistency },

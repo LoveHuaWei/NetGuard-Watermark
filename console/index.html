@@ -1890,6 +1890,7 @@ table.data tr:hover td { background: #f8fbff; }
     else if (s.failed && s.offline) s.kind = "offline";
     else if (s.failed) s.kind = "error";
     else if (s.sawCollection && !s.nonEmptyCollection) s.kind = "empty";
+    else if (!s.success && !s.failed) s.kind = "loading";
     if (s.kind === "loading") setWorkspaceStatusVisual(workspace, "loading", "正在加载" + label + "…");
     else if (s.kind === "partial") setWorkspaceStatusVisual(workspace, "partial", label + "部分接口失败，失败项未填模拟数据 · 可重试");
     else if (s.kind === "offline") setWorkspaceStatusVisual(workspace, "offline", label + "离线，显示的数据不是最新 · 可重试");
@@ -1930,6 +1931,11 @@ table.data tr:hover td { background: #f8fbff; }
     var workspace = workspaceStatusPath(path);
     if (!workspace) return null;
     var s = workspaceStateFor(workspace);
+    if (s.pending === 0) {
+      // 新响应批次重新观察集合，但保留 settled visual kind 与 last-known 值，完成前不提前显示 empty。
+      s.sawCollection = false;
+      s.nonEmptyCollection = false;
+    }
     s.pending++;
     renderWorkspaceState(workspace);
     return { workspace: workspace, cycle: s.cycle, path: path };
@@ -6826,6 +6832,7 @@ table.data tr:hover td { background: #f8fbff; }
     loadPolicy(function () { renderPreview(); });
     var _rest = [loadPolicies, refreshFleet, loadTargeted, refreshAdmins, loadPolicyHistory];
     for (var _i = 0; _i < _rest.length; _i++) {
+      if (_rest[_i] === refreshAdmins && _activeWorkspaceRoute === "settings") continue;
       (function (_fn, _delay) {
         window.setTimeout(function () { try { _fn(); } catch (_e) {} }, 300 + _delay * 350);
       })(_rest[_i], _i);
@@ -6837,6 +6844,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (route === "capture") refreshShotStats();
     if (route === "deploy") refreshWatchStatus();
     if (route === "fleet") refreshGroups();
+    if (route === "settings") refreshAdmins();
   }
   function init() {
     state.nowMs = new Date().getTime();
