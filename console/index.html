@@ -1080,6 +1080,27 @@ table.data tr:hover td { background: #f8fbff; }
           <tbody id="fleetTableBody"><tr class="empty-row"><td colspan="10">加载中…</td></tr></tbody>
         </table>
       </div>
+      <div id="fleetDetail" style="display:none;margin-top:14px;padding:12px;border:1px solid #d6e0ec;border-radius:8px;background:#f8fafc;">
+        <div class="td-sub" style="margin:0 0 8px 0;font-weight:700;">终端详情（只读信息来自当前终端缓存）</div>
+        <div id="fleetDetailIdentity" style="margin-bottom:8px;line-height:1.7;"></div>
+        <div id="fleetDetailVersion" class="td-sub" style="margin:0 0 5px 0;"></div>
+        <div id="fleetDetailHeartbeat" class="td-sub" style="margin:0 0 10px 0;"></div>
+        <div class="form-row" style="margin-bottom:8px;">
+          <div class="form-item">
+            <label>部门标签（最多 32 字）</label>
+            <input type="text" id="fleetDetailDept" maxlength="32" oninput="fleetDeptChanged()">
+          </div>
+          <div class="form-item" style="display:flex;align-items:flex-end;">
+            <button type="button" class="btn btn-primary" onclick="saveFleetDept()">保存部门</button>
+          </div>
+        </div>
+        <span class="save-msg" id="fleetDetailMsg"></span>
+        <div style="margin-top:8px;">
+          <button type="button" class="btn" onclick="openFleetEffective()">查看有效策略</button>
+          <button type="button" class="btn" onclick="openFleetAudit()">查询该终端审计</button>
+          <button type="button" class="btn" onclick="openFleetCapture()">打开截图与存证</button>
+        </div>
+      </div>
     </div>
 
     <div class="card" id="card-groups">
@@ -1088,7 +1109,14 @@ table.data tr:hover td { background: #f8fbff; }
         每行一个分组，格式：<code>名称|类型|匹配|颜色|备注</code>（类型填 <code>ip</code> 或 <code>host</code>；颜色与备注可留空）。
         示例：<code>信息中心|ip|175.16.|#2456e6|</code>、<code>保密部门|ip|17.15.|#c0392b|涉密</code>、
         <code>财务部|host|PC-FIN-|#b9770e|</code>。</div>
-      <textarea id="grpText" style="width:100%;height:110px;font-family:Consolas,'Courier New',monospace;font-size:12px;box-sizing:border-box;"
+      <div class="table-wrap">
+        <table class="data" id="groupEditorTable">
+          <thead><tr><th>名称</th><th>类型</th><th>匹配</th><th>颜色</th><th>备注</th></tr></thead>
+          <tbody id="groupEditorBody"><tr class="empty-row"><td colspan="5">暂无分组</td></tr></tbody>
+        </table>
+      </div>
+      <div class="td-sub" style="margin:8px 0 5px 0;">表格与下方原文双向同步；保存按表格原行序输出。匹配仍由服务端先扫描全部 IP，再扫描 Host，同类首中即止，编辑器不会排序。</div>
+      <textarea id="grpText" oninput="groupRawChanged()" style="width:100%;height:110px;font-family:Consolas,'Courier New',monospace;font-size:12px;box-sizing:border-box;"
         placeholder="信息中心|ip|175.16.|#2456e6|&#10;保密部门|ip|17.15.|#c0392b|涉密部门&#10;财务部|host|PC-FIN-|#b9770e|"></textarea>
       <div style="margin-top:8px;">
         <button class="btn btn-primary" onclick="saveGroups()">保存分组定义</button>
@@ -4384,8 +4412,111 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 终端管理 (v2.8: 搜索 + 筛选 + 分页, 支持 5000+ 终端) ── */
-  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", page: 1, pageSize: 100 };
-  var groupState = { list: [], ungrouped: { total: 0, online: 0, lag: 0 } };   // v2.21 分组
+  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", page: 1, pageSize: 100, selectedDeviceId: "", deptDirty: false };
+  var groupState = { list: [], ungrouped: { total: 0, online: 0, lag: 0 }, editor: [], editorDirty: false };   // v2.21 分组
+
+  function fleetDeviceById(deviceId) {
+    var id = String(deviceId === null || deviceId === undefined ? "" : deviceId);
+    if (!id) return null;
+    for (var i = 0; i < fleetState.cache.length; i++) {
+      if (fleetState.cache[i].deviceId !== undefined && String(fleetState.cache[i].deviceId) === id) return fleetState.cache[i];
+    }
+    return null;
+  }
+
+  function renderFleetDetail() {
+    var panel = $("fleetDetail");
+    if (!panel) return false;
+    var c = fleetDeviceById(fleetState.selectedDeviceId);
+    if (!c) { panel.style.display = "none"; return false; }
+    panel.style.display = "block";
+    $("fleetDetailIdentity").innerHTML = "<b>" + esc(c.hostname || c.deviceId || "-") + "</b> · " +
+      esc(c.deviceId || "-") + "<br>用户 " + esc(c.username || "-") +
+      (c.empId ? "（" + esc(c.empId) + "）" : "") + " · IP " + esc(c.ip || "-") +
+      " · 分组 " + esc(c.group || "未分组");
+    $("fleetDetailVersion").innerHTML = "客户端 " + esc(c.agentVersion || c.clientVersion || c.version || "-") +
+      " · 策略 " + esc(c.policyId || "pol-default-01") + " · 已应用 v" + esc(String(c.appliedRev || 0)) +
+      " / 应得 v" + esc(String(c.expectedRev || state.policyRev || 0));
+    $("fleetDetailHeartbeat").innerHTML = "最后心跳 " + esc(c.lastHeartbeat || "-") +
+      (c.lastHeartbeatTimestamp ? "（" + esc(relTime(c.lastHeartbeatTimestamp)) + "）" : "");
+    var dept = $("fleetDetailDept");
+    if (dept && document.activeElement !== dept && !fleetState.deptDirty) dept.value = c.department || "";
+    return true;
+  }
+
+  function openFleetDetail(deviceId) {
+    var c = fleetDeviceById(deviceId);
+    if (!c) return false;
+    fleetState.selectedDeviceId = String(c.deviceId);
+    fleetState.deptDirty = false;
+    return renderFleetDetail();
+  }
+  window.openFleetDetail = openFleetDetail;
+
+  function fleetDeptChanged() { fleetState.deptDirty = true; }
+  window.fleetDeptChanged = fleetDeptChanged;
+
+  function saveDept(deviceId, dept) {
+    var id = String(deviceId === null || deviceId === undefined ? "" : deviceId);
+    var v = String(dept === null || dept === undefined ? "" : dept).replace(/^\s+|\s+$/g, "").substring(0, 32);
+    api("POST", "/api/clients/" + encodeURIComponent(id) + "/dept", { dept: v }, function (err, res) {
+      if (err || !res || !res.success) {
+        showBanner("部门标签保存失败: " + (err || "未知错误"));
+        if ($("fleetDetailMsg")) $("fleetDetailMsg").innerHTML = "部门标签保存失败";
+        return;
+      }
+      showBanner("");
+      if (fleetState.selectedDeviceId === id) fleetState.deptDirty = false;
+      if ($("fleetDetailMsg")) $("fleetDetailMsg").innerHTML = "已保存 ✓";
+      refreshFleet();
+    });
+  }
+  window.saveDept = saveDept;
+
+  function saveFleetDept() {
+    if (!fleetState.selectedDeviceId) return;
+    saveDept(fleetState.selectedDeviceId, $("fleetDetailDept").value);
+  }
+  window.saveFleetDept = saveFleetDept;
+
+  // v2.29.2 部门标签兼容入口: 原有行内 prompt 仅负责收集值，请求统一走 saveDept。
+  function editDept(deviceId, currentDept) {
+    var v = window.prompt("设置该终端的部门标签（用于定向策略 dept:部门名 匹配；留空并确定 = 清除标签，上限 32 字）：", currentDept || "");
+    if (v === null) return;
+    saveDept(deviceId, v);
+  }
+  window.editDept = editDept;
+
+  function openFleetEffective(deviceId) {
+    var id = deviceId === undefined || deviceId === null ? fleetState.selectedDeviceId : String(deviceId);
+    var c = fleetDeviceById(id);
+    if (!c) return false;
+    $("effDevice").value = c.deviceId || "";
+    $("effUser").value = c.username || "";
+    $("effIp").value = c.ip || "";
+    switchTab("policy", true);
+    switchPolicyView("saved");
+    pnGo("card-effprev", "policy");
+    return true;
+  }
+  window.openFleetEffective = openFleetEffective;
+
+  function openFleetAudit(deviceId) {
+    var id = deviceId === undefined || deviceId === null ? fleetState.selectedDeviceId : String(deviceId);
+    if (!fleetDeviceById(id)) return false;
+    $("auditDevice").value = id;
+    switchTab("audit");
+    pnGo("card-audit", "audit");
+    return true;
+  }
+  window.openFleetAudit = openFleetAudit;
+
+  function openFleetCapture() {
+    switchTab("capture", true);
+    pnGo("card-shotctrl", "capture");
+    return true;
+  }
+  window.openFleetCapture = openFleetCapture;
 
   function fleetFilterChanged() {
     fleetState.q = ($("fleetQ").value || "").replace(/^\s+|\s+$/g, "").toLowerCase();
@@ -4471,7 +4602,8 @@ table.data tr:hover td { background: #f8fbff; }
       var c = slice[i];
       var synced = !!c.policySynced;
       html += "<tr>" +
-        "<td><b>" + esc(c.hostname || c.deviceId) + '</b><div class="td-sub">' + esc(c.deviceId) + "</div></td>" +
+        "<td><b>" + esc(c.hostname || c.deviceId) + '</b><div class="td-sub">' + esc(c.deviceId) + "</div>" +
+        '<button type="button" class="btn btn-sm" style="margin-top:4px;" onclick="openFleetDetail(\'' + jsArgEsc(c.deviceId || "") + '\')">详情</button></td>' +
         "<td>" + esc(c.username || "-") + '<div class="td-sub">' + esc(c.empId || "") + "</div></td>" +
         "<td>" + groupChip(c.group) + " " +
         '<span style="cursor:pointer;margin-left:4px;padding:1px 8px;border:1px ' + (c.department ? "solid #6b7fd7;color:#4356b0;background:#eef0fb" : "dashed #b0b8c4;color:#8a93a0") + ';border-radius:10px;font-size:12px;white-space:nowrap;" ' +
@@ -4508,22 +4640,11 @@ table.data tr:hover td { background: #f8fbff; }
       $("mCompliant").innerHTML = m.policyCompliant || 0;
       fleetState.cache = res.data || [];
       renderFleetRows();
+      renderFleetDetail();
     });
   }
 
   /* ── v2.21 终端分组: 实况条 / 筛选 / 管理 / 导出 / 一键转定向策略 ── */
-  /* v2.29.2 部门标签: 点击终端行的"+ 部门"设置; 定向策略用 dept:部门名 精确匹配 */
-  function editDept(deviceId, currentDept) {
-    var v = window.prompt("设置该终端的部门标签（用于定向策略 dept:部门名 匹配；留空并确定 = 清除标签，上限 32 字）：", currentDept || "");
-    if (v === null) return;
-    v = String(v).replace(/^\s+|\s+$/g, "").substring(0, 32);
-    api("POST", "/api/clients/" + encodeURIComponent(deviceId) + "/dept", { dept: v }, function (err, res) {
-      if (err || !res || !res.success) { showBanner("部门标签保存失败: " + (err || "未知错误")); return; }
-      showBanner("");
-      refreshFleet();
-    });
-  }
-  window.editDept = editDept;
 
   function groupColorOf(name) {
     for (var i = 0; i < groupState.list.length; i++)
@@ -4535,13 +4656,133 @@ table.data tr:hover td { background: #f8fbff; }
     var col = groupColorOf(name) || "#5b7a63";
     return '<span class="chip" style="background:' + esc(col) + '1a;color:' + esc(col) + ';">' + esc(name) + "</span>";
   }
+  function groupEditorFieldValue(value) {
+    return String(value === null || value === undefined ? "" : value).replace(/^\s+|\s+$/g, "");
+  }
+
+  function parseGroupEditor(raw) {
+    var rows = [];
+    var lines = String(raw === null || raw === undefined ? "" : raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var line = groupEditorFieldValue(lines[i]);
+      if (!line || line.charAt(0) === "#") continue;
+      var parts = line.split("|");
+      if (parts.length < 3) continue;
+      var name = groupEditorFieldValue(parts[0]);
+      var type = groupEditorFieldValue(parts[1]).toLowerCase();
+      var pattern = groupEditorFieldValue(parts[2]);
+      if (!name || !pattern) continue;
+      if (type !== "ip" && type !== "host") type = "ip";
+      rows.push({
+        name: name,
+        type: type,
+        pattern: pattern,
+        color: parts.length > 3 ? groupEditorFieldValue(parts[3]) : "",
+        note: parts.length > 4 ? groupEditorFieldValue(parts[4]) : ""
+      });
+    }
+    return rows;
+  }
+
+  function validateGroupEditorRow(row) {
+    var fields = ["name", "type", "pattern", "color", "note"];
+    for (var i = 0; i < fields.length; i++) {
+      if (/[|\r\n]/.test(String(row[fields[i]] === null || row[fields[i]] === undefined ? "" : row[fields[i]]))) {
+        throw new Error("分组字段不能包含 | 或换行");
+      }
+    }
+  }
+
+  function renderGroupEditor() {
+    var body = $("groupEditorBody");
+    if (!body) return;
+    if (!groupState.editor.length) {
+      body.innerHTML = '<tr class="empty-row"><td colspan="5">暂无分组 —— 可在下方原文中添加</td></tr>';
+      return;
+    }
+    var fields = ["name", "type", "pattern", "color", "note"];
+    var html = "";
+    for (var i = 0; i < groupState.editor.length; i++) {
+      html += "<tr>";
+      for (var j = 0; j < fields.length; j++) {
+        var value = groupState.editor[i][fields[j]] || "";
+        html += '<td><input type="text" data-group-field="' + fields[j] + '" value="' + esc(value) +
+          '" oninput="groupEditorField(' + i + ",'" + fields[j] + "',this.value)\"></td>";
+      }
+      html += "</tr>";
+    }
+    body.innerHTML = html;
+  }
+
+  function syncGroupEditorFromRaw(raw) {
+    var text = String(raw === null || raw === undefined ? "" : raw);
+    groupState.editor = parseGroupEditor(text);
+    groupState.editorDirty = false;
+    var t = $("grpText");
+    if (t && t.value !== text) t.value = text;
+    renderGroupEditor();
+    return groupState.editor;
+  }
+  window.syncGroupEditorFromRaw = syncGroupEditorFromRaw;
+
+  function serializeGroupEditor() {
+    var lines = [];
+    for (var i = 0; i < groupState.editor.length; i++) {
+      var row = groupState.editor[i];
+      validateGroupEditorRow(row);
+      var name = groupEditorFieldValue(row.name);
+      var pattern = groupEditorFieldValue(row.pattern);
+      if (!name || !pattern) continue;
+      var type = groupEditorFieldValue(row.type).toLowerCase();
+      if (type !== "ip" && type !== "host") type = "ip";
+      lines.push(name + "|" + type + "|" + pattern + "|" +
+        groupEditorFieldValue(row.color) + "|" + groupEditorFieldValue(row.note));
+    }
+    return lines.join("\n");
+  }
+  window.serializeGroupEditor = serializeGroupEditor;
+
+  function groupRawChanged() {
+    var t = $("grpText");
+    if (!t) return;
+    syncGroupEditorFromRaw(t.value);
+    groupState.editorDirty = true;
+  }
+  window.groupRawChanged = groupRawChanged;
+
+  function groupEditorField(index, field, value) {
+    if (field !== "name" && field !== "type" && field !== "pattern" && field !== "color" && field !== "note") return;
+    var row = groupState.editor[index];
+    if (!row) return;
+    var previous = row[field];
+    row[field] = String(value === null || value === undefined ? "" : value);
+    var text;
+    try { text = serializeGroupEditor(); }
+    catch (e) { row[field] = previous; throw e; }
+    groupState.editorDirty = true;
+    var t = $("grpText");
+    if (t) t.value = text;
+  }
+  window.groupEditorField = groupEditorField;
+
+  function groupEditorHasFocus() {
+    var active = document.activeElement;
+    var raw = $("grpText");
+    var table = $("groupEditorTable");
+    if (active && active === raw) return true;
+    while (active) {
+      if (active === table) return true;
+      active = active.parentNode;
+    }
+    return false;
+  }
+
   function refreshGroups() {
     api("GET", "/api/groups?t=" + new Date().getTime(), null, function (err, res) {
       if (err || !res) return;
       groupState.list = res.data || [];
       groupState.ungrouped = res.ungrouped || { total: 0, online: 0, lag: 0 };
-      var t = $("grpText");
-      if (t && document.activeElement !== t) t.value = res.raw || "";
+      if (!groupState.editorDirty && !groupEditorHasFocus()) syncGroupEditorFromRaw(res.raw || "");
       renderGroupStrip();
       renderGroupSelect();
     });
@@ -4621,9 +4862,13 @@ table.data tr:hover td { background: #f8fbff; }
   window.fleetGroupChanged = fleetGroupChanged;
 
   function saveGroups() {
-    var t = $("grpText").value || "";
+    var t;
+    try { t = serializeGroupEditor(); }
+    catch (e) { $("grpMsg").innerHTML = "保存失败: " + esc(e.message || String(e)); return; }
+    $("grpText").value = t;
     api("POST", "/api/groups", { groups: t }, function (err, res) {
-      if (err || !res) { $("grpMsg").innerHTML = "保存失败: " + esc(String(err)); return; }
+      if (err || !res || res.success === false) { $("grpMsg").innerHTML = "保存失败: " + esc(String(err || "未知错误")); return; }
+      groupState.editorDirty = false;
       $("grpMsg").innerHTML = "已保存 ✓";
       refreshGroups();
       setTimeout(function () { var m = $("grpMsg"); if (m) m.innerHTML = ""; }, 2500);
@@ -4701,7 +4946,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   // 一键把某组匹配式填进"定向策略"清单 —— 复用既有定向下发流程
   function groupToPolicy(name, type, pattern) {
-    switchTab("policy");
+    switchTab("policy", true);
     switchPolicyView("saved");
     var token = (type === "host" ? "host:" : "ip:") + String(pattern || "").replace(/\*+$/, "") + "*";
     var el = $("tgtScope");

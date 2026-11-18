@@ -159,6 +159,33 @@ function parseElements() {
     return { elements: elements, tags: tags };
 }
 
+function groupFixture(raw) {
+    var groups = [];
+    var lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].replace(/^\s+|\s+$/g, "");
+        if (!line || line.charAt(0) === "#") continue;
+        var parts = line.split("|");
+        if (parts.length < 3) continue;
+        var name = parts[0].replace(/^\s+|\s+$/g, "");
+        var type = parts[1].replace(/^\s+|\s+$/g, "").toLowerCase();
+        var pattern = parts[2].replace(/^\s+|\s+$/g, "");
+        if (!name || !pattern) continue;
+        if (type !== "ip" && type !== "host") type = "ip";
+        groups.push({
+            name: name,
+            type: type,
+            pattern: pattern,
+            color: parts.length > 3 ? parts[3].replace(/^\s+|\s+$/g, "") : "",
+            note: parts.length > 4 ? parts[4].replace(/^\s+|\s+$/g, "") : "",
+            total: 0,
+            online: 0,
+            lag: 0
+        });
+    }
+    return groups;
+}
+
 function fakeServer() {
     return {
         savedPolicies: [],
@@ -166,6 +193,10 @@ function fakeServer() {
         history: [],
         flat: flatFixture(),
         effective: null,
+        clients: [],
+        groupsRaw: "",
+        stats: { totalManaged: 7, onlineGuarded: 5, alerts: 2, policyCompliant: 4 },
+        ungrouped: { total: 0, online: 0, lag: 0 },
         requests: [],
         upsert: function (policy) {
             var stored = clone(policy);
@@ -196,10 +227,27 @@ function fakeServer() {
             if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: clone(this.targeted) };
             if (method === "GET" && requestPath.indexOf("/api/fleet") === 0) return { data: [], stats: {} };
             if (method === "GET" && requestPath.indexOf("/api/clients?") === 0) {
-                return {
-                    data: [],
-                    metrics: { totalManaged: 7, onlineGuarded: 5, alerts: 2, policyCompliant: 4 }
-                };
+                return { data: clone(this.clients), metrics: clone(this.stats) };
+            }
+            if (method === "POST" && requestPath.indexOf("/api/clients/") === 0 && /\/dept$/.test(requestPath)) {
+                var encodedId = requestPath.substring("/api/clients/".length, requestPath.length - "/dept".length);
+                var deviceId = decodeURIComponent(encodedId);
+                var found = false;
+                for (var clientIndex = 0; clientIndex < this.clients.length; clientIndex++) {
+                    if (this.clients[clientIndex].deviceId === deviceId) {
+                        this.clients[clientIndex].department = parsedBody.dept;
+                        found = true;
+                        break;
+                    }
+                }
+                return { success: found };
+            }
+            if (method === "GET" && requestPath.indexOf("/api/groups?") === 0) {
+                return { data: groupFixture(this.groupsRaw), raw: this.groupsRaw, ungrouped: clone(this.ungrouped) };
+            }
+            if (method === "POST" && requestPath === "/api/groups") {
+                this.groupsRaw = parsedBody.groups;
+                return { success: true };
             }
             if (method === "GET" && requestPath.indexOf("/api/admin/list") === 0) return { users: ["admin"] };
             if (method === "GET" && requestPath.indexOf("/api/policy/history?") === 0) return { data: clone(this.history) };
@@ -236,6 +284,7 @@ function createConsole(options) {
     var server = fakeServer();
     var document = {
         hidden: false,
+        activeElement: null,
         documentElement: options.modernEditor ? { contentEditable: "" } : {},
         body: element("body", ""),
         getElementById: function (id) { return elements[id] || null; },
@@ -339,6 +388,10 @@ function createConsole(options) {
         "workspaceForTab: typeof workspaceForTab === 'function' ? workspaceForTab : null," +
         "restoreTabFromHash: typeof restoreTabFromHash === 'function' ? restoreTabFromHash : null," +
         "switchPolicyView: typeof switchPolicyView === 'function' ? switchPolicyView : null," +
+        "openFleetDetail: typeof openFleetDetail === 'function' ? openFleetDetail : null," +
+        "saveDept: typeof saveDept === 'function' ? saveDept : null," +
+        "syncGroupEditorFromRaw: typeof syncGroupEditorFromRaw === 'function' ? syncGroupEditorFromRaw : null," +
+        "serializeGroupEditor: typeof serializeGroupEditor === 'function' ? serializeGroupEditor : null," +
         "tick: typeof tick === 'function' ? tick : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
@@ -2490,7 +2543,216 @@ function Policy_DualMonitorPreviewRemainsAvailable() {
     assert.strictEqual(countPosts(c.server), postsBefore, "preview, reorder, view switching, or zoom dispatched a POST");
 }
 
+function fleetClientFixture(deviceId) {
+    return {
+        deviceId: deviceId,
+        hostname: "HOST-ORIGINAL",
+        username: "zhang.san",
+        empId: "E-001",
+        ip: "10.20.31.50",
+        department: "Old Dept",
+        group: "IP 优先",
+        os: "Windows",
+        osVersion: "11",
+        agentVersion: "2.25.0",
+        policyId: "pol-default-01",
+        appliedRev: 3,
+        expectedRev: 4,
+        policySynced: false,
+        screenshotPolicy: "watermark",
+        lastHeartbeat: "2026-11-18 10:00:00",
+        lastHeartbeatTimestamp: 0,
+        status: "offline",
+        tamperCount: 0
+    };
+}
+
+function mutationCount(server) {
+    var count = 0;
+    for (var i = 0; i < server.requests.length; i++) {
+        if (server.requests[i].method !== "GET") count++;
+    }
+    return count;
+}
+
+function Fleet_DetailInlineDeptUsesExistingEndpoint() {
+    var c = createConsole();
+    requireFunction(c.api.openFleetDetail, "openFleetDetail");
+    requireFunction(c.api.saveDept, "saveDept");
+    var deviceId = "dev /?#%\\'中";
+    c.server.clients = [fleetClientFixture(deviceId), fleetClientFixture("dev")];
+    c.context.switchTab("fleet");
+
+    assert.strictEqual(c.api.openFleetDetail("missing-device"), false, "unknown device unexpectedly opened a detail");
+    assert.strictEqual(workspaceRequestCount(c, "/api/clients?"), 1, "opening an unknown device issued a fleet request");
+    assert.strictEqual(c.api.openFleetDetail(deviceId), true, "exact cached device did not open");
+    assert.strictEqual(c.elements.fleetDetail.style.display, "block", "detail panel did not become visible");
+    assert.ok(String(c.elements.fleetDetailIdentity.innerHTML).indexOf("HOST-ORIGINAL") >= 0,
+        "detail identity did not come from fleetState.cache");
+    assert.strictEqual(c.elements.fleetDetailDept.value, "Old Dept", "detail department was not prefilled");
+    assert.ok(String(c.elements.fleetDetailVersion.innerHTML).indexOf("2.25.0") >= 0,
+        "detail omitted the client version");
+    assert.ok(String(c.elements.fleetDetailHeartbeat.innerHTML).indexOf("2026-11-18 10:00:00") >= 0,
+        "detail omitted the cached heartbeat");
+
+    var promptCalls = 0;
+    c.context.prompt = function () { promptCalls++; return "PROMPT MUST NOT BE USED"; };
+    var expectedDept = "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+    c.elements.fleetDetailDept.value = "  ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890  ";
+    c.context.saveFleetDept();
+    var expectedPath = "/api/clients/" + encodeURIComponent(deviceId) + "/dept";
+    var deptPosts = [];
+    for (var i = 0; i < c.server.requests.length; i++) {
+        var request = c.server.requests[i];
+        if (request.method === "POST" && request.path === expectedPath) deptPosts.push(request);
+    }
+    assert.strictEqual(deptPosts.length, 1, "inline department save did not use the existing encoded endpoint");
+    assert.deepStrictEqual(deptPosts[0].body, { dept: expectedDept }, "department was not trimmed/truncated to 32 chars");
+    assert.strictEqual(promptCalls, 0, "inline department save fell back to window.prompt");
+    assert.strictEqual(c.server.clients[0].department, expectedDept, "fake server did not persist the department");
+    assert.strictEqual(c.elements.fleetDetailDept.value, expectedDept, "successful save did not refresh the detail");
+
+    c.server.clients[0].hostname = "HOST-REFRESHED";
+    c.server.clients[0].agentVersion = "2.26.0";
+    c.server.clients[0].appliedRev = 9;
+    c.server.clients[0].lastHeartbeat = "2026-11-18 10:05:00";
+    c.context.switchTab("fleet");
+    assert.ok(String(c.elements.fleetDetailIdentity.innerHTML).indexOf("HOST-REFRESHED") >= 0,
+        "selected detail was not refilled after refreshFleet");
+    assert.ok(String(c.elements.fleetDetailVersion.innerHTML).indexOf("2.26.0") >= 0,
+        "selected detail retained a stale version after refreshFleet");
+    assert.ok(String(c.elements.fleetDetailHeartbeat.innerHTML).indexOf("2026-11-18 10:05:00") >= 0,
+        "selected detail retained a stale heartbeat after refreshFleet");
+
+    c.context.document.activeElement = c.elements.fleetDetailDept;
+    c.elements.fleetDetailDept.value = "Focused Dept";
+    c.server.clients[0].department = "Server Dept";
+    c.context.switchTab("fleet");
+    assert.strictEqual(c.elements.fleetDetailDept.value, "Focused Dept", "polling overwrote the focused department input");
+    c.context.document.activeElement = null;
+    c.elements.fleetDetailDept.value = "Dirty Dept";
+    c.context.fleetDeptChanged();
+    c.context.switchTab("fleet");
+    assert.strictEqual(c.elements.fleetDetailDept.value, "Dirty Dept", "polling overwrote a dirty department input");
+}
+
+function Fleet_GroupEditorRoundTripPreservesOrderAndScope() {
+    var c = createConsole();
+    requireFunction(c.api.syncGroupEditorFromRaw, "syncGroupEditorFromRaw");
+    requireFunction(c.api.serializeGroupEditor, "serializeGroupEditor");
+    requireFunction(c.context.saveGroups, "saveGroups");
+    var raw = "Host 重叠|host|10.0.|#a1b2c3|host note\n" +
+        "IP 优先|ip|10.0.|#010203|ip note\n" +
+        "Host 同类首中|host|PC-|#a0b0c0|first host\n" +
+        "Host 同类后中|host|PC-|#d0e0f0|second host";
+    c.api.syncGroupEditorFromRaw(raw);
+    assert.strictEqual(c.elements.grpText.value, raw, "raw text was not synchronized with the group editor");
+    assert.strictEqual(c.api.serializeGroupEditor(), raw,
+        "round trip reordered IP/host or same-type first-match rows, colors, or notes");
+    var editorHtml = String(c.elements.groupEditorBody.innerHTML);
+    assert.ok(editorHtml.indexOf("Host 重叠") >= 0 && editorHtml.indexOf("Host 重叠") < editorHtml.indexOf("IP 优先"),
+        "visual editor sorted host rows ahead of the original IP row semantics");
+    assert.ok(editorHtml.indexOf("Host 同类首中") < editorHtml.indexOf("Host 同类后中"),
+        "visual editor changed same-type first-match priority");
+    assert.ok(editorHtml.indexOf("#a1b2c3") >= 0 && editorHtml.indexOf("host note") >= 0,
+        "visual editor dropped color or note fields");
+
+    c.context.groupEditorField(1, "note", "ip note changed");
+    var editedRaw = raw.replace("ip note", "ip note changed");
+    assert.strictEqual(c.api.serializeGroupEditor(), editedRaw, "table edit did not serialize in row order");
+    assert.strictEqual(c.elements.grpText.value, editedRaw, "table edit did not update raw text");
+    c.server.groupsRaw = "Polling 覆盖|ip|192.168.|#000000|must not win";
+    c.context.refreshGroups();
+    assert.strictEqual(c.elements.grpText.value, editedRaw, "polling overwrote a dirty group editor");
+
+    c.context.saveGroups();
+    var groupPost = null;
+    for (var i = c.server.requests.length - 1; i >= 0; i--) {
+        if (c.server.requests[i].method === "POST" && c.server.requests[i].path === "/api/groups") {
+            groupPost = c.server.requests[i];
+            break;
+        }
+    }
+    assert.ok(groupPost, "saveGroups did not POST /api/groups");
+    assert.deepStrictEqual(groupPost.body, { groups: editedRaw }, "saveGroups changed the existing request body shape");
+
+    c.api.syncGroupEditorFromRaw(raw);
+    c.elements.grpText.value = "Focused raw|host|PC-|#111111|keep";
+    c.context.document.activeElement = c.elements.grpText;
+    c.server.groupsRaw = "Server raw|ip|172.16.|#222222|server";
+    c.context.refreshGroups();
+    assert.strictEqual(c.elements.grpText.value, "Focused raw|host|PC-|#111111|keep",
+        "polling overwrote the focused raw editor");
+    c.context.document.activeElement = null;
+    c.context.refreshGroups();
+    assert.strictEqual(c.elements.grpText.value, c.server.groupsRaw, "clean editor did not accept the next polling snapshot");
+
+    var normalizedRaw = "# comment\nshort\n|ip|10.|#000000|missing name\n" +
+        "Missing Pattern|host||#000000|missing pattern\n" +
+        "  Fallback  | weird | 172.16. | #abcdef |  note  \n" +
+        "Valid Host|HOST|PC-|#123456|";
+    c.api.syncGroupEditorFromRaw(normalizedRaw);
+    assert.strictEqual(c.api.serializeGroupEditor(),
+        "Fallback|ip|172.16.|#abcdef|note\nValid Host|host|PC-|#123456|",
+        "raw parsing did not ignore invalid lines, trim fields, or default an invalid type to ip");
+
+    c.api.syncGroupEditorFromRaw(raw);
+    assert.throws(function () { c.context.groupEditorField(0, "note", "bad|note"); }, /\|/,
+        "unescaped pipe in a group field was not validated");
+    c.api.syncGroupEditorFromRaw(raw);
+    assert.throws(function () { c.context.groupEditorField(0, "note", "bad\nnote"); }, / newline|换行/,
+        "unescaped newline in a group field was not validated");
+}
+
+function Fleet_CrossLinksDoNotDispatchUnsavedPolicy() {
+    var c = createConsole();
+    var deviceId = "dev /?#%\\'中";
+    c.server.clients = [fleetClientFixture(deviceId)];
+    c.context.switchTab("fleet");
+    requireFunction(c.context.openFleetEffective, "openFleetEffective");
+    requireFunction(c.context.openFleetAudit, "openFleetAudit");
+    requireFunction(c.context.openFleetCapture, "openFleetCapture");
+    requireFunction(c.context.groupToPolicy, "groupToPolicy");
+    c.api.openFleetDetail(deviceId);
+    c.server.requests.length = 0;
+
+    var previewCalls = 0;
+    var dispatchCalls = 0;
+    var applySavedCalls = 0;
+    c.context.previewEffective = function () { previewCalls++; };
+    c.context.dispatchTargeted = function () { dispatchCalls++; };
+    c.context.groupDispatchGo = function () { dispatchCalls++; };
+    c.context.dispatchPolicy = function () { dispatchCalls++; };
+    c.context.applySavedPolicy = function () { applySavedCalls++; };
+
+    assert.strictEqual(c.context.openFleetEffective(deviceId), true, "effective-policy cross link rejected a cached device");
+    assert.strictEqual(c.elements.effDevice.value, deviceId, "effective-policy device was not prefilled");
+    assert.strictEqual(c.elements.effUser.value, "zhang.san", "effective-policy user was not prefilled");
+    assert.strictEqual(c.elements.effIp.value, "10.20.31.50", "effective-policy IP was not prefilled");
+    assert.ok(c.elements["tab-policy"].className.indexOf("active") >= 0, "effective-policy link did not navigate");
+    assert.ok(c.elements["policy-saved"].className.indexOf("active") >= 0, "effective-policy link missed the saved view");
+    assert.strictEqual(workspaceRequestCount(c, "/api/effective?"), 0, "cross link automatically previewed effective policy");
+
+    assert.strictEqual(c.context.openFleetAudit(deviceId), true, "audit cross link rejected its device");
+    assert.strictEqual(c.elements.auditDevice.value, deviceId, "audit device was not prefilled before navigation");
+    assert.ok(c.elements["tab-audit"].className.indexOf("active") >= 0, "audit link did not navigate");
+    assert.strictEqual(c.context.openFleetCapture(), true, "screenshot cross link did not navigate");
+    assert.ok(c.elements["tab-capture"].className.indexOf("active") >= 0, "capture pane did not activate");
+
+    c.context.groupToPolicy("IP 优先", "ip", "10.0.*");
+    assert.strictEqual(c.elements.tgtScope.value, "ip:10.0.*", "group cross link did not prefill the target scope");
+    assert.ok(c.elements["tab-policy"].className.indexOf("active") >= 0, "group cross link did not navigate");
+    assert.ok(c.elements["policy-saved"].className.indexOf("active") >= 0, "group cross link missed the saved view");
+    assert.strictEqual(previewCalls, 0, "a cross link called previewEffective");
+    assert.strictEqual(dispatchCalls, 0, "a cross link dispatched policy");
+    assert.strictEqual(applySavedCalls, 0, "a cross link applied a saved policy");
+    assert.strictEqual(mutationCount(c.server), 0, "navigation/prefill produced a mutation request");
+}
+
 var TESTS = [
+    { name: "Fleet_DetailInlineDeptUsesExistingEndpoint", run: Fleet_DetailInlineDeptUsesExistingEndpoint },
+    { name: "Fleet_GroupEditorRoundTripPreservesOrderAndScope", run: Fleet_GroupEditorRoundTripPreservesOrderAndScope },
+    { name: "Fleet_CrossLinksDoNotDispatchUnsavedPolicy", run: Fleet_CrossLinksDoNotDispatchUnsavedPolicy },
     { name: "Policy_LibraryTargetedHistoryUseExistingRoutes", run: Policy_LibraryTargetedHistoryUseExistingRoutes },
     { name: "Policy_UnifiedActionsDoNotLeakDirtyFields", run: Policy_UnifiedActionsDoNotLeakDirtyFields },
     { name: "Policy_EditorAndBadgeViewsKeepIndependentDispatch", run: Policy_EditorAndBadgeViewsKeepIndependentDispatch },
