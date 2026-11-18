@@ -64,7 +64,9 @@ function element(tagName, source) {
         innerHTML: "",
         disabled: /\sdisabled(?:\s|>|\/)/.test(source || ""),
         checked: /\schecked(?:\s|>|\/)/.test(source || ""),
+        hidden: /\shidden(?:\s|>|\/)/.test(source || ""),
         style: {},
+        _listeners: {},
         options: [],
         children: [],
         childNodes: [],
@@ -79,6 +81,14 @@ function element(tagName, source) {
     var attrPattern = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*"([^"]*)"/g;
     var attr;
     while ((attr = attrPattern.exec(source || ""))) el.attributes[attr[1]] = attr[2];
+    var inlineStyles = String(el.attributes.style || "").split(";");
+    for (var styleIndex = 0; styleIndex < inlineStyles.length; styleIndex++) {
+        var declaration = inlineStyles[styleIndex].split(":");
+        if (declaration.length >= 2) {
+            var property = declaration.shift().replace(/^\s+|\s+$/g, "");
+            el.style[property] = declaration.join(":").replace(/^\s+|\s+$/g, "");
+        }
+    }
     el.getAttribute = function (name) {
         return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
     };
@@ -104,7 +114,44 @@ function element(tagName, source) {
         child.parentNode = null;
     };
     el.focusCalls = [];
-    el.focus = function () { this.focusCalls.push(Array.prototype.slice.call(arguments)); };
+    el.focus = function () {
+        this.focusCalls.push(Array.prototype.slice.call(arguments));
+        if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    };
+    el.addEventListener = function (name, callback) {
+        if (!this._listeners[name]) this._listeners[name] = [];
+        this._listeners[name].push(callback);
+    };
+    el.removeEventListener = function (name, callback) {
+        var callbacks = this._listeners[name] || [];
+        for (var i = callbacks.length - 1; i >= 0; i--) if (callbacks[i] === callback) callbacks.splice(i, 1);
+    };
+    el.dispatchEvent = function (event) {
+        event = event || {};
+        event.target = event.target || this;
+        event.currentTarget = this;
+        event.defaultPrevented = false;
+        if (!event.preventDefault) event.preventDefault = function () { this.defaultPrevented = true; };
+        if (!event.stopPropagation) event.stopPropagation = function () {};
+        var callback = this["on" + event.type];
+        if (typeof callback === "function") callback.call(this, event);
+        var callbacks = (this._listeners[event.type] || []).slice();
+        for (var i = 0; i < callbacks.length; i++) callbacks[i].call(this, event);
+        return !event.defaultPrevented;
+    };
+    el.getElementsByTagName = function (tagName) {
+        var wanted = String(tagName).toLowerCase();
+        var found = [];
+        function visit(node) {
+            for (var i = 0; i < node.children.length; i++) {
+                var child = node.children[i];
+                if (wanted === "*" || child.tagName.toLowerCase() === wanted) found.push(child);
+                visit(child);
+            }
+        }
+        visit(this);
+        return found;
+    };
     el.select = function () {};
     el.scrollIntoViewCalls = [];
     el.scrollIntoView = function () {
@@ -203,6 +250,8 @@ function fakeServer() {
         groupsRaw: "",
         stats: { totalManaged: 7, onlineGuarded: 5, alerts: 2, policyCompliant: 4 },
         ungrouped: { total: 0, online: 0, lag: 0 },
+        offline: false,
+        failPaths: {},
         requests: [],
         upsert: function (policy) {
             var stored = clone(policy);
@@ -300,6 +349,24 @@ function createConsole(options) {
     var parsed = parseElements();
     var elements = parsed.elements;
     var server = fakeServer();
+    var documentListeners = {};
+    function addDocumentListener(name, callback) {
+        if (!documentListeners[name]) documentListeners[name] = [];
+        documentListeners[name].push(callback);
+    }
+    function removeDocumentListener(name, callback) {
+        var callbacks = documentListeners[name] || [];
+        for (var i = callbacks.length - 1; i >= 0; i--) if (callbacks[i] === callback) callbacks.splice(i, 1);
+    }
+    function emitDocument(name, event) {
+        var callbacks = (documentListeners[name] || []).slice();
+        event = event || { type: name };
+        event.type = name;
+        event.defaultPrevented = false;
+        if (!event.preventDefault) event.preventDefault = function () { this.defaultPrevented = true; };
+        for (var i = 0; i < callbacks.length; i++) callbacks[i](event);
+        return event;
+    }
     var document = {
         hidden: false,
         activeElement: null,
@@ -307,16 +374,20 @@ function createConsole(options) {
         body: element("body", ""),
         getElementById: function (id) { return elements[id] || null; },
         getElementsByTagName: function (tagName) { return parsed.tags[String(tagName).toLowerCase()] || []; },
-        createElement: function (tag) { return element(tag, ""); },
+        createElement: function (tag) { var created = element(tag, ""); created.ownerDocument = document; return created; },
         createTextNode: function (text) {
             return { nodeType: 3, nodeValue: String(text), parentNode: null, previousSibling: null, nextSibling: null };
         },
-        addEventListener: function () {},
-        removeEventListener: function () {},
-        attachEvent: function () {},
-        detachEvent: function () {},
+        addEventListener: addDocumentListener,
+        removeEventListener: removeDocumentListener,
+        attachEvent: function (name, callback) { addDocumentListener(name.replace(/^on/, ""), callback); },
+        detachEvent: function (name, callback) { removeDocumentListener(name.replace(/^on/, ""), callback); },
         execCommand: function () { return false; }
     };
+    document.body.ownerDocument = document;
+    for (var elementId in elements) {
+        if (Object.prototype.hasOwnProperty.call(elements, elementId)) elements[elementId].ownerDocument = document;
+    }
     var storage = {};
     if (options.authenticated) {
         storage.netguard_admin = JSON.stringify({ token: "workspace-test-token", user: "admin" });
@@ -348,6 +419,15 @@ function createConsole(options) {
     function deliverRequest(xhr, body, status) {
         var response = server.respond(xhr.method, xhr.requestPath, body);
         xhr.status = status === undefined ? 200 : status;
+        if (status === undefined && server.offline) xhr.status = 0;
+        if (status === undefined) {
+            for (var failedPath in server.failPaths) {
+                if (Object.prototype.hasOwnProperty.call(server.failPaths, failedPath) &&
+                    server.failPaths[failedPath] && xhr.requestPath.indexOf(failedPath) === 0) {
+                    xhr.status = server.failPaths[failedPath] === true ? 503 : server.failPaths[failedPath];
+                }
+            }
+        }
         xhr.responseText = JSON.stringify(response);
         xhr.readyState = 4;
         if (xhr.onreadystatechange) xhr.onreadystatechange();
@@ -471,6 +551,13 @@ function createConsole(options) {
     if (end < 0) throw new Error("console IIFE terminator was not found");
     script = script.substring(0, end) + exportSource + script.substring(end);
     vm.runInContext(script, context, { filename: "console/index.html" });
+    for (var handlerId in elements) {
+        if (!Object.prototype.hasOwnProperty.call(elements, handlerId)) continue;
+        var handlerSource = elements[handlerId].getAttribute("onkeydown");
+        if (handlerSource) {
+            elements[handlerId].onkeydown = vm.runInContext("(function(event){" + handlerSource + "})", context);
+        }
+    }
     return {
         context: context,
         api: context.__consoleTest,
@@ -478,6 +565,7 @@ function createConsole(options) {
         server: server,
         listeners: listeners,
         emit: emit,
+        emitDocument: emitDocument,
         intervals: intervals,
         flushTimeouts: flushTimeouts,
         flushNextXHR: flushNextXHR,
@@ -1456,7 +1544,7 @@ function ZoomPreview_ReRendersWhileOpacityChanges() {
     var c = createConsole();
     var mask = c.elements.previewZoomMask;
     assert.ok(mask, "missing zoom mask");
-    assert.strictEqual(mask.style.display, undefined, "VM fixture no longer starts with an empty style object");
+    assert.strictEqual(mask.style.display, "none", "VM fixture did not parse the real initially hidden dialog style");
     var zoomCalls = 0;
     var originalZoom = c.context.renderZoomPreview;
     c.context.renderZoomPreview = function () {
@@ -4013,6 +4101,227 @@ function Fleet_GroupRawSavePreservesOriginalText() {
         "table save did not retain preserved raw scaffolding");
 }
 
+function Workspace_LegacyFallbackAndAccessibility() {
+    var withoutComments = HTML.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    var forbidden = [
+        [/var\s*\(\s*--/, "CSS variable"],
+        [/display\s*:\s*(?:inline-)?grid|grid-template/, "CSS grid layout"],
+        [/\bgap\s*:/, "flex/grid gap"],
+        [/display\s*:\s*(?:inline-)?flex/, "flex-dependent layout"],
+        [/oklch\s*\(/i, "oklch color"],
+        [/(?:^|[;{])\s*(?:-webkit-)?mask\s*:/i, "CSS mask"],
+        [/backdrop-filter\s*:/i, "backdrop-filter"],
+        [/position\s*:\s*sticky/i, "sticky-dependent layout"]
+    ];
+    for (var i = 0; i < forbidden.length; i++) {
+        assert.ok(!forbidden[i][0].test(withoutComments), "forbidden " + forbidden[i][1] + " remains in console/index.html");
+    }
+    var scriptWithoutComments = SCRIPT_MATCH[1].replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    assert.ok(!/=>|`|\b(?:const|let)\s+[A-Za-z_$]|\bclass\s+[A-Za-z_$]|\bPromise\s*\(|\bfetch\s*\(/.test(scriptWithoutComments),
+        "the production script contains an ES6+ dependency");
+    assert.ok(!/<(?:script|img|link|iframe|audio|video|source)\b[^>]*(?:src|href)\s*=\s*["']https?:\/\//i.test(HTML),
+        "an external resource dependency remains");
+
+    var boot = /<div\b[^>]*id="bootGate"[^>]*>/i.exec(MARKUP);
+    assert.ok(boot, "bootGate is missing");
+    assert.ok(/background\s*:\s*#0b1220\s*;/i.test(boot[0]), "bootGate lacks a solid-color fallback");
+    assert.ok(/display\s*:\s*table\s*;/i.test(boot[0]), "bootGate centering does not use the legacy table fallback");
+    assert.ok(/@media\s*\([^)]*max-width\s*:/.test(withoutComments), "a narrow-screen media fallback is missing");
+
+    var requiredLabels = ["f_name", "f_dept", "fleetQ", "loginUser"];
+    for (var l = 0; l < requiredLabels.length; l++) {
+        assert.ok(new RegExp('<label\\b[^>]*\\bfor="' + requiredLabels[l] + '"', "i").test(MARKUP),
+            "missing explicit label-for for " + requiredLabels[l]);
+    }
+    assert.ok(/id="workspaceNav"[^>]*role="tablist"/.test(MARKUP), "primary workspace navigation lacks tablist semantics");
+    assert.ok(/id="workspaceStatus"[^>]*role="status"[^>]*aria-live="polite"/.test(MARKUP),
+        "the singleton workspace live status is missing");
+    assert.ok(/id="banner"[^>]*role="alert"/.test(MARKUP), "the error banner is not an alert");
+    assert.ok(/id="policyMsg"[^>]*aria-live="polite"/.test(MARKUP), "save feedback is not announced");
+    assert.ok(/id="previewZoomMask"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="previewZoomTitle"/.test(MARKUP),
+        "zoom preview lacks dialog semantics");
+}
+
+function workspaceKeyboardEvent(key, keyCode) {
+    return {
+        type: "keydown",
+        key: key,
+        keyCode: keyCode,
+        which: keyCode,
+        defaultPrevented: false,
+        preventDefault: function () { this.defaultPrevented = true; },
+        stopPropagation: function () {}
+    };
+}
+
+function workspaceNavButton(c, name) {
+    var buttons = c.context.document.getElementsByTagName("button");
+    for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute("data-tab") === name) return buttons[i];
+    }
+    return null;
+}
+
+function Workspace_ViewportAndKeyboardInteractions() {
+    assert.ok(/<meta\s+name="viewport"\s+content="width=device-width, initial-scale=1"\s*\/?>/i.test(HTML),
+        "viewport must be exactly width=device-width, initial-scale=1");
+    assert.ok(!/position\s*:\s*sticky/i.test(HTML), "narrow-screen behavior depends on sticky positioning");
+
+    var c = createConsole();
+    var overviewButton = workspaceNavButton(c, "overview");
+    assert.ok(overviewButton && typeof overviewButton.onkeydown === "function", "workspace tabs have no keyboard handler");
+    c.context.switchTab("overview");
+    var arrow = workspaceKeyboardEvent("ArrowRight", 39);
+    overviewButton.dispatchEvent(arrow);
+    assert.ok(arrow.defaultPrevented, "workspace ArrowRight did not consume the key");
+    assert.ok(c.elements["tab-policy"].className.indexOf("active") >= 0, "ArrowRight did not activate the next workspace");
+    assert.strictEqual(c.elements["tab-policy"].hidden, false, "active workspace panel remains hidden");
+    assert.strictEqual(c.elements["tab-overview"].hidden, true, "inactive workspace panel is not hidden");
+    assert.strictEqual(workspaceNavButton(c, "policy").getAttribute("aria-selected"), "true");
+    assert.strictEqual(workspaceNavButton(c, "overview").getAttribute("tabindex"), "-1");
+
+    c.context.switchTab("capture");
+    var cap = c.elements["cap-block"];
+    assert.strictEqual(cap.getAttribute("role"), "button", "capture card is not exposed as a button");
+    assert.strictEqual(cap.getAttribute("tabindex"), "0", "capture card is not tab-focusable");
+    var enter = workspaceKeyboardEvent("Enter", 13);
+    cap.dispatchEvent(enter);
+    assert.ok(enter.defaultPrevented, "capture card Enter did not consume the key");
+    assert.strictEqual(cap.getAttribute("aria-pressed"), "true", "capture card Enter did not select the mode");
+    var space = workspaceKeyboardEvent(" ", 32);
+    c.elements["cap-audit"].dispatchEvent(space);
+    assert.ok(space.defaultPrevented, "capture card Space did not consume the key");
+    assert.strictEqual(c.elements["cap-audit"].getAttribute("aria-pressed"), "true", "capture card Space did not select the mode");
+
+    assert.ok(c.elements.previewZoomOpen, "zoom opener is missing");
+    c.elements.previewZoomOpen.focus();
+    c.context.openZoomPreview();
+    assert.strictEqual(c.context.document.activeElement, c.elements.previewZoomClose, "dialog did not move focus to its close control");
+    var last = c.elements.previewZoomCanvas;
+    last.focus();
+    var tab = workspaceKeyboardEvent("Tab", 9);
+    c.emitDocument("keydown", tab);
+    assert.strictEqual(c.context.document.activeElement, c.elements.previewZoomClose, "dialog Tab was not constrained");
+    assert.ok(tab.defaultPrevented, "dialog Tab trap did not consume the key");
+    var escape = workspaceKeyboardEvent("Escape", 27);
+    c.emitDocument("keydown", escape);
+    assert.strictEqual(c.elements.previewZoomMask.style.display, "none", "ESC did not close the dialog");
+    assert.strictEqual(c.context.document.activeElement, c.elements.previewZoomOpen, "ESC did not restore opener focus");
+    assert.ok(escape.defaultPrevented, "dialog ESC did not consume the key");
+}
+
+function Workspace_LoadingEmptyAndErrorStatesNeverInventData() {
+    var loading = createConsole({ deferredXHR: true });
+    loading.context.switchTab("overview");
+    assert.ok(loading.elements.workspaceStatusText, "workspace status text is missing");
+    assert.ok(String(loading.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
+        "loading is not exposed through the live status");
+    assert.strictEqual(String(loading.elements.mTotal.innerHTML), "—", "loading invented a managed-device count");
+
+    var empty = createConsole();
+    empty.server.clients = [];
+    empty.server.stats = { totalManaged: 0, onlineGuarded: 0, alerts: 0, policyCompliant: 0 };
+    empty.context.switchTab("overview");
+    assert.ok(String(empty.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "a successful empty fleet was not identified as empty");
+    assert.strictEqual(String(empty.elements.mTotal.innerHTML), "0", "a real empty metric was replaced by a placeholder");
+
+    var partial = createConsole();
+    partial.server.clients = [{ deviceId: "partial-device", hostname: "PARTIAL-01", status: "online", policySynced: true }];
+    partial.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    partial.server.failPaths["/api/summary"] = 503;
+    partial.context.switchTab("overview");
+    assert.ok(String(partial.elements.workspaceStatusText.innerHTML).indexOf("部分接口失败") >= 0,
+        "a partial response was not identified");
+    assert.strictEqual(String(partial.elements.mTotal.innerHTML), "1", "the successful partial metric was discarded");
+    assert.strictEqual(String(partial.elements.currentShotChip.innerHTML), "—", "failed summary displayed a healthy policy");
+    assert.ok(String(partial.elements.srvText.innerHTML).indexOf("正常") < 0, "failed summary displayed a healthy server");
+
+    partial.server.failPaths = {};
+    partial.context.retryWorkspace();
+    assert.ok(String(partial.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "retry did not return to a truthful loaded state: " + partial.elements.workspaceStatusText.innerHTML);
+    assert.strictEqual(String(partial.elements.currentShotChip.innerHTML), "截图强制水印", "retry did not restore real summary data");
+
+    var offline = createConsole();
+    offline.server.offline = true;
+    offline.context.switchTab("overview");
+    assert.ok(String(offline.elements.workspaceStatusText.innerHTML).indexOf("离线") >= 0,
+        "network failure was not identified as offline");
+    var metrics = ["mTotal", "mOnline", "mAlert", "mCompliant"];
+    for (var i = 0; i < metrics.length; i++) {
+        assert.strictEqual(String(offline.elements[metrics[i]].innerHTML), "—", metrics[i] + " invented data while offline");
+    }
+    assert.strictEqual(String(offline.elements.currentShotChip.innerHTML), "—", "offline displayed a healthy policy");
+
+    var polled = createConsole();
+    polled.server.clients = [{ deviceId: "poll-device", hostname: "POLL-01", status: "online", policySynced: true }];
+    polled.server.stats = { totalManaged: 1, onlineGuarded: 1, alerts: 0, policyCompliant: 1 };
+    polled.server.failPaths["/api/summary"] = 503;
+    polled.context.switchTab("overview");
+    assert.ok(String(polled.elements.workspaceStatusText.innerHTML).indexOf("部分接口失败") >= 0);
+    polled.server.failPaths = {};
+    polled.api.tick();
+    assert.ok(String(polled.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "automatic polling retained a stale partial failure: " + polled.elements.workspaceStatusText.innerHTML);
+
+    var watch = createConsole();
+    watch.server.failPaths["/api/watch/status"] = 503;
+    watch.context.retryWorkspace("deploy");
+    watch.server.failPaths = {};
+    watch.context.refreshWatchStatus();
+    assert.ok(String(watch.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "manual Watch refresh retained a stale failure");
+
+    var watchRetry = createConsole({ deferredXHR: true });
+    watchRetry.context.retryWorkspace("deploy");
+    watchRetry.context.retryWorkspace("deploy");
+    assert.strictEqual(watchRetry.pendingXHRCount(), 1, "Watch retry duplicated the in-flight GET");
+    assert.ok(String(watchRetry.elements.workspaceStatusText.innerHTML).indexOf("正在加载") >= 0,
+        "Watch retry displayed ready before the merged response arrived");
+    watchRetry.flushNextXHR();
+    assert.ok(String(watchRetry.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "Watch retry lost the merged GET waiter and stayed loading");
+
+    var settings = createConsole();
+    settings.server.failPaths["/api/admin/list"] = 503;
+    settings.context.retryWorkspace("settings");
+    settings.server.failPaths = {};
+    settings.context.refreshAdmins();
+    assert.ok(String(settings.elements.workspaceStatusText.innerHTML).indexOf("数据已更新") >= 0,
+        "manual admin refresh retained a stale failure");
+
+    var logs = createConsole();
+    logs.server.failPaths["/api/logs"] = 503;
+    logs.context.switchTab("logs");
+    logs.server.failPaths = {};
+    logs.context.refreshLogs();
+    assert.ok(String(logs.elements.workspaceStatusText.innerHTML).indexOf("暂无数据") >= 0,
+        "manual logs refresh retained a stale failure");
+
+    var routes = [
+        ["policy", "/api/policies"],
+        ["fleet", "/api/clients"],
+        ["audit", "/api/audit/events"],
+        ["capture", "/api/shots?"],
+        ["deploy", "/api/watch/status"],
+        ["settings", "/api/admin/list"]
+    ];
+    for (var r = 0; r < routes.length; r++) {
+        var failed = createConsole();
+        failed.server.failPaths[routes[r][1]] = 503;
+        failed.context.retryWorkspace(routes[r][0]);
+        var status = String(failed.elements.workspaceStatusText.innerHTML);
+        assert.ok(/失败|离线/.test(status), routes[r][0] + " did not expose its failed state: " + status);
+        assert.ok(status.indexOf("数据已更新") < 0, routes[r][0] + " displayed success after failure");
+    }
+    var capture = createConsole();
+    capture.server.failPaths["/api/shots?"] = 503;
+    capture.context.retryWorkspace("capture");
+    assert.strictEqual(String(capture.elements.shotCount.innerHTML), "—", "failed capture stats displayed a simulated count");
+    assert.strictEqual(String(capture.elements.shotSize.innerHTML), "—", "failed capture stats displayed a simulated byte count");
+}
+
 var TESTS = [
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
@@ -4025,6 +4334,9 @@ var TESTS = [
     { name: "Policy_EditorAndBadgeViewsKeepIndependentDispatch", run: Policy_EditorAndBadgeViewsKeepIndependentDispatch },
     { name: "Policy_DualMonitorPreviewRemainsAvailable", run: Policy_DualMonitorPreviewRemainsAvailable },
     { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
+    { name: "Workspace_LegacyFallbackAndAccessibility", run: Workspace_LegacyFallbackAndAccessibility },
+    { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
+    { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },
     { name: "Workspace_ShellRoutesOverviewAndSettings", run: Workspace_ShellRoutesOverviewAndSettings },
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
     { name: "Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh", run: Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh },

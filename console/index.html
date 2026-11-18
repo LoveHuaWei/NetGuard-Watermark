@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
 <meta name="renderer" content="webkit">
-<meta name="viewport" content="width=1280">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NetGuard 水印防泄密管控中心</title>
 <style>
 /* ============================================================
@@ -339,13 +339,67 @@ table.data tr:hover td { background: #f8fbff; }
 .tgt-row textarea { min-height: 64px; }
 .tgt-hint { color: #8a99ad; font-size: 12px; margin: 2px 0 0 140px; }
 .td-sub { color: #8a99ad; font-size: 12px; }
+
+/* ── Task 9: 单一工作区状态、可见焦点与旧内核窄屏回退 ── */
+.workspace-status { margin: 0 0 16px; padding: 10px 14px; border: 1px solid #c4d0de; border-radius: 8px; background: #f5f8fc; color: #41546b; font-size: 13px; line-height: 32px; }
+.workspace-status-loading { border-color: #c3d7fb; background: #f2f7ff; color: #2c4a86; }
+.workspace-status-ready { border-color: #bfe8d4; background: #f0faf5; color: #16714a; }
+.workspace-status-empty { border-color: #d9e2ec; background: #f7f9fc; color: #607188; }
+.workspace-status-error, .workspace-status-offline, .workspace-status-partial { border-color: #e3b7b7; background: #fdf3f3; color: #93383d; }
+#workspaceStatusRetry { float: right; margin-left: 12px; }
+.visually-hidden { position: absolute; left: -10000px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+.tab-btn:focus, .pn-btn:focus, .btn:focus, .cap-card:focus, .card-title:focus, .rich-swatch:focus, .rich-grid-cell:focus {
+  outline: 2px solid #2456e6; outline-offset: 2px;
+}
+.card-title[role="button"] { -webkit-user-select: none; user-select: none; }
+.cap-card[aria-pressed="true"] { border-color: #2456e6; }
+.form-grid .form-item { width: 48%; }
+
+@media (max-width: 900px) {
+  .topbar { height: auto; min-height: 64px; padding: 0 12px; }
+  .topbar-inner { height: auto; min-height: 64px; }
+  .brand { float: none; }
+  .top-status { float: none; margin: 6px 0; text-align: left; }
+  .content { padding: 12px 10px 36px; }
+  .tabs { float: none; width: 100%; margin: 0 0 12px; }
+  .tabs-inner { padding: 4px; font-size: 0; }
+  .tab-btn { display: inline-block; *display: inline; zoom: 1; width: auto; margin: 2px 4px 2px 0; padding: 8px 10px; font-size: 13px; }
+  .workspace-main { margin-left: 0; min-width: 0; }
+  .card { padding: 16px 14px; }
+  .metrics { font-size: 0; }
+  .metric-box { width: 47%; min-width: 0; margin: 0 6px 10px 0; padding: 14px; }
+  .form-item, .form-item.wide, .form-grid .form-item, .outline-dependents .outline-control, .cap-card {
+    display: block; width: auto; min-width: 0; margin-left: 0; margin-right: 0; padding-left: 0; padding-right: 0;
+  }
+  .cap-card { margin-bottom: 12px; padding: 15px; }
+  .dual-preview-controls, .dual-monitor-grid, .readability-preview-grid, .fleet-toolbar, .tgt-row { display: block; border-spacing: 0; margin-left: 0; }
+  .dual-preview-control, .dual-monitor, .readability-preview-scene, .fleet-toolbar .ft-cell, .tgt-row .tr-label, .tgt-row .tr-field {
+    display: block; width: auto; min-width: 0; margin: 0 0 8px; white-space: normal;
+  }
+  .fleet-toolbar input[type="text"], .fleet-toolbar select { min-width: 0; }
+  .tgt-hint { margin-left: 0; }
+  .table-wrap { max-width: 100%; overflow-x: auto; }
+  table.data { min-width: 560px; }
+  .action-bar .btn { margin: 0 8px 8px 0; }
+  #workspaceStatusRetry { float: none; display: block; margin: 4px 0 0; }
+}
+@media (max-width: 480px) {
+  .brand-title { font-size: 15px; }
+  .brand-sub { font-size: 11px; }
+  .metric-box { display: block; width: auto; margin-right: 0; }
+  .form-item { min-width: 0; }
+  .outline-dependents .outline-color-input { width: 100px; }
+  .bp-badge { right: 24px; }
+}
 </style>
 </head>
 <body>
-<div id="bootGate" style="position:fixed;left:0;top:0;width:100%;height:100%;z-index:10000;background:linear-gradient(160deg,#0b1220,#122a52);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#e6edf7;font-family:'Microsoft YaHei','Segoe UI',Arial,sans-serif;">
-  <div style="width:54px;height:54px;border-radius:16px;background:linear-gradient(145deg,#3b6cff,#1d43c9);display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:800;box-shadow:0 12px 30px rgba(36,86,230,.45);">N</div>
+<div id="bootGate" style="position:fixed;left:0;top:0;width:100%;height:100%;z-index:10000;background:#0b1220;display:table;text-align:center;color:#e6edf7;font-family:'Microsoft YaHei','Segoe UI',Arial,sans-serif;">
+  <div class="boot-cell" style="display:table-cell;vertical-align:middle;text-align:center;">
+  <div style="width:54px;height:54px;line-height:54px;margin:0 auto;border-radius:16px;background:#2456e6;display:inline-block;font-size:28px;font-weight:800;box-shadow:0 12px 30px rgba(36,86,230,.45);">N</div>
   <div style="font-size:20px;font-weight:700;letter-spacing:1px;margin-top:14px;">NetGuard</div>
   <div style="font-size:12px;color:#8fa6c8;margin-top:7px;">正在验证登录…</div>
+  </div>
 </div>
 
 <div class="topbar">
@@ -376,23 +430,27 @@ table.data tr:hover td { background: #f8fbff; }
 </div>
 
 <div class="content">
-  <div class="tabs" id="workspaceNav">
+  <div class="tabs" id="workspaceNav" role="tablist" aria-label="主工作区">
     <div class="tabs-inner">
-      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">安全概览</button>
-      <button class="tab-btn" data-tab="policy" onclick="switchTab('policy')">策略管理</button>
-      <button class="tab-btn" data-tab="fleet" onclick="switchTab('fleet')">终端与分组</button>
-      <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">审计与日志</button>
-      <button class="tab-btn" data-tab="capture" onclick="switchTab('capture')">截图与存证</button>
-      <button class="tab-btn" data-tab="deploy" onclick="switchTab('deploy')">部署与 Watch</button>
-      <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">管理员设置</button>
+      <button id="overview-tab" class="tab-btn active" data-tab="overview" role="tab" aria-controls="tab-overview" aria-selected="true" tabindex="0" onclick="switchTab('overview')" onkeydown="return workspaceNavKey(event,'overview')">安全概览</button>
+      <button id="policy-tab" class="tab-btn" data-tab="policy" role="tab" aria-controls="tab-policy" aria-selected="false" tabindex="-1" onclick="switchTab('policy')" onkeydown="return workspaceNavKey(event,'policy')">策略管理</button>
+      <button id="fleet-tab" class="tab-btn" data-tab="fleet" role="tab" aria-controls="tab-fleet" aria-selected="false" tabindex="-1" onclick="switchTab('fleet')" onkeydown="return workspaceNavKey(event,'fleet')">终端与分组</button>
+      <button id="audit-tab" class="tab-btn" data-tab="audit" role="tab" aria-controls="tab-audit" aria-selected="false" tabindex="-1" onclick="switchTab('audit')" onkeydown="return workspaceNavKey(event,'audit')">审计与日志</button>
+      <button id="capture-tab" class="tab-btn" data-tab="capture" role="tab" aria-controls="tab-capture" aria-selected="false" tabindex="-1" onclick="switchTab('capture')" onkeydown="return workspaceNavKey(event,'capture')">截图与存证</button>
+      <button id="deploy-tab" class="tab-btn" data-tab="deploy" role="tab" aria-controls="tab-deploy" aria-selected="false" tabindex="-1" onclick="switchTab('deploy')" onkeydown="return workspaceNavKey(event,'deploy')">部署与 Watch</button>
+      <button id="settings-tab" class="tab-btn" data-tab="settings" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" onclick="switchTab('settings')" onkeydown="return workspaceNavKey(event,'settings')">管理员设置</button>
     </div>
   </div>
 
   <div class="workspace-main">
-  <div id="banner" class="err"></div>
+  <div id="banner" class="err" role="alert" aria-live="assertive"></div>
+  <div id="workspaceStatus" class="workspace-status workspace-status-loading" role="status" aria-live="polite" aria-atomic="true">
+    <button type="button" class="btn btn-sm" id="workspaceStatusRetry" onclick="retryWorkspace()">重试</button>
+    <span id="workspaceStatusText">正在加载安全概览…</span>
+  </div>
 
   <!-- ============ 概览：仅展示已加载的真实接口数据 ============ -->
-  <section id="tab-overview" class="tab-pane active">
+  <section id="tab-overview" class="tab-pane active" role="tabpanel" aria-labelledby="overview-tab" aria-hidden="false">
     <div class="metrics">
       <div class="metric-box"><div class="metric-num blue" id="mTotal">—</div><div class="metric-label">纳管终端</div></div>
       <div class="metric-box"><div class="metric-num green" id="mOnline">—</div><div class="metric-label">在线守护中</div></div>
@@ -410,7 +468,7 @@ table.data tr:hover td { background: #f8fbff; }
   </section>
 
   <!-- ============ 策略中心 ============ -->
-  <section id="tab-policy" class="tab-pane">
+  <section id="tab-policy" class="tab-pane" role="tabpanel" aria-labelledby="policy-tab" aria-hidden="true" hidden>
     <!-- v3.0 策略中心分区快捷导航: 点击跳到对应卡片(跨页签自动切换)并短暂高亮 -->
     <div class="policy-nav" id="policyNav">
       <span class="pn-label">快捷导航</span>
@@ -427,14 +485,14 @@ table.data tr:hover td { background: #f8fbff; }
       <button class="btn btn-primary" onclick="dispatchPolicy()">保存并全网下发</button>
       <button class="btn" onclick="savePolicyOnly()">仅保存 (不下发)</button>
       <button class="btn" onclick="reloadFromServer()">撤销修改 (重读服务器)</button>
-      <span class="save-msg" id="policyMsg"></span>
+      <span class="save-msg" id="policyMsg" aria-live="polite"></span>
     </div>
     <div class="policy-nav policy-view-nav" id="policyViewNav" role="tablist" aria-label="策略内部视图">
       <span class="pn-label">策略视图</span>
-      <button type="button" id="policy-style-tab" class="pn-btn policy-view-btn active" data-policy-view="style" role="tab" aria-controls="policy-style" aria-selected="true" onclick="switchPolicyView('style')">平铺水印与预览</button>
-      <button type="button" id="policy-badge-tab" class="pn-btn policy-view-btn" data-policy-view="badge" role="tab" aria-controls="policy-badge" aria-selected="false" onclick="switchPolicyView('badge')">独立标语</button>
-      <button type="button" id="policy-saved-tab" class="pn-btn policy-view-btn" data-policy-view="saved" role="tab" aria-controls="policy-saved" aria-selected="false" onclick="switchPolicyView('saved')">策略库 / 定向 / 有效策略</button>
-      <button type="button" id="policy-history-tab" class="pn-btn policy-view-btn" data-policy-view="history" role="tab" aria-controls="policy-history" aria-selected="false" onclick="switchPolicyView('history')">变更历史</button>
+      <button type="button" id="policy-style-tab" class="pn-btn policy-view-btn active" data-policy-view="style" role="tab" aria-controls="policy-style" aria-selected="true" tabindex="0" onclick="switchPolicyView('style')" onkeydown="return policyViewKey(event,'style')">平铺水印与预览</button>
+      <button type="button" id="policy-badge-tab" class="pn-btn policy-view-btn" data-policy-view="badge" role="tab" aria-controls="policy-badge" aria-selected="false" tabindex="-1" onclick="switchPolicyView('badge')" onkeydown="return policyViewKey(event,'badge')">独立标语</button>
+      <button type="button" id="policy-saved-tab" class="pn-btn policy-view-btn" data-policy-view="saved" role="tab" aria-controls="policy-saved" aria-selected="false" tabindex="-1" onclick="switchPolicyView('saved')" onkeydown="return policyViewKey(event,'saved')">策略库 / 定向 / 有效策略</button>
+      <button type="button" id="policy-history-tab" class="pn-btn policy-view-btn" data-policy-view="history" role="tab" aria-controls="policy-history" aria-selected="false" tabindex="-1" onclick="switchPolicyView('history')" onkeydown="return policyViewKey(event,'history')">变更历史</button>
     </div>
     <div id="policy-style" class="policy-view active" role="tabpanel" aria-labelledby="policy-style-tab" aria-hidden="false">
     <div class="card" id="card-basic">
@@ -442,15 +500,15 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="card-desc">水印文字实时显示在每台终端的屏幕最顶层，任何截屏 / 拍照都会带上这些信息，用于泄漏溯源定责。</div>
       <div class="form-row">
         <div class="form-item">
-          <label>策略名称 <span class="hint">保存到策略列表的显示名</span></label>
+          <label for="f_name">策略名称 <span class="hint">保存到策略列表的显示名</span></label>
           <input type="text" id="f_name" value="默认企业策略">
         </div>
         <div class="form-item">
-          <label>所属部门</label>
+          <label for="f_dept">所属部门</label>
           <input type="text" id="f_dept" value="核心业务研发部">
         </div>
         <div class="form-item wide">
-          <label>水印文字模板 <span class="hint">邮件式所见即所得编辑，支持富文本、表格与变量</span></label>
+          <label id="f_template_label" for="f_template">水印文字模板 <span class="hint">邮件式所见即所得编辑，支持富文本、表格与变量</span></label>
           <div class="rich-toolbar" id="templateToolbar" onmousedown="rememberTemplateSelection()">
             <div class="rich-toolbar-row">
               <button type="button" class="btn btn-sm" title="撤销" onclick="templateCommand('undo')">撤销</button>
@@ -536,7 +594,7 @@ table.data tr:hover td { background: #f8fbff; }
               <button type="button" class="btn btn-sm" title="清除当前单元格背景色" onclick="clearTemplateCellBackground()" disabled>清除背景</button>
             </div>
           </div>
-          <div id="templateEditor" contenteditable="true" oninput="templateEditorChanged()" onpaste="return templateEditorPaste(event)" onmouseup="rememberTemplateSelection();updateTemplateTableTools()" onkeyup="rememberTemplateSelection();updateTemplateTableTools()">{username} | {empId} | {dept} | {ip} | {time}</div>
+          <div id="templateEditor" contenteditable="true" role="textbox" aria-multiline="true" aria-labelledby="f_template_label" oninput="templateEditorChanged()" onpaste="return templateEditorPaste(event)" onmouseup="rememberTemplateSelection();updateTemplateTableTools()" onkeyup="rememberTemplateSelection();updateTemplateTableTools()">{username} | {empId} | {dept} | {ip} | {time}</div>
           <textarea id="f_template" maxlength="4000" readonly style="display:none;" oninput="renderPreview()">{username} | {empId} | {dept} | {ip} | {time}</textarea>
           <div id="templateOldBrowserHint" class="hint" style="display:none;margin:4px 0 0;color:#b9770e;">当前浏览器过旧，请用奇安信/Chrome/Edge 管理控制台</div>
           <div class="hint" style="margin:4px 0 0;">编辑器内字号/颜色为最终值；全局字号/颜色作用于未单独设置样式的文字。块行距与平铺整体行距独立；序列化后 ≤4000 字。</div>
@@ -645,10 +703,10 @@ table.data tr:hover td { background: #f8fbff; }
         </div>
         <div class="form-item">
           <label>颜色</label>
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-            <input type="color" id="f_colorPicker" value="#788291" title="点击选色（也可用下方预设色板）" style="width:46px;height:34px;padding:2px;cursor:pointer;border:1px solid #cfd8dc;border-radius:6px;background:#fff;" oninput="onColorPicked()">
-            <span id="colorSwatches" style="display:inline-flex;gap:4px;"></span>
-            <input type="text" id="f_colorRgb" value="120,130,145" style="width:104px;" title="RGB 文本（与取色器双向同步，可手输精确值）" oninput="onStyleChange()" onblur="normalizeColorRgbInput()">
+          <div style="display:block;white-space:nowrap;">
+            <input type="color" id="f_colorPicker" value="#788291" title="点击选色（也可用下方预设色板）" style="width:46px;height:34px;padding:2px;cursor:pointer;border:1px solid #cfd8dc;border-radius:6px;background:#fff;vertical-align:middle;" oninput="onColorPicked()">
+            <span id="colorSwatches" style="display:inline-block;vertical-align:middle;margin:0 4px;"></span>
+            <input type="text" id="f_colorRgb" value="120,130,145" style="width:104px;vertical-align:middle;" title="RGB 文本（与取色器双向同步，可手输精确值）" oninput="onStyleChange()" onblur="normalizeColorRgbInput()">
           </div>
         </div>
         <div class="form-item">
@@ -747,7 +805,7 @@ table.data tr:hover td { background: #f8fbff; }
           <div class="dual-monitor-state"><span id="previewBucketLabel2">bucket 2</span> · <span id="previewSourceLabel2">last-known-good</span></div>
         </div>
       </div></div>
-      <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
+      <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" id="previewZoomOpen" style="float:right;margin-left:12px;" onclick="openZoomPreview(this)">🔍 放大预览</button></div>
       <div class="preview-deterministic-note" id="previewDeterministicNote">确定性策略可视化：仅使用固定模拟样本，不读取真实浏览器屏幕像素；不声称与客户端 GDI+ 像素完全一致。</div>
       <div class="readability-preview-title">黑白蓝可读性预览 · 当前候选样式</div>
       <div class="readability-preview-grid">
@@ -768,7 +826,7 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
     </div>
 
-    <div id="policy-badge" class="policy-view" role="tabpanel" aria-labelledby="policy-badge-tab" aria-hidden="true">
+    <div id="policy-badge" class="policy-view" role="tabpanel" aria-labelledby="policy-badge-tab" aria-hidden="true" hidden>
     <div class="card" id="badgeCard">
       <div class="card-title">右上角标语 · 独立模块 <span class="chip chip-watermark" style="margin-left:8px;">与平铺水印互不干扰</span></div>
       <div class="card-desc">屏幕右上角常驻一条威慑标语，默认右侧留白 120px 避开系统关闭按钮。平铺水印会在标语区域自动让位，二者互不遮挡；本模块的开关与样式不影响平铺水印的任何参数。</div>
@@ -847,12 +905,12 @@ table.data tr:hover td { background: #f8fbff; }
       <div class="action-bar" style="margin-top:14px;">
         <button class="btn btn-primary" onclick="dispatchBadgePolicy()">保存并下发标语</button>
         <button class="btn" id="badgeToggleBtn" onclick="toggleBadge()">关闭右上角标语</button>
-        <span class="save-msg" id="badgeMsg"></span>
+        <span class="save-msg" aria-live="polite" id="badgeMsg"></span>
       </div>
     </div>
     </div>
 
-    <div id="policy-saved" class="policy-view" role="tabpanel" aria-labelledby="policy-saved-tab" aria-hidden="true">
+    <div id="policy-saved" class="policy-view" role="tabpanel" aria-labelledby="policy-saved-tab" aria-hidden="true" hidden>
     <div class="card" id="card-saved">
       <div class="card-title">已保存策略</div>
       <div class="card-desc">「载入」只把策略填入上方编辑器，需再点"保存并全网下发"才生效；「载入并下发」会立即载入并全网下发。
@@ -907,7 +965,7 @@ table.data tr:hover td { background: #f8fbff; }
           <div class="tr-label"></div>
           <div class="tr-field">
             <button class="btn btn-primary" onclick="dispatchTargeted()">定向下发</button>
-            <span class="save-msg" id="tgtMsg"></span>
+            <span class="save-msg" aria-live="polite" id="tgtMsg"></span>
           </div>
         </div>
       </div>
@@ -925,13 +983,13 @@ table.data tr:hover td { background: #f8fbff; }
         <div class="form-item"><label>计算机名 / deviceId</label><input id="effDevice" placeholder="如 PC-FIN-01"></div>
         <div class="form-item"><label>用户名</label><input id="effUser" placeholder="如 zhangsan"></div>
         <div class="form-item"><label>IP</label><input id="effIp" placeholder="如 10.20.31.50"></div>
-        <div class="form-item" style="display:flex;align-items:flex-end;"><button class="btn btn-primary" onclick="previewEffective()">预览</button></div>
+        <div class="form-item" style="padding-top:26px;"><button class="btn btn-primary" onclick="previewEffective()">预览</button></div>
       </div>
       <div id="effResult" style="margin-top:12px;"></div>
     </div>
     </div>
 
-    <div id="policy-history" class="policy-view" role="tabpanel" aria-labelledby="policy-history-tab" aria-hidden="true">
+    <div id="policy-history" class="policy-view" role="tabpanel" aria-labelledby="policy-history-tab" aria-hidden="true" hidden>
     <div class="card" id="card-history">
       <div class="card-title">策略变更历史 <span class="chip chip-evt-blue">v2.26</span></div>
       <div class="card-desc">记录每次全网/定向策略变更的操作人、时间、版本；可一键回滚到历史版本（回滚会生成一个新版本并重新下发）。</div>
@@ -941,18 +999,18 @@ table.data tr:hover td { background: #f8fbff; }
           <tbody id="policyHistoryBody"><tr class="empty-row"><td colspan="7">加载中…</td></tr></tbody>
         </table>
       </div>
-      <div class="action-bar"><button class="btn" onclick="loadPolicyHistory()">刷新历史</button><span class="save-msg" id="historyMsg"></span></div>
+      <div class="action-bar"><button class="btn" onclick="loadPolicyHistory()">刷新历史</button><span class="save-msg" aria-live="polite" id="historyMsg"></span></div>
     </div>
     </div>
   </section>
 
   <!-- ============ 截图管控 ============ -->
-  <section id="tab-capture" class="tab-pane">
+  <section id="tab-capture" class="tab-pane" role="tabpanel" aria-labelledby="capture-tab" aria-hidden="true" hidden>
     <div class="card" id="card-shotctrl">
       <div class="card-title">选择管控模式</div>
       <div class="card-desc">四种模式覆盖"从完全放开到完全禁止"的全部管控强度，可随时热切换，无需重启终端。</div>
       <div class="cap-row">
-        <div class="cap-card" id="cap-block" onclick="selectShot('block')">
+        <div class="cap-card" id="cap-block" role="button" tabindex="0" aria-pressed="false" onclick="selectShot('block')" onkeydown="return shotCardKey(event,'block')">
           <div class="cap-head">
             <span class="cap-name">① 完全禁止截图</span>
             <span class="cap-tag" style="background:#fdeaea;color:#d64545;">最严格</span>
@@ -965,7 +1023,7 @@ table.data tr:hover td { background: #f8fbff; }
             <li>硬件级 WDA 保护：绕过热键的抓屏 (GDI/DXGI) 输出纯黑画面</li>
           </ul>
         </div>
-        <div class="cap-card" id="cap-audit" onclick="selectShot('audit')">
+        <div class="cap-card" id="cap-audit" role="button" tabindex="0" aria-pressed="false" onclick="selectShot('audit')" onkeydown="return shotCardKey(event,'audit')">
           <div class="cap-head">
             <span class="cap-name">② 允许截图 + 审计上报</span>
             <span class="cap-tag" style="background:#e8f0fe;color:#2456e6;">默认</span>
@@ -979,7 +1037,7 @@ table.data tr:hover td { background: #f8fbff; }
             <li>v2.21: 存证压缩+加密落盘 (GZip+AES)，容量配额 <code>shot_vault_max_mb</code> (默认 512MB) 与保留期 <code>shot_vault_days</code> (默认 90 天) 双策略自动清理，超期/超量从最旧开始删</li>
           </ul>
         </div>
-        <div class="cap-card" id="cap-watermark" onclick="selectShot('watermark')">
+        <div class="cap-card" id="cap-watermark" role="button" tabindex="0" aria-pressed="false" onclick="selectShot('watermark')" onkeydown="return shotCardKey(event,'watermark')">
           <div class="cap-head">
             <span class="cap-name">③ 截图强制水印 (推荐)</span>
             <span class="cap-tag" style="background:#eefaf2;color:#0f9960;">推荐</span>
@@ -990,7 +1048,7 @@ table.data tr:hover td { background: #f8fbff; }
             <li>不拦截热键、不清理剪贴板、不干预任何截屏工具</li>
           </ul>
         </div>
-        <div class="cap-card" id="cap-allow" onclick="selectShot('allow')">
+        <div class="cap-card" id="cap-allow" role="button" tabindex="0" aria-pressed="false" onclick="selectShot('allow')" onkeydown="return shotCardKey(event,'allow')">
           <div class="cap-head">
             <span class="cap-name">④ 完全放开</span>
             <span class="cap-tag" style="background:#eef2f7;color:#8798ad;">不干预</span>
@@ -1003,20 +1061,20 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
       <div class="clear"></div>
       <div id="shotTargetHint" style="display:none;margin-top:14px;padding:10px 12px;border-radius:8px;background:#fff8e6;border:1px solid #f0d58a;color:#8a5a00;font-size:13px;line-height:1.7;"></div>
-      <div class="action-bar" style="align-items:center; gap:10px;">
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#4a5a70;">
+      <div class="action-bar">
+        <label for="shotApplyTargeted" style="display:inline-block;font-size:13px;color:#4a5a70;">
           <input type="checkbox" id="shotApplyTargeted" checked> 同时覆盖所有定向策略的截图模式
         </label>
         <button class="btn btn-primary" onclick="dispatchScreenshotPolicy()">保存并全网下发</button>
-        <span class="save-msg" id="shotMsg"></span>
+        <span class="save-msg" aria-live="polite" id="shotMsg"></span>
       </div>
     </div>
 
     <div class="card" id="card-vault">
       <div class="card-title">截图存证与取回策略</div>
       <div class="card-desc">随策略一起下发，终端 ≤6 秒生效。自动同步默认关闭，避免默认集中传输屏幕内容并占用全网带宽/服务器空间；关闭自动同步不影响终端本地加密存证或管理员按需一键取回。启用时保持「shot_vault」开启，将「截图自动同步到服务端」设为开启，再点下方「保存存证策略并全网下发」。</div>
-      <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-        <span>🗄️ 截图存证：<b id="shotCount">0</b> 张 · 合计 <b id="shotSize">0 B</b> · 最新 <b id="shotLatest">—</b></span>
+      <div id="shotBanner" style="margin:10px 0;padding:10px 14px;border:1px solid #d5e6d9;background:#f3fbf5;border-radius:8px;font-size:13px;color:#1e7e34;display:block;line-height:2.4;">
+        <span>🗄️ 截图存证：<b id="shotCount">—</b> 张 · 合计 <b id="shotSize">—</b> · 最新 <b id="shotLatest">—</b></span>
         <span style="color:#5b7a63;">自动同步默认关闭；开启后受控上传至服务端，按终端/IP/类别检索，管理员按需预览原图</span>
         <button class="btn" id="shotOnlyBtn" onclick="showShotsOnly()">只看存证</button>
         <button class="btn" onclick="exportShotsHint()">取证导出方法</button>
@@ -1045,13 +1103,13 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
       <div class="action-bar">
         <button class="btn btn-primary" onclick="dispatchVaultPolicy()">保存存证策略并全网下发</button>
-        <span class="save-msg" id="shotMsg2"></span>
+        <span class="save-msg" aria-live="polite" id="shotMsg2"></span>
       </div>
     </div>
   </section>
 
   <!-- ============ 终端管理 ============ -->
-  <section id="tab-fleet" class="tab-pane">
+  <section id="tab-fleet" class="tab-pane" role="tabpanel" aria-labelledby="fleet-tab" aria-hidden="true" hidden>
     <div class="card" id="card-fleet">
       <div class="card-title">终端列表 <span class="chip chip-evt-blue">v2.21 分组</span></div>
       <div class="card-desc">每 5 秒自动刷新；"策略版本"列展示终端已应用的版本，与其应得版本不一致即为滞后 (橙色)。
@@ -1062,7 +1120,7 @@ table.data tr:hover td { background: #f8fbff; }
         <select id="gdPolicy" style="min-width:260px;"></select>
         <button class="btn btn-primary" onclick="groupDispatchGo()">立即下发到该组</button>
         <button class="btn" onclick="groupDispatchClose()">取消</button>
-        <span class="save-msg" id="gdMsg"></span>
+        <span class="save-msg" aria-live="polite" id="gdMsg"></span>
         <div style="font-size:12px;color:#8798ad;margin-top:6px;">
           下发范围（写入定向策略）：<code id="gdScope"></code>　—— 该组终端在下一心跳（≤6 秒）统一切换到这条策略；
           组内个别终端仍可用更精确的定向策略单独覆盖。
@@ -1070,6 +1128,7 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
       <div class="fleet-toolbar">
         <div class="ft-cell ft-search">
+          <label class="visually-hidden" for="fleetQ">搜索终端、用户、IP、工号、部门或分组</label>
           <input type="text" id="fleetQ" placeholder="🔍 搜索: 终端名 / 用户 / IP / 工号 / 部门 / 分组…" oninput="fleetFilterChanged()">
         </div>
         <div class="ft-cell">
@@ -1121,11 +1180,11 @@ table.data tr:hover td { background: #f8fbff; }
             <label>部门标签（最多 32 字）</label>
             <input type="text" id="fleetDetailDept" maxlength="32" oninput="fleetDeptChanged()">
           </div>
-          <div class="form-item" style="display:flex;align-items:flex-end;">
+          <div class="form-item" style="padding-top:26px;">
             <button type="button" class="btn btn-primary" onclick="saveFleetDept()">保存部门</button>
           </div>
         </div>
-        <span class="save-msg" id="fleetDetailMsg"></span>
+        <span class="save-msg" aria-live="polite" id="fleetDetailMsg"></span>
         <div style="margin-top:8px;">
           <button type="button" class="btn" onclick="openFleetEffective()">查看有效策略</button>
           <button type="button" class="btn" onclick="openFleetAudit()">查询该终端审计</button>
@@ -1151,21 +1210,21 @@ table.data tr:hover td { background: #f8fbff; }
         placeholder="信息中心|ip|175.16.|#2456e6|&#10;保密部门|ip|17.15.|#c0392b|涉密部门&#10;财务部|host|PC-FIN-|#b9770e|"></textarea>
       <div style="margin-top:8px;">
         <button class="btn btn-primary" onclick="saveGroups()">保存分组定义</button>
-        <span class="save-msg" id="grpMsg"></span>
+        <span class="save-msg" aria-live="polite" id="grpMsg"></span>
         <span style="color:#8798ad;font-size:12px;margin-left:10px;">保存后立即按新分组重新归类（终端无需重启）</span>
       </div>
     </div>
   </section>
 
   <!-- ============ 审计日志 ============ -->
-  <section id="tab-audit" class="tab-pane">
+  <section id="tab-audit" class="tab-pane" role="tabpanel" aria-labelledby="audit-tab" aria-hidden="true" hidden>
     <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
       <span class="pn-label">审计与日志</span>
-      <button type="button" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" onclick="switchAuditView('events')">审计事件</button>
-      <button type="button" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" onclick="switchAuditView('client')">客户端错误</button>
-      <button type="button" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" onclick="switchAuditView('logs')">服务端日志</button>
+      <button type="button" id="audit-events-tab" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" tabindex="0" onclick="switchAuditView('events')" onkeydown="return auditViewKey(event,'events')">审计事件</button>
+      <button type="button" id="audit-client-tab" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" tabindex="-1" onclick="switchAuditView('client')" onkeydown="return auditViewKey(event,'client')">客户端错误</button>
+      <button type="button" id="audit-logs-tab" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" tabindex="-1" onclick="switchAuditView('logs')" onkeydown="return auditViewKey(event,'logs')">服务端日志</button>
     </div>
-    <div id="audit-events" class="audit-view active" role="tabpanel" aria-hidden="false">
+    <div id="audit-events" class="audit-view active" role="tabpanel" aria-labelledby="audit-events-tab" aria-hidden="false">
     <div class="card" id="card-audit">
       <div class="card-title">截图 / 防篡改审计事件</div>
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
@@ -1251,7 +1310,7 @@ table.data tr:hover td { background: #f8fbff; }
     </div>
 
     <!-- FIX-B 2.3: 客户端自检/错误上报卡片 -->
-    <div id="audit-client" class="audit-view" role="tabpanel" aria-hidden="true">
+    <div id="audit-client" class="audit-view" role="tabpanel" aria-labelledby="audit-client-tab" aria-hidden="true" hidden>
     <div class="card" id="clientErrCard">
       <div class="card-title">客户端自检与错误上报 <span class="chip chip-evt-blue">v2.26 新增</span></div>
       <div class="card-desc">终端 Guard 每 60 秒自检一次并上报错误与健康信息（不新增进程）。本卡片展示最近 200 条客户端错误，仅在客户端错误子视图激活且页面可见时每 30 秒刷新；完整事件流可在「审计事件」子视图按「事件: 客户端错误」筛选查看。</div>
@@ -1259,7 +1318,7 @@ table.data tr:hover td { background: #f8fbff; }
       <div style="margin:0 0 10px 0;">
         <button class="btn" onclick="refreshClientErrors()">刷新客户端错误</button>
         <button class="btn" onclick="showClientErrorsOnly()">只看客户端错误</button>
-        <span class="save-msg" id="clientErrMsg"></span>
+        <span class="save-msg" aria-live="polite" id="clientErrMsg"></span>
       </div>
       <div class="table-wrap">
         <table class="data" id="clientErrTable">
@@ -1274,7 +1333,7 @@ table.data tr:hover td { background: #f8fbff; }
   </section>
 
   <!-- ============ 部署与安全 ============ -->
-  <section id="tab-deploy" class="tab-pane">
+  <section id="tab-deploy" class="tab-pane" role="tabpanel" aria-labelledby="deploy-tab" aria-hidden="true" hidden>
     <div class="card" id="card-deploy">
       <div class="card-title">服务端部署 (Windows)</div>
       <ol class="steps">
@@ -1342,12 +1401,12 @@ table.data tr:hover td { background: #f8fbff; }
   </section>
 
   <!-- ============ 运行日志 (v2.27 新增) ============ -->
-  <section id="tab-logs" class="tab-pane">
+  <section id="tab-logs" class="tab-pane" role="tabpanel" aria-labelledby="audit-tab logs-logs-tab" aria-hidden="true" hidden>
     <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
       <span class="pn-label">审计与日志</span>
-      <button type="button" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" onclick="switchAuditView('events')">审计事件</button>
-      <button type="button" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" onclick="switchAuditView('client')">客户端错误</button>
-      <button type="button" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" onclick="switchAuditView('logs')">服务端日志</button>
+      <button type="button" id="logs-events-tab" class="pn-btn audit-view-btn" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="false" tabindex="-1" onclick="switchAuditView('events')" onkeydown="return auditViewKey(event,'events')">审计事件</button>
+      <button type="button" id="logs-client-tab" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" tabindex="-1" onclick="switchAuditView('client')" onkeydown="return auditViewKey(event,'client')">客户端错误</button>
+      <button type="button" id="logs-logs-tab" class="pn-btn audit-view-btn active" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="true" tabindex="0" onclick="switchAuditView('logs')" onkeydown="return auditViewKey(event,'logs')">服务端日志</button>
     </div>
     <div class="card" id="card-logs">
       <div class="card-title">服务端运行日志 <span class="chip chip-evt-blue">v2.27 新增</span></div>
@@ -1405,7 +1464,7 @@ table.data tr:hover td { background: #f8fbff; }
           <span id="logPageInfo" class="fleet-info" style="display:inline-block;margin:0 6px;">页 1/1</span>
           <button type="button" class="btn btn-sm" onclick="logPage(1)">下一页</button>
         </span>
-        <span class="save-msg" id="logMsg" style="margin-left:10px;"></span>
+        <span class="save-msg" aria-live="polite" id="logMsg" style="margin-left:10px;"></span>
       </div>
       <div class="table-wrap">
         <table class="data" id="logTable">
@@ -1424,10 +1483,10 @@ table.data tr:hover td { background: #f8fbff; }
   </section>
 
   <!-- ============ 管理员设置 ============ -->
-  <section id="tab-settings" class="tab-pane">
+  <section id="tab-settings" class="tab-pane" role="tabpanel" aria-labelledby="settings-tab" aria-hidden="true" hidden>
     <div class="card" id="card-admins">
       <div class="card-title">管理员账户 <span class="hint">存储于服务器本地 admins.json · 密码加盐哈希 · 支持多账户</span></div>
-      <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;">
+      <div class="form-grid">
         <div class="form-item">
           <label>账户列表 (至少保留一个)</label>
           <div id="adminList" style="min-height:32px;"></div>
@@ -1445,7 +1504,7 @@ table.data tr:hover td { background: #f8fbff; }
           <button class="btn" style="margin-left:6px;" onclick="adminChangePw()">修改密码</button>
         </div>
       </div>
-      <div class="save-msg" id="adminMsg"></div>
+      <div class="save-msg" aria-live="polite" id="adminMsg"></div>
       <div class="callout">
         首次登录请使用安装人员提供的管理员账户；上线前务必在下方“修改当前登录账户密码”中修改默认密码。
         终端心跳 / 截图上报接口不受登录保护, 不影响终端无人值守运行; 其他电脑通过 <span class="inline-code">http://服务器IP:8888/</span> 访问时同样需要登录。
@@ -1513,15 +1572,20 @@ table.data tr:hover td { background: #f8fbff; }
     // 否则同一路径的两次异体提交(如连续下发两条不同策略)会被误合并丢掉一次。
     var _isGet = (method === "GET");
     var _key = apiInflightKey(method, path);
-    if (_isGet && _inflight[_key]) { _inflight[_key].push(cb); return; }   // 复用进行中的同一请求
-    if (_isGet) _inflight[_key] = [cb];
+    var _workspaceRequest = _isGet ? workspaceRequestStart(path) : null;
+    if (_isGet && _inflight[_key]) {
+      _inflight[_key].push({ callback: cb, workspaceRequest: _workspaceRequest });
+      return;   // 复用进行中的同一请求，但当前工作区 cycle 独立等待同一结果。
+    }
+    if (_isGet) _inflight[_key] = [{ callback: cb, workspaceRequest: _workspaceRequest }];
     function _finish(err, data) {
       if (!_isGet) { try { cb(err, data); } catch (_e1) {} return; }
       var _cbs = _inflight[_key];
       if (!_cbs) return;
       delete _inflight[_key];   // readyState 4 / 超时后清除
       for (var _i = 0; _i < _cbs.length; _i++) {
-        try { _cbs[_i](err, data); } catch (_e2) {}
+        workspaceRequestFinish(_cbs[_i].workspaceRequest, err, data);
+        try { _cbs[_i].callback(err, data); } catch (_e2) {}
       }
     }
     try {
@@ -1539,7 +1603,7 @@ table.data tr:hover td { background: #f8fbff; }
         if (xhr.status === 401) {
           // 会话缺失/过期: 清凭证并弹登录框 (登录请求自身的 401 交给 doLogin 提示)
           var _m = $("loginMask");
-          var _busy = (_m && _m.style.display === "flex");
+          var _busy = (_m && _m.style.display !== "none");
           try { localStorage.removeItem("netguard_admin"); } catch (e2) {}
           refreshAdminUI();
           if (!_busy) showLogin("会话已过期或未登录, 请重新登录");
@@ -1594,9 +1658,13 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
   window.refreshAdmins = function () {
+    prepareWorkspaceCycle("settings");
     api("GET", "/api/admin/list", null, function (err, data) {
-      if (err || !data) return;
       var wrap = $("adminList");
+      if (err || !data || Object.prototype.toString.call(data.users) !== "[object Array]") {
+        if (wrap) wrap.innerHTML = "管理员列表加载失败，未显示模拟账户 · 请重试";
+        return;
+      }
       if (!wrap) return;
       var h = "";
       for (var i = 0; i < data.users.length; i++) {
@@ -1710,8 +1778,196 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.WORKSPACE_NAV = WORKSPACE_NAV;
   window.workspaceForTab = workspaceForTab;
+
+  function keyboardCode(e) { return e.keyCode || e.which || 0; }
+  function preventKeyboardDefault(e) {
+    if (e.preventDefault) e.preventDefault();
+    e.returnValue = false;
+  }
+  function moveTabWithKeyboard(ev, names, current, activate, idFor) {
+    var e = ev || window.event;
+    var code = keyboardCode(e);
+    var index = -1;
+    for (var i = 0; i < names.length; i++) if (names[i] === current) index = i;
+    if (index < 0) index = 0;
+    if (code === 39 || code === 40) index = (index + 1) % names.length;
+    else if (code === 37 || code === 38) index = (index + names.length - 1) % names.length;
+    else if (code === 36) index = 0;
+    else if (code === 35) index = names.length - 1;
+    else return true;
+    preventKeyboardDefault(e);
+    var next = names[index];
+    activate(next);
+    var target = $(idFor(next));
+    if (target && target.focus) target.focus();
+    return false;
+  }
+  window.workspaceNavKey = function (ev, current) {
+    return moveTabWithKeyboard(ev, ["overview", "policy", "fleet", "audit", "capture", "deploy", "settings"], current,
+      function (next) { switchTab(next); }, function (next) { return next + "-tab"; });
+  };
+  window.policyViewKey = function (ev, current) {
+    return moveTabWithKeyboard(ev, ["style", "badge", "saved", "history"], current,
+      switchPolicyView, function (next) { return "policy-" + next + "-tab"; });
+  };
+  window.auditViewKey = function (ev, current) {
+    return moveTabWithKeyboard(ev, ["events", "client", "logs"], current,
+      switchAuditView, function (next) { return next === "logs" ? "logs-logs-tab" : "audit-" + next + "-tab"; });
+  };
+  window.keyboardClick = function (ev) {
+    var e = ev || window.event;
+    var code = keyboardCode(e);
+    if (code !== 13 && code !== 32) return true;
+    preventKeyboardDefault(e);
+    var target = e.currentTarget || e.target || e.srcElement;
+    if (target && typeof target.onclick === "function") target.onclick(e);
+    return false;
+  };
+  window.shotCardKey = function (ev, mode) {
+    var e = ev || window.event;
+    var code = keyboardCode(e);
+    if (code !== 13 && code !== 32) return true;
+    preventKeyboardDefault(e);
+    selectShotUI(mode);
+    return false;
+  };
+
   var _activeWorkspaceRoute = "overview";
   var auditViewState = { current: "events" };
+  var workspaceStatusStates = {};
+  var workspaceCycleSerial = 0;
+
+  function workspaceStatusLabel(workspace) {
+    for (var i = 0; i < WORKSPACE_NAV.length; i++) if (WORKSPACE_NAV[i].id === workspace) return WORKSPACE_NAV[i].label;
+    return "工作区";
+  }
+  function workspaceStatusPath(path) {
+    var current = workspaceForTab(_activeWorkspaceRoute);
+    if (path.indexOf("/api/summary") === 0 || path.indexOf("/api/version") === 0) return current === "overview" ? "overview" : null;
+    if (path.indexOf("/api/clients") === 0) return current === "overview" || current === "fleet" ? current : null;
+    if (path.indexOf("/api/groups") === 0) return current === "fleet" ? "fleet" : null;
+    if (path.indexOf("/api/policy/get") === 0 || path.indexOf("/api/policies") === 0 ||
+        path.indexOf("/api/targeted") === 0 || path.indexOf("/api/effective") === 0 || path.indexOf("/api/policy/history") === 0) {
+      return current === "policy" ? "policy" : null;
+    }
+    if (path.indexOf("/api/audit/events") === 0 || path.indexOf("/api/shots/evidence") === 0 ||
+        path.indexOf("/api/client/errors") === 0 || path.indexOf("/api/logs") === 0) return current === "audit" ? "audit" : null;
+    if (path.indexOf("/api/shots?") === 0) return current === "capture" ? "capture" : null;
+    if (path.indexOf("/api/watch/status") === 0) return current === "deploy" ? "deploy" : null;
+    if (path.indexOf("/api/admin/list") === 0) return current === "settings" ? "settings" : null;
+    return null;
+  }
+  function workspaceStateFor(workspace) {
+    if (!workspaceStatusStates[workspace]) {
+      workspaceStatusStates[workspace] = {
+        cycle: 0, pending: 0, failed: false, offline: false, success: false,
+        sawCollection: false, nonEmptyCollection: false, kind: "loading"
+      };
+    }
+    return workspaceStatusStates[workspace];
+  }
+  function setWorkspaceStatusVisual(workspace, kind, text) {
+    if (workspaceForTab(_activeWorkspaceRoute) !== workspace) return;
+    var box = $("workspaceStatus"), label = $("workspaceStatusText"), retry = $("workspaceStatusRetry");
+    if (!box || !label) return;
+    box.className = "workspace-status workspace-status-" + kind;
+    box.setAttribute("data-state", kind);
+    label.innerHTML = esc(text);
+    if (retry) {
+      retry.style.display = kind === "loading" ? "none" : "inline-block";
+      retry.innerHTML = kind === "ready" ? "刷新" : "重试";
+    }
+  }
+  function renderWorkspaceState(workspace) {
+    var s = workspaceStateFor(workspace), label = workspaceStatusLabel(workspace);
+    s.kind = "ready";
+    if (s.pending > 0) s.kind = "loading";
+    else if (s.failed && s.success) s.kind = "partial";
+    else if (s.failed && s.offline) s.kind = "offline";
+    else if (s.failed) s.kind = "error";
+    else if (s.sawCollection && !s.nonEmptyCollection) s.kind = "empty";
+    if (s.kind === "loading") setWorkspaceStatusVisual(workspace, "loading", "正在加载" + label + "…");
+    else if (s.kind === "partial") setWorkspaceStatusVisual(workspace, "partial", label + "部分接口失败，失败项未填模拟数据 · 可重试");
+    else if (s.kind === "offline") setWorkspaceStatusVisual(workspace, "offline", label + "离线，显示的数据不是最新 · 可重试");
+    else if (s.kind === "error") setWorkspaceStatusVisual(workspace, "error", label + "加载失败，未显示健康状态或模拟数据 · 可重试");
+    else if (s.kind === "empty") setWorkspaceStatusVisual(workspace, "empty", "暂无数据 · " + label + " · 可重试");
+    else setWorkspaceStatusVisual(workspace, "ready", label + "数据已更新");
+  }
+  function beginWorkspaceCycle(workspace) {
+    if (!workspace) return;
+    var previous = workspaceStateFor(workspace);
+    workspaceStatusStates[workspace] = {
+      cycle: ++workspaceCycleSerial, pending: 0, failed: false, offline: false, success: false,
+      sawCollection: false, nonEmptyCollection: false, kind: "loading"
+    };
+    if (previous && previous.pending < 0) previous.pending = 0;
+    if (workspace === "overview") {
+      var ids = ["mTotal", "mOnline", "mAlert", "mCompliant"];
+      for (var i = 0; i < ids.length; i++) if ($(ids[i])) $(ids[i]).innerHTML = "—";
+      if ($("currentShotChip")) { $("currentShotChip").className = "chip chip-allow"; $("currentShotChip").innerHTML = "—"; }
+      if ($("shotRev")) $("shotRev").innerHTML = "—";
+      if ($("shotUpdatedAt")) $("shotUpdatedAt").innerHTML = "—";
+      if ($("srvDot")) $("srvDot").className = "dot dot-bad";
+      if ($("srvText")) $("srvText").innerHTML = "连接中…";
+      if ($("srvBuild")) $("srvBuild").innerHTML = "—";
+    }
+    if (workspace === "capture") {
+      if ($("shotCount")) $("shotCount").innerHTML = "—";
+      if ($("shotSize")) $("shotSize").innerHTML = "—";
+      if ($("shotLatest")) $("shotLatest").innerHTML = "—";
+    }
+    renderWorkspaceState(workspace);
+  }
+  function prepareWorkspaceCycle(workspace) {
+    var s = workspaceStateFor(workspace);
+    if (s.pending === 0 && s.kind !== "loading") beginWorkspaceCycle(workspace);
+  }
+  function workspaceRequestStart(path) {
+    var workspace = workspaceStatusPath(path);
+    if (!workspace) return null;
+    var s = workspaceStateFor(workspace);
+    s.pending++;
+    renderWorkspaceState(workspace);
+    return { workspace: workspace, cycle: s.cycle, path: path };
+  }
+  function workspaceCollectionResult(path, data, s) {
+    var value = null;
+    if (data && Object.prototype.toString.call(data.data) === "[object Array]") value = data.data;
+    else if (path.indexOf("/api/admin/list") === 0 && data && Object.prototype.toString.call(data.users) === "[object Array]") value = data.users;
+    if (value === null) return;
+    s.sawCollection = true;
+    if (value.length > 0) s.nonEmptyCollection = true;
+  }
+  function workspaceRequestFinish(token, err, data) {
+    if (!token) return;
+    var s = workspaceStateFor(token.workspace);
+    if (s.cycle !== token.cycle) return;
+    if (s.pending > 0) s.pending--;
+    var failed = !!err || !data || (data && data.success === false);
+    if (failed) {
+      s.failed = true;
+      var message = String(err || "");
+      if (err === "timeout" || /HTTP 0|ERR_INTERNET|NetworkError|网络|离线/i.test(message)) s.offline = true;
+    } else {
+      s.success = true;
+      workspaceCollectionResult(token.path, data, s);
+    }
+    renderWorkspaceState(token.workspace);
+  }
+  window.retryWorkspace = function (route) {
+    if (route && isWorkspaceRoute(route) && route !== _activeWorkspaceRoute) switchTab(route, true);
+    var workspace = workspaceForTab(_activeWorkspaceRoute);
+    beginWorkspaceCycle(workspace);
+    if (workspace === "overview") { loadSummary(); refreshFleet(); }
+    else if (workspace === "policy") {
+      loadPolicy(function () { renderPreview(); });
+      loadPolicies(); loadTargeted(); window.loadPolicyHistory();
+    } else if (workspace === "fleet") { refreshFleet(); refreshGroups(); }
+    else if (workspace === "audit") loadAuditView(auditViewState.current, true);
+    else if (workspace === "capture") refreshShotStats();
+    else if (workspace === "deploy") refreshWatchStatus();
+    else if (workspace === "settings") refreshAdmins();
+  };
 
   function isAuditView(view) {
     return view === "events" || view === "client" || view === "logs";
@@ -1732,6 +1988,7 @@ table.data tr:hover td { background: #f8fbff; }
       var panel = $("audit-" + panels[i]);
       if (panel) {
         setAuditViewActive(panel, selected);
+        panel.hidden = !selected;
         panel.setAttribute("aria-hidden", selected ? "false" : "true");
       }
     }
@@ -1742,6 +1999,7 @@ table.data tr:hover td { background: #f8fbff; }
       var buttonSelected = view === auditViewState.current;
       setAuditViewActive(buttons[j], buttonSelected);
       buttons[j].setAttribute("aria-selected", buttonSelected ? "true" : "false");
+      buttons[j].setAttribute("tabindex", buttonSelected ? "0" : "-1");
     }
   }
   function auditSubviewActive(view) {
@@ -1751,6 +2009,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function loadAuditView(view, manual) {
     if (!isAuditView(view) || pageHidden() || !auditSubviewActive(view)) return;
+    prepareWorkspaceCycle("audit");
     if (view === "events") {
       state.nowMs = new Date().getTime();
       refreshAudit();
@@ -1777,26 +2036,36 @@ table.data tr:hover td { background: #f8fbff; }
     if (name === "audit" || name === "logs") syncAuditView();
     var workspace = workspaceForTab(name);
     var panes = document.getElementsByTagName("section");
-    for (var i = 0; i < panes.length; i++) panes[i].className = "tab-pane";
+    for (var i = 0; i < panes.length; i++) {
+      panes[i].className = "tab-pane";
+      panes[i].hidden = true;
+      panes[i].setAttribute("aria-hidden", "true");
+    }
     var btns = document.getElementsByTagName("button");
     for (var j = 0; j < btns.length; j++) {
       if (btns[j].className.indexOf("tab-btn") >= 0) {
-        btns[j].className = (btns[j].getAttribute("data-tab") === workspace) ? "tab-btn active" : "tab-btn";
+        var selected = btns[j].getAttribute("data-tab") === workspace;
+        btns[j].className = selected ? "tab-btn active" : "tab-btn";
+        btns[j].setAttribute("aria-selected", selected ? "true" : "false");
+        btns[j].setAttribute("tabindex", selected ? "0" : "-1");
       }
     }
     $("tab-" + name).className = "tab-pane active";
+    $("tab-" + name).hidden = false;
+    $("tab-" + name).setAttribute("aria-hidden", "false");
     // hash 只保存白名单路由，不携带设备、用户、IP、查询词、证据或任何筛选值。
     try {
       var nextHash = "#" + name;
       if (location.hash !== nextHash) location.hash = nextHash;
     } catch (e) {}
+    beginWorkspaceCycle(workspace);
     if (skipRefresh) return;
     if (name === "overview") { loadSummary(); refreshFleet(); }
     if (name === "fleet") refreshFleet();
     if (name === "capture") refreshShotStats();
     if (name === "audit" || name === "logs") loadAuditView(auditViewState.current, true);
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
-    if (name === "policy") renderPreview();
+    if (name === "policy") { renderPreview(); loadPolicies(); }
     if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
     if (name === "settings") { refreshAdmins(); }
   };
@@ -1822,12 +2091,9 @@ table.data tr:hover td { background: #f8fbff; }
      dispatch 任何策略 mutation (无 upsert/savePolicy/回滚); 指标全部低基数, 无
      deviceId/用户名。服务端未启用 Watch v1 时 /api/watch/status 仍返回 (v1Open=false),
      未登录时由统一 401 处理跳登录。 */
-  var _watchOpsLoading = false;
   window.refreshWatchStatus = function () {
-    if (_watchOpsLoading) return;   // 在途去重 (api() 只合并 GET, 这里再挡一层手动连点)
-    _watchOpsLoading = true;
+    prepareWorkspaceCycle("deploy");
     api("GET", "/api/watch/status", null, function (err, data) {
-      _watchOpsLoading = false;
       var body = $("watchOpsBody");
       if (!body) return;
       if (err || !data || !data.success) {
@@ -1890,7 +2156,10 @@ table.data tr:hover td { background: #f8fbff; }
     if (!card) return;
     card.className = collapsed ? "card collapsed" : "card";
     var caret = _cardCarets[card.id];
-    if (caret) caret.innerHTML = collapsed ? "&#9656;" : "&#9662;";   // ▸ 折叠 / ▾ 展开
+    if (caret) {
+      caret.innerHTML = collapsed ? "&#9656;" : "&#9662;";   // ▸ 折叠 / ▾ 展开
+      if (caret.parentNode) caret.parentNode.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    }
     if (save) cardStateWrite(card.id, collapsed);
   }
   function cardToggle(card) {
@@ -1911,6 +2180,10 @@ table.data tr:hover td { background: #f8fbff; }
         if (String(card.children[k].className || "") === "card-title") { title = card.children[k]; break; }
       }
       if (!title) continue;   // 无标题的卡片不参与折叠
+      title.tabIndex = 0;
+      title.setAttribute("tabindex", "0");
+      title.setAttribute("role", "button");
+      title.setAttribute("aria-expanded", String(card.className || "").indexOf("collapsed") >= 0 ? "false" : "true");
       var body = document.createElement("div");
       body.className = "card-body";
       var kids = [];
@@ -1933,6 +2206,18 @@ table.data tr:hover td { background: #f8fbff; }
       if (collapsed) card.className = "card collapsed";
       /* 折叠点击只绑在标题行(caret 指示符 + 标题文字)上; 标题里的按钮/输入框/链接
          等交互元素点击时直接返回, 不触发折叠。 */
+      title.onkeydown = (function (cardRef, titleRef) {
+        return function (ev) {
+          var e = ev || window.event;
+          var target = e.target || e.srcElement;
+          if (target !== titleRef) return true;
+          var code = keyboardCode(e);
+          if (code !== 13 && code !== 32) return true;
+          preventKeyboardDefault(e);
+          cardToggle(cardRef);
+          return false;
+        };
+      })(card, title);
       title.onclick = (function (cardRef) {
         return function (ev) {
           var e = ev || window.event;
@@ -1966,6 +2251,7 @@ table.data tr:hover td { background: #f8fbff; }
       var panel = $("policy-" + views[i]);
       if (panel) {
         setPolicyViewActive(panel, selected);
+        panel.hidden = !selected;
         panel.setAttribute("aria-hidden", selected ? "false" : "true");
       }
     }
@@ -1976,6 +2262,7 @@ table.data tr:hover td { background: #f8fbff; }
       var buttonSelected = buttonView === view;
       setPolicyViewActive(buttons[j], buttonSelected);
       buttons[j].setAttribute("aria-selected", buttonSelected ? "true" : "false");
+      buttons[j].setAttribute("tabindex", buttonSelected ? "0" : "-1");
     }
   }
   window.switchPolicyView = switchPolicyView;
@@ -2327,7 +2614,10 @@ table.data tr:hover td { background: #f8fbff; }
     for (var i = 0; i < COLOR_PRESETS.length; i++) {
       var s = document.createElement("span");
       s.title = COLOR_PRESETS[i];
-      s.style.cssText = "display:inline-block;width:18px;height:18px;cursor:pointer;border:1px solid #cfd8dc;border-radius:4px;background:" + COLOR_PRESETS[i] + ";";
+      s.setAttribute("role", "button");
+      s.setAttribute("tabindex", "0");
+      s.setAttribute("aria-label", "选择水印颜色 " + COLOR_PRESETS[i]);
+      s.style.cssText = "display:inline-block;width:18px;height:18px;margin:1px;cursor:pointer;border:1px solid #cfd8dc;border-radius:4px;background:" + COLOR_PRESETS[i] + ";vertical-align:middle;";
       s.onclick = (function (hex) {
         return function () {
           $("f_colorPicker").value = hex;
@@ -2335,6 +2625,7 @@ table.data tr:hover td { background: #f8fbff; }
           onStyleChange();
         };
       })(COLOR_PRESETS[i]);
+      s.onkeydown = keyboardClick;
       box.appendChild(s);
     }
   })();
@@ -2870,7 +3161,10 @@ table.data tr:hover td { background: #f8fbff; }
     for (i = 0; i < inputs.length; i++) inputs[i].disabled = disabled;
     var swatches = box.getElementsByTagName("span");
     for (i = 0; i < swatches.length; i++) {
-      if (/(^|\s)rich-swatch(\s|$)/.test(swatches[i].className)) swatches[i].className = "rich-swatch" + (disabled ? " disabled" : "");
+      if (/(^|\s)rich-swatch(\s|$)/.test(swatches[i].className)) {
+        swatches[i].className = "rich-swatch" + (disabled ? " disabled" : "");
+        swatches[i].setAttribute("aria-disabled", disabled ? "true" : "false");
+      }
     }
     syncTemplateTablePropertyControls(disabled ? null : cell, disabled ? null : table);
   };
@@ -3419,6 +3713,9 @@ table.data tr:hover td { background: #f8fbff; }
       var swatch = document.createElement("span");
       swatch.className = "rich-swatch";
       swatch.title = RICH_COLORS[i];
+      swatch.setAttribute("role", "button");
+      swatch.setAttribute("tabindex", "0");
+      swatch.setAttribute("aria-label", "选择编辑器颜色 " + RICH_COLORS[i]);
       swatch.style.background = RICH_COLORS[i];
       swatch.onclick = (function (hex) {
         return function () {
@@ -3426,6 +3723,7 @@ table.data tr:hover td { background: #f8fbff; }
           else { $("f_richColor").value = hex; applyTemplateColor(hex); }
         };
       })(RICH_COLORS[i]);
+      swatch.onkeydown = keyboardClick;
       box.appendChild(swatch);
     }
   }
@@ -3436,6 +3734,10 @@ table.data tr:hover td { background: #f8fbff; }
       var swatch = document.createElement("span");
       swatch.className = "rich-swatch disabled";
       swatch.title = colors[i];
+      swatch.setAttribute("role", "button");
+      swatch.setAttribute("tabindex", "0");
+      swatch.setAttribute("aria-label", "选择表格颜色 " + colors[i]);
+      swatch.setAttribute("aria-disabled", "true");
       swatch.style.background = colors[i];
       swatch.onclick = (function (hex, targetKind) {
         return function () {
@@ -3446,6 +3748,7 @@ table.data tr:hover td { background: #f8fbff; }
           else applyTemplateCellBackground(hex);
         };
       })(colors[i], kind);
+      swatch.onkeydown = keyboardClick;
       box.appendChild(swatch);
     }
   }
@@ -3470,8 +3773,12 @@ table.data tr:hover td { background: #f8fbff; }
     for (var r = 1; r <= 9; r++) for (var c = 1; c <= 6; c++) {
       var cell = document.createElement("span");
       cell.setAttribute("data-row", r + 1); cell.setAttribute("data-col", c);
+      cell.setAttribute("role", "button");
+      cell.setAttribute("tabindex", "0");
+      cell.setAttribute("aria-label", "插入 " + (r + 1) + " 行 " + c + " 列表格");
       cell.onmouseenter = (function (rr, cc) { return function () { highlightTableGrid(rr, cc); }; })(r + 1, c);
       cell.onclick = (function (rr, cc) { return function () { insertTemplateTable(rr, cc); }; })(r + 1, c);
+      cell.onkeydown = keyboardClick;
       grid.appendChild(cell);
     }
     highlightTableGrid(2, 3);
@@ -4302,7 +4609,28 @@ table.data tr:hover td { background: #f8fbff; }
 
   function zoomKeyHandler(ev) {
     var e = ev || window.event;
-    if ((e.keyCode || e.which) === 27) closeZoomPreview();
+    var mask = $("previewZoomMask");
+    if (!mask || mask.style.display === "none") return;
+    var code = keyboardCode(e);
+    if (code === 27) {
+      preventKeyboardDefault(e);
+      closeZoomPreview();
+      return;
+    }
+    if (code !== 9) return;
+    var first = $("previewZoomClose"), last = $("previewZoomCanvas");
+    var active = document.activeElement;
+    var inside = active === first || active === last;
+    if ((e.shiftKey && (active === first || !inside)) || (!e.shiftKey && !inside)) {
+      preventKeyboardDefault(e);
+      (e.shiftKey ? last : first).focus();
+    } else if (!e.shiftKey && active === last) {
+      preventKeyboardDefault(e);
+      first.focus();
+    } else if (e.shiftKey && active === last) {
+      // 正向顺序为 close -> canvas；反向从 canvas 回到 close 交给浏览器自然顺序。
+      return;
+    }
   }
   function addZoomKeyListener() {
     if (document.addEventListener) document.addEventListener("keydown", zoomKeyHandler, false);
@@ -4312,21 +4640,31 @@ table.data tr:hover td { background: #f8fbff; }
     if (document.removeEventListener) document.removeEventListener("keydown", zoomKeyHandler, false);
     else if (document.detachEvent) document.detachEvent("onkeydown", zoomKeyHandler);
   }
-  window.openZoomPreview = function () {
+  window.openZoomPreview = function (opener) {
     var mask = $("previewZoomMask");
     if (!mask) return;
-    if (mask.style.display === "none") window._zoomOldBodyOverflow = document.body.style.overflow;
+    if (mask.style.display === "none") {
+      window._zoomOldBodyOverflow = document.body.style.overflow;
+      window._zoomReturnFocus = opener || document.activeElement || $("previewZoomOpen");
+    }
     mask.style.display = "block";
+    mask.setAttribute("aria-hidden", "false");
     document.body.style.overflow = "hidden";
     renderZoomPreview();
     addZoomKeyListener();
+    var close = $("previewZoomClose");
+    if (close && close.focus) close.focus();
   };
   window.closeZoomPreview = function () {
     var mask = $("previewZoomMask");
-    if (!mask) return;
+    if (!mask || mask.style.display === "none") return;
     mask.style.display = "none";
+    mask.setAttribute("aria-hidden", "true");
     document.body.style.overflow = window._zoomOldBodyOverflow || "";
     removeZoomKeyListener();
+    var returnFocus = window._zoomReturnFocus || $("previewZoomOpen");
+    window._zoomReturnFocus = null;
+    if (returnFocus && returnFocus.focus) returnFocus.focus();
   };
   window.zoomMaskClick = function () { closeZoomPreview(); };
   window.stopZoomEvent = function (ev) {
@@ -4425,10 +4763,23 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 数据加载 ── */
+  function renderSummaryUnavailable(err) {
+    var dot = $("srvDot"), txt = $("srvText");
+    if (dot) dot.className = "dot dot-bad";
+    if (txt) txt.innerHTML = err === "timeout" || /HTTP 0/.test(String(err || "")) ? "服务端离线" : "服务端状态读取失败";
+    if ($("srvBuild")) $("srvBuild").innerHTML = "—";
+    if ($("revBadge")) $("revBadge").innerHTML = "—";
+    if ($("shotRev")) $("shotRev").innerHTML = "—";
+    if ($("shotUpdatedAt")) $("shotUpdatedAt").innerHTML = "—";
+    if ($("currentShotChip")) { $("currentShotChip").className = "chip chip-allow"; $("currentShotChip").innerHTML = "—"; }
+  }
   function loadSummary() {
     api("GET", "/api/summary?t=" + new Date().getTime(), null, function (err, data) {
       var dot = $("srvDot"), txt = $("srvText");
-      if (err || !data) { dot.className = "dot dot-bad"; txt.innerHTML = "服务端离线"; return; }
+      if (err || !data || typeof data.policyRev !== "number" || !SHOT_LABEL[data.screenshotPolicy]) {
+        renderSummaryUnavailable(err || "invalid summary response");
+        return;
+      }
       dot.className = "dot dot-ok";
       txt.innerHTML = "服务端正常";
       // v2.8: 实时探测服务端构建版本 —— exe 未更新时给出醒目提示, 避免"页面旧/服务旧"难排查
@@ -4548,6 +4899,7 @@ table.data tr:hover td { background: #f8fbff; }
     var ids = ["block", "audit", "watermark", "allow"];
     for (var i = 0; i < ids.length; i++) {
       $("cap-" + ids[i]).className = (ids[i] === mode) ? "cap-card selected" : "cap-card";
+      $("cap-" + ids[i]).setAttribute("aria-pressed", ids[i] === mode ? "true" : "false");
     }
   }
   window.selectShot = function (mode) { selectShotUI(mode); };
@@ -4775,7 +5127,7 @@ table.data tr:hover td { background: #f8fbff; }
         "<td>" + esc(c.username || "-") + '<div class="td-sub">' + esc(c.empId || "") + "</div></td>" +
         "<td>" + groupChip(c.group) + " " +
         '<span style="cursor:pointer;margin-left:4px;padding:1px 8px;border:1px ' + (c.department ? "solid #6b7fd7;color:#4356b0;background:#eef0fb" : "dashed #b0b8c4;color:#8a93a0") + ';border-radius:10px;font-size:12px;white-space:nowrap;" ' +
-        'title="点击设置部门标签 —— 定向策略可用 dept:部门名 精确匹配这些终端" ' +
+        'title="点击设置部门标签 —— 定向策略可用 dept:部门名 精确匹配这些终端" tabindex="0" role="button" onkeydown="return keyboardClick(event)" ' +
         'onclick="editDept(\'' + jsArgEsc(c.deviceId || c.hostname) + '\',\'' + jsArgEsc(c.department || "") + '\')">' +
         (c.department ? esc(c.department) : "+ 部门") + "</span></td>" +
         "<td>" + esc(c.ip || "-") + "</td>" +
@@ -4797,16 +5149,30 @@ table.data tr:hover td { background: #f8fbff; }
     $("fleetNext").disabled = fleetState.page >= pages;
   }
 
+  function fleetMetric(value) {
+    return typeof value === "number" && isFinite(value) && value >= 0 ? value : "—";
+  }
   function refreshFleet() {
     api("GET", "/api/clients?t=" + new Date().getTime(), null, function (err, res) {
-      if (err || !res) { showBanner("终端列表读取失败: " + err); return; }
+      if (err || !res || !res.metrics || Object.prototype.toString.call(res.data) !== "[object Array]") {
+        showBanner("终端列表读取失败: " + (err || "响应格式不符合约定"));
+        var failedIds = ["mTotal", "mOnline", "mAlert", "mCompliant"];
+        for (var i = 0; i < failedIds.length; i++) $(failedIds[i]).innerHTML = "—";
+        fleetState.cache = [];
+        $("fleetTableBody").innerHTML = '<tr class="empty-row"><td colspan="10">终端列表加载失败，未显示模拟终端 · 请重试</td></tr>';
+        $("fleetInfo").innerHTML = "终端数据不可用";
+        $("fleetPrev").disabled = true;
+        $("fleetNext").disabled = true;
+        renderFleetDetail();
+        return;
+      }
       showBanner("");
       var m = res.metrics || {};
-      $("mTotal").innerHTML = m.totalManaged || 0;
-      $("mOnline").innerHTML = m.onlineGuarded || 0;
-      $("mAlert").innerHTML = m.alerts || 0;
-      $("mCompliant").innerHTML = m.policyCompliant || 0;
-      fleetState.cache = res.data || [];
+      $("mTotal").innerHTML = fleetMetric(m.totalManaged);
+      $("mOnline").innerHTML = fleetMetric(m.onlineGuarded);
+      $("mAlert").innerHTML = fleetMetric(m.alerts);
+      $("mCompliant").innerHTML = fleetMetric(m.policyCompliant);
+      fleetState.cache = res.data;
       renderFleetRows();
       renderFleetDetail();
     });
@@ -4875,7 +5241,7 @@ table.data tr:hover td { background: #f8fbff; }
       html += "<tr>";
       for (var j = 0; j < fields.length; j++) {
         var value = groupState.editor[i][fields[j]] || "";
-        html += '<td><input type="text" data-group-field="' + fields[j] + '" value="' + esc(value) +
+        html += '<td><input type="text" aria-label="分组第 ' + (i + 1) + " 行 " + fields[j] + '" data-group-field="' + fields[j] + '" value="' + esc(value) +
           '" oninput="groupEditorField(' + i + ",'" + fields[j] + "',this.value)\"></td>";
       }
       html += "</tr>";
@@ -5703,6 +6069,7 @@ table.data tr:hover td { background: #f8fbff; }
 
   var _auditRequestGeneration = 0;
   function refreshAudit() {
+    prepareWorkspaceCycle("audit");
     var requestGeneration = ++_auditRequestGeneration;
     var date = $("auditDate") ? String($("auditDate").value || "").replace(/[^0-9]/g, "") : "";
     var device = $("auditDevice") ? String($("auditDevice").value || "").replace(/^\s+|\s+$/g, "") : "";
@@ -5886,10 +6253,16 @@ table.data tr:hover td { background: #f8fbff; }
   function refreshShotStats() {
     var capturePane = $("tab-capture");
     if (pageHidden() || !capturePane || (" " + String(capturePane.className || "") + " ").indexOf(" active ") < 0) return;
+    prepareWorkspaceCycle("capture");
     api("GET", "/api/shots?limit=1&t=" + new Date().getTime(), null, function (err, res) {
-      if (err || !res || !res.stats) return;
-      $("shotCount").innerHTML = res.stats.count || 0;
-      $("shotSize").innerHTML = humanSize(res.stats.totalBytes || 0);
+      if (err || !res || !res.stats || Object.prototype.toString.call(res.data) !== "[object Array]") {
+        $("shotCount").innerHTML = "—";
+        $("shotSize").innerHTML = "—";
+        $("shotLatest").innerHTML = "—";
+        return;
+      }
+      $("shotCount").innerHTML = fleetMetric(res.stats.count);
+      $("shotSize").innerHTML = typeof res.stats.totalBytes === "number" && isFinite(res.stats.totalBytes) && res.stats.totalBytes >= 0 ? humanSize(res.stats.totalBytes) : "—";
       var latest = (res.data && res.data.length) ? (res.data[0].recvTime || res.data[0].time || "—") : "—";
       $("shotLatest").innerHTML = esc(latest);
     });
@@ -5972,6 +6345,7 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   function refreshClientErrors() {
+    prepareWorkspaceCycle("audit");
     var tbody = $("clientErrTableBody");
     api("GET", "/api/client/errors?limit=200&t=" + new Date().getTime(), null, function (err, res) {
       var stats = $("clientErrStats");
@@ -6246,6 +6620,7 @@ table.data tr:hover td { background: #f8fbff; }
       }
       return;
     }
+    prepareWorkspaceCycle("audit");
     logsState.inflight = true;
     logsState.filters = f;
     var info = $("logInfo");
@@ -6322,6 +6697,8 @@ table.data tr:hover td { background: #f8fbff; }
     state.countdown -= 1;
     if (state.countdown <= 0) {
       state.nowMs = new Date().getTime() + 500;
+      var polledWorkspace = workspaceForTab(_activeWorkspaceRoute);
+      if (polledWorkspace === "overview" || polledWorkspace === "fleet") prepareWorkspaceCycle(polledWorkspace);
       loadSummary();
       if ($("tab-overview").className.indexOf("active") >= 0) refreshFleet();
       if ($("tab-fleet").className.indexOf("active") >= 0) { refreshFleet(); refreshGroups(); }
@@ -6340,6 +6717,84 @@ table.data tr:hover td { background: #f8fbff; }
   function clientErrTick() {   // FIX-B 2.3: 30 秒, 仅客户端错误子视图激活且可见
     if (pageHidden()) return;
     loadAuditView("client", false);
+  }
+
+  var ACCESSIBLE_CONTROL_NAMES = {
+    f_time_custom: "自定义时间格式",
+    tgtPolicy: "选择定向策略",
+    tgtScope: "定向策略终端清单",
+    tgtWatermarkOverride: "定向策略平铺水印覆盖",
+    gdPolicy: "选择分组下发策略",
+    fleetGroup: "按分组筛选终端",
+    fleetStatus: "按状态筛选终端",
+    fleetPol: "按策略筛选终端",
+    grpText: "终端分组定义原文",
+    auditQ: "搜索审计事件",
+    auditType: "按事件类型筛选",
+    auditPol: "按截图策略筛选审计事件",
+    auditAge: "按时间范围筛选审计事件",
+    logLevel: "按级别筛选日志",
+    logCategory: "按类别筛选日志",
+    adminNewPass: "新管理员密码",
+    pwNew: "当前管理员的新密码"
+  };
+  function firstLabelControl(node) {
+    if (!node) return null;
+    var tag = String(node.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return node;
+    var children = node.children || [];
+    for (var i = 0; i < children.length; i++) {
+      var found = firstLabelControl(children[i]);
+      if (found) return found;
+    }
+    return null;
+  }
+  function followingLabelControl(label) {
+    var parent = label.parentNode;
+    if (!parent) return null;
+    var siblings = parent.children || [];
+    var after = false;
+    for (var i = 0; i < siblings.length; i++) {
+      if (siblings[i] === label) { after = true; continue; }
+      if (!after) continue;
+      var control = firstLabelControl(siblings[i]);
+      if (control) return control;
+    }
+    return null;
+  }
+  function controlHasLabel(control, labels) {
+    if (control.labels && control.labels.length) return true;
+    for (var i = 0; i < labels.length; i++) {
+      if (labels[i].getAttribute("for") && labels[i].getAttribute("for") === control.id) return true;
+      var node = control.parentNode;
+      while (node) {
+        if (node === labels[i]) return true;
+        node = node.parentNode;
+      }
+    }
+    return false;
+  }
+  function initAccessibleLabels() {
+    var labels = document.getElementsByTagName("label");
+    var generated = 0;
+    for (var i = 0; i < labels.length; i++) {
+      if (labels[i].getAttribute("for")) continue;
+      var nested = firstLabelControl(labels[i]);
+      var control = nested && nested !== labels[i] ? nested : followingLabelControl(labels[i]);
+      if (!control) continue;
+      if (!control.id) { generated++; control.id = "ng-control-" + generated; }
+      labels[i].setAttribute("for", control.id);
+    }
+    var tagNames = ["input", "select", "textarea"];
+    for (var t = 0; t < tagNames.length; t++) {
+      var controls = document.getElementsByTagName(tagNames[t]);
+      for (var j = 0; j < controls.length; j++) {
+        var el = controls[j];
+        if (el.type === "hidden" || controlHasLabel(el, labels) || el.getAttribute("aria-label")) continue;
+        if (el.title) el.setAttribute("aria-label", el.title);
+        else if (el.id && ACCESSIBLE_CONTROL_NAMES[el.id]) el.setAttribute("aria-label", ACCESSIBLE_CONTROL_NAMES[el.id]);
+      }
+    }
   }
 
   function loadData() {
@@ -6362,6 +6817,7 @@ table.data tr:hover td { background: #f8fbff; }
   }
   function init() {
     state.nowMs = new Date().getTime();
+    initAccessibleLabels();
     initTemplateEditor();     // contentEditable 能力检测须先于策略回显
     initCollapsibleCards();   // v3.0: 卡片折叠(须在业务定时器前完成 DOM 包裹)
     refreshAdminUI();
@@ -6406,25 +6862,25 @@ table.data tr:hover td { background: #f8fbff; }
   }
 })();
 </script>
-<div id="previewZoomMask" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.58);z-index:9998;overflow:auto;" onclick="zoomMaskClick(event)">
+<div id="previewZoomMask" role="dialog" aria-modal="true" aria-labelledby="previewZoomTitle" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.58);z-index:9998;overflow:auto;" onclick="zoomMaskClick(event)">
   <div style="display:table;width:100%;height:100%;">
     <div style="display:table-cell;vertical-align:middle;text-align:center;">
       <div style="position:relative;display:inline-block;*display:inline;zoom:1;max-width:96%;box-sizing:border-box;background:#fff;border-radius:12px;padding:20px 22px 22px 22px;box-shadow:0 12px 40px rgba(15,23,42,0.32);text-align:left;" onclick="stopZoomEvent(event)">
-        <button type="button" class="btn btn-sm" title="关闭（ESC）" style="position:absolute;right:10px;top:9px;z-index:2;" onclick="closeZoomPreview()">✕ 关闭</button>
-        <div style="font-size:17px;font-weight:700;margin-bottom:3px;padding-right:90px;">全屏水印效果预览</div>
+        <button type="button" class="btn btn-sm" id="previewZoomClose" title="关闭（ESC）" style="position:absolute;right:10px;top:9px;z-index:2;" onclick="closeZoomPreview()">✕ 关闭</button>
+        <div id="previewZoomTitle" style="font-size:17px;font-weight:700;margin-bottom:3px;padding-right:90px;">全屏水印效果预览</div>
         <div style="font-size:12px;color:#8798ad;margin-bottom:12px;">1280 × 640 模拟桌面 · 平铺水印与右上角标语均按当前表单值绘制 · 点击遮罩或按 ESC 关闭</div>
-        <div class="preview-stage" style="display:inline-block;*display:inline;zoom:1;max-width:100%;"><canvas id="previewZoomCanvas" width="1280" height="640" style="display:block;width:1280px;max-width:100%;height:auto;border:1px solid #d9e2ec;border-radius:7px;background:#eef2f7;"></canvas><div id="previewZoomWatermarkLayer" class="watermark-layer"></div></div>
+        <div class="preview-stage" style="display:inline-block;*display:inline;zoom:1;max-width:100%;"><canvas id="previewZoomCanvas" width="1280" height="640" tabindex="0" aria-label="放大水印预览画布" style="display:block;width:1280px;max-width:100%;height:auto;border:1px solid #d9e2ec;border-radius:7px;background:#eef2f7;"></canvas><div id="previewZoomWatermarkLayer" class="watermark-layer"></div></div>
       </div>
     </div>
   </div>
 </div>
-<div id="loginMask" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.45);z-index:9999;align-items:center;justify-content:center;">
-  <div style="width:330px;background:#fff;border-radius:10px;padding:24px 26px;box-shadow:0 12px 40px rgba(15,23,42,0.25);">
-    <div style="font-size:17px;font-weight:700;margin-bottom:4px;">管理员登录</div>
+<div id="loginMask" role="dialog" aria-modal="true" aria-labelledby="loginTitle" style="display:none;position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(15,23,42,0.45);z-index:9999;overflow:auto;">
+  <div style="width:330px;max-width:90%;margin:15% auto 0;background:#fff;border-radius:10px;padding:24px 26px;box-shadow:0 12px 40px rgba(15,23,42,0.25);">
+    <div id="loginTitle" style="font-size:17px;font-weight:700;margin-bottom:4px;">管理员登录</div>
     <div style="font-size:12px;color:#8a94a6;margin-bottom:14px;">NetGuard 水印管控中心 · 账户由服务器本地 admins.json 管理</div>
-    <div style="margin-bottom:10px;"><input id="loginUser" placeholder="用户名" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d8dee6;border-radius:6px;font-size:14px;"></div>
-    <div style="margin-bottom:10px;"><input id="loginPass" type="password" placeholder="密码" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d8dee6;border-radius:6px;font-size:14px;" onkeydown="if(event.keyCode===13)doLogin()"></div>
-    <div id="loginErr" style="color:#c0392b;font-size:12px;min-height:16px;margin-bottom:6px;"></div>
+    <div style="margin-bottom:10px;"><label class="visually-hidden" for="loginUser">管理员用户名</label><input id="loginUser" autocomplete="username" placeholder="用户名" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d8dee6;border-radius:6px;font-size:14px;"></div>
+    <div style="margin-bottom:10px;"><label class="visually-hidden" for="loginPass">管理员密码</label><input id="loginPass" type="password" autocomplete="current-password" placeholder="密码" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d8dee6;border-radius:6px;font-size:14px;" onkeydown="if(event.keyCode===13)doLogin()"></div>
+    <div id="loginErr" role="alert" aria-live="assertive" style="color:#c0392b;font-size:12px;min-height:16px;margin-bottom:6px;"></div>
     <button class="btn btn-primary" style="width:100%;" onclick="doLogin()">登 录</button>
   </div>
 </div>
