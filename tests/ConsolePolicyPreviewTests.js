@@ -1981,6 +1981,24 @@ function activateAuditViewWithoutRefresh(c, view) {
     c.server.requests.length = 0;
 }
 
+function runAuditRecoverySequence(view, deferred) {
+    var c = createConsole(deferred ? { deferredXHR: true } : {});
+    activateAuditViewWithoutRefresh(c, view);
+    c.context.document.hidden = true;
+    c.api.tick();
+    c.server.requests.length = 0;
+    c.context.document.hidden = false;
+    c.api.logOnShow();
+    c.api.tick();
+    var rounds = 0;
+    while (c.pendingXHRCount() > 0 && rounds < 20) {
+        assert.strictEqual(c.flushNextXHR(), true, "deferred recovery response was not delivered");
+        rounds++;
+    }
+    assert.strictEqual(c.pendingXHRCount(), 0, "recovery left unexpected deferred requests");
+    return c;
+}
+
 function Audit_PollingRunsOnlyForVisibleSubview() {
     var c = createConsole();
     requireFunction(c.api.auditTick, "auditTick");
@@ -2063,8 +2081,46 @@ function Audit_PollingRunsOnlyForVisibleSubview() {
             "tick recovery refreshed the wrong audit subview");
         assert.strictEqual(workspaceRequestCount(resumed, "/api/client/errors?"), views[r] === "client" ? 1 : 0,
             "tick recovery refreshed the wrong client subview");
-        assert.strictEqual(workspaceRequestCount(resumed, "/api/logs?"), views[r] === "logs" ? 1 : 0,
-            "tick recovery refreshed the wrong logs subview");
+        assert.strictEqual(workspaceRequestCount(resumed, "/api/logs?"), 0,
+            "tick recovery must leave logs restoration to logOnShow");
+    }
+
+    var syncLogsRecovery = runAuditRecoverySequence("logs", false);
+    var deferredLogsRecovery = runAuditRecoverySequence("logs", true);
+    var syncEventsRecovery = runAuditRecoverySequence("events", false);
+    var deferredEventsRecovery = runAuditRecoverySequence("events", true);
+    var syncClientRecovery = runAuditRecoverySequence("client", false);
+    var deferredClientRecovery = runAuditRecoverySequence("client", true);
+    assert.deepStrictEqual([
+        workspaceRequestCount(syncLogsRecovery, "/api/logs?"),
+        workspaceRequestCount(deferredLogsRecovery, "/api/logs?")
+    ], [1, 1], "hidden tick -> visible logOnShow -> tick duplicated synchronous or in-flight logs recovery");
+    var recoveryConsoles = [syncLogsRecovery, deferredLogsRecovery, syncEventsRecovery, deferredEventsRecovery, syncClientRecovery, deferredClientRecovery];
+    for (var recoveryIndex = 0; recoveryIndex < recoveryConsoles.length; recoveryIndex++) {
+        assert.strictEqual(workspaceRequestCount(recoveryConsoles[recoveryIndex], "/api/summary?"), 1,
+            "combined visibility recovery did not run tick exactly once");
+    }
+    var eventsRecoveries = [syncEventsRecovery, deferredEventsRecovery];
+    for (var eventRecoveryIndex = 0; eventRecoveryIndex < eventsRecoveries.length; eventRecoveryIndex++) {
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/audit/events?"), 1,
+            "events recovery did not load exactly once");
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/shots?"), 1,
+            "events recovery did not load screenshot stats exactly once");
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/shots/evidence?"), 1,
+            "events recovery did not load the evidence index exactly once");
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/client/errors?"), 0,
+            "events recovery loaded client errors");
+        assert.strictEqual(workspaceRequestCount(eventsRecoveries[eventRecoveryIndex], "/api/logs?"), 0,
+            "events recovery loaded logs");
+    }
+    var clientRecoveries = [syncClientRecovery, deferredClientRecovery];
+    for (var clientRecoveryIndex = 0; clientRecoveryIndex < clientRecoveries.length; clientRecoveryIndex++) {
+        assert.strictEqual(workspaceRequestCount(clientRecoveries[clientRecoveryIndex], "/api/client/errors?"), 1,
+            "client recovery did not load exactly once");
+        assert.strictEqual(workspaceRequestCount(clientRecoveries[clientRecoveryIndex], "/api/audit/events?"), 0,
+            "client recovery loaded audit events");
+        assert.strictEqual(workspaceRequestCount(clientRecoveries[clientRecoveryIndex], "/api/logs?"), 0,
+            "client recovery loaded logs");
     }
 
     var initialLogs = loadInitialWorkspace("logs");

@@ -6214,7 +6214,8 @@ table.data tr:hover td { background: #f8fbff; }
     if (pageHidden()) { _pollPaused = true; return; }                 // FIX-B B-8: 后台页签不轮询
     if (_pollPaused) {
       _pollPaused = false; state.countdown = 0;                      // 切回可见立即刷新一次
-      loadAuditView(auditViewState.current, false);
+      // logs 由 visibilitychange 的 logOnShow 单独恢复，避免与 tick 双刷；events/client 仍由 tick 恢复。
+      if (auditViewState.current !== "logs") loadAuditView(auditViewState.current, false);
     }
     state.countdown -= 1;
     if (state.countdown <= 0) {
