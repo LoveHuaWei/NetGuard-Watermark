@@ -1,11 +1,11 @@
 // ============================================================================
 // NetGuard v2.28 统一存储路径 (StoragePaths.cs)
 //
-// 目的: 截图暂存/取证保管库/服务日志/自愈备份不再默认写 C:\ProgramData,
-//       而是统一下沉到"安装目录\data"下。安装器优先把安装目录放到 D: 等
-//       非系统固定盘, 因此截图、保管库和日志也随安装目录离开 C:。
+// 目的: 截图暂存写入当前用户可写的 LocalApplicationData；长期取证保管库
+//       固定在 CommonApplicationData，服务日志/自愈备份仍保留安装目录语义。
+//       普通用户 home 只保存待服务搬走的暂存密文，绝不作为长期 Vault。
 //
-// 解析优先级:
+// 安装目录解析优先级:
 //   1) 环境变量 NG_INSTALL_ROOT (现场/调试可临时覆盖)
 //   2) HKLM\SOFTWARE\NetGuard\InstallPath (安装器写入)
 //   3) 当前 exe 所在目录 (手工运行/旧安装的兼容回退)
@@ -44,10 +44,85 @@ public static class NgStorage
     }
 
     public static string DataRoot() { return Path.Combine(InstallRoot(), "data"); }
-    public static string StagingDir() { return Path.Combine(DataRoot(), "screens"); }
-    public static string VaultDir() { return Path.Combine(DataRoot(), "Vault"); }
+
+    public static string StagingDirForUser(string localAppData)
+    {
+        return Path.Combine(TrimDir(localAppData), @"NetGuard\Evidence\Staging");
+    }
+
+    public static string StagingDir()
+    {
+        try
+        {
+            return StagingDirForUser(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        }
+        catch { return ""; }
+    }
+
+    public static string VaultDir()
+    {
+        try
+        {
+            string b = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            return Path.Combine(Path.Combine(b, "NetGuard"), "Vault");
+        }
+        catch { return ""; }
+    }
+
     public static string LogDir() { return Path.Combine(DataRoot(), "logs"); }
     public static string BackupDir() { return Path.Combine(InstallRoot(), "backup"); }
+
+    public static string LegacyInstallStagingDir(string installRoot)
+    {
+        return Path.Combine(TrimDir(installRoot), @"data\screens");
+    }
+
+    public static string LegacyInstallVaultDir(string installRoot)
+    {
+        return Path.Combine(TrimDir(installRoot), @"data\Vault");
+    }
+
+    public static bool IsUserModeInstall(string hklmMode, string hkcuMode)
+    {
+        // Any authoritative HKLM value wins over a stale per-user HKCU marker.
+        // In particular HKLM InstallMode=admin or the Installed marker must never
+        // downgrade an admin installation to user mode. Unknown input fails admin.
+        if (!string.IsNullOrEmpty(hklmMode) && hklmMode.Trim().Length > 0) return false;
+        return hkcuMode != null && string.Equals(hkcuMode.Trim(), "user", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsUserModeInstall()
+    {
+        string hklmMode = "";
+        string hkcuMode = "";
+        try
+        {
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(RegistryKeyPath, false))
+            {
+                if (k != null)
+                {
+                    object mode = k.GetValue("InstallMode", null);
+                    if (mode != null) hklmMode = mode.ToString();
+                    object installed = k.GetValue("Installed", null);
+                    if (installed != null && installed.ToString() != "0") hklmMode = "Installed";
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegistryKeyPath, false))
+            {
+                if (k != null)
+                {
+                    object mode = k.GetValue("InstallMode", null);
+                    if (mode != null) hkcuMode = mode.ToString();
+                }
+            }
+        }
+        catch { }
+        return IsUserModeInstall(hklmMode, hkcuMode);
+    }
 
     public static string LegacyVaultDir()
     {

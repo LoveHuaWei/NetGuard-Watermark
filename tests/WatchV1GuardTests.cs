@@ -65,6 +65,10 @@ internal static class WatchV1GuardTests
     {
         List<TestEntry> tests = new List<TestEntry>();
         tests.Add(new TestEntry("Guard_RunnerMatchesCommandContract", "Runner", Guard_RunnerMatchesCommandContract));
+        tests.Add(new TestEntry("Storage_DefaultsUseUserStagingAndMachineVault", "Storage",
+            Storage_DefaultsUseUserStagingAndMachineVault));
+        tests.Add(new TestEntry("Storage_UserModeVaultFallsBackToStagingWithoutService", "Storage",
+            Storage_UserModeVaultFallsBackToStagingWithoutService));
         // Task 13 (Watch v1): the Guard/Overlay local consumers and the full-bundle gate.
         tests.Add(new TestEntry("Guard_WatchModeNeverStartsIndependentPolicyHttp", "Bundle", Guard_WatchModeNeverStartsIndependentPolicyHttp));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
@@ -274,6 +278,78 @@ internal static class WatchV1GuardTests
     }
 
     // ============================== tests ==============================
+
+    private static void Storage_DefaultsUseUserStagingAndMachineVault()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "ng-storage-defaults-" + Guid.NewGuid().ToString("N"));
+        string localAppData = Path.Combine(temp, "LocalAppData");
+        string installRoot = Path.Combine(temp, "Install");
+        Expect(NgStorage.StagingDirForUser(localAppData)
+            == localAppData + "\\NetGuard\\Evidence\\Staging",
+            "the per-user staging helper did not produce the exact NetGuard\\Evidence\\Staging path");
+        Expect(NgStorage.StagingDir() == Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            + "\\NetGuard\\Evidence\\Staging",
+            "the default staging directory did not move to the current user's LocalApplicationData");
+        Expect(NgStorage.VaultDir() == Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            + "\\NetGuard\\Vault",
+            "the long-term vault did not use CommonApplicationData\\NetGuard\\Vault");
+        Expect(NgStorage.LegacyInstallStagingDir(installRoot) == installRoot + "\\data\\screens",
+            "the legacy install staging helper changed the old install\\data\\screens location");
+        Expect(NgStorage.LegacyInstallVaultDir(installRoot) == installRoot + "\\data\\Vault",
+            "the legacy install vault helper changed the old install\\data\\Vault location");
+
+        Expect(!NgStorage.IsUserModeInstall("admin", "user"),
+            "a stale HKCU=user value overrode the authoritative HKLM admin mode");
+        Expect(!NgStorage.IsUserModeInstall("Installed", "user"),
+            "a stale HKCU=user value overrode the authoritative HKLM Installed marker");
+        Expect(NgStorage.IsUserModeInstall(null, "user"),
+            "HKCU=user did not select user mode when HKLM had no admin installation");
+        Expect(NgStorage.IsUserModeInstall("", "USER"),
+            "HKCU user-mode matching was not case-insensitive");
+        Expect(!NgStorage.IsUserModeInstall(null, null)
+            && !NgStorage.IsUserModeInstall("", "")
+            && !NgStorage.IsUserModeInstall(null, "admin"),
+            "missing or non-user install modes did not fail closed to admin mode");
+        Console.WriteLine("PASS Storage_DefaultsUseUserStagingAndMachineVault");
+    }
+
+    private static void Storage_UserModeVaultFallsBackToStagingWithoutService()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-vault-" + Guid.NewGuid().ToString("N"));
+        string staging = Path.Combine(root, "UserStaging");
+        string vault = Path.Combine(root, "MachineVault");
+        string legacyInstall = Path.Combine(root, "LegacyInstallVault");
+        string legacy = Path.Combine(root, "LegacyVault");
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            Directory.CreateDirectory(staging);
+            Directory.CreateDirectory(vault);
+            Directory.CreateDirectory(legacyInstall);
+            Directory.CreateDirectory(legacy);
+            Expect(ScreenVault.VaultPath(true, staging, vault, legacyInstall, legacy) == staging,
+                "a no-service user-mode export did not return the current user's staging directory");
+
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == vault,
+                "admin mode did not prefer the machine vault");
+            Directory.Delete(vault, true);
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == legacyInstall,
+                "admin mode lost the legacy install\\data\\Vault fallback");
+            Directory.Delete(legacyInstall, true);
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == legacy,
+                "admin mode lost the existing legacy vault fallback");
+            Directory.Delete(legacy, true);
+            Expect(ScreenVault.VaultPath(false, staging, vault, legacyInstall, legacy) == vault,
+                "admin mode did not default to the machine vault when no vault directory exists yet");
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_UserModeVaultFallsBackToStagingWithoutService");
+    }
 
     private static void Guard_RunnerMatchesCommandContract()
     {
@@ -1088,10 +1164,16 @@ internal static class WatchV1GuardTests
 
     private static int SelectTests(IList<TestEntry> entries, string suite, List<TestEntry> selected)
     {
+        return SelectTests(entries, suite, null, selected);
+    }
+
+    private static int SelectTests(IList<TestEntry> entries, string suite, string filter, List<TestEntry> selected)
+    {
         bool all = suite == null || string.Equals(suite, "All", StringComparison.OrdinalIgnoreCase);
         for (int i = 0; i < entries.Count; i++)
         {
-            if (all || string.Equals(entries[i].Suite, suite, StringComparison.OrdinalIgnoreCase))
+            if ((all || string.Equals(entries[i].Suite, suite, StringComparison.OrdinalIgnoreCase))
+                && (filter == null || entries[i].Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0))
                 selected.Add(entries[i]);
         }
         return selected.Count == 0 ? 2 : 0;
@@ -1105,9 +1187,17 @@ internal static class WatchV1GuardTests
     /// </summary>
     private static int ParseArguments(string[] args, out string root, out string suite)
     {
+        string filter;
+        return ParseArguments(args, out root, out suite, out filter);
+    }
+
+    private static int ParseArguments(string[] args, out string root, out string suite, out string filter)
+    {
         root = null;
         suite = "All";
+        filter = null;
         bool suiteSeen = false;
+        bool filterSeen = false;
         if (args == null) return 0;
         for (int i = 0; i < args.Length; i++)
         {
@@ -1120,11 +1210,21 @@ internal static class WatchV1GuardTests
             {
                 if (suiteSeen || i + 1 >= args.Length)
                 {
-                    Console.WriteLine("Usage: WatchV1GuardTests.exe [temp-root] [--suite <name>]");
+                    Console.WriteLine("Usage: WatchV1GuardTests.exe [temp-root] [--suite <name>] [--filter <substring>]");
                     return 2;
                 }
                 suiteSeen = true;
                 suite = args[++i];
+            }
+            else if (args[i] == "--filter")
+            {
+                if (filterSeen || i + 1 >= args.Length)
+                {
+                    Console.WriteLine("Usage: WatchV1GuardTests.exe [temp-root] [--suite <name>] [--filter <substring>]");
+                    return 2;
+                }
+                filterSeen = true;
+                filter = args[++i];
             }
             else if (args[i][0] == '-')
             {
@@ -1645,14 +1745,15 @@ internal static class WatchV1GuardTests
     {
         string root;
         string suite;
-        if (ParseArguments(args, out root, out suite) != 0)
+        string filter;
+        if (ParseArguments(args, out root, out suite, out filter) != 0)
             return 2;
         if (root != null)
             Console.WriteLine("Guard test bundle root (informational): " + root);
 
         List<TestEntry> tests = RegisteredTests();
         List<TestEntry> selected = new List<TestEntry>();
-        if (SelectTests(tests, suite, selected) != 0)
+        if (SelectTests(tests, suite, filter, selected) != 0)
         {
             Console.WriteLine("Unknown suite or zero matching tests: " + suite);
             return 2;

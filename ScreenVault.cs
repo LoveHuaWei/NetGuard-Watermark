@@ -5,7 +5,7 @@
 // 职责:
 //   1. 剪贴板位图取证留痕: 检测到截图 (或任何位图写入剪贴板) 时, 将图像
 //      内容 PNG 编码 → GZip 压缩 → AES-256-CBC 加密后落盘:
-//          <安装目录>\screens\yyyy\MM\dd\NG_yyyyMMdd_HHmmss_xxxx.ngs
+//          <当前用户 LocalAppData>\NetGuard\Evidence\Staging\yyyy\MM\dd\NG_yyyyMMdd_HHmmss_xxxx.ngs
 //      本地磁盘只存密文, 明文图像绝不落盘。
 //   2. 磁盘配额: 默认 512MB (策略键 shot_vault_max_mb, 50~10240 可调),
 //      超限按日期目录从旧到新滚动清理 (优先保留近期证据)。
@@ -80,8 +80,8 @@ namespace NetGuard.Guard
         {
             if (_root.Length == 0)
             {
-                // v2.28: 暂存目录随安装目录下沉到 <安装目录>\data\screens,
-                // 安装器优先把安装目录放到 D: 等非系统盘, 不再默认写 C:。
+                // 暂存目录位于当前用户 LocalApplicationData，Guard 以普通用户
+                // 身份即可写入；长期 Vault 永不放到普通用户 home。
                 _root = NgStorage.StagingDir();
                 if (string.IsNullOrEmpty(_root))
                     _root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screens");
@@ -92,7 +92,7 @@ namespace NetGuard.Guard
         /// <summary>
         /// v2.19 暂存目录 (用户可写): Guard 以用户身份把加密文件先写到这里。
         /// 该目录本身不防删 —— 真正的防删保护在保管库 (见 VaultPath)。
-        /// v2.28: 默认 &lt;安装目录&gt;\data\screens。
+        /// 默认 &lt;当前用户 LocalAppData&gt;\NetGuard\Evidence\Staging。
         /// </summary>
         public static string StagingDir()
         {
@@ -100,25 +100,29 @@ namespace NetGuard.Guard
         }
 
         /// <summary>
-        /// v2.19 受保护保管库 (SYSTEM 独占 ACL, 普通用户不可读、不可删、非属主):
-        ///   v2.28: &lt;安装目录&gt;\data\Vault
-        /// 由 SYSTEM 服务每 3 秒把暂存目录的 .ngs 搬入并按 年\月\日 归档 —— 文件属主
-        /// 与创建者都是 SYSTEM, 加上目录 ACL 不含 Users, 普通用户既看不到也删不掉;
-        /// 管理员 (Administrators 组) 有完全控制, 可读可导出取证。
-        /// 兼容: 首次升级时若新目录尚不存在而旧 C:\ProgramData\NetGuard\Vault 存在,
-        /// 返回旧目录, 由服务端迁移逻辑搬走后自动切到新目录。
+        /// 管理员模式使用 CommonApplicationData\NetGuard\Vault；若新目录尚不存在，
+        /// 依次回退到旧的 install\data\Vault 与既有 LegacyVaultDir。用户模式没有
+        /// SYSTEM 服务搬运证据，导出直接返回该用户的暂存目录，避免查找机器 Vault。
         /// </summary>
         public static string VaultPath()
         {
             try
             {
-                string v = NgStorage.VaultDir();
-                if (!string.IsNullOrEmpty(v) && Directory.Exists(v)) return v;
-                string legacy = NgStorage.LegacyVaultDir();
-                if (!string.IsNullOrEmpty(legacy) && Directory.Exists(legacy)) return legacy;
-                return v;
+                return VaultPath(NgStorage.IsUserModeInstall(), RootDir(), NgStorage.VaultDir(),
+                    NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()), NgStorage.LegacyVaultDir());
             }
             catch { return ""; }
+        }
+
+        internal static string VaultPath(bool userMode, string stagingDir, string vaultDir,
+            string legacyInstallVaultDir, string legacyVaultDir)
+        {
+            if (userMode) return stagingDir;
+            if (!string.IsNullOrEmpty(vaultDir) && Directory.Exists(vaultDir)) return vaultDir;
+            if (!string.IsNullOrEmpty(legacyInstallVaultDir) && Directory.Exists(legacyInstallVaultDir))
+                return legacyInstallVaultDir;
+            if (!string.IsNullOrEmpty(legacyVaultDir) && Directory.Exists(legacyVaultDir)) return legacyVaultDir;
+            return vaultDir;
         }
 
         /// <summary>Guard Main 调用: 启动后台加密落盘线程 (幂等)。</summary>
