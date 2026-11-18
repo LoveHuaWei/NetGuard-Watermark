@@ -407,7 +407,14 @@ function createConsole(options) {
         "saveDept: typeof saveDept === 'function' ? saveDept : null," +
         "syncGroupEditorFromRaw: typeof syncGroupEditorFromRaw === 'function' ? syncGroupEditorFromRaw : null," +
         "serializeGroupEditor: typeof serializeGroupEditor === 'function' ? serializeGroupEditor : null," +
-        "tick: typeof tick === 'function' ? tick : null" +
+        "tick: typeof tick === 'function' ? tick : null," +
+        "auditViewState: typeof auditViewState !== 'undefined' ? auditViewState : null," +
+        "switchAuditView: typeof switchAuditView === 'function' ? switchAuditView : null," +
+        "auditTick: typeof auditTick === 'function' ? auditTick : null," +
+        "clientErrTick: typeof clientErrTick === 'function' ? clientErrTick : null," +
+        "logTick: typeof logTick === 'function' ? logTick : null," +
+        "logOnShow: typeof logOnShow === 'function' ? logOnShow : null," +
+        "logsTabActive: typeof logsTabActive === 'function' ? logsTabActive : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
     var end = script.lastIndexOf("})();");
@@ -1690,10 +1697,10 @@ function Workspace_ShellRoutesOverviewAndSettings() {
 
     var auditSection = workspaceSection("audit");
     var logsSection = workspaceSection("logs");
-    assert.ok(auditSection.indexOf("switchTab('audit')") >= 0 && auditSection.indexOf("switchTab('logs')") >= 0,
-        "audit pane lacks navigation to both audit and logs");
-    assert.ok(logsSection.indexOf("switchTab('audit')") >= 0 && logsSection.indexOf("switchTab('logs')") >= 0,
-        "logs pane lacks navigation back to audit");
+    assert.ok(auditSection.indexOf("switchAuditView('events')") >= 0 && auditSection.indexOf("switchAuditView('client')") >= 0 && auditSection.indexOf("switchAuditView('logs')") >= 0,
+        "audit pane lacks navigation to events, client errors, and logs");
+    assert.ok(logsSection.indexOf("switchAuditView('events')") >= 0 && logsSection.indexOf("switchAuditView('client')") >= 0 && logsSection.indexOf("switchAuditView('logs')") >= 0,
+        "logs pane lacks navigation back to events and client errors");
     c.context.switchTab("logs");
     assert.ok(c.elements["tab-logs"].className.indexOf("active") >= 0, "logs sub-route did not activate its pane");
     assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "logs did not highlight 审计与日志");
@@ -1839,6 +1846,246 @@ function Workspace_InitialDeepLinksLoadExactlyOnce() {
     assert.strictEqual(workspaceRequestCount(fleet, "/api/groups?"), 1,
         "initial #fleet repeated the groups request");
     assertInitialWorkspaceRequests(fleet);
+}
+
+function auditHasActiveClass(el) {
+    return !!(el && (" " + String(el.className || "") + " ").indexOf(" active ") >= 0);
+}
+
+function auditViewButtons(c, view) {
+    var matches = [];
+    var buttons = c.context.document.getElementsByTagName("button");
+    for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute("data-audit-view") === view) matches.push(buttons[i]);
+    }
+    return matches;
+}
+
+function assertAuditViewState(c, activeView) {
+    assert.strictEqual(c.api.auditViewState.current, activeView, "wrong current audit subview");
+    var views = ["events", "client", "logs"];
+    for (var i = 0; i < views.length; i++) {
+        var view = views[i];
+        var selected = view === activeView;
+        var buttons = auditViewButtons(c, view);
+        assert.strictEqual(buttons.length, 2, "expected the two existing audit panes to share synchronized " + view + " navigation");
+        for (var b = 0; b < buttons.length; b++) {
+            assert.strictEqual(buttons[b].getAttribute("role"), "tab", "audit subview button lost its tab role");
+            assert.strictEqual(buttons[b].getAttribute("aria-controls"), view === "logs" ? "tab-logs" : "audit-" + view,
+                "wrong aria-controls for audit subview " + view);
+            assert.strictEqual(buttons[b].getAttribute("aria-selected"), selected ? "true" : "false",
+                "wrong aria-selected for audit subview " + view);
+            assert.strictEqual(auditHasActiveClass(buttons[b]), selected, "wrong active class for audit subview " + view);
+        }
+        if (view !== "logs") {
+            var panel = c.elements["audit-" + view];
+            assert.ok(panel, "missing audit subview #audit-" + view);
+            assert.strictEqual(panel.tagName, "DIV", "audit subviews must be DIV wrappers, not duplicate SECTION panes");
+            assert.strictEqual(panel.getAttribute("role"), "tabpanel");
+            assert.strictEqual(auditHasActiveClass(panel), selected, "wrong panel active class for " + view);
+            assert.strictEqual(panel.getAttribute("aria-hidden"), selected ? "false" : "true", "wrong aria-hidden for " + view);
+        }
+    }
+    assert.strictEqual(auditHasActiveClass(c.elements["tab-audit"]), activeView !== "logs", "events/client must own #tab-audit");
+    assert.strictEqual(auditHasActiveClass(c.elements["tab-logs"]), activeView === "logs", "logs must own #tab-logs");
+    assert.deepStrictEqual(workspaceActiveNav(c), ["audit"], "audit subview did not uniquely highlight its parent");
+    assert.strictEqual(c.api.logsTabActive(), activeView === "logs", "logsTabActive ignored subview state or its actual pane");
+}
+
+function Audit_ParentAndSubviewsShareOneNavigationEntry() {
+    var c = createConsole();
+    requireFunction(c.api.switchAuditView, "switchAuditView");
+    requireFunction(c.api.logsTabActive, "logsTabActive");
+    assert.ok(c.api.auditViewState, "auditViewState was not exported");
+    assert.strictEqual(c.api.auditViewState.current, "events", "audit must default to events");
+
+    var auditSection = workspaceSection("audit");
+    var logsSection = workspaceSection("logs");
+    var eventsOpen = auditSection.indexOf('<div id="audit-events"');
+    var clientOpen = auditSection.indexOf('<div id="audit-client"');
+    var auditCard = auditSection.indexOf('id="card-audit"');
+    var clientCard = auditSection.indexOf('id="clientErrCard"');
+    assert.ok(eventsOpen >= 0 && clientOpen > eventsOpen, "audit-events/audit-client wrappers are missing or reversed");
+    assert.ok(auditCard > eventsOpen && auditCard < clientOpen, "card-audit is not owned by audit-events");
+    assert.ok(clientCard > clientOpen, "clientErrCard is not owned by audit-client");
+    assert.ok(logsSection.indexOf('id="card-logs"') >= 0, "card-logs left #tab-logs");
+    assert.ok(logsSection.indexOf('id="card-audit"') < 0 && logsSection.indexOf('id="clientErrCard"') < 0,
+        "logs duplicated an audit card");
+    assert.strictEqual(textOccurrences(MARKUP, 'id="card-audit"'), 1, "card-audit was duplicated");
+    assert.strictEqual(textOccurrences(MARKUP, 'id="clientErrCard"'), 1, "clientErrCard was duplicated");
+    assert.strictEqual(textOccurrences(MARKUP, 'id="card-logs"'), 1, "card-logs was duplicated");
+
+    c.context.switchTab("audit", true);
+    c.elements.auditQ.value = "retain-audit-filter";
+    c.elements.logQ.value = "retain-log-filter";
+    c.elements.auditPageSize.value = "200";
+    c.elements.logPageSize.value = "50";
+    c.server.requests.length = 0;
+    c.api.switchAuditView("events");
+    assertAuditViewState(c, "events");
+    assert.strictEqual(c.context.location.hash, "#audit");
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 1, "events did not load exactly once");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "events did not retain screenshot stats");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots/evidence?"), 1, "events did not retain its evidence index");
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "events prefetched hidden client errors");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "events prefetched hidden logs");
+
+    c.server.requests.length = 0;
+    c.api.switchAuditView("client");
+    assertAuditViewState(c, "client");
+    assert.strictEqual(c.context.location.hash, "#audit", "client must share the #audit route");
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 1, "client subview did not load exactly once");
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 0, "client refreshed hidden audit events");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "client prefetched hidden logs");
+
+    c.server.requests.length = 0;
+    c.api.switchAuditView("logs");
+    assertAuditViewState(c, "logs");
+    assert.strictEqual(c.context.location.hash, "#logs");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "logs did not load exactly once");
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 0, "logs refreshed hidden audit events");
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "logs refreshed hidden client errors");
+    c.emit("hashchange");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "logs hash synchronization caused a duplicate request");
+
+    c.api.switchAuditView("events");
+    assertAuditViewState(c, "events");
+    assert.strictEqual(c.context.location.hash, "#audit");
+    assert.strictEqual(c.elements.auditQ.value, "retain-audit-filter", "subview switching cleared the audit filter");
+    assert.strictEqual(c.elements.logQ.value, "retain-log-filter", "subview switching cleared the log filter");
+    assert.strictEqual(c.elements.auditPageSize.value, "200", "subview switching reset audit page size");
+    assert.strictEqual(c.elements.logPageSize.value, "50", "subview switching reset log page size");
+
+    var beforeInvalid = c.server.requests.length;
+    var invalid = ["", "client-errors", "Audit", null, undefined, "__proto__"];
+    for (var i = 0; i < invalid.length; i++) {
+        c.api.switchAuditView(invalid[i]);
+        assert.strictEqual(c.api.auditViewState.current, "events", "invalid audit view changed state: " + invalid[i]);
+        assert.strictEqual(c.context.location.hash, "#audit", "invalid audit view changed the route");
+        assert.strictEqual(c.server.requests.length, beforeInvalid, "invalid audit view triggered a refresh");
+    }
+
+    c.api.switchAuditView("client");
+    c.server.requests.length = 0;
+    c.context.switchTab("logs", true);
+    assertAuditViewState(c, "logs");
+    assert.strictEqual(c.server.requests.length, 0, "skipRefresh did not suppress the logs loader");
+    c.context.switchTab("audit", true);
+    assertAuditViewState(c, "events");
+    assert.strictEqual(c.server.requests.length, 0, "switchTab did not synchronize subview state before skipRefresh");
+}
+
+function activateAuditViewWithoutRefresh(c, view) {
+    c.api.auditViewState.current = view;
+    c.context.switchTab(view === "logs" ? "logs" : "audit", true);
+    c.server.requests.length = 0;
+}
+
+function Audit_PollingRunsOnlyForVisibleSubview() {
+    var c = createConsole();
+    requireFunction(c.api.auditTick, "auditTick");
+    requireFunction(c.api.clientErrTick, "clientErrTick");
+    requireFunction(c.api.logTick, "logTick");
+    requireFunction(c.api.logOnShow, "logOnShow");
+    requireFunction(c.api.tick, "tick");
+
+    activateAuditViewWithoutRefresh(c, "events");
+    c.api.auditTick();
+    c.api.clientErrTick();
+    c.api.logTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 1, "events tick did not refresh audit events");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots?"), 1, "events tick did not refresh screenshot stats");
+    assert.strictEqual(workspaceRequestCount(c, "/api/shots/evidence?"), 1, "events tick did not refresh the evidence index");
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "events tick polled hidden client errors");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "events tick polled hidden logs");
+
+    activateAuditViewWithoutRefresh(c, "client");
+    c.api.auditTick();
+    c.api.clientErrTick();
+    c.api.logTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 1, "client tick did not refresh client errors");
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 0, "client tick polled hidden audit events");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 0, "client tick polled hidden logs");
+
+    activateAuditViewWithoutRefresh(c, "logs");
+    c.api.auditTick();
+    c.api.clientErrTick();
+    c.api.logTick();
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "logs tick did not refresh visible logs");
+    assert.strictEqual(workspaceRequestCount(c, "/api/audit/events?"), 0, "logs tick polled hidden audit events");
+    assert.strictEqual(workspaceRequestCount(c, "/api/client/errors?"), 0, "logs tick polled hidden client errors");
+
+    var views = ["events", "client", "logs"];
+    for (var i = 0; i < views.length; i++) {
+        activateAuditViewWithoutRefresh(c, views[i]);
+        c.context.document.hidden = true;
+        c.api.auditTick();
+        c.api.clientErrTick();
+        c.api.logTick();
+        c.api.logOnShow();
+        assert.strictEqual(c.server.requests.length, 0, "document.hidden did not pause every audit poll for " + views[i]);
+        c.context.document.hidden = false;
+    }
+
+    activateAuditViewWithoutRefresh(c, "logs");
+    c.elements["tab-logs"].className = "tab-pane";
+    assert.strictEqual(c.api.logsTabActive(), false, "logsTabActive ignored the inactive actual pane");
+    c.api.logTick();
+    assert.strictEqual(c.server.requests.length, 0, "logs tick ignored its inactive actual pane");
+    c.context.switchTab("logs", true);
+    assert.strictEqual(c.api.logsTabActive(), true, "logsTabActive ignored the active logs subview");
+
+    c.elements.logAuto.checked = false;
+    c.api.switchAuditView("logs");
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "manual logs navigation incorrectly respected logAuto=false");
+    c.server.requests.length = 0;
+    c.api.logTick();
+    c.api.logOnShow();
+    assert.strictEqual(c.server.requests.length, 0, "automatic logs refresh ignored logAuto=false");
+    c.context.document.hidden = true;
+    c.api.switchAuditView("logs");
+    assert.strictEqual(c.server.requests.length, 0, "manual navigation prefetched logs while document.hidden");
+    c.context.document.hidden = false;
+    c.elements.logAuto.checked = true;
+    c.api.logOnShow();
+    assert.strictEqual(workspaceRequestCount(c, "/api/logs?"), 1, "visible logOnShow did not refresh logs");
+
+    for (var r = 0; r < views.length; r++) {
+        var resumed = createConsole();
+        activateAuditViewWithoutRefresh(resumed, views[r]);
+        resumed.context.document.hidden = true;
+        resumed.api.tick();
+        resumed.server.requests.length = 0;
+        resumed.context.document.hidden = false;
+        resumed.api.tick();
+        assert.strictEqual(workspaceRequestCount(resumed, "/api/summary?"), 1, "tick recovery lost its summary refresh");
+        assert.strictEqual(workspaceRequestCount(resumed, "/api/audit/events?"), views[r] === "events" ? 1 : 0,
+            "tick recovery refreshed the wrong audit subview");
+        assert.strictEqual(workspaceRequestCount(resumed, "/api/client/errors?"), views[r] === "client" ? 1 : 0,
+            "tick recovery refreshed the wrong client subview");
+        assert.strictEqual(workspaceRequestCount(resumed, "/api/logs?"), views[r] === "logs" ? 1 : 0,
+            "tick recovery refreshed the wrong logs subview");
+    }
+
+    var initialLogs = loadInitialWorkspace("logs");
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/logs?"), 1, "initial #logs did not load logs once");
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/audit/events?"), 0, "initial #logs prefetched audit events");
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/client/errors?"), 0, "initial #logs prefetched client errors");
+    initialLogs.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/logs?"), 1, "initial #logs duplicated its deferred loader");
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/audit/events?"), 0, "deferred common loader prefetched audit events on #logs");
+    assert.strictEqual(workspaceRequestCount(initialLogs, "/api/client/errors?"), 0, "deferred common loader prefetched client errors on #logs");
+
+    var initialAudit = loadInitialWorkspace("audit");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/audit/events?"), 1, "initial #audit did not load events once");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots?"), 1, "initial #audit lost screenshot stats");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/shots/evidence?"), 1, "initial #audit lost its evidence index");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/client/errors?"), 0, "initial #audit prefetched client errors");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/logs?"), 0, "initial #audit prefetched logs");
+    initialAudit.flushTimeouts();
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/audit/events?"), 1, "initial #audit duplicated its deferred loader");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/client/errors?"), 0, "initial #audit deferred loader prefetched client errors");
+    assert.strictEqual(workspaceRequestCount(initialAudit, "/api/logs?"), 0, "initial #audit deferred loader prefetched logs");
 }
 
 function policyMarkupBetween(startId, endId) {
@@ -2888,6 +3135,8 @@ var TESTS = [
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
     { name: "Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh", run: Workspace_HashChangeRestoresBackForwardWithoutDuplicateRefresh },
     { name: "Workspace_InitialDeepLinksLoadExactlyOnce", run: Workspace_InitialDeepLinksLoadExactlyOnce },
+    { name: "Audit_ParentAndSubviewsShareOneNavigationEntry", run: Audit_ParentAndSubviewsShareOneNavigationEntry },
+    { name: "Audit_PollingRunsOnlyForVisibleSubview", run: Audit_PollingRunsOnlyForVisibleSubview },
     { name: "Console_UnknownUnicodeFontRoundTripsWithoutSubstitution", run: Console_UnknownUnicodeFontRoundTripsWithoutSubstitution },
     { name: "Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy", run: Console_RefreshAndOutlineFieldsRoundTripThroughRawFlatAndSavedPolicy },
     { name: "Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues", run: Console_EmptyOutlineColorAndZeroAutomaticValuesAreRealValues },

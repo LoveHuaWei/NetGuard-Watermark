@@ -95,6 +95,9 @@ a { color: #2456e6; text-decoration: none; }
 .policy-view { display: none; }
 .policy-view.active { display: block; }
 .policy-view-nav .pn-btn.active { border-color: #2456e6; color: #2456e6; background: #e8f0fe; }
+.audit-view { display: none; }
+.audit-view.active { display: block; }
+.audit-view-nav .pn-btn.active { border-color: #2456e6; color: #2456e6; background: #e8f0fe; }
 
 /* ── 指标卡 ── */
 .metrics { margin-bottom: 22px; }
@@ -1128,11 +1131,13 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 审计日志 ============ -->
   <section id="tab-audit" class="tab-pane">
-    <div class="policy-nav">
+    <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
       <span class="pn-label">审计与日志</span>
-      <button type="button" class="pn-btn" onclick="switchTab('audit')">审计事件</button>
-      <button type="button" class="pn-btn" onclick="switchTab('logs')">运行日志</button>
+      <button type="button" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" onclick="switchAuditView('events')">审计事件</button>
+      <button type="button" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" onclick="switchAuditView('client')">客户端错误</button>
+      <button type="button" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" onclick="switchAuditView('logs')">服务端日志</button>
     </div>
+    <div id="audit-events" class="audit-view active" role="tabpanel" aria-hidden="false">
     <div class="card" id="card-audit">
       <div class="card-title">截图 / 防篡改审计事件</div>
       <div class="card-desc">终端侧实时上报：截图拦截、截图尝试、剪贴板清理、取证工具阻断、进程防篡改复活等。按 10 秒自动刷新；筛选条件在自动刷新后依然保留。</div>
@@ -1221,11 +1226,13 @@ table.data tr:hover td { background: #f8fbff; }
         </table>
       </div>
     </div>
+    </div>
 
     <!-- FIX-B 2.3: 客户端自检/错误上报卡片 -->
+    <div id="audit-client" class="audit-view" role="tabpanel" aria-hidden="true">
     <div class="card" id="clientErrCard">
       <div class="card-title">客户端自检与错误上报 <span class="chip chip-evt-blue">v2.26 新增</span></div>
-      <div class="card-desc">终端 Guard 每 60 秒自检一次并上报错误与健康信息（不新增进程）。本卡片展示最近 200 条客户端错误，仅在本页签激活且页面可见时每 30 秒刷新；完整事件流可用上方「事件: 客户端错误」筛选查看。</div>
+      <div class="card-desc">终端 Guard 每 60 秒自检一次并上报错误与健康信息（不新增进程）。本卡片展示最近 200 条客户端错误，仅在客户端错误子视图激活且页面可见时每 30 秒刷新；完整事件流可在「审计事件」子视图按「事件: 客户端错误」筛选查看。</div>
       <div id="clientErrStats" class="fleet-info" style="margin:2px 0 10px 0;">今日 0 条 · 总数 0 条 · 涉及设备 0 台 · 最新 —</div>
       <div style="margin:0 0 10px 0;">
         <button class="btn" onclick="refreshClientErrors()">刷新客户端错误</button>
@@ -1240,6 +1247,7 @@ table.data tr:hover td { background: #f8fbff; }
           <tbody id="clientErrTableBody"><tr class="empty-row"><td colspan="6">加载中…</td></tr></tbody>
         </table>
       </div>
+    </div>
     </div>
   </section>
 
@@ -1313,10 +1321,11 @@ table.data tr:hover td { background: #f8fbff; }
 
   <!-- ============ 运行日志 (v2.27 新增) ============ -->
   <section id="tab-logs" class="tab-pane">
-    <div class="policy-nav">
+    <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
       <span class="pn-label">审计与日志</span>
-      <button type="button" class="pn-btn" onclick="switchTab('audit')">审计事件</button>
-      <button type="button" class="pn-btn" onclick="switchTab('logs')">运行日志</button>
+      <button type="button" class="pn-btn audit-view-btn active" data-audit-view="events" role="tab" aria-controls="audit-events" aria-selected="true" onclick="switchAuditView('events')">审计事件</button>
+      <button type="button" class="pn-btn audit-view-btn" data-audit-view="client" role="tab" aria-controls="audit-client" aria-selected="false" onclick="switchAuditView('client')">客户端错误</button>
+      <button type="button" class="pn-btn audit-view-btn" data-audit-view="logs" role="tab" aria-controls="tab-logs" aria-selected="false" onclick="switchAuditView('logs')">服务端日志</button>
     </div>
     <div class="card" id="card-logs">
       <div class="card-title">服务端运行日志 <span class="chip chip-evt-blue">v2.27 新增</span></div>
@@ -1680,11 +1689,71 @@ table.data tr:hover td { background: #f8fbff; }
   window.WORKSPACE_NAV = WORKSPACE_NAV;
   window.workspaceForTab = workspaceForTab;
   var _activeWorkspaceRoute = "overview";
+  var auditViewState = { current: "events" };
+
+  function isAuditView(view) {
+    return view === "events" || view === "client" || view === "logs";
+  }
+  function setAuditViewActive(el, selected) {
+    var parts = String(el.className || "").split(/\s+/);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] && parts[i] !== "active") out.push(parts[i]);
+    }
+    if (selected) out.push("active");
+    el.className = out.join(" ");
+  }
+  function syncAuditView() {
+    var panels = ["events", "client"];
+    for (var i = 0; i < panels.length; i++) {
+      var selected = auditViewState.current === panels[i];
+      var panel = $("audit-" + panels[i]);
+      if (panel) {
+        setAuditViewActive(panel, selected);
+        panel.setAttribute("aria-hidden", selected ? "false" : "true");
+      }
+    }
+    var buttons = document.getElementsByTagName("button");
+    for (var j = 0; j < buttons.length; j++) {
+      var view = buttons[j].getAttribute("data-audit-view");
+      if (!isAuditView(view)) continue;
+      var buttonSelected = view === auditViewState.current;
+      setAuditViewActive(buttons[j], buttonSelected);
+      buttons[j].setAttribute("aria-selected", buttonSelected ? "true" : "false");
+    }
+  }
+  function auditSubviewActive(view) {
+    if (auditViewState.current !== view) return false;
+    var pane = $(view === "logs" ? "tab-logs" : "tab-audit");
+    return !!(pane && (" " + String(pane.className || "") + " ").indexOf(" active ") >= 0);
+  }
+  function loadAuditView(view, manual) {
+    if (!isAuditView(view) || pageHidden() || !auditSubviewActive(view)) return;
+    if (view === "events") {
+      state.nowMs = new Date().getTime();
+      refreshAudit();
+      refreshShotStats();
+      refreshEvidenceIndex();
+    } else if (view === "client") {
+      refreshClientErrors();
+    } else if (manual || logAutoOn()) {
+      refreshLogs();
+    }
+  }
+  function switchAuditView(view) {
+    if (!isAuditView(view)) return;
+    auditViewState.current = view;
+    switchTab(view === "logs" ? "logs" : "audit");
+  }
+  window.switchAuditView = switchAuditView;
 
   /* ── 页签 ── */
   window.switchTab = function (name, skipRefresh) {
     if (!isWorkspaceRoute(name)) name = "overview";
     _activeWorkspaceRoute = name;
+    if (name === "logs") auditViewState.current = "logs";
+    else if (name === "audit" && auditViewState.current === "logs") auditViewState.current = "events";
+    if (name === "audit" || name === "logs") syncAuditView();
     var workspace = workspaceForTab(name);
     var panes = document.getElementsByTagName("section");
     for (var i = 0; i < panes.length; i++) panes[i].className = "tab-pane";
@@ -1703,10 +1772,9 @@ table.data tr:hover td { background: #f8fbff; }
     if (skipRefresh) return;
     if (name === "overview") { loadSummary(); refreshFleet(); }
     if (name === "fleet") refreshFleet();
-    if (name === "audit") { refreshAudit(); refreshShotStats(); refreshEvidenceIndex(); refreshClientErrors(); }   // FIX-B 2.3
+    if (name === "audit" || name === "logs") loadAuditView(auditViewState.current, true);
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
     if (name === "policy") renderPreview();
-    if (name === "logs") { refreshLogs(); }   // v2.27: 运行日志页签打开即刷新(手动操作, 不受自动刷新开关限制)
     if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
     if (name === "settings") { refreshAdmins(); }
   };
@@ -4509,7 +4577,7 @@ table.data tr:hover td { background: #f8fbff; }
     var id = deviceId === undefined || deviceId === null ? fleetState.selectedDeviceId : String(deviceId);
     if (!fleetDeviceById(id)) return false;
     $("auditDevice").value = id;
-    switchTab("audit");
+    switchAuditView("events");
     pnGo("card-audit", "audit");
     return true;
   }
@@ -5832,8 +5900,12 @@ table.data tr:hover td { background: #f8fbff; }
     var sel = $("auditType");
     if (sel) sel.value = "client_error";
     auditFilterChanged();
-    refreshAudit();
-    showBanner("已按「客户端错误」筛选审计事件；完整最近 200 条见下方「客户端自检与错误上报」卡片");
+    if (auditState.debounce) {
+      try { window.clearTimeout(auditState.debounce); } catch (e) {}
+      auditState.debounce = 0;
+    }
+    switchAuditView("events");
+    showBanner("已按「客户端错误」筛选审计事件；完整最近 200 条见「客户端错误」子视图");
     var t = $("auditTable");
     if (t && t.scrollIntoView) { try { t.scrollIntoView(); } catch (e) {} }
   };
@@ -5859,8 +5931,7 @@ table.data tr:hover td { background: #f8fbff; }
   })();
 
   function logsTabActive() {
-    var el = $("tab-logs");
-    return !!(el && el.className && el.className.indexOf("active") >= 0);
+    return auditSubviewActive("logs");
   }
   function logAutoOn() {
     var c = $("logAuto");
@@ -6124,16 +6195,12 @@ table.data tr:hover td { background: #f8fbff; }
   }
   window.clearLogFilter = clearLogFilter;
   function logTick() {   // v2.27: 独立 10 秒; 不与 auditTick/clientErrTick 耦合
-    if (pageHidden()) return;         // 页面隐藏暂停
-    if (!logsTabActive()) return;     // 仅“运行日志”页签激活时
-    if (!logAutoOn()) return;         // 自动刷新开关关闭
-    refreshLogs();
+    if (pageHidden()) return;
+    loadAuditView("logs", false);
   }
   function logOnShow() {   // 页面从后台切回 / 页签重新可见: 立即刷新
     if (pageHidden()) return;
-    if (!logsTabActive()) return;
-    if (!logAutoOn()) return;
-    refreshLogs();
+    loadAuditView("logs", false);
   }
 
   /* ── 定时器 (FIX-B B-8: fleet/summary 10 秒; 页面隐藏暂停, 恢复可见立即刷新) ── */
@@ -6147,7 +6214,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (pageHidden()) { _pollPaused = true; return; }                 // FIX-B B-8: 后台页签不轮询
     if (_pollPaused) {
       _pollPaused = false; state.countdown = 0;                      // 切回可见立即刷新一次
-      if ($("tab-audit").className.indexOf("active") >= 0) { refreshAudit(); refreshShotStats(); refreshClientErrors(); }
+      loadAuditView(auditViewState.current, false);
     }
     state.countdown -= 1;
     if (state.countdown <= 0) {
@@ -6163,24 +6230,19 @@ table.data tr:hover td { background: #f8fbff; }
 
   function auditTick() {
     if (pageHidden()) return;   // FIX-B B-8: 后台暂停
-    if ($("tab-audit").className.indexOf("active") >= 0) {
-      state.nowMs = new Date().getTime();
-      refreshAudit();
-      refreshShotStats();   // v2.18: 存证统计条随审计页签同步刷新
-      refreshEvidenceIndex(); // 1 分钟节流：发现异步同步到达的截图，不逐次扫描大目录
-    }
+    loadAuditView("events", false);
   }
 
-  function clientErrTick() {   // FIX-B 2.3: 30 秒, 仅审计页签激活且可见
+  function clientErrTick() {   // FIX-B 2.3: 30 秒, 仅客户端错误子视图激活且可见
     if (pageHidden()) return;
-    if ($("tab-audit").className.indexOf("active") >= 0) refreshClientErrors();
+    loadAuditView("client", false);
   }
 
   function loadData() {
     // FIX-B B-8: 首屏 9 个并发改为分组串行(先 summary+policy), 降低服务端瞬时压力
     loadSummary();
     loadPolicy(function () { renderPreview(); });
-    var _rest = [loadPolicies, refreshFleet, loadTargeted, refreshAdmins, loadPolicyHistory, refreshAudit];
+    var _rest = [loadPolicies, refreshFleet, loadTargeted, refreshAdmins, loadPolicyHistory];
     for (var _i = 0; _i < _rest.length; _i++) {
       (function (_fn, _delay) {
         window.setTimeout(function () { try { _fn(); } catch (_e) {} }, 300 + _delay * 350);
@@ -6188,11 +6250,10 @@ table.data tr:hover td { background: #f8fbff; }
     }
   }
   function loadInitialWorkspaceRoute(route) {
-    // loadData 已安排首屏公共 loader；这里只补深链路由缺失的既有 loader，避免重复请求。
-    if (route === "logs") refreshLogs();
+    // loadData 已安排首屏公共 loader；审计族只加载当前可见子视图，避免隐藏预取和重复请求。
+    if (route === "audit" || route === "logs") loadAuditView(auditViewState.current, true);
     if (route === "deploy") refreshWatchStatus();
     if (route === "fleet") refreshGroups();
-    if (route === "audit") { refreshShotStats(); refreshEvidenceIndex(); refreshClientErrors(); }
   }
   function init() {
     state.nowMs = new Date().getTime();
