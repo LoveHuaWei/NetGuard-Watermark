@@ -77,6 +77,16 @@ internal static class WatchV1GuardTests
             Storage_EvidenceRelativePathRejectsTraversalAndReparse));
         tests.Add(new TestEntry("Storage_CopyNgsVerifiedPreservesConflictsAndRetries", "Storage",
             Storage_CopyNgsVerifiedPreservesConflictsAndRetries));
+        // Task 3: ACL-first verified copies across volumes, the idempotent legacy
+        // migration and the handle-based (delete-on-close) source deletion.
+        tests.Add(new TestEntry("Storage_MoveStagedShotsCopiesVerifiedAcrossVolumesAndPreservesConflicts", "Storage",
+            Storage_MoveStagedShotsCopiesVerifiedAcrossVolumesAndPreservesConflicts));
+        tests.Add(new TestEntry("Storage_MigrationIsIdempotentAndRetriesAfterFailure", "Storage",
+            Storage_MigrationIsIdempotentAndRetriesAfterFailure));
+        tests.Add(new TestEntry("Storage_AclFailureKeepsEvidenceInStaging", "Storage",
+            Storage_AclFailureKeepsEvidenceInStaging));
+        tests.Add(new TestEntry("Storage_SourceDeletionIsHandleBasedAndPathStable", "Storage",
+            Storage_SourceDeletionIsHandleBasedAndPathStable));
         // Task 13 (Watch v1): the Guard/Overlay local consumers and the full-bundle gate.
         tests.Add(new TestEntry("Guard_WatchModeNeverStartsIndependentPolicyHttp", "Bundle", Guard_WatchModeNeverStartsIndependentPolicyHttp));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
@@ -369,6 +379,9 @@ internal static class WatchV1GuardTests
         WatermarkWindowsService.FileAttributesOverride = null;
         WatermarkWindowsService.EnsureVaultSecuredOverride = null;
         WatermarkWindowsService.DeleteSourceFileOverride = null;
+        WatermarkWindowsService.SourcePinnedForDeleteOverride = null;
+        WatermarkWindowsService.ClearMigrationSourcePathOverride = null;
+        SetField(typeof(WatermarkWindowsService), "_legacyDataMigrated", false);
     }
 
     private static void CreateJunction(string link, string target)
@@ -433,14 +446,22 @@ internal static class WatchV1GuardTests
             WatermarkWindowsService.EnsureDataDirs(root, vault, logs, backup);
             string systemStaging = Path.Combine(root,
                 "systemprofile\\AppData\\Local\\NetGuard\\Evidence\\Staging");
-            Expect(Directory.Exists(Path.Combine(root, "data")) && Directory.Exists(vault)
-                && Directory.Exists(logs) && Directory.Exists(backup),
-                "the service did not create its machine-scoped data directories");
+            Expect(Directory.Exists(Path.Combine(root, "data")) && Directory.Exists(logs)
+                && Directory.Exists(backup),
+                "the service did not create its machine-scoped data/log/backup directories");
+            // Task 3 (review Minor): first start must NEVER create an unhardened
+            // machine vault - the vault is created AND hardened AND read back by
+            // TryEnsureVaultSecured in a single call, and evidence only moves in
+            // after that read-back succeeds.
+            Expect(!Directory.Exists(vault),
+                "EnsureDataDirs created the machine vault before ACL hardening (first-start junction window)");
             Expect(!Directory.Exists(systemStaging),
                 "service directory setup created a systemprofile evidence staging directory");
             string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"));
             Expect(serviceSource.IndexOf("NgStorage.StagingDir()", StringComparison.Ordinal) < 0,
                 "the service still depends on process-local NgStorage.StagingDir()");
+            Expect(serviceSource.IndexOf("Directory.CreateDirectory(vaultDir)", StringComparison.Ordinal) < 0,
+                "EnsureDataDirs still creates the vault directory itself instead of leaving it to TryEnsureVaultSecured");
         }
         finally
         {
@@ -544,7 +565,12 @@ internal static class WatchV1GuardTests
             "..\\2026\\11\\19\\file.ngs", "2026\\11\\..\\file.ngs",
             "2026\\11\\19\\..\\file.ngs", "C:\\2026\\11\\19\\file.ngs",
             "\\\\server\\share\\2026\\11\\19\\file.ngs", "\\2026\\11\\19\\file.ngs",
-            "2026/11/19/file.ngs", "2026\\11\\19\\file.ngs:stream"
+            "2026/11/19/file.ngs", "2026\\11\\19\\file.ngs:stream",
+            // Task 3 (review Minor): Windows reserved device names are never evidence
+            // - a CON.ngs under a real date layout must stay where it is.
+            "2026\\11\\19\\CON.ngs", "2026\\11\\19\\con.ngs", "2026\\11\\19\\PRN.ngs",
+            "2026\\11\\19\\AUX.ngs", "2026\\11\\19\\NUL.ngs", "2026\\11\\19\\COM1.ngs",
+            "2026\\11\\19\\lpt9.ngs", "2026\\11\\19\\COM..ngs"
         };
         for (int i = 0; i < invalid.Length; i++)
             Expect(!WatermarkWindowsService.IsEvidenceRelativePath(invalid[i]),
@@ -704,6 +730,401 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Storage_CopyNgsVerifiedPreservesConflictsAndRetries");
+    }
+
+    /// <summary>
+    /// A writable directory on another volume (or null when every other drive is
+    /// read-only/absent - the test then degrades to a same-volume run).
+    /// </summary>
+    private static string SecondVolumeTempDir(string firstVolumeRoot)
+    {
+        try
+        {
+            string first = Path.GetFullPath(firstVolumeRoot).Substring(0, 3);
+            string[] drives = Environment.GetLogicalDrives();
+            for (int i = 0; i < drives.Length; i++)
+            {
+                string drive = Path.GetFullPath(drives[i]);
+                if (drive.Length < 3 || string.Equals(drive, first, StringComparison.OrdinalIgnoreCase)) continue;
+                string candidate = Path.Combine(drive, "ng-task3-xvol-" + Guid.NewGuid().ToString("N"));
+                try { Directory.CreateDirectory(candidate); return candidate; }
+                catch { }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static int CountFiles(string root, string pattern)
+    {
+        return Directory.GetFiles(root, pattern, SearchOption.AllDirectories).Length;
+    }
+
+    /// <summary>
+    /// Task 3 brief: the staged move must work across volumes (a temp copy in the
+    /// destination directory, never a cross-volume rename), an identical existing
+    /// destination allows source cleanup, a different-hash destination keeps BOTH
+    /// files, no temporary files survive, and a self-migration (old root == new
+    /// root, the ProgramData vault case) or a missing legacy root is a no-op
+    /// success.
+    /// </summary>
+    private static void Storage_MoveStagedShotsCopiesVerifiedAcrossVolumesAndPreservesConflicts()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-xvol-" + Guid.NewGuid().ToString("N"));
+        string secondVolume = null;
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            secondVolume = SecondVolumeTempDir(root);
+            string stagingRoot = Path.Combine(root, "Staging");
+            string vault = secondVolume != null
+                ? Path.Combine(secondVolume, "Vault")
+                : Path.Combine(root, "SameVolumeVault");
+            if (secondVolume != null)
+                Console.WriteLine("cross-volume: staging on " + Path.GetPathRoot(Path.GetFullPath(root))
+                    + ", vault on " + Path.GetPathRoot(Path.GetFullPath(vault)));
+            else
+                Console.WriteLine("(no second writable volume: the cross-volume run degrades to same-volume)");
+
+            Directory.CreateDirectory(Path.Combine(stagingRoot, "2026\\11\\19"));
+            Directory.CreateDirectory(Path.Combine(vault, "2026\\11\\19"));
+            File.WriteAllText(Path.Combine(stagingRoot, "2026\\11\\19\\NG_fresh.ngs"), "fresh-evidence");
+            File.WriteAllText(Path.Combine(stagingRoot, "2026\\11\\19\\NG_dup.ngs"), "duplicate-evidence");
+            File.WriteAllText(Path.Combine(vault, "2026\\11\\19\\NG_dup.ngs"), "duplicate-evidence");
+            File.WriteAllText(Path.Combine(stagingRoot, "2026\\11\\19\\NG_conflict.ngs"), "conflict-new-content");
+            File.WriteAllText(Path.Combine(vault, "2026\\11\\19\\NG_conflict.ngs"), "conflict-old-content");
+
+            Expect(WatermarkWindowsService.MoveStagedShotsFrom(stagingRoot, vault) == 2,
+                "the verified staging move did not count exactly the fresh copy plus the duplicate cleanup");
+            Expect(File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_fresh.ngs")) == "fresh-evidence"
+                && !File.Exists(Path.Combine(stagingRoot, "2026\\11\\19\\NG_fresh.ngs")),
+                "the fresh evidence was not copied into the other-volume vault and removed from staging");
+            Expect(!File.Exists(Path.Combine(stagingRoot, "2026\\11\\19\\NG_dup.ngs"))
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_dup.ngs")) == "duplicate-evidence",
+                "an identical-hash destination did not allow safe duplicate source removal");
+            Expect(File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_conflict.ngs")) == "conflict-old-content",
+                "a different-hash destination was overwritten by the cross-volume move");
+            Expect(File.Exists(Path.Combine(stagingRoot, "2026\\11\\19\\NG_conflict.ngs"))
+                && File.ReadAllText(Path.Combine(stagingRoot, "2026\\11\\19\\NG_conflict.ngs")) == "conflict-new-content",
+                "a conflicting source was deleted instead of being preserved for inspection");
+            Expect(CountFiles(vault, "*.tmp") == 0 && CountFiles(stagingRoot, "*.tmp") == 0,
+                "the cross-volume move left temporary files behind");
+
+            // Self-migration (the old ProgramData vault IS the new machine vault):
+            // a no-op that must report complete success without touching anything.
+            int before = CountFiles(vault, "*.ngs");
+            Expect((bool)Invoke(typeof(WatermarkWindowsService), "MoveNgsTree", vault, vault, "[self]"),
+                "a self-migration (old root equal to the new machine vault) was not a reported success");
+            Expect(CountFiles(vault, "*.ngs") == before,
+                "a self-migration moved or lost vault files");
+            // A missing legacy root is also a complete success.
+            Expect((bool)Invoke(typeof(WatermarkWindowsService), "MoveNgsTree",
+                Path.Combine(root, "DoesNotExist"), vault, "[missing]"),
+                "a missing legacy root was not treated as a complete migration");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            if (secondVolume != null) { try { Directory.Delete(secondVolume, true); } catch { } }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_MoveStagedShotsCopiesVerifiedAcrossVolumesAndPreservesConflicts");
+    }
+
+    /// <summary>
+    /// Task 3 brief: the legacy migration is idempotent and retries after failure.
+    /// A round whose source deletions fail keeps every source, leaves the
+    /// MigrationSourcePath marker and the migrated latch clear, and the next round
+    /// re-verifies (never re-copies), finishes, clears the marker exactly once and
+    /// sets the latch only on full success. Junctions inside a legacy root are
+    /// never followed, non-evidence junk stays in place without blocking, empty
+    /// date directories are cleaned safely and the old data roots are never
+    /// deleted recursively.
+    /// </summary>
+    private static void Storage_MigrationIsIdempotentAndRetriesAfterFailure()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-migrate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string junction = null;
+        try
+        {
+            string vault = Path.Combine(root, "MachineVault");
+            string currentInstall = Path.Combine(root, "CurrentInstall");
+            string previousInstall = Path.Combine(root, "PreviousInstall");
+            string legacyExeScreens = Path.Combine(root, "LegacyExe\\screens");
+            string curScreensDay = Path.Combine(currentInstall, "data\\screens\\2026\\11\\18");
+            string curVaultDay = Path.Combine(currentInstall, "data\\Vault\\2026\\11\\17");
+            string prevScreensDay = Path.Combine(previousInstall, "data\\screens\\2026\\11\\16");
+            string prevVaultDay = Path.Combine(previousInstall, "data\\Vault\\2026\\11\\15");
+            string junkDay = Path.Combine(previousInstall, "data\\screens\\2026\\1\\6");
+            Directory.CreateDirectory(curScreensDay);
+            Directory.CreateDirectory(curVaultDay);
+            Directory.CreateDirectory(prevScreensDay);
+            Directory.CreateDirectory(prevVaultDay);
+            Directory.CreateDirectory(legacyExeScreens + "\\2026\\11\\14");
+            Directory.CreateDirectory(junkDay);
+            File.WriteAllText(Path.Combine(curScreensDay, "NG_cur.ngs"), "cur-screens");
+            File.WriteAllText(Path.Combine(curVaultDay, "NG_curv.ngs"), "cur-vault");
+            File.WriteAllText(Path.Combine(prevScreensDay, "NG_prev.ngs"), "prev-screens");
+            File.WriteAllText(Path.Combine(prevVaultDay, "NG_prevv.ngs"), "prev-vault");
+            File.WriteAllText(Path.Combine(legacyExeScreens, "2026\\11\\14\\NG_exe.ngs"), "exe-screens");
+            // Non-evidence junk (a 1-digit month is not a legal evidence layout):
+            // rejected by name, left in place, never blocking the migration.
+            File.WriteAllText(Path.Combine(junkDay, "junk.ngs"), "junk");
+
+            // A junction planted inside a legacy root must never be followed.
+            string decoyDay = Path.Combine(root, "Decoy\\2026\\11\\13");
+            Directory.CreateDirectory(decoyDay);
+            File.WriteAllText(Path.Combine(decoyDay, "NG_decoy.ngs"), "decoy");
+            junction = Path.Combine(legacyExeScreens, "2026\\11\\13");
+            CreateJunction(junction, decoyDay);
+
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path) { return true; };
+            int cleared = 0;
+            WatermarkWindowsService.ClearMigrationSourcePathOverride = delegate { cleared++; };
+
+            // Round 1: every source deletion fails (simulated locked sources). The
+            // round must stay incomplete: no latch, no marker clear, every source
+            // preserved, every destination already verified.
+            int deleteAttempts = 0;
+            WatermarkWindowsService.DeleteSourceFileOverride = delegate(string source)
+            {
+                deleteAttempts++;
+                throw new IOException("simulated locked source");
+            };
+            Expect(!WatermarkWindowsService.TryCompleteLegacyMigration(vault, legacyExeScreens,
+                currentInstall, previousInstall, vault),
+                "a migration round with failing source deletions reported complete success");
+            Expect(deleteAttempts == 5,
+                "the locked round did not attempt every legacy evidence file exactly once: " + deleteAttempts);
+            Expect(!(bool)Field(typeof(WatermarkWindowsService), "_legacyDataMigrated"),
+                "the migrated latch was set before the migration fully succeeded");
+            Expect(cleared == 0,
+                "MigrationSourcePath was cleared before the migration fully succeeded");
+            Expect(File.Exists(Path.Combine(curScreensDay, "NG_cur.ngs"))
+                && File.Exists(Path.Combine(curVaultDay, "NG_curv.ngs"))
+                && File.Exists(Path.Combine(prevScreensDay, "NG_prev.ngs"))
+                && File.Exists(Path.Combine(prevVaultDay, "NG_prevv.ngs"))
+                && File.Exists(Path.Combine(legacyExeScreens, "2026\\11\\14\\NG_exe.ngs")),
+                "a failed round lost a legacy source file");
+            Expect(File.ReadAllText(Path.Combine(vault, "2026\\11\\18\\NG_cur.ngs")) == "cur-screens"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\17\\NG_curv.ngs")) == "cur-vault"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\16\\NG_prev.ngs")) == "prev-screens"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\15\\NG_prevv.ngs")) == "prev-vault"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\14\\NG_exe.ngs")) == "exe-screens",
+                "a failed round did not publish the verified destination copies");
+            Expect(CountFiles(vault, "*.tmp") == 0, "the failed round left temporary files in the vault");
+
+            // Round 2: the locks are gone. The retry re-verifies (never re-copies),
+            // finishes idempotently with exactly one vault copy per shot, clears the
+            // marker exactly once and sets the latch.
+            WatermarkWindowsService.DeleteSourceFileOverride = null;
+            Expect(WatermarkWindowsService.TryCompleteLegacyMigration(vault, legacyExeScreens,
+                currentInstall, previousInstall, vault),
+                "the retry round did not complete the migration");
+            Expect(!File.Exists(Path.Combine(curScreensDay, "NG_cur.ngs"))
+                && !File.Exists(Path.Combine(curVaultDay, "NG_curv.ngs"))
+                && !File.Exists(Path.Combine(prevScreensDay, "NG_prev.ngs"))
+                && !File.Exists(Path.Combine(prevVaultDay, "NG_prevv.ngs"))
+                && !File.Exists(Path.Combine(legacyExeScreens, "2026\\11\\14\\NG_exe.ngs")),
+                "the retry round did not remove the verified sources");
+            Expect(CountFiles(vault, "*.ngs") == 5,
+                "the retry duplicated evidence or published unexpected content");
+            Expect(cleared == 1,
+                "MigrationSourcePath was not cleared exactly once after the full success");
+            Expect((bool)Field(typeof(WatermarkWindowsService), "_legacyDataMigrated"),
+                "the migrated latch was not set after the full success");
+            Expect(File.ReadAllText(Path.Combine(decoyDay, "NG_decoy.ngs")) == "decoy"
+                && !File.Exists(Path.Combine(vault, "2026\\11\\13\\NG_decoy.ngs")),
+                "the migration followed a junction planted inside a legacy root");
+            Expect(File.Exists(Path.Combine(junkDay, "junk.ngs")),
+                "the migration deleted non-evidence junk instead of leaving it for inspection");
+            Expect(Directory.Exists(Path.Combine(previousInstall, "data\\screens"))
+                && Directory.Exists(Path.Combine(previousInstall, "data")),
+                "the migration recursively deleted the previous install data root");
+            Expect(!Directory.Exists(prevScreensDay) && !Directory.Exists(Path.Combine(legacyExeScreens, "2026\\11\\14")),
+                "the migration did not clean the emptied date directories");
+
+            // Round 3: the latch makes it an immediate idempotent no-op.
+            Expect(WatermarkWindowsService.TryCompleteLegacyMigration(vault, legacyExeScreens,
+                currentInstall, previousInstall, vault) && cleared == 1,
+                "a second complete round was not an idempotent no-op");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            if (junction != null) { try { Directory.Delete(junction); } catch { } }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_MigrationIsIdempotentAndRetriesAfterFailure");
+    }
+
+    /// <summary>
+    /// Task 3 brief: while the machine-vault ACL read-back fails, evidence stays in
+    /// staging and in the legacy roots, the migration latch and the
+    /// MigrationSourcePath marker stay set, and the vault directory is not even
+    /// created unhardened. Once the read-back succeeds the same paths collect and
+    /// complete the migration.
+    /// </summary>
+    private static void Storage_AclFailureKeepsEvidenceInStaging()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-acl-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            string vault = Path.Combine(root, "MachineVault");
+            string staging = Path.Combine(root, "User21\\NetGuard\\Evidence\\Staging");
+            string currentInstall = Path.Combine(root, "CurrentInstall");
+            string previousInstall = Path.Combine(root, "PreviousInstall");
+            string legacyExeScreens = Path.Combine(root, "LegacyExe\\screens");
+            Directory.CreateDirectory(Path.Combine(staging, "2026\\11\\19"));
+            Directory.CreateDirectory(Path.Combine(legacyExeScreens, "2026\\11\\19"));
+            File.WriteAllText(Path.Combine(staging, "2026\\11\\19\\NG_stage.ngs"), "staged");
+            File.WriteAllText(Path.Combine(legacyExeScreens, "2026\\11\\19\\NG_legacy.ngs"), "legacy");
+
+            int cleared = 0;
+            WatermarkWindowsService.ClearMigrationSourcePathOverride = delegate { cleared++; };
+            WatermarkWindowsService.EnumerateUserSessionsOverride = delegate { return new uint[] { 21 }; };
+            WatermarkWindowsService.QueryUserTokenOverride = delegate(uint sessionId) { return new IntPtr(21); };
+            WatermarkWindowsService.UserLocalAppDataOverride = delegate(IntPtr token) { return Path.Combine(root, "User21"); };
+            WatermarkWindowsService.CloseUserTokenOverride = delegate(IntPtr token) { };
+
+            int aclChecks = 0;
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path) { aclChecks++; return false; };
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 0 && aclChecks == 1,
+                "staged evidence was collected before the machine-vault ACL read-back succeeded");
+            Expect(!WatermarkWindowsService.TryCompleteLegacyMigration(vault, legacyExeScreens,
+                currentInstall, previousInstall, vault) && aclChecks == 2,
+                "legacy evidence migrated before the machine-vault ACL read-back succeeded");
+            Expect(!Directory.Exists(vault),
+                "an ACL-failing round created the machine vault directory unhardened");
+            Expect(File.Exists(Path.Combine(staging, "2026\\11\\19\\NG_stage.ngs"))
+                && File.Exists(Path.Combine(legacyExeScreens, "2026\\11\\19\\NG_legacy.ngs")),
+                "an ACL-failing round lost a source file");
+            Expect(cleared == 0 && !(bool)Field(typeof(WatermarkWindowsService), "_legacyDataMigrated"),
+                "an ACL-failing round cleared the migration marker or set the latch");
+
+            WatermarkWindowsService.EnsureVaultSecuredOverride = delegate(string path) { aclChecks++; return true; };
+            Expect(WatermarkWindowsService.MoveStagedShots(vault) == 1 && aclChecks == 3,
+                "the ACL-success retry did not collect the staged evidence");
+            Expect(WatermarkWindowsService.TryCompleteLegacyMigration(vault, legacyExeScreens,
+                currentInstall, previousInstall, vault) && aclChecks == 4,
+                "the ACL-success retry did not complete the legacy migration");
+            Expect(File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_stage.ngs")) == "staged"
+                && File.ReadAllText(Path.Combine(vault, "2026\\11\\19\\NG_legacy.ngs")) == "legacy",
+                "the ACL-success retry did not land the evidence in the vault");
+            Expect(!File.Exists(Path.Combine(staging, "2026\\11\\19\\NG_stage.ngs"))
+                && !File.Exists(Path.Combine(legacyExeScreens, "2026\\11\\19\\NG_legacy.ngs")),
+                "the ACL-success retry left sources behind");
+            Expect(cleared == 1,
+                "MigrationSourcePath was not cleared exactly once after the successful round");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_AclFailureKeepsEvidenceInStaging");
+    }
+
+    /// <summary>
+    /// Task 3 (review Minor): the final source deletion is handle-based. A source
+    /// held open by another process makes the verified move fail without losing or
+    /// duplicating anything, and the retry after release is idempotent. While the
+    /// delete-on-close pin is held, the parent directory physically cannot be
+    /// replaced by a junction, and the deletion lands on the pinned file even when
+    /// the path chain turns hostile right after the pin.
+    /// </summary>
+    private static void Storage_SourceDeletionIsHandleBasedAndPathStable()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-storage-pin-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        try
+        {
+            // (1) Copy phase locked: nothing is copied, nothing published.
+            string lockedSource = Path.Combine(root, "locked.ngs");
+            string lockedDest = Path.Combine(root, "locked-dest.ngs");
+            File.WriteAllText(lockedSource, "locked-evidence");
+            using (FileStream hold = new FileStream(lockedSource, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Expect(!WatermarkWindowsService.CopyNgsVerified(lockedSource, lockedDest) && !File.Exists(lockedDest),
+                    "a source locked by another process was copied or published");
+            }
+            Expect(File.Exists(lockedSource), "the locked round lost the source");
+            Expect(WatermarkWindowsService.CopyNgsVerified(lockedSource, lockedDest) && !File.Exists(lockedSource),
+                "the retry after the lock was released did not complete the verified move");
+            Expect(File.ReadAllText(lockedDest) == "locked-evidence" && CountFiles(root, "*.tmp") == 0,
+                "the retry duplicated evidence or left temporary files");
+
+            // (2) Deletion phase locked: the destination is already verified, the
+            // pinned deletion must fail and preserve BOTH files for a retry.
+            string delSource = Path.Combine(root, "del.ngs");
+            string delDest = Path.Combine(root, "del-dest.ngs");
+            File.WriteAllText(delSource, "del-evidence");
+            File.WriteAllText(delDest, "del-evidence");
+            using (FileStream hold = new FileStream(delSource, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Expect(!WatermarkWindowsService.CopyNgsVerified(delSource, delDest),
+                    "a locked source deletion was reported as complete");
+            }
+            Expect(File.Exists(delSource) && File.ReadAllText(delDest) == "del-evidence",
+                "the locked deletion round lost a file");
+            Expect(WatermarkWindowsService.CopyNgsVerified(delSource, delDest) && !File.Exists(delSource),
+                "the deletion retry was not idempotent after the lock was released");
+            Expect(File.ReadAllText(delDest) == "del-evidence", "the deletion retry changed the evidence bytes");
+
+            // (3) Pin stability: while the delete-on-close pin is held, the parent
+            // directory cannot be renamed (so no junction can replace it), and the
+            // deletion lands on the pinned source even when the chain reports a
+            // reparse point right after the pin opened.
+            string pinRoot = Path.Combine(root, "PinStaging");
+            string pinDay = Path.Combine(pinRoot, "2026\\11\\19");
+            Directory.CreateDirectory(pinDay);
+            string pinSource = Path.Combine(pinDay, "NG_pin.ngs");
+            string pinVault = Path.Combine(root, "PinVault");
+            File.WriteAllText(pinSource, "pin-evidence");
+            int pinCalls = 0;
+            bool parentMoveBlocked = false;
+            WatermarkWindowsService.SourcePinnedForDeleteOverride = delegate(string source)
+            {
+                pinCalls++;
+                try { Directory.Move(pinDay, pinDay + "-moved"); }
+                catch (Exception) { parentMoveBlocked = true; }
+                // From now on the day directory REPORTS as a junction (the swap a
+                // racing attacker would make after the pin).
+                WatermarkWindowsService.FileAttributesOverride = delegate(string path)
+                {
+                    if (string.Equals(path, pinDay, StringComparison.OrdinalIgnoreCase))
+                        return FileAttributes.Directory | FileAttributes.ReparsePoint;
+                    return File.GetAttributes(path);
+                };
+            };
+            Expect(WatermarkWindowsService.MoveStagedShotsFrom(pinRoot, pinVault) == 1,
+                "the pinned verified move did not complete");
+            Expect(pinCalls == 1,
+                "the source was not deleted through the delete-on-close pin");
+            Expect(parentMoveBlocked,
+                "the parent directory could still be replaced while the source pin was held");
+            Expect(!File.Exists(pinSource)
+                && File.ReadAllText(Path.Combine(pinVault, "2026\\11\\19\\NG_pin.ngs")) == "pin-evidence",
+                "the deletion was not executed on the pinned source file");
+            Expect(Directory.Exists(pinDay),
+                "the pinned round disturbed or followed the parent directory");
+        }
+        finally
+        {
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Storage_SourceDeletionIsHandleBasedAndPathStable");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
@@ -1369,6 +1790,39 @@ internal static class WatchV1GuardTests
             BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
         if (method == null) throw new MissingMethodException(type.FullName + "." + name);
         return method.Invoke(instance, null);
+    }
+
+    /// <summary>
+    /// Task 3: reflection invocation selecting the overload whose parameter types
+    /// match the supplied arguments (the parameterless overload above is kept).
+    /// </summary>
+    private static object Invoke(object target, string name, params object[] args)
+    {
+        Type type = target as Type;
+        object instance = type == null ? target : null;
+        if (type == null) type = target.GetType();
+        MethodInfo[] methods = type.GetMethods(
+            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        int count = args == null ? 0 : args.Length;
+        for (int i = 0; i < methods.Length; i++)
+        {
+            if (!string.Equals(methods[i].Name, name, StringComparison.Ordinal)) continue;
+            ParameterInfo[] parameters = methods[i].GetParameters();
+            if (parameters.Length != count) continue;
+            bool match = true;
+            for (int p = 0; p < parameters.Length; p++)
+            {
+                if (args[p] == null)
+                {
+                    if (parameters[p].ParameterType.IsValueType) { match = false; break; }
+                    continue;
+                }
+                if (!parameters[p].ParameterType.IsInstanceOfType(args[p])) { match = false; break; }
+            }
+            if (!match) continue;
+            return methods[i].Invoke(instance, args);
+        }
+        throw new MissingMethodException(type.FullName + "." + name);
     }
 
     /// <summary>

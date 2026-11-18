@@ -253,6 +253,12 @@ namespace NetGuard.Service
         internal static Func<string, FileAttributes> FileAttributesOverride;
         internal static Func<string, bool> EnsureVaultSecuredOverride;
         internal static Action<string> DeleteSourceFileOverride;
+        // Task 3: fires while the delete-on-close source pin is HELD (before the
+        // disposal that performs the handle-based deletion).
+        internal static Action<string> SourcePinnedForDeleteOverride;
+        // Task 3: installer's PREV_INSTALL record; cleared only after the whole
+        // legacy migration fully succeeded.
+        internal static Action ClearMigrationSourcePathOverride;
 
         private const int CsidlLocalAppData = 0x001c;
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -386,7 +392,12 @@ namespace NetGuard.Service
                 Directory.CreateDirectory(Path.Combine(installRoot, "data"));
                 // Never create the process-local staging API result here: under SYSTEM
                 // that is systemprofile, not an interactive user's evidence directory.
-                Directory.CreateDirectory(vaultDir);
+                // Task 3 (review Minor): the machine vault is ALSO never created here.
+                // TryEnsureVaultSecured creates it AND hardens it (SYSTEM owner, no
+                // inheritance, SYSTEM+Administrators only) AND reads it back in the
+                // same call; evidence only moves in after that read-back succeeds.
+                // Creating an unprotected directory first would open a first-start
+                // window in which a user could replace it with a junction.
                 Directory.CreateDirectory(logDir);
                 Directory.CreateDirectory(backupDir);
             }
@@ -484,23 +495,109 @@ namespace NetGuard.Service
         /// 一次性把旧版安装目录暂存/Vault 与既有 ProgramData Vault 迁入机器 Vault。
         /// 旧暂存已经是加密证据，不再经过 SERVICE 账户或任何用户暂存目录。
         /// 失败只记日志, 不阻塞服务；ACL 未确认前保持迁移标记以便下轮重试。
+        /// Task 3: 全部旧根 (当前安装 + 安装器记录的 PREV_INSTALL + 旧 exe\screens +
+        /// 旧 ProgramData Vault) 完整成功才置 _legacyDataMigrated 并清除
+        /// MigrationSourcePath；瞬时失败下一轮幂等重试, 绝不丢源、不重复。
         /// </summary>
         private static void MigrateLegacyDataOnce()
         {
             if (_legacyDataMigrated) return;
-            if (!TryEnsureVaultSecured(NgStorage.VaultDir())) return; // leave the latch clear for retry
+            string previousInstall = ReadMigrationSourcePath();
+            if (!TryCompleteLegacyMigration(NgStorage.VaultDir(), NgStorage.LegacyStagingDir(),
+                NgStorage.InstallRoot(), previousInstall, NgStorage.LegacyVaultDir()))
+                return;
+            MigrateLegacyBackupArtifacts();
+        }
+
+        /// <summary>
+        /// Task 3: owns the migrated latch and the MigrationSourcePath clearing. All
+        /// legacy roots are explicit parameters so the guard tests drive the exact
+        /// production state machine without touching real HKLM, install roots or the
+        /// real ProgramData vault. True only when every root fully migrated.
+        /// </summary>
+        internal static bool TryCompleteLegacyMigration(string vaultDir, string legacyExeScreens,
+            string installRoot, string previousInstallRoot, string legacyProgramDataVault)
+        {
+            if (_legacyDataMigrated) return true;
+            if (!MigrateLegacyData(vaultDir, legacyExeScreens, installRoot,
+                previousInstallRoot, legacyProgramDataVault))
+                return false;
             _legacyDataMigrated = true;
+            if (!string.IsNullOrEmpty(previousInstallRoot)) ClearMigrationSourcePath();
+            return true;
+        }
+
+        /// <summary>
+        /// Task 3: migrates every legacy evidence root into the machine vault. The
+        /// vault must be secured (created + hardened + read-back OK) BEFORE any
+        /// evidence moves; an ACL failure leaves every source untouched for retry.
+        /// 自迁移 (旧根 == 新 Vault) 与缺失旧根都算成功; 每个文件走 CopyNgsVerified
+        /// 的校验复制语义, 空目录仅安全清理, 旧数据根绝不递归删除。
+        /// </summary>
+        private static bool MigrateLegacyData(string vaultDir, string legacyExeScreens,
+            string installRoot, string previousInstallRoot, string legacyProgramDataVault)
+        {
             try
             {
-                // Legacy staging is already evidence: migrate it straight into the
-                // machine vault, never through the SERVICE account's LocalApplicationData.
-                MoveNgsTree(NgStorage.LegacyStagingDir(), NgStorage.VaultDir(), "[Migrate] screens");
-                MoveNgsTree(NgStorage.LegacyInstallStagingDir(NgStorage.InstallRoot()),
-                    NgStorage.VaultDir(), "[Migrate] install screens");
-                MoveNgsTree(NgStorage.LegacyInstallVaultDir(NgStorage.InstallRoot()),
-                    NgStorage.VaultDir(), "[Migrate] install vault");
-                MoveNgsTree(NgStorage.LegacyVaultDir(), NgStorage.VaultDir(), "[Migrate] vault");
+                if (string.IsNullOrEmpty(vaultDir)) return false;
+                if (!TryEnsureVaultSecured(vaultDir)) return false;   // ACL first: no move before hardening
+                bool all = true;
+                all = MoveNgsTree(legacyExeScreens, vaultDir, "[Migrate] screens") && all;           // 旧 exe\screens
+                all = MoveNgsTree(NgStorage.LegacyInstallStagingDir(installRoot),
+                    vaultDir, "[Migrate] install screens") && all;                                   // 当前 data\screens
+                all = MoveNgsTree(NgStorage.LegacyInstallVaultDir(installRoot),
+                    vaultDir, "[Migrate] install vault") && all;                                     // 当前 data\Vault
+                if (!string.IsNullOrEmpty(previousInstallRoot))
+                {
+                    all = MoveNgsTree(NgStorage.LegacyInstallStagingDir(previousInstallRoot),
+                        vaultDir, "[Migrate] prev screens") && all;                                  // PREV_INSTALL data\screens
+                    all = MoveNgsTree(NgStorage.LegacyInstallVaultDir(previousInstallRoot),
+                        vaultDir, "[Migrate] prev vault") && all;                                    // PREV_INSTALL data\Vault
+                }
+                all = MoveNgsTree(legacyProgramDataVault, vaultDir, "[Migrate] vault") && all;        // 旧 ProgramData Vault
+                return all;
+            }
+            catch (Exception ex)
+            {
+                try { ServiceLog.Write("[Migrate] legacy data: " + ex.Message); } catch { }
+                return false;
+            }
+        }
 
+        /// <summary>安装器在覆盖 InstallPath 前记录的 PREV_INSTALL (Task 4 写入)。</summary>
+        private static string ReadMigrationSourcePath()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", false))
+                {
+                    if (k == null) return "";
+                    object v = k.GetValue("MigrationSourcePath");
+                    return v == null ? "" : v.ToString().Trim();
+                }
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>仅在整个迁移完整成功后由 TryCompleteLegacyMigration 调用。</summary>
+        private static void ClearMigrationSourcePath()
+        {
+            if (ClearMigrationSourcePathOverride != null) { ClearMigrationSourcePathOverride(); return; }
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", true))
+                {
+                    if (k != null) k.DeleteValue("MigrationSourcePath", false);
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>旧 ProgramData 自愈备份清单/二进制迁入新备份目录 (尽力而为, 非证据)。</summary>
+        private static void MigrateLegacyBackupArtifacts()
+        {
+            try
+            {
                 string oldBak = "";
                 try
                 {
@@ -524,11 +621,7 @@ namespace NetGuard.Service
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                _legacyDataMigrated = false;
-                try { ServiceLog.Write("[Migrate] legacy data: " + ex.Message); } catch { }
-            }
+            catch { }
         }
 
         private static bool PathEquals(string a, string b)
@@ -541,34 +634,118 @@ namespace NetGuard.Service
             catch { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
         }
 
-        private static void MoveNgsTree(string oldRoot, string newRoot, string tag)
+        /// <summary>Task 3: per-file outcome counters of one evidence-tree walk.</summary>
+        private sealed class EvidenceWalkResult
+        {
+            internal int Copied;    // fresh verified copy or verified duplicate cleanup
+            internal int Conflicts; // same name, different hash: BOTH kept for inspection
+            internal int Retries;   // verified bytes safe in the vault, source cleanup pending
+            internal int Rejected;  // non-evidence names (bad date/device name/extension): left in place
+            internal bool Aborted;   // vault preparation or an unsafe root: nothing more to do
+        }
+
+        /// <summary>
+        /// Task 3: walks one evidence tree WITHOUT following reparse points
+        /// (never SearchOption.AllDirectories), validates every relative path
+        /// (real yyyy\MM\dd date layout, no rooted/../links, legal .ngs names, no
+        /// Windows reserved device names) and moves each file with CopyNgsVerified.
+        /// Missing roots and self-migrations are no-ops (nothing to count).
+        /// </summary>
+        private static EvidenceWalkResult MoveEvidenceTree(string oldRoot, string newRoot)
+        {
+            EvidenceWalkResult result = new EvidenceWalkResult();
+            try
+            {
+                if (string.IsNullOrEmpty(oldRoot) || string.IsNullOrEmpty(newRoot)) return result;
+                if (PathEquals(oldRoot, newRoot)) return result;   // self-migration: nothing to do
+                if (!Directory.Exists(oldRoot)) return result;     // missing root: nothing to do
+                if (IsReparsePoint(oldRoot)) { result.Aborted = true; return result; }
+                string root = Path.GetFullPath(oldRoot).TrimEnd('\\', '/');
+                string vault = Path.GetFullPath(newRoot).TrimEnd('\\', '/');
+                if (!TryPrepareVaultDirectory(vault, vault)) { result.Aborted = true; return result; }
+
+                Stack<string> pending = new Stack<string>();
+                pending.Push(root);
+                while (pending.Count > 0)
+                {
+                    string directory = pending.Pop();
+                    if (IsReparsePoint(directory)) continue;
+                    string[] files;
+                    try { files = Directory.GetFiles(directory, "*.ngs", SearchOption.TopDirectoryOnly); }
+                    catch { continue; }
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            if (IsReparsePoint(files[i])) continue;
+                            string source = Path.GetFullPath(files[i]);
+                            if (!IsPathWithinRoot(root, source)) continue;
+                            string relative = source.Substring(root.Length).TrimStart('\\', '/');
+                            string normalized;
+                            if (!TryNormalizeEvidenceRelativePath(relative, out normalized))
+                            {
+                                result.Rejected++;
+                                continue;
+                            }
+                            string canonical = Path.GetFullPath(Path.Combine(root, normalized));
+                            if (!string.Equals(source, canonical, StringComparison.OrdinalIgnoreCase)) continue;
+                            string destination = Path.GetFullPath(Path.Combine(vault, normalized));
+                            if (!IsPathWithinRoot(vault, destination)) continue;
+                            if (!TryPrepareVaultDirectory(vault, Path.GetDirectoryName(destination))) { result.Aborted = true; continue; }
+                            if (!IsPathChainStable(root, source)) continue;
+                            if (CopyNgsVerified(source, destination, root))
+                            {
+                                result.Copied++;
+                            }
+                            else if (File.Exists(destination))
+                            {
+                                if (SameFileContent(source, destination)) result.Retries++;
+                                else result.Conflicts++;
+                            }
+                            else result.Retries++;
+                        }
+                        catch { /* one busy/invalid file stays for the next pass */ }
+                    }
+
+                    string[] children;
+                    try { children = Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly); }
+                    catch { children = new string[0]; }
+                    for (int i = 0; i < children.Length; i++)
+                        if (!IsReparsePoint(children[i])) pending.Push(children[i]);
+                }
+                if (result.Copied > 0) CleanEmptyDirs(root);
+            }
+            catch { }
+            return result;
+        }
+
+        /// <summary>
+        /// Task 3: verified migration of one legacy root. True only when every valid
+        /// .ngs file was Copied (fresh or duplicate cleanup) - conflicts and pending
+        /// source cleanups keep the old root for the next idempotent round. Rejected
+        /// non-evidence names never block: they stay where they are for inspection.
+        /// Missing roots and self-migrations are a full success.
+        /// </summary>
+        private static bool MoveNgsTree(string oldRoot, string newRoot, string tag)
         {
             try
             {
-                if (string.IsNullOrEmpty(oldRoot) || string.IsNullOrEmpty(newRoot)) return;
-                if (PathEquals(oldRoot, newRoot) || !Directory.Exists(oldRoot)) return;
-                Directory.CreateDirectory(newRoot);
-                string[] files = Directory.GetFiles(oldRoot, "*.ngs", SearchOption.AllDirectories);
-                int moved = 0, skipped = 0;
-                for (int i = 0; i < files.Length; i++)
+                EvidenceWalkResult result = MoveEvidenceTree(oldRoot, newRoot);
+                if (result.Aborted)
                 {
-                    try
-                    {
-                        string rel = files[i].Substring(oldRoot.Length).TrimStart('\\');
-                        string dst = Path.Combine(newRoot, rel);
-                        if (File.Exists(dst)) { skipped++; continue; }
-                        string dir = Path.GetDirectoryName(dst);
-                        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                        try { File.Move(files[i], dst); }
-                        catch { File.Copy(files[i], dst, false); try { File.Delete(files[i]); } catch { } }
-                        moved++;
-                    }
-                    catch { skipped++; }
+                    ServiceLog.Write(tag + ": aborted (vault preparation / unsafe reparse root) -> " + newRoot);
+                    return false;
                 }
-                if (moved > 0 || skipped > 0)
-                    ServiceLog.Write(tag + ": moved=" + moved + " skipped=" + skipped + " -> " + newRoot);
+                if (result.Copied + result.Rejected > 0 || result.Conflicts > 0 || result.Retries > 0)
+                    ServiceLog.Write(tag + ": copied=" + result.Copied + " conflicts=" + result.Conflicts
+                        + " pending=" + result.Retries + " rejected=" + result.Rejected + " -> " + newRoot);
+                return result.Conflicts == 0 && result.Retries == 0;
             }
-            catch (Exception ex) { try { ServiceLog.Write(tag + " failed: " + ex.Message); } catch { } }
+            catch (Exception ex)
+            {
+                try { ServiceLog.Write(tag + " failed: " + ex.Message); } catch { }
+                return false;
+            }
         }
 
         /// <summary>
@@ -597,6 +774,15 @@ namespace NetGuard.Service
                 if (string.IsNullOrEmpty(vault)) return false;
                 _vaultAclOk = false;
                 if (!Directory.Exists(vault)) Directory.CreateDirectory(vault);
+                // Task 3 (review Minor): a vault path that is itself a reparse point
+                // must never be hardened or receive evidence - the owner/DACL would
+                // land on the junction TARGET and every copy would write outside the
+                // vault. Fail (and retry) until an administrator removes it.
+                if (IsReparsePoint(vault))
+                {
+                    try { ServiceLog.Write("[Vault] vault path is a reparse point, refusing to secure or move evidence: " + vault); } catch { }
+                    return false;
+                }
 
                 System.Security.Principal.SecurityIdentifier sidSystem =
                     new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
@@ -694,6 +880,10 @@ namespace NetGuard.Service
                 string name = parts[3];
                 if (name.Length <= 4 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
                 if (!string.Equals(Path.GetExtension(name), ".ngs", StringComparison.OrdinalIgnoreCase)) return false;
+                // Task 3 (review Minor): Windows reserved device names (CON, PRN, AUX,
+                // NUL, COM1-9, LPT1-9, any case, trailing-dot aliases) are never
+                // evidence - a CON.ngs under a real date layout is left where it is.
+                if (IsReservedDeviceName(Path.GetFileNameWithoutExtension(name))) return false;
                 normalized = parts[0] + "\\" + parts[1] + "\\" + parts[2] + "\\" + name;
                 return true;
             }
@@ -705,6 +895,27 @@ namespace NetGuard.Service
             if (value == null || value.Length != count) return false;
             for (int i = 0; i < value.Length; i++) if (value[i] < '0' || value[i] > '9') return false;
             return true;
+        }
+
+        /// <summary>Task 3: Windows reserved DOS device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9).</summary>
+        private static bool IsReservedDeviceName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string baseName = name.TrimEnd('.', ' ');
+            if (baseName.Length == 0) return false;
+            if (baseName.Equals("CON", StringComparison.OrdinalIgnoreCase)
+                || baseName.Equals("PRN", StringComparison.OrdinalIgnoreCase)
+                || baseName.Equals("AUX", StringComparison.OrdinalIgnoreCase)
+                || baseName.Equals("NUL", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (baseName.Length == 4)
+            {
+                string head = baseName.Substring(0, 3);
+                if (!string.Equals(head, "COM", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(head, "LPT", StringComparison.OrdinalIgnoreCase)) return false;
+                return baseName[3] >= '1' && baseName[3] <= '9';
+            }
+            return false;
         }
 
         private static int DecimalValue(string value)
@@ -793,21 +1004,87 @@ namespace NetGuard.Service
                 && string.Equals(leftSha, rightSha, StringComparison.Ordinal);
         }
 
+        /// <summary>
+        /// True when the bytes reachable through an open source handle are exactly
+        /// the bytes of the destination file (length + SHA-256). Hashing the HANDLE
+        /// (never a fresh path lookup) is what makes the deletion below provably
+        /// hit the verified file object.
+        /// </summary>
+        private static bool StreamMatchesFile(FileStream probe, string destination)
+        {
+            long probeLength, destinationLength;
+            string probeSha, destinationSha;
+            try
+            {
+                probe.Seek(0, SeekOrigin.Begin);
+                using (System.Security.Cryptography.SHA256 sha =
+                    System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(probe);
+                    StringBuilder text = new StringBuilder(hash.Length * 2);
+                    for (int i = 0; i < hash.Length; i++) text.Append(hash[i].ToString("x2"));
+                    probeSha = text.ToString();
+                    probeLength = probe.Length;
+                }
+                if (!TryFileDigest(destination, out destinationLength, out destinationSha)) return false;
+                return probeLength == destinationLength
+                    && string.Equals(probeSha, destinationSha, StringComparison.Ordinal);
+            }
+            catch { return false; }
+        }
+
         private static bool DeleteSourceIfVerified(string source, string destination, string sourceRoot)
         {
+            FileStream probe = null;
             try
             {
                 if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
                 if (IsReparsePoint(source) || IsReparsePoint(destination)) return false;
-                if (!SameFileContent(source, destination)) return false;
-                // Recheck the complete directory chain AFTER hashing as well as before it.
-                // A post-copy junction replacement therefore cannot authorize source deletion.
+                if (DeleteSourceFileOverride != null)
+                {
+                    // Test seam: legacy pre-verify by path, then delegate the delete.
+                    if (!SameFileContent(source, destination)) return false;
+                    if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
+                    DeleteSourceFileOverride(source);
+                    return !File.Exists(source);
+                }
+
+                // Task 3 (review Minor): the final source deletion is HANDLE-BASED.
+                // 1) A plain probe handle pins the verified file WITHOUT arming any
+                //    deletion: while it is open, renaming the file's directory (or ANY
+                //    ancestor) fails, so the path chain cannot be replaced by a
+                //    junction from this point on - and an abort here deletes nothing.
+                probe = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                // 2) Recheck the complete chain WITH the probe held: a swap between
+                //    the check above and the open aborts harmlessly (probe disposal
+                //    never deletes).
                 if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
-                if (DeleteSourceFileOverride != null) DeleteSourceFileOverride(source);
-                else File.Delete(source);
+                // 3) Verify the PINNED bytes (never a fresh path read) against the
+                //    destination. Verification failure can never delete anything.
+                if (!StreamMatchesFile(probe, destination)) return false;
+                // 4) Recheck the chain once more AFTER hashing (hash I/O is the
+                //    largest window for a persistent junction replacement).
+                if (sourceRoot != null && !IsPathChainStable(sourceRoot, source)) return false;
+                // 5) Armed pin: FileOptions.DeleteOnClose makes the OS delete exactly
+                //    this file object when the LAST handle closes. A parent directory
+                //    replaced by a junction after this point CANNOT redirect the
+                //    SYSTEM deletion onto another target. Closing the pin arms the
+                //    delete disposition; closing the probe (the last handle) then
+                //    performs the deletion of the PINNED file object.
+                using (FileStream pin = new FileStream(source, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete, 1, FileOptions.DeleteOnClose))
+                {
+                    if (SourcePinnedForDeleteOverride != null) SourcePinnedForDeleteOverride(source);
+                }
+                probe.Dispose();
+                probe = null;
                 return !File.Exists(source);
             }
             catch { return false; }
+            finally
+            {
+                if (probe != null) { try { probe.Dispose(); } catch { } }
+            }
         }
 
         internal static bool CopyNgsVerified(string source, string destination)
@@ -917,55 +1194,11 @@ namespace NetGuard.Service
 
         internal static int MoveStagedShotsFrom(string stagingDir, string vaultDir)
         {
-            int moved = 0;
-            try
-            {
-                if (string.IsNullOrEmpty(stagingDir) || string.IsNullOrEmpty(vaultDir)) return 0;
-                if (!Directory.Exists(stagingDir) || IsReparsePoint(stagingDir)) return 0;
-                string root = Path.GetFullPath(stagingDir).TrimEnd('\\', '/');
-                string vault = Path.GetFullPath(vaultDir).TrimEnd('\\', '/');
-                if (!TryPrepareVaultDirectory(vault, vault)) return 0;
-
-                Stack<string> pending = new Stack<string>();
-                pending.Push(root);
-                while (pending.Count > 0)
-                {
-                    string directory = pending.Pop();
-                    if (IsReparsePoint(directory)) continue;
-                    string[] files;
-                    try { files = Directory.GetFiles(directory, "*.ngs", SearchOption.TopDirectoryOnly); }
-                    catch { continue; }
-                    for (int i = 0; i < files.Length; i++)
-                    {
-                        try
-                        {
-                            if (IsReparsePoint(files[i])) continue;
-                            string source = Path.GetFullPath(files[i]);
-                            if (!IsPathWithinRoot(root, source)) continue;
-                            string relative = source.Substring(root.Length).TrimStart('\\', '/');
-                            string normalized;
-                            if (!TryNormalizeEvidenceRelativePath(relative, out normalized)) continue;
-                            string canonical = Path.GetFullPath(Path.Combine(root, normalized));
-                            if (!string.Equals(source, canonical, StringComparison.OrdinalIgnoreCase)) continue;
-                            string destination = Path.GetFullPath(Path.Combine(vault, normalized));
-                            if (!IsPathWithinRoot(vault, destination)) continue;
-                            if (!TryPrepareVaultDirectory(vault, Path.GetDirectoryName(destination))) continue;
-                            if (!IsPathChainStable(root, source)) continue;
-                            if (CopyNgsVerified(source, destination, root)) moved++;
-                        }
-                        catch { /* one busy/invalid file stays for the next pass */ }
-                    }
-
-                    string[] children;
-                    try { children = Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly); }
-                    catch { children = new string[0]; }
-                    for (int i = 0; i < children.Length; i++)
-                        if (!IsReparsePoint(children[i])) pending.Push(children[i]);
-                }
-                if (moved > 0) CleanEmptyDirs(root);
-            }
-            catch { }
-            return moved;
+            // Task 3: the same reparse-safe walker + verified-copy semantics as the
+            // legacy migration (one algorithm, two callers); staging collection
+            // counts only fully completed moves (fresh copy or duplicate cleanup).
+            EvidenceWalkResult result = MoveEvidenceTree(stagingDir, vaultDir);
+            return result.Copied;
         }
 
         /// <summary>删除空目录 (暂存区搬空后残留的 年/月/日 结构)。</summary>
