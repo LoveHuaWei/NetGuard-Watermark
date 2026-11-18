@@ -92,6 +92,9 @@ a { color: #2456e6; text-decoration: none; }
   font-size: 13px; font-family: inherit; line-height: 1.9; cursor: pointer;
   border: 1px solid #c4d0de; border-radius: 14px; background: #ffffff; color: #51637a; }
 .pn-btn:hover { border-color: #2456e6; color: #2456e6; background: #e8f0fe; }
+.policy-view { display: none; }
+.policy-view.active { display: block; }
+.policy-view-nav .pn-btn.active { border-color: #2456e6; color: #2456e6; background: #e8f0fe; }
 
 /* ── 指标卡 ── */
 .metrics { margin-bottom: 22px; }
@@ -411,6 +414,12 @@ table.data tr:hover td { background: #f8fbff; }
       <button type="button" class="pn-btn" onclick="pnGo('card-targeted','policy')">定向策略</button>
       <button type="button" class="pn-btn" onclick="pnGo('card-groups','fleet')">终端分组</button>
     </div>
+    <div class="policy-nav policy-view-nav" id="policyViewNav" role="tablist" aria-label="策略内部视图">
+      <span class="pn-label">策略视图</span>
+      <button type="button" id="policy-style-tab" class="pn-btn policy-view-btn active" data-policy-view="style" role="tab" aria-controls="policy-style" aria-selected="true" onclick="switchPolicyView('style')">平铺水印与预览</button>
+      <button type="button" id="policy-badge-tab" class="pn-btn policy-view-btn" data-policy-view="badge" role="tab" aria-controls="policy-badge" aria-selected="false" onclick="switchPolicyView('badge')">独立标语</button>
+    </div>
+    <div id="policy-style" class="policy-view active" role="tabpanel" aria-labelledby="policy-style-tab" aria-hidden="false">
     <div class="card" id="card-basic">
       <div class="card-title">水印内容</div>
       <div class="card-desc">水印文字实时显示在每台终端的屏幕最顶层，任何截屏 / 拍照都会带上这些信息，用于泄漏溯源定责。</div>
@@ -683,6 +692,50 @@ table.data tr:hover td { background: #f8fbff; }
       </div>
     </div>
 
+    <div class="card" id="card-preview">
+      <div class="card-title">双显示器策略预览</div>
+      <div class="card-desc">以固定的 DISPLAY1 / DISPLAY2 拓扑展示负原点、每屏亮度桶和同一有效策略的平铺效果；交换枚举顺序验证设备身份与签名保持稳定。</div>
+      <div class="dual-preview-controls">
+        <div class="dual-preview-control">
+          <label>DISPLAY1 固定模拟背景</label>
+          <select id="previewBackground1" onchange="renderPreview()"><option value="black" selected>黑色 (亮度 0)</option><option value="white">白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
+          <input type="number" id="previewCustomLuminance1" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
+          <label>DISPLAY1 样本来源</label>
+          <select id="previewSource1" onchange="renderPreview()"><option value="sample" selected>sample</option><option value="last-known-good">last-known-good</option><option value="fallback">fallback</option></select>
+        </div>
+        <div class="dual-preview-control">
+          <label>DISPLAY2 固定模拟背景</label>
+          <select id="previewBackground2" onchange="renderPreview()"><option value="black">黑色 (亮度 0)</option><option value="white" selected>白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
+          <input type="number" id="previewCustomLuminance2" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
+          <label>DISPLAY2 样本来源</label>
+          <select id="previewSource2" onchange="renderPreview()"><option value="sample">sample</option><option value="last-known-good" selected>last-known-good</option><option value="fallback">fallback</option></select>
+        </div>
+        <div class="dual-preview-control">
+          <label>拓扑枚举</label>
+          <button type="button" class="btn" id="previewReorder" onclick="reorderDualMonitorPreviewControls()">交换枚举顺序</button>
+          <div class="hint" style="margin:8px 0 0;">仅反转模拟输入顺序；设备名、绝对/本地坐标、桶来源和签名不得改变。</div>
+        </div>
+      </div>
+      <div class="preview-box"><div class="dual-monitor-grid">
+        <div class="dual-monitor">
+          <div class="dual-monitor-device" id="previewDeviceLabel1">\\.\DISPLAY1</div>
+          <div class="dual-monitor-bounds" id="previewBoundsLabel1">(-1920,0,1920,1080)</div>
+          <canvas id="previewCanvas1" width="570" height="320"></canvas>
+          <div class="dual-monitor-state"><span id="previewBucketLabel1">bucket 0</span> · <span id="previewSourceLabel1">sample</span></div>
+        </div>
+        <div class="dual-monitor">
+          <div class="dual-monitor-device" id="previewDeviceLabel2">\\.\DISPLAY2</div>
+          <div class="dual-monitor-bounds" id="previewBoundsLabel2">(0,0,1920,1080)</div>
+          <canvas id="previewCanvas2" width="570" height="320"></canvas>
+          <div class="dual-monitor-state"><span id="previewBucketLabel2">bucket 2</span> · <span id="previewSourceLabel2">last-known-good</span></div>
+        </div>
+      </div></div>
+      <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
+      <div class="preview-deterministic-note" id="previewDeterministicNote">确定性策略可视化：仅使用固定模拟样本，不读取真实浏览器屏幕像素；不声称与客户端 GDI+ 像素完全一致。</div>
+    </div>
+    </div>
+
+    <div id="policy-badge" class="policy-view" role="tabpanel" aria-labelledby="policy-badge-tab" aria-hidden="true">
     <div class="card" id="badgeCard">
       <div class="card-title">右上角标语 · 独立模块 <span class="chip chip-watermark" style="margin-left:8px;">与平铺水印互不干扰</span></div>
       <div class="card-desc">屏幕右上角常驻一条威慑标语，默认右侧留白 120px 避开系统关闭按钮。平铺水印会在标语区域自动让位，二者互不遮挡；本模块的开关与样式不影响平铺水印的任何参数。</div>
@@ -764,47 +817,6 @@ table.data tr:hover td { background: #f8fbff; }
         <span class="save-msg" id="badgeMsg"></span>
       </div>
     </div>
-
-    <div class="card" id="card-preview">
-      <div class="card-title">双显示器策略预览</div>
-      <div class="card-desc">以固定的 DISPLAY1 / DISPLAY2 拓扑展示负原点、每屏亮度桶和同一有效策略的平铺效果；交换枚举顺序验证设备身份与签名保持稳定。</div>
-      <div class="dual-preview-controls">
-        <div class="dual-preview-control">
-          <label>DISPLAY1 固定模拟背景</label>
-          <select id="previewBackground1" onchange="renderPreview()"><option value="black" selected>黑色 (亮度 0)</option><option value="white">白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
-          <input type="number" id="previewCustomLuminance1" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
-          <label>DISPLAY1 样本来源</label>
-          <select id="previewSource1" onchange="renderPreview()"><option value="sample" selected>sample</option><option value="last-known-good">last-known-good</option><option value="fallback">fallback</option></select>
-        </div>
-        <div class="dual-preview-control">
-          <label>DISPLAY2 固定模拟背景</label>
-          <select id="previewBackground2" onchange="renderPreview()"><option value="black">黑色 (亮度 0)</option><option value="white" selected>白色 (亮度 255)</option><option value="custom">自定义亮度</option></select>
-          <input type="number" id="previewCustomLuminance2" min="0" max="255" value="96" oninput="renderPreview()" title="自定义固定亮度样本">
-          <label>DISPLAY2 样本来源</label>
-          <select id="previewSource2" onchange="renderPreview()"><option value="sample">sample</option><option value="last-known-good" selected>last-known-good</option><option value="fallback">fallback</option></select>
-        </div>
-        <div class="dual-preview-control">
-          <label>拓扑枚举</label>
-          <button type="button" class="btn" id="previewReorder" onclick="reorderDualMonitorPreviewControls()">交换枚举顺序</button>
-          <div class="hint" style="margin:8px 0 0;">仅反转模拟输入顺序；设备名、绝对/本地坐标、桶来源和签名不得改变。</div>
-        </div>
-      </div>
-      <div class="preview-box"><div class="dual-monitor-grid">
-        <div class="dual-monitor">
-          <div class="dual-monitor-device" id="previewDeviceLabel1">\\.\DISPLAY1</div>
-          <div class="dual-monitor-bounds" id="previewBoundsLabel1">(-1920,0,1920,1080)</div>
-          <canvas id="previewCanvas1" width="570" height="320"></canvas>
-          <div class="dual-monitor-state"><span id="previewBucketLabel1">bucket 0</span> · <span id="previewSourceLabel1">sample</span></div>
-        </div>
-        <div class="dual-monitor">
-          <div class="dual-monitor-device" id="previewDeviceLabel2">\\.\DISPLAY2</div>
-          <div class="dual-monitor-bounds" id="previewBoundsLabel2">(0,0,1920,1080)</div>
-          <canvas id="previewCanvas2" width="570" height="320"></canvas>
-          <div class="dual-monitor-state"><span id="previewBucketLabel2">bucket 2</span> · <span id="previewSourceLabel2">last-known-good</span></div>
-        </div>
-      </div></div>
-      <div class="preview-note"><span id="previewNote"></span><button type="button" class="btn btn-sm" style="float:right;margin-left:12px;" onclick="openZoomPreview()">🔍 放大预览</button></div>
-      <div class="preview-deterministic-note" id="previewDeterministicNote">确定性策略可视化：仅使用固定模拟样本，不读取真实浏览器屏幕像素；不声称与客户端 GDI+ 像素完全一致。</div>
     </div>
 
     <div class="card" id="card-saved">
@@ -1813,9 +1825,42 @@ table.data tr:hover td { background: #f8fbff; }
   }
 
   /* ── v3.0 策略中心分区导航: 跨页签跳转 + scrollIntoView(false) + 300ms 高亮 ── */
+  function setPolicyViewActive(el, selected) {
+    var parts = String(el.className || "").split(/\s+/);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] && parts[i] !== "active") out.push(parts[i]);
+    }
+    if (selected) out.push("active");
+    el.className = out.join(" ");
+  }
+  function switchPolicyView(view) {
+    if (view !== "style" && view !== "badge") return;
+    var views = ["style", "badge"];
+    for (var i = 0; i < views.length; i++) {
+      var selected = views[i] === view;
+      var panel = $("policy-" + views[i]);
+      if (panel) {
+        setPolicyViewActive(panel, selected);
+        panel.setAttribute("aria-hidden", selected ? "false" : "true");
+      }
+    }
+    var buttons = document.getElementsByTagName("button");
+    for (var j = 0; j < buttons.length; j++) {
+      var buttonView = buttons[j].getAttribute("data-policy-view");
+      if (buttonView !== "style" && buttonView !== "badge") continue;
+      var buttonSelected = buttonView === view;
+      setPolicyViewActive(buttons[j], buttonSelected);
+      buttons[j].setAttribute("aria-selected", buttonSelected ? "true" : "false");
+    }
+  }
+  window.switchPolicyView = switchPolicyView;
+
   function pnGo(cardId, tabName) {
     var sec = tabName ? $("tab-" + tabName) : null;
     if (sec && String(sec.className || "").indexOf("active") < 0) switchTab(tabName);
+    if (cardId === "card-basic" || cardId === "card-tile" || cardId === "card-preview") switchPolicyView("style");
+    else if (cardId === "badgeCard") switchPolicyView("badge");
     var el = $(cardId);
     if (!el) return;
     if (String(el.className || "").indexOf("collapsed") >= 0) cardSetCollapsed(el, false, true);   // 折叠时自动展开并记忆

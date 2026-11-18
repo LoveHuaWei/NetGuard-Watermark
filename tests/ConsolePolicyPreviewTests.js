@@ -105,7 +105,10 @@ function element(tagName, source) {
     };
     el.focus = function () {};
     el.select = function () {};
-    el.scrollIntoView = function () {};
+    el.scrollIntoViewCalls = [];
+    el.scrollIntoView = function () {
+        this.scrollIntoViewCalls.push(Array.prototype.slice.call(arguments));
+    };
     if (el.tagName === "CANVAS") {
         var sharedContext = canvasContext();
         el.getContext = function () { return sharedContext; };
@@ -329,6 +332,7 @@ function createConsole(options) {
         "WORKSPACE_NAV: typeof WORKSPACE_NAV !== 'undefined' ? WORKSPACE_NAV : null," +
         "workspaceForTab: typeof workspaceForTab === 'function' ? workspaceForTab : null," +
         "restoreTabFromHash: typeof restoreTabFromHash === 'function' ? restoreTabFromHash : null," +
+        "switchPolicyView: typeof switchPolicyView === 'function' ? switchPolicyView : null," +
         "tick: typeof tick === 'function' ? tick : null" +
         "};\n";
     var script = SCRIPT_MATCH[1];
@@ -1761,7 +1765,344 @@ function Workspace_InitialDeepLinksLoadExactlyOnce() {
     assertInitialWorkspaceRequests(fleet);
 }
 
+function policyMarkupBetween(startId, endId) {
+    var startIdIndex = MARKUP.indexOf('id="' + startId + '"');
+    var endIdIndex = MARKUP.indexOf('id="' + endId + '"');
+    assert.ok(startIdIndex >= 0, "missing markup anchor #" + startId);
+    assert.ok(endIdIndex > startIdIndex, "markup anchor #" + endId + " does not follow #" + startId);
+    return MARKUP.substring(MARKUP.lastIndexOf("<", startIdIndex), MARKUP.lastIndexOf("<", endIdIndex));
+}
+
+function policyViewButton(c, view) {
+    var buttons = c.context.document.getElementsByTagName("button");
+    var matches = [];
+    for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute("data-policy-view") === view) matches.push(buttons[i]);
+    }
+    assert.strictEqual(matches.length, 1, "expected one internal policy navigation button for " + view);
+    return matches[0];
+}
+
+function assertPolicyViewState(c, activeView) {
+    var views = ["style", "badge"];
+    for (var i = 0; i < views.length; i++) {
+        var view = views[i];
+        var selected = view === activeView;
+        var container = c.elements["policy-" + view];
+        assert.ok(container, "missing internal policy view #policy-" + view);
+        assert.strictEqual(container.tagName, "DIV", "policy internal views must not be SECTION elements");
+        assert.strictEqual((" " + container.className + " ").indexOf(" active ") >= 0, selected,
+            "wrong active class on #policy-" + view);
+        assert.strictEqual(container.getAttribute("aria-hidden"), selected ? "false" : "true",
+            "wrong aria-hidden on #policy-" + view);
+        var button = policyViewButton(c, view);
+        assert.strictEqual(button.getAttribute("role"), "tab");
+        assert.strictEqual(button.getAttribute("aria-controls"), "policy-" + view);
+        assert.strictEqual(button.getAttribute("aria-selected"), selected ? "true" : "false",
+            "wrong aria-selected for " + view);
+        assert.strictEqual((" " + button.className + " ").indexOf(" active ") >= 0, selected,
+            "wrong active class on internal navigation for " + view);
+    }
+}
+
+function lastPolicyPostRequest(server) {
+    for (var i = server.requests.length - 1; i >= 0; i--) {
+        if (server.requests[i].method === "POST" && server.requests[i].path.indexOf("/api/policies") === 0) {
+            return server.requests[i];
+        }
+    }
+    return null;
+}
+
+function assertPolicyAnchor(c, cardId, expectedView) {
+    var el = c.elements[cardId];
+    assert.ok(el, "missing policy anchor #" + cardId);
+    var callsBefore = el.scrollIntoViewCalls.length;
+    c.context.pnGo(cardId, "policy");
+    assertPolicyViewState(c, expectedView);
+    assert.strictEqual(el.scrollIntoViewCalls.length, callsBefore + 1, "pnGo did not scroll to #" + cardId);
+    assert.deepStrictEqual(el.scrollIntoViewCalls[el.scrollIntoViewCalls.length - 1], [false],
+        "pnGo changed scrollIntoView(false) for #" + cardId);
+    assert.ok((" " + el.className + " ").indexOf(" card-target-flash ") >= 0,
+        "pnGo did not highlight #" + cardId);
+    c.flushTimeouts();
+    assert.ok((" " + el.className + " ").indexOf(" card-target-flash ") < 0,
+        "pnGo did not clear the highlight on #" + cardId);
+}
+
+function Policy_EditorAndBadgeViewsKeepIndependentDispatch() {
+    var c = createConsole();
+    requireFunction(c.api.switchPolicyView, "switchPolicyView");
+    assertPolicyViewState(c, "style");
+
+    var styleMarkup = policyMarkupBetween("policy-style", "policy-badge");
+    var badgeMarkup = policyMarkupBetween("policy-badge", "card-saved");
+    var policyMarkup = workspaceSection("policy");
+    var styleCards = ["card-basic", "card-tile", "card-preview"];
+    for (var i = 0; i < styleCards.length; i++) {
+        assert.ok(styleMarkup.indexOf('id="' + styleCards[i] + '"') >= 0,
+            styleCards[i] + " is not owned by #policy-style");
+        assert.ok(badgeMarkup.indexOf('id="' + styleCards[i] + '"') < 0,
+            styleCards[i] + " leaked into #policy-badge");
+    }
+    assert.ok(styleMarkup.indexOf('id="badgeCard"') < 0, "badgeCard remains inside #policy-style");
+    assert.ok(badgeMarkup.indexOf('id="badgeCard"') >= 0, "badgeCard is not wholly owned by #policy-badge");
+    var externalCards = ["card-saved", "card-targeted", "card-effprev", "card-history"];
+    for (var j = 0; j < externalCards.length; j++) {
+        assert.ok(styleMarkup.indexOf('id="' + externalCards[j] + '"') < 0,
+            externalCards[j] + " was hidden inside #policy-style");
+        assert.ok(badgeMarkup.indexOf('id="' + externalCards[j] + '"') < 0,
+            externalCards[j] + " was hidden inside #policy-badge");
+        assert.ok(policyMarkup.indexOf('id="' + externalCards[j] + '"') >= 0,
+            externalCards[j] + " is no longer accessible in the policy workspace");
+    }
+    assert.ok(MARKUP.indexOf('id="policyNav"') < MARKUP.indexOf('data-policy-view="style"'),
+        "internal policy navigation was not placed after #policyNav");
+    assert.ok(styleMarkup.indexOf('id="previewZoomMask"') < 0 && badgeMarkup.indexOf('id="previewZoomMask"') < 0,
+        "previewZoomMask must remain a global singleton");
+
+    c.context.switchTab("policy");
+    var originalRenderPreview = c.context.renderPreview;
+    var renderCalls = 0;
+    c.context.renderPreview = function () {
+        renderCalls++;
+        return originalRenderPreview();
+    };
+    c.server.requests.length = 0;
+    renderCalls = 0;
+    var hash = c.context.location.hash;
+    c.api.switchPolicyView("badge");
+    assertPolicyViewState(c, "badge");
+    assert.strictEqual(c.context.location.hash, hash, "internal policy navigation changed the primary hash");
+    assert.strictEqual(countPosts(c.server), 0, "internal policy navigation dispatched a POST");
+    assert.strictEqual(renderCalls, 0, "internal policy navigation called renderPreview");
+
+    var rejectedViews = ["saved", "history", "preview", "", null, "style/extra"];
+    for (var k = 0; k < rejectedViews.length; k++) {
+        c.api.switchPolicyView(rejectedViews[k]);
+        assertPolicyViewState(c, "badge");
+        assert.strictEqual(c.context.location.hash, hash, "an invalid internal view changed the primary hash");
+    }
+    assert.strictEqual(countPosts(c.server), 0, "an invalid internal view dispatched a POST");
+    assert.strictEqual(renderCalls, 0, "an invalid internal view called renderPreview");
+    c.api.switchPolicyView("style");
+    assertPolicyViewState(c, "style");
+    assert.strictEqual(renderCalls, 0, "returning to the style view called renderPreview");
+
+    var retainedIds = ["card-basic", "card-tile", "card-preview", "badgeCard", "f_template", "f_adaptive",
+        "b_on", "b_text", "badgeToggleBtn", "previewCanvas1", "previewCanvas2", "previewZoomMask"];
+    for (var r = 0; r < retainedIds.length; r++) assert.ok(c.elements[retainedIds[r]], "view switching lost #" + retainedIds[r]);
+
+    c.context.switchTab("overview");
+    c.server.requests.length = 0;
+    renderCalls = 0;
+    assertPolicyAnchor(c, "badgeCard", "badge");
+    assert.strictEqual(c.context.location.hash, "#policy", "cross-workspace pnGo did not retain the policy route");
+    assert.strictEqual(renderCalls, 1, "cross-workspace pnGo did not retain switchTab's single preview refresh");
+    assert.strictEqual(countPosts(c.server), 0, "cross-workspace pnGo dispatched a POST");
+
+    renderCalls = 0;
+    for (var e = 0; e < externalCards.length; e++) {
+        assertPolicyAnchor(c, externalCards[e], "badge");
+        assert.strictEqual(c.context.location.hash, "#policy", "external policy anchor changed the primary hash");
+    }
+    for (var s = 0; s < styleCards.length; s++) {
+        c.api.switchPolicyView("badge");
+        assertPolicyAnchor(c, styleCards[s], "style");
+    }
+    assert.strictEqual(renderCalls, 0, "same-workspace pnGo triggered an extra preview render");
+    assert.strictEqual(countPosts(c.server), 0, "same-workspace pnGo dispatched a POST");
+
+    c.elements.f_name.value = "Dirty tile policy";
+    c.elements.f_dept.value = "DIRTY_DEPT";
+    c.elements.f_template.value = "DIRTY_TILE_ONLY";
+    c.elements.f_opacity.value = "201";
+    c.elements.f_fontSize.value = "31";
+    c.elements.f_fontFamily.value = "Dirty Tile Font";
+    c.elements.f_isBold.value = "1";
+    c.elements.f_colorRgb.value = "11,22,33";
+    c.elements.f_angle.value = "17";
+    c.elements.f_spacingX.value = "450";
+    c.elements.f_spacingY.value = "260";
+    c.elements.f_tileX.value = "-320";
+    c.elements.f_tileY.value = "70";
+    c.elements.f_adaptStrength.value = "55";
+    c.elements.f_adaptive.value = "0";
+    c.elements.f_adaptiveScope.value = "global";
+    c.elements.f_adaptivePerf.value = "eco";
+    c.elements.f_watermark_enabled.value = "0";
+    c.elements.v_vault.value = "off";
+    c.elements.v_max.value = "777";
+    c.elements.v_days.value = "45";
+    c.elements.v_fetch.value = "off";
+    c.elements.v_sync.value = "on";
+
+    c.elements.b_on.value = "1";
+    c.elements.b_hover_action.value = "move";
+    c.elements.b_per_monitor.value = "0";
+    c.elements.b_text.value = "独立标语 Task 2";
+    c.elements.b_size.value = "29";
+    c.elements.b_color.value = "#0a141e";
+    c.elements.b_ta.value = "201";
+    c.elements.b_bg_mode.value = "custom";
+    c.elements.b_bg_color.value = "#28323c";
+    c.elements.b_ba.value = "77";
+    c.elements.b_mr.value = "901";
+    c.elements.b_mt.value = "33";
+    var expectedBadge = {
+        badgeEnabled: true,
+        badgeHoverAction: "move",
+        badgePerMonitor: false,
+        badgeText: "独立标语 Task 2",
+        badgeFontSize: 29,
+        badgeColorRgb: "10,20,30",
+        badgeTextAlpha: 201,
+        badgeBgColorRgb: "40,50,60",
+        badgeBgAlpha: 77,
+        badgePosX: 901,
+        badgePosY: 33
+    };
+
+    c.server.requests.length = 0;
+    c.api.switchPolicyView("badge");
+    c.context.dispatchBadgePolicy();
+    var badgeRequest = lastPolicyPostRequest(c.server);
+    assert.ok(badgeRequest, "independent badge dispatch did not POST");
+    assert.strictEqual(badgeRequest.path, "/api/policies");
+    assert.deepStrictEqual(badgeRequest.body, expectedBadge,
+        "badge dispatch leaked dirty tile, adaptive, screenshot, vault, or metadata fields");
+
+    var postsBeforeToggle = countPosts(c.server);
+    c.context.toggleBadge();
+    assert.strictEqual(countPosts(c.server), postsBeforeToggle + 1, "toggleBadge did not immediately dispatch once");
+    var expectedToggledBadge = clone(expectedBadge);
+    expectedToggledBadge.badgeEnabled = false;
+    assert.deepStrictEqual(lastPolicyPostRequest(c.server).body, expectedToggledBadge,
+        "toggleBadge stopped using the independent badge-only payload");
+
+    c.elements.b_on.value = "1";
+    c.context.dispatchPolicy();
+    var fullRequest = lastPolicyPostRequest(c.server);
+    assert.ok(fullRequest, "full policy dispatch did not POST");
+    assert.strictEqual(fullRequest.path, "/api/policies");
+    var full = fullRequest.body;
+    assert.strictEqual(full.name, "Dirty tile policy");
+    assert.strictEqual(full.dept, "DIRTY_DEPT");
+    assert.strictEqual(full.visibleWatermark.contentPattern, "DIRTY_TILE_ONLY");
+    assert.strictEqual(full.visibleWatermark.opacity, 0.788);
+    assert.strictEqual(full.visibleWatermark.fontSize, 31);
+    assert.strictEqual(full.visibleWatermark.fontFamily, "Dirty Tile Font");
+    assert.strictEqual(full.visibleWatermark.fontWeight, "bold");
+    assert.strictEqual(full.visibleWatermark.colorRgb, "11,22,33");
+    assert.strictEqual(full.visibleWatermark.rotation, 17);
+    assert.strictEqual(full.visibleWatermark.spacingX, 450);
+    assert.strictEqual(full.visibleWatermark.spacingY, 260);
+    assert.strictEqual(full.visibleWatermark.tileOffsetX, -320);
+    assert.strictEqual(full.visibleWatermark.tileOffsetY, 70);
+    assert.strictEqual(full.visibleWatermark.adaptiveStrength, 55);
+    assert.strictEqual(full.watermarkEnabled, false);
+    assert.strictEqual(full.adaptiveColor, false);
+    assert.strictEqual(full.adaptiveScope, "global");
+    assert.strictEqual(full.adaptivePerf, "eco");
+    assert.strictEqual(full.shot_vault, "off");
+    assert.strictEqual(full.shot_vault_max_mb, 777);
+    assert.strictEqual(full.shot_vault_days, 45);
+    assert.strictEqual(full.forensic_fetch, "off");
+    assert.strictEqual(full.shot_auto_sync, "on");
+    assert.ok(Object.prototype.hasOwnProperty.call(full, "screenshotPolicy"), "full policy dispatch lost screenshotPolicy");
+    for (var key in expectedBadge) {
+        if (Object.prototype.hasOwnProperty.call(expectedBadge, key)) {
+            assert.deepStrictEqual(full[key], expectedBadge[key], "full policy dispatch lost badge field " + key);
+        }
+    }
+}
+
+function Policy_DualMonitorPreviewRemainsAvailable() {
+    var c = createConsole();
+    requireFunction(c.api.switchPolicyView, "switchPolicyView");
+    requireFunction(c.context.openZoomPreview, "openZoomPreview");
+    requireFunction(c.context.closeZoomPreview, "closeZoomPreview");
+    c.context.switchTab("policy");
+    var originalRenderPreview = c.context.renderPreview;
+    var renderCalls = 0;
+    c.context.renderPreview = function () {
+        renderCalls++;
+        return originalRenderPreview();
+    };
+    var postsBefore = countPosts(c.server);
+    renderCalls = 0;
+
+    c.api.switchPolicyView("badge");
+    assert.strictEqual(renderCalls, 0, "leaving the style view called renderPreview");
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    var baseline1 = snapshotPreviewOperations(c, "previewCanvas1");
+    var baseline2 = snapshotPreviewOperations(c, "previewCanvas2");
+    assert.ok(baseline1.length > 0 && baseline2.length > 0,
+        "renderPreview skipped hidden-view canvases instead of preserving both monitor renders");
+    assert.strictEqual(c.elements.previewDeviceLabel1.innerHTML, "\\\\.\\DISPLAY1");
+    assert.strictEqual(c.elements.previewDeviceLabel2.innerHTML, "\\\\.\\DISPLAY2");
+    assert.ok(c.elements.previewBoundsLabel1.innerHTML.indexOf("(-1920,0,1920,1080)") >= 0,
+        "DISPLAY1 negative absolute origin is unavailable");
+    assert.ok(c.elements.previewBoundsLabel1.innerHTML.indexOf("(0,0,1920,1080)") >= 0,
+        "DISPLAY1 local origin is unavailable");
+    assert.strictEqual(c.elements.previewSourceLabel1.innerHTML, "sample");
+    assert.strictEqual(c.elements.previewSourceLabel2.innerHTML, "last-known-good");
+    assert.strictEqual(c.elements.previewBucketLabel1.innerHTML, "bucket 0");
+    assert.strictEqual(c.elements.previewBucketLabel2.innerHTML, "bucket 2");
+
+    c.api.switchPolicyView("style");
+    assert.strictEqual(renderCalls, 1, "returning to the style view called renderPreview");
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas1")), JSON.stringify(baseline1),
+        "DISPLAY1 operations changed after the badge/style view round trip");
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas2")), JSON.stringify(baseline2),
+        "DISPLAY2 operations changed after the badge/style view round trip");
+
+    resetDualCanvasOperations(c);
+    c.context.reorderDualMonitorPreviewControls();
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas1")), JSON.stringify(baseline1),
+        "enumeration swap changed DISPLAY1 operations");
+    assert.strictEqual(JSON.stringify(snapshotPreviewOperations(c, "previewCanvas2")), JSON.stringify(baseline2),
+        "enumeration swap changed DISPLAY2 operations");
+    assert.strictEqual(c.elements.previewDeviceLabel1.innerHTML, "\\\\.\\DISPLAY1");
+    assert.strictEqual(c.elements.previewDeviceLabel2.innerHTML, "\\\\.\\DISPLAY2");
+    var model = c.api.buildDualMonitorPreviewModel(dualPreviewFlat({ template: "POLICY_VIEW" }), dualMonitorInputs());
+    var reordered = c.api.reorderDualMonitorPreview(model);
+    assert.strictEqual(reordered.signature, model.signature, "enumeration swap changed the preview signature");
+    assert.strictEqual(JSON.stringify(reordered.monitors), JSON.stringify(model.monitors),
+        "enumeration swap changed canonical monitor state");
+
+    previewOperations(c, "previewZoomCanvas").length = 0;
+    c.context.openZoomPreview();
+    assert.strictEqual(c.elements.previewZoomMask.style.display, "block", "zoom preview did not open");
+    assert.ok(previewOperations(c, "previewZoomCanvas").length > 0, "zoom preview did not render its canvas");
+    c.context.closeZoomPreview();
+    assert.strictEqual(c.elements.previewZoomMask.style.display, "none", "zoom preview did not close");
+
+    var fallbackInputs = dualMonitorInputs();
+    fallbackInputs[0].background = "custom";
+    fallbackInputs[0].luminance = 0;
+    fallbackInputs[0].source = "fallback";
+    var fallbackModel = c.api.buildDualMonitorPreviewModel(dualPreviewFlat(), fallbackInputs);
+    assert.strictEqual(fallbackModel.monitors[0].luminance, 150, "fallback preview no longer uses luminance 150");
+    assert.strictEqual(fallbackModel.monitors[0].bucket, 2, "fallback preview no longer uses bucket 2");
+    c.elements.previewBackground1.value = "custom";
+    c.elements.previewCustomLuminance1.value = "0";
+    c.elements.previewSource1.value = "fallback";
+    resetDualCanvasOperations(c);
+    c.context.renderPreview();
+    assert.strictEqual(c.elements.previewSourceLabel1.innerHTML, "fallback");
+    assert.strictEqual(c.elements.previewBucketLabel1.innerHTML, "bucket 2");
+    assert.ok(previewOperations(c, "previewCanvas1").length > 0 && previewOperations(c, "previewCanvas2").length > 0,
+        "fallback preview skipped one of the dual canvases");
+    assert.strictEqual(countPosts(c.server), postsBefore, "preview, reorder, view switching, or zoom dispatched a POST");
+}
+
 var TESTS = [
+    { name: "Policy_EditorAndBadgeViewsKeepIndependentDispatch", run: Policy_EditorAndBadgeViewsKeepIndependentDispatch },
+    { name: "Policy_DualMonitorPreviewRemainsAvailable", run: Policy_DualMonitorPreviewRemainsAvailable },
     { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
     { name: "Workspace_ShellRoutesOverviewAndSettings", run: Workspace_ShellRoutesOverviewAndSettings },
     { name: "Workspace_HashRestoreNeverIncludesSensitiveFilters", run: Workspace_HashRestoreNeverIncludesSensitiveFilters },
