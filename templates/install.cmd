@@ -42,65 +42,66 @@ rem v3.2: unified setup destination channel (visual installer Task 1): explicit
 rem /dest wins; without /dest the GUI-injected NG_INSTALL_DEST environment
 rem variable is used. BOTH sources run through the SAME validation: a local
 rem drive-letter absolute directory only; spaces, parentheses and non-ASCII
-rem stay allowed; relative, UNC, root, device, newline, ! and ^ are rejected
-rem (install.cmd runs with delayed expansion, so ! and ^ would otherwise be
-rem silently corrupted into a DIFFERENT directory). The value is only ever
-rem handled through delayed expansion - which passes ! and ^ through verbatim -
-rem or as raw `set` output piped as data; it never enters a command line, an
-rem environment dump or the install log.
-rem Each of the first nine arguments is staged twice: NGD_P1..NGD_P9 with
-rem delayed expansion ON (a ! is dropped from the copy, a ^ survives) and
-rem NGD_R1..NGD_R9 with delayed expansion OFF (a ! survives, a ^ is dropped).
-rem The two copies only agree when the argument carries no ! or ^; a
-rem disagreement means the parser would silently corrupt the value, so the
-rem install is rejected instead of installing into a mangled directory.
-rem Position access is used instead of a walk: the shift command overwrites
-rem %0 and would break the %~dp0 resolution below, and the copies are
-rem compared with percent expansion inside the OFF scope (an endlocal & set
-rem chain would re-parse the value under delayed expansion and eat the !).
+rem stay allowed; relative, UNC, root, device, newline and every cmd/PowerShell
+rem metacharacter (" ' ` & < > | % ! ^) are rejected - conservative product
+rem restrictions documented in the spec (install.cmd runs with delayed
+rem expansion, so ! and ^ would otherwise be silently corrupted into a
+rem DIFFERENT directory, and a quote-and-ampersand value could splice a
+rem second command into a command line). The value is only ever handled
+rem through delayed expansion - which passes ! and ^ through verbatim - or
+rem as raw `set` output piped as data; before validation it never enters a
+rem command line, an environment dump or the install log.
+rem v3.2.1: the argument walk uses `shift /1` so ANY number of arguments is
+rem inspected; `shift /1` preserves %0 and therefore the %~f0 / %~dp0
+rem resolution below (a plain `shift` would overwrite %0 and break it). Each
+rem argument is staged twice: NGD_PA with delayed expansion ON (a ! is
+rem dropped from that copy) and NGD_RA with delayed expansion OFF (a ! or ^
+rem survives); the two copies only agree when the argument carries no ! or
+rem ^ - a disagreement means the parser would silently corrupt the value, so
+rem the install is rejected (exit 11) instead of installing into a mangled
+rem directory. The copies are compared with percent expansion INSIDE the OFF
+rem scope (an endlocal & set chain would re-parse the value under delayed
+rem expansion and eat the ! again). An explicit /dest: with an EMPTY value is
+rem rejected whether or not NG_INSTALL_DEST is set; NG_INSTALL_DEST is only
+rem read when NO /dest argument was supplied, and an environment-only
+rem destination is tagged NGD_FROMENV so the interactive self-elevation
+rem below can pass it to the elevated instance.
 set "DEST="
-set "NGD_P1=%~1"
-set "NGD_P2=%~2"
-set "NGD_P3=%~3"
-set "NGD_P4=%~4"
-set "NGD_P5=%~5"
-set "NGD_P6=%~6"
-set "NGD_P7=%~7"
-set "NGD_P8=%~8"
-set "NGD_P9=%~9"
+set "NGD_HAVDEST=0"
+set "NGD_FROMENV=0"
+set "NGD_PA="
+set "NGD_RA="
+:NGD_ARGWALK
+set "NGD_PA=%~1"
+if not defined NGD_PA goto :NGD_WALKDONE
 setlocal disabledelayedexpansion
-set "NGD_R1=%~1"
-set "NGD_R2=%~2"
-set "NGD_R3=%~3"
-set "NGD_R4=%~4"
-set "NGD_R5=%~5"
-set "NGD_R6=%~6"
-set "NGD_R7=%~7"
-set "NGD_R8=%~8"
-set "NGD_R9=%~9"
-if not "%NGD_P1%"=="%NGD_R1%" goto :NGD_REJECT
-if not "%NGD_P2%"=="%NGD_R2%" goto :NGD_REJECT
-if not "%NGD_P3%"=="%NGD_R3%" goto :NGD_REJECT
-if not "%NGD_P4%"=="%NGD_R4%" goto :NGD_REJECT
-if not "%NGD_P5%"=="%NGD_R5%" goto :NGD_REJECT
-if not "%NGD_P6%"=="%NGD_R6%" goto :NGD_REJECT
-if not "%NGD_P7%"=="%NGD_R7%" goto :NGD_REJECT
-if not "%NGD_P8%"=="%NGD_R8%" goto :NGD_REJECT
-if not "%NGD_P9%"=="%NGD_R9%" goto :NGD_REJECT
+set "NGD_RA=%~1"
+if not "%NGD_PA%"=="%NGD_RA%" goto :NGD_WREJECT
 endlocal
-for %%P in (1 2 3 4 5 6 7 8 9) do (
-    if /i "!NGD_P%%P:~0,6!"=="/dest:" set "DEST=!NGD_P%%P:~6!"
-)
-for %%P in (1 2 3 4 5 6 7 8 9) do set "NGD_P%%P="
-if not defined DEST if defined NG_INSTALL_DEST set "DEST=!NG_INSTALL_DEST!"
+if /i not "!NGD_PA:~0,6!"=="/dest:" goto :NGD_WALKNEXT
+set "DEST=!NGD_PA:~6!"
+set "NGD_HAVDEST=1"
+:NGD_WALKNEXT
+shift /1
+goto :NGD_ARGWALK
+:NGD_WREJECT
+endlocal
+goto :NGD_REJECT
+:NGD_WALKDONE
+set "NGD_PA="
+set "NGD_RA="
+if "!NGD_HAVDEST!"=="1" if not defined DEST goto :NGD_REJECT
+if "!NGD_HAVDEST!"=="0" if defined NG_INSTALL_DEST set "DEST=!NG_INSTALL_DEST!"
+if "!NGD_HAVDEST!"=="0" if defined DEST set "NGD_FROMENV=1"
 if defined DEST call :NGD_VALIDATE
-if defined DEST if not "%NGD_RC%"=="0" goto :NGD_REJECT
+if defined DEST if not "!NGD_RC!"=="0" goto :NGD_REJECT
 goto :NGD_DESTDONE
 :NGD_REJECT
-echo [X] invalid setup destination - use a local drive absolute directory; UNC, relative, root, device, newline, exclamation and caret are rejected
+echo [X] invalid setup destination - use a local drive absolute directory; UNC, relative, root, device, newline, quotes and cmd/PowerShell metacharacters are rejected
 exit /b 11
 :NGD_DESTDONE
 set "NGD_RC="
+set "NGD_HAVDEST="
 
 :: -- 名称来源: 构建生成的 _names.cmd (与 exe 编译名同源); 缺失则回退默认 --
 set "NG_OVERLAY=WatermarkOverlay.exe"
@@ -132,6 +133,10 @@ set "LOG=%TEMP%\NetGuard_install.log"
 :: in the log even when the elevated instance never starts.
 >> "%LOG%" echo ===== NetGuard install log =====
 >> "%LOG%" echo phase=pre src="%~f0" args=%* mode=!MODE! time=%DATE% %TIME% user=%USERNAME%
+rem v3.2.1: log the validated, normalized destination (non-secret
+rem observability, same phase channel as phase=pre) so a silent run's log
+rem proves the exact accepted directory.
+if defined DEST >> "%LOG%" echo phase=dest value="!DEST!"
 
 :: -- 管理员检查 --
 :: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
@@ -161,7 +166,18 @@ echo     水印/截图管控照常生效, 但进程以你的身份运行, 可以被结束。
 echo.
 if not exist "%SystemRoot%\system32\windowspowershell\v1.0\powershell.exe" goto :USER_MODE
 >> "%LOG%" echo phase=elevate src="%~f0"
-powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -ArgumentList '/elevated %*' -Verb RunAs" >nul 2>&1
+rem v3.2.1: an environment-only destination (NGD_FROMENV=1) is NOT part of
+rem %* - append it to the elevation argument list as a quoted /dest:
+rem argument so the elevated instance receives the destination too. An
+rem explicit /dest stays in %* and is never duplicated. The metacharacter
+rem validation above makes this handoff safe: the accepted destination
+rem carries no quote, apostrophe, backtick, &, %, ! or ^ that could break
+rem the PowerShell command line or the batch argument parser.
+set "NGD_ELEVARGS=/elevated %*"
+if defined DEST if "!NGD_FROMENV!"=="1" set "NGD_ELEVARGS=/elevated %* /dest:"!DEST!""
+powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -ArgumentList '!NGD_ELEVARGS!' -Verb RunAs" >nul 2>&1
+set "NGD_ELEVARGS="
+set "NGD_FROMENV="
 if not errorlevel 1 ( popd & exit /b 0 )
 echo   提权未成功, 转为用户模式安装 (如需防杀模式请右键"以管理员身份运行")。
 
@@ -905,17 +921,26 @@ set "WATCH_VS="
 set "WATCH_VS_C="
 set "WATCH_VS_POS="
 goto :eof
-
 rem ============ setup destination validation (visual installer Task 1) ============
 rem Validates DEST (from /dest or NG_INSTALL_DEST): a local drive-letter absolute
 rem directory only. The value is touched ONLY through delayed substring/compare
 rem syntax - which passes ! and ^ through verbatim; percent expansion would
-rem silently corrupt them - and through the raw `set` output piped as data.
-rem Rejects relative, UNC, root, device and newline paths plus the two
-rem characters the delayed parser would corrupt (! and ^); spaces, parentheses
-rem and non-ASCII pass. Refuses to install at, into or above the machine Vault
-rem and the per-user Staging evidence paths. Sets NGD_RC=0 (accept) or 1
-rem (reject); DEST keeps the validated, backslash-stripped form.
+rem silently corrupt them - and through the raw `set` output piped as data;
+rem the raw value never enters a command line, so it cannot inject one.
+rem Rejects relative, UNC, root, device and newline paths plus every
+rem cmd/PowerShell metacharacter (" ' ` & < > | % ! ^ - conservative product
+rem restrictions documented in the spec); spaces, parentheses and non-ASCII
+rem pass. Rejects ".." traversal components (embedded and terminal),
+rem component-final "."/" " alias components, doubled separators and 8.3
+rem short-name alias components (~ plus digit): Win32 normalizes all of them
+rem onto a DIFFERENT directory that may be the Vault or Staging, and an alias
+rem that cannot resolve fails safely (rejected) instead of being trusted.
+rem Refuses to install at, into or above the machine Vault and the per-user
+rem Staging evidence paths, comparing BOTH the long (%%~fI) and short
+rem (%%~sI) alias of each side - the short form is an alias oracle ONLY,
+rem never the install destination. Sets NGD_RC=0 (accept) or 1 (reject);
+rem DEST keeps the validated, backslash-stripped, canonical long form (the
+rem user's own non-traversing path text is preserved in the log).
 :NGD_VALIDATE
 set "NGD_RC=1"
 :NGD_STRIP
@@ -935,28 +960,97 @@ if "!NGD_NL!"=="1" goto :NGD_VREJECT
 set "NGD_BANG=^!"
 set "NGD_CARET=^^"
 set "NGD_CARET=!NGD_CARET:~0,1!"
+set NGD_QUOTE=^"
+set "NGD_APOS='"
+set "NGD_BTICK=`"
+set "NGD_AMP=&"
+set "NGD_LT=<"
+set "NGD_GT=>"
+set "NGD_PIPE=|"
+set "NGD_PCT=%%"
+set "NGD_PCT=!NGD_PCT:~0,1!"
 set "NGD_BAD=0"
 set "NGD_I=0"
+set "NGD_PREV="
 :NGD_SCANCHAR
 set "NGD_C=!DEST:~%NGD_I%,1!"
 if not defined NGD_C goto :NGD_SCANEND
 if "!NGD_C!"=="!NGD_BANG!" set "NGD_BAD=1"
 if "!NGD_C!"=="!NGD_CARET!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_QUOTE!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_APOS!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_BTICK!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_AMP!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_LT!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_GT!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_PIPE!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_PCT!" set "NGD_BAD=1"
+if "!NGD_PREV!"=="~" for %%D in (0 1 2 3 4 5 6 7 8 9) do if "!NGD_C!"=="%%D" set "NGD_BAD=1"
 if "!NGD_BAD!"=="1" goto :NGD_SCANEND
+set "NGD_PREV=!NGD_C!"
 set /a "NGD_I+=1"
 goto :NGD_SCANCHAR
 :NGD_SCANEND
 if "!NGD_BAD!"=="1" goto :NGD_VREJECT
+rem traversal and alias components (delayed substitution tests - verbatim)
+if not "!DEST!"=="!DEST:..\=!" goto :NGD_VREJECT
+if not "!DEST!"=="!DEST:.\=!" goto :NGD_VREJECT
+if not "!DEST!"=="!DEST: \=!" goto :NGD_VREJECT
+if "!DEST:~-2!"==".." goto :NGD_VREJECT
+if "!DEST:~-1!"=="." goto :NGD_VREJECT
+if "!DEST:~-1!"==" " goto :NGD_VREJECT
+set "NGD_TAIL=!DEST:~2!"
+if not "!NGD_TAIL!"=="!NGD_TAIL:\\=!" goto :NGD_VREJECT
+set "NGD_TAIL="
+rem evidence paths with long and 8.3 aliases (%%~sI = alias oracle only)
 set "NGD_VAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
 set "NGD_STAG=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
+for %%I in ("!DEST!") do set "NGD_DLONG=%%~fI"
+for %%I in ("!DEST!") do set "NGD_DSHORT=%%~sI"
+for %%I in ("!NGD_VAULT!") do set "NGD_VLONG=%%~fI"
+for %%I in ("!NGD_VAULT!") do set "NGD_VSHORT=%%~sI"
+for %%I in ("!NGD_STAG!") do set "NGD_SLONG=%%~fI"
+for %%I in ("!NGD_STAG!") do set "NGD_SSHORT=%%~sI"
+if not defined NGD_DLONG goto :NGD_VREJECT
 set "NGD_EV=0"
-if /i "!DEST!"=="!NGD_VAULT!" set "NGD_EV=1"
-if /i "!DEST!"=="!NGD_STAG!" set "NGD_EV=1"
-set NGD_SCAN | findstr /i /b /l /c:"NGD_SCAN=%NGD_VAULT%\\" >nul && set "NGD_EV=1"
-set NGD_SCAN | findstr /i /b /l /c:"NGD_SCAN=%NGD_STAG%\\" >nul && set "NGD_EV=1"
-set NGD_VAULT | findstr /i /b /l /c:"NGD_VAULT=%DEST%\\" >nul && set "NGD_EV=1"
-set NGD_STAG | findstr /i /b /l /c:"NGD_STAG=%DEST%\\" >nul && set "NGD_EV=1"
+if /i "!NGD_DLONG!"=="!NGD_VLONG!" set "NGD_EV=1"
+if /i "!NGD_DSHORT!"=="!NGD_VSHORT!" set "NGD_EV=1"
+if /i "!NGD_DLONG!"=="!NGD_SLONG!" set "NGD_EV=1"
+if /i "!NGD_DSHORT!"=="!NGD_SSHORT!" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_DLONG!"
+set "NGD_SW_B=!NGD_VLONG!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_DSHORT!"
+set "NGD_SW_B=!NGD_VSHORT!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_VLONG!"
+set "NGD_SW_B=!NGD_DLONG!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_VSHORT!"
+set "NGD_SW_B=!NGD_DSHORT!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_DLONG!"
+set "NGD_SW_B=!NGD_SLONG!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_DSHORT!"
+set "NGD_SW_B=!NGD_SSHORT!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_SLONG!"
+set "NGD_SW_B=!NGD_DLONG!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
+set "NGD_SW_A=!NGD_SSHORT!"
+set "NGD_SW_B=!NGD_DSHORT!\"
+call :NGD_PFX
+if "!NGD_SW_R!"=="1" set "NGD_EV=1"
 if "!NGD_EV!"=="1" goto :NGD_VREJECT
+set "DEST=!NGD_DLONG!"
 set "NGD_RC=0"
 :NGD_VCLEAN
 set "NGD_SCAN="
@@ -964,13 +1058,54 @@ set "NGD_NL="
 set "NGD_DRV="
 set "NGD_BANG="
 set "NGD_CARET="
+set "NGD_QUOTE="
+set "NGD_APOS="
+set "NGD_BTICK="
+set "NGD_AMP="
+set "NGD_LT="
+set "NGD_GT="
+set "NGD_PIPE="
+set "NGD_PCT="
 set "NGD_BAD="
 set "NGD_I="
 set "NGD_C="
+set "NGD_PREV="
+set "NGD_TAIL="
 set "NGD_EV="
 set "NGD_VAULT="
 set "NGD_STAG="
+set "NGD_DLONG="
+set "NGD_DSHORT="
+set "NGD_VLONG="
+set "NGD_VSHORT="
+set "NGD_SLONG="
+set "NGD_SSHORT="
+set "NGD_SW_A="
+set "NGD_SW_B="
+set "NGD_SW_R="
 goto :eof
 :NGD_VREJECT
 set "NGD_RC=1"
 goto :NGD_VCLEAN
+rem NGD_PFX: sets NGD_SW_R=1 when NGD_SW_A starts with NGD_SW_B
+rem (case-insensitive). Delayed substring/compare only - the values never
+rem enter a command line, so no character can splice a second command.
+:NGD_PFX
+set "NGD_SW_R=0"
+if not defined NGD_SW_B goto :eof
+if not defined NGD_SW_A goto :eof
+set "NGD_SW_S=!NGD_SW_B!"
+set "NGD_SW_N=0"
+:NGD_PFXLEN
+if not defined NGD_SW_S goto :NGD_PFXCMP
+set "NGD_SW_S=!NGD_SW_S:~1!"
+set /a "NGD_SW_N+=1"
+goto :NGD_PFXLEN
+:NGD_PFXCMP
+set "NGD_SW_H=!NGD_SW_A:~0,%NGD_SW_N%!"
+if /i "!NGD_SW_H!"=="!NGD_SW_B!" set "NGD_SW_R=1"
+set "NGD_SW_S="
+set "NGD_SW_N="
+set "NGD_SW_H="
+goto :eof
+
