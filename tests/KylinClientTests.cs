@@ -2016,10 +2016,9 @@ internal static class KylinClientTests
                 new StreamReader(new MemoryStream(new byte[0]), Encoding.UTF8), 0).GetAwaiter().GetResult(),
             "a non-positive byte cap was accepted");
 
-        // A normally succeeding process whose output overflowed the cap is
-        // unresolved end to end (LogindSessionSource rejects Overflow results).
+        // Empty output would resolve as NoActiveSession if the Overflow gate were removed.
         FakeLogindProcess overflowing = new FakeLogindProcess(
-            new LogindProcessResult { Overflow = true, ExitCode = 0, StandardOutput = "untrusted" });
+            new LogindProcessResult { Overflow = true, ExitCode = 0, StandardOutput = "" });
         LogindSessionSource overflowSource = new LogindSessionSource(overflowing, new FakeLoginUidReader(1001));
         Expect(overflowSource.ReadActiveSession() == null,
             "a loginctl read that overflowed the stream cap was resolved");
