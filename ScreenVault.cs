@@ -31,7 +31,6 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
-using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -53,7 +52,6 @@ namespace NetGuard.Guard
         internal static ShotStoredHandler OnShotStored;
 
         // ── 内部状态 ──
-        private const string Magic = "NGSV1";
         private static string _root = "";
         private static readonly object _lock = new object();
         private static readonly Queue<ShotJob> _jobs = new Queue<ShotJob>();
@@ -599,44 +597,14 @@ namespace NetGuard.Guard
 
         private static byte[] VaultKey()
         {
-            // 密钥与策略缓存 HMAC 同源派生 (构建期固化的卸载密码哈希),
-            // 无需密钥管理: 同一构建的管理员工具即可解密全部取证文件
+            // 密钥材料保持旧格式; 哈希与密文算法由跨运行时共享核心独占实现。
             string material = (BakedConfig.UninstallKeyHash == null ? "" : BakedConfig.UninstallKeyHash) + "|NetGuardScreenVault|v1";
-            using (SHA256 sha = SHA256.Create())
-                return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+            return EvidenceCrypto.DeriveKey(material);
         }
 
         private static byte[] Encrypt(byte[] plain)
         {
-            // 1) GZip 压缩 (截图 PNG 冗余大, 通常压至 20%~40%)
-            byte[] zipped;
-            using (MemoryStream zs = new MemoryStream())
-            {
-                using (GZipStream gz = new GZipStream(zs, CompressionMode.Compress, true))
-                {
-                    gz.Write(plain, 0, plain.Length);
-                }
-                zipped = zs.ToArray();
-            }
-            // 2) AES-256-CBC (RijndaelManaged: .NET 2.0 起原生, 兼容 XP)
-            using (RijndaelManaged aes = new RijndaelManaged())
-            {
-                aes.KeySize = 256;
-                aes.BlockSize = 128;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                aes.Key = VaultKey();
-                aes.GenerateIV();
-                using (ICryptoTransform enc = aes.CreateEncryptor())
-                {
-                    byte[] cipher = enc.TransformFinalBlock(zipped, 0, zipped.Length);
-                    byte[] outb = new byte[21 + cipher.Length];
-                    Encoding.ASCII.GetBytes(Magic).CopyTo(outb, 0);
-                    Array.Copy(aes.IV, 0, outb, 5, 16);
-                    Array.Copy(cipher, 0, outb, 21, cipher.Length);
-                    return outb;
-                }
-            }
+            return EvidenceCrypto.Encrypt(plain, VaultKey(), null);
         }
 
         /// <summary>解密 .ngs 取证文件; 返回 PNG 字节, out shaHex 为明文校验值。失败返回 null。</summary>
@@ -647,37 +615,10 @@ namespace NetGuard.Guard
             try
             {
                 byte[] all = File.ReadAllBytes(file);
-                if (all.Length < 22) { err = "file too small, not a .ngs vault file"; return null; }
-                if (Encoding.ASCII.GetString(all, 0, 5) != Magic) { err = "bad magic, not NGSV1 format"; return null; }
-                byte[] iv = new byte[16];
-                Array.Copy(all, 5, iv, 0, 16);
-                byte[] cipher = new byte[all.Length - 21];
-                Array.Copy(all, 21, cipher, 0, cipher.Length);
-
-                byte[] zipped;
-                using (RijndaelManaged aes = new RijndaelManaged())
-                {
-                    aes.KeySize = 256;
-                    aes.BlockSize = 128;
-                    aes.Mode = CipherMode.CBC;
-                    aes.Padding = PaddingMode.PKCS7;
-                    aes.Key = VaultKey();
-                    aes.IV = iv;
-                    using (ICryptoTransform dec = aes.CreateDecryptor())
-                        zipped = dec.TransformFinalBlock(cipher, 0, cipher.Length);
-                }
-
-                using (MemoryStream zs = new MemoryStream(zipped))
-                using (GZipStream gz = new GZipStream(zs, CompressionMode.Decompress))
-                using (MemoryStream outMs = new MemoryStream())
-                {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = gz.Read(buf, 0, buf.Length)) > 0) outMs.Write(buf, 0, n);
-                    byte[] png = outMs.ToArray();
-                    using (SHA256 h = SHA256.Create()) shaHex = ToHex(h.ComputeHash(png));
-                    return png;
-                }
+                byte[] png = EvidenceCrypto.Decrypt(all, VaultKey(), out err);
+                if (png == null) return null;
+                using (SHA256 h = SHA256.Create()) shaHex = ToHex(h.ComputeHash(png));
+                return png;
             }
             catch (Exception ex) { err = ex.Message; return null; }
         }
