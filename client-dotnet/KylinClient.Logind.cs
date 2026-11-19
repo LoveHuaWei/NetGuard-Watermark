@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace NetGuard.Kylin
 {
@@ -39,6 +40,12 @@ namespace NetGuard.Kylin
     {
         public LogindProcessResult() { StandardOutput = ""; }
         public bool TimedOut { get; set; }
+        /// <summary>
+        /// True when stdout or stderr exceeded the bounded read (byte cap or
+        /// bounded drain window): the output is not trustworthy and the read is
+        /// unresolved even if the process exited successfully.
+        /// </summary>
+        public bool Overflow { get; set; }
         public int ExitCode { get; set; }
         public string StandardOutput { get; set; }
     }
@@ -56,6 +63,10 @@ namespace NetGuard.Kylin
     /// <summary>Read-only Process adapter. No shell and no mutating loginctl command.</summary>
     public sealed class SystemLogindProcessRunner : ILogindProcessRunner
     {
+        /// <summary>Bounded read cap for each loginctl stream (stdout, stderr).</summary>
+        public const int MaxStreamBytes = 1024 * 1024;
+        private const int DrainTimeoutMs = 1000;
+
         public LogindProcessResult Run(string fileName, IList<string> arguments, int timeoutMs)
         {
             if (!OperatingSystem.IsLinux())
@@ -74,8 +85,12 @@ namespace NetGuard.Kylin
             using (Process process = new Process { StartInfo = start })
             {
                 if (!process.Start()) throw new IOException("loginctl did not start");
-                var stdout = process.StandardOutput.ReadToEndAsync();
-                var stderr = process.StandardError.ReadToEndAsync();
+                // Bounded from the first byte: a local user piling up logind
+                // sessions (or any other unbounded producer) must not allocate
+                // the whole stream before the caps are applied. The identity
+                // read stays inside the tracker gate for its whole duration.
+                Task<string> stdout = ReadBoundedAsync(process.StandardOutput, MaxStreamBytes);
+                Task<string> stderr = ReadBoundedAsync(process.StandardError, MaxStreamBytes);
                 if (!process.WaitForExit(timeoutMs))
                 {
                     try { process.Kill(true); } catch { }
@@ -89,14 +104,47 @@ namespace NetGuard.Kylin
                     return new LogindProcessResult { TimedOut = true, ExitCode = -1 };
                 }
                 process.WaitForExit();
-                string error = stderr.GetAwaiter().GetResult();
-                if (error != null) { /* Drain stderr without including it in logs/results. */ }
+                // The process exited; both streams must still complete within the
+                // bounded drain window (a grandchild holding the pipe open cannot
+                // pin the identity gate) and within the byte cap.
+                if (!stdout.Wait(DrainTimeoutMs) || !stderr.Wait(DrainTimeoutMs))
+                    return new LogindProcessResult { Overflow = true, ExitCode = -1 };
+                string output = stdout.Result;
+                string error = stderr.Result;
+                if (output == null || error == null)
+                    return new LogindProcessResult { Overflow = true, ExitCode = process.ExitCode };
+                if (error.Length != 0) { /* Drain stderr without including it in logs/results. */ }
                 return new LogindProcessResult
                 {
                     ExitCode = process.ExitCode,
-                    StandardOutput = stdout.GetAwaiter().GetResult()
+                    StandardOutput = output
                 };
             }
+        }
+
+        /// <summary>
+        /// Production bounded stream drain. Returns the exact decoded text, or
+        /// null when the stream exceeds maxBytes (overflow). Reads in bounded
+        /// chunks and counts the strict UTF-8 bytes of each chunk, so an
+        /// unbounded producer never causes an unbounded allocation and overflow
+        /// is returned before the rest of the stream is read.
+        /// </summary>
+        internal static async Task<string> ReadBoundedAsync(StreamReader reader, int maxBytes)
+        {
+            if (reader == null) throw new ArgumentNullException("reader");
+            if (maxBytes <= 0) throw new ArgumentOutOfRangeException("maxBytes");
+            char[] chunk = new char[8192];
+            StringBuilder text = new StringBuilder();
+            int totalBytes = 0;
+            while (true)
+            {
+                int read = await reader.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false);
+                if (read <= 0) break;
+                totalBytes += Encoding.UTF8.GetByteCount(chunk, 0, read);
+                if (totalBytes > maxBytes) return null;
+                text.Append(chunk, 0, read);
+            }
+            return text.ToString();
         }
     }
 
@@ -234,7 +282,7 @@ namespace NetGuard.Kylin
 
         private static bool Succeeded(LogindProcessResult result)
         {
-            return result != null && !result.TimedOut && result.ExitCode == 0;
+            return result != null && !result.TimedOut && !result.Overflow && result.ExitCode == 0;
         }
 
         private static bool TryUInt(string text, out uint value)

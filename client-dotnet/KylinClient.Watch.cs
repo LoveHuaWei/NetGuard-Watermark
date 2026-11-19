@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -197,12 +198,33 @@ namespace NetGuard.Kylin
     }
 
     /// <summary>
-    /// Durable binding between the policy cache and the identityGeneration that
-    /// owns it (the Kylin equivalent of the Windows cache.IdentityGeneration).
-    /// A separate strict, bounded, atomic 0600 non-secret sidecar under the
-    /// machine data root; the signed policy.cache bytes are never altered. Zero
-    /// (or a missing/invalid record) means the cache is bound to no identity:
-    /// it is a permanent mismatch for every resolved generation.
+    /// One loaded policy-generation record: the owning identityGeneration and
+    /// the SHA-256 digest of the exact policy bytes its writer published.
+    /// Generation 0 with an empty digest is the fail-closed value for every
+    /// missing, invalid, oversized or unbound record.
+    /// </summary>
+    public sealed class KylinPolicyGenerationRecord
+    {
+        internal KylinPolicyGenerationRecord(long identityGeneration, string policyDigest)
+        {
+            IdentityGeneration = identityGeneration;
+            PolicyDigest = policyDigest;
+        }
+
+        public long IdentityGeneration { get; private set; }
+        public string PolicyDigest { get; private set; }
+    }
+
+    /// <summary>
+    /// Durable binding between the policy cache, the identityGeneration that
+    /// owns it and the exact content of the bytes it was published with (the
+    /// Kylin equivalent of the Windows cache.IdentityGeneration, plus a
+    /// cross-process content fence). A separate strict, bounded, atomic 0600
+    /// non-secret sidecar under the machine data root; the signed policy.cache
+    /// bytes are never altered. Zero (or a missing/invalid/unbound record)
+    /// means the cache is bound to no identity: it is a permanent mismatch for
+    /// every resolved generation, and a record is trusted only when its digest
+    /// equals the digest of the current policy bytes.
     /// </summary>
     public sealed class KylinPolicyGenerationStore
     {
@@ -220,39 +242,84 @@ namespace NetGuard.Kylin
 
         public string GenerationPath { get; private set; }
 
-        /// <summary>The owning identityGeneration, or 0 when the record is missing, invalid or oversized.</summary>
-        public long Load()
+        /// <summary>
+        /// SHA-256 (lowercase hex) over the exact UTF-8 bytes of the policy
+        /// text. The digest uses the same strict no-BOM encoding KylinPolicyStore
+        /// writes, so every writer and every reader derives one digest for one
+        /// policy content; no single-writer assumption is required.
+        /// </summary>
+        public static string ComputePolicyDigest(string policyText)
+        {
+            if (policyText == null) throw new ArgumentNullException("policyText");
+            byte[] bytes = new UTF8Encoding(false, true).GetBytes(policyText);
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        /// <summary>
+        /// The owning generation and published-content digest, or generation 0
+        /// with an empty digest when the record is missing, invalid, oversized
+        /// or missing either strict field.
+        /// </summary>
+        public KylinPolicyGenerationRecord Load()
         {
             try
             {
-                if (!File.Exists(GenerationPath)) return 0;
-                if (new FileInfo(GenerationPath).Length > MaxRecordBytes) return 0;
+                if (!File.Exists(GenerationPath)) return Unbound();
+                if (new FileInfo(GenerationPath).Length > MaxRecordBytes) return Unbound();
                 using (JsonDocument document = JsonDocument.Parse(File.ReadAllText(GenerationPath, Utf8)))
                 {
-                    if (document.RootElement.ValueKind != JsonValueKind.Object) return 0;
-                    int fields = 0;
+                    if (document.RootElement.ValueKind != JsonValueKind.Object) return Unbound();
+                    bool sawGeneration = false;
+                    bool sawDigest = false;
                     foreach (JsonProperty property in document.RootElement.EnumerateObject())
                     {
-                        fields++;
-                        if (!string.Equals(property.Name, "identityGeneration", StringComparison.Ordinal)) return 0;
+                        if (string.Equals(property.Name, "identityGeneration", StringComparison.Ordinal))
+                        {
+                            if (sawGeneration) return Unbound();
+                            sawGeneration = true;
+                        }
+                        else if (string.Equals(property.Name, "policyDigest", StringComparison.Ordinal))
+                        {
+                            if (sawDigest) return Unbound();
+                            sawDigest = true;
+                        }
+                        else return Unbound();
                     }
-                    if (fields != 1) return 0;
-                    JsonElement value = document.RootElement.GetProperty("identityGeneration");
+                    if (!sawGeneration || !sawDigest) return Unbound();
+                    JsonElement generationValue = document.RootElement.GetProperty("identityGeneration");
+                    JsonElement digestValue = document.RootElement.GetProperty("policyDigest");
                     long generation;
-                    if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out generation) || generation < 0)
-                        return 0;
-                    return generation;
+                    string digest;
+                    if (generationValue.ValueKind != JsonValueKind.Number
+                        || !generationValue.TryGetInt64(out generation) || generation < 0)
+                        return Unbound();
+                    if (digestValue.ValueKind != JsonValueKind.String) return Unbound();
+                    digest = digestValue.GetString();
+                    if (!IsLowercaseHex64(digest)) return Unbound();
+                    return new KylinPolicyGenerationRecord(generation, digest);
                 }
             }
-            catch { return 0; }
+            catch { return Unbound(); }
         }
 
-        /// <summary>ONE atomic single-value write; any failure leaves the previous record untouched.</summary>
-        public void Save(long generation)
+        /// <summary>
+        /// ONE atomic single-value write; any failure leaves the previous
+        /// record untouched. The marker is only valid for the exact policy
+        /// content its caller published, so every writer must supply the digest
+        /// of the bytes it wrote.
+        /// </summary>
+        public void Save(long generation, string policyDigest)
         {
             if (generation < 0) throw new ArgumentOutOfRangeException("generation");
+            if (policyDigest == null) throw new ArgumentNullException("policyDigest");
+            if (!IsLowercaseHex64(policyDigest))
+                throw new ArgumentException("policyDigest must be exactly 64 lowercase hex characters", "policyDigest");
             byte[] bytes = Utf8.GetBytes("{\"identityGeneration\":"
-                + generation.ToString(CultureInfo.InvariantCulture) + "}");
+                + generation.ToString(CultureInfo.InvariantCulture)
+                + ",\"policyDigest\":\"" + policyDigest + "\"}");
             Directory.CreateDirectory(Path.GetDirectoryName(GenerationPath));
             string temporary = GenerationPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -272,6 +339,22 @@ namespace NetGuard.Kylin
                 try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
                 throw;
             }
+        }
+
+        private static KylinPolicyGenerationRecord Unbound()
+        {
+            return new KylinPolicyGenerationRecord(0, "");
+        }
+
+        private static bool IsLowercaseHex64(string text)
+        {
+            if (text == null || text.Length != 64) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
         }
     }
 
@@ -361,20 +444,26 @@ namespace NetGuard.Kylin
                         _credential = null;
                         _fence = null;
                         _applied = new WatchV1Tuple();
-                        // Persist the baseline too: otherwise a later provisioning
-                        // read would make the previous-user cache visible again.
-                        // The marker is reset to 0 (bound to no identity) so even a
-                        // restart cannot re-offer the scrubbed tuple. A failure of
-                        // either durable write leaves the cache untrusted: the
-                        // in-memory flag forces a proven SafeBaseline+marker write
-                        // before the next request in this process, and any marker
-                        // mismatch fails closed on the next read after a restart.
+                        // Persist the unowned marker BEFORE the baseline, and
+                        // attempt both even if the first fails: otherwise a later
+                        // provisioning read would make the previous-user cache
+                        // visible again. A failed baseline write then leaves a
+                        // marker bound to no identity, so no later reader (in this
+                        // or any other process) can trust the leftover policy
+                        // bytes after a restart. Any failure of either durable
+                        // write leaves the cache untrusted: the in-memory flag
+                        // forces a proven SafeBaseline+marker write before the
+                        // next request in this process.
+                        bool scrubFailed = false;
                         try
                         {
-                            _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
-                            _generations.Save(KylinPolicyGenerationStore.Unowned);
+                            _generations.Save(KylinPolicyGenerationStore.Unowned,
+                                KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline));
                         }
-                        catch { _cacheUncertain = true; }
+                        catch { scrubFailed = true; }
+                        try { _policies.SavePolicy(KylinPolicyStore.SafeBaseline); }
+                        catch { scrubFailed = true; }
+                        _cacheUncertain = scrubFailed;
                     }
                     return Finish(operation, KylinWatchStartStatus.CredentialRequired);
                 }
@@ -390,28 +479,54 @@ namespace NetGuard.Kylin
                     lock (_gate)
                     {
                         bool first = _fence == null;
-                        long marker = _generations.Load();
-                        bool markerMatches = marker == identity.IdentityGeneration;
+                        // Read the marker and the current policy once: the trust
+                        // decision uses exactly this pair, and tuple parsing
+                        // reuses the already-read policy instead of a second
+                        // unverified read. The cache is trusted only when the
+                        // marker names the resolved generation AND its digest
+                        // equals the digest of the current policy bytes: a
+                        // marker is valid only for the exact content its writer
+                        // published, so cross-process interleaving of the two
+                        // independent atomic writes, a crash between them and a
+                        // read-side race all leave a mismatch that fails closed.
+                        KylinPolicyGenerationRecord marker = _generations.Load();
+                        string policy = _policies.LoadPolicy();
+                        string currentDigest = KylinPolicyGenerationStore.ComputePolicyDigest(policy);
+                        bool markerMatches = marker.IdentityGeneration == identity.IdentityGeneration
+                            && string.Equals(marker.PolicyDigest, currentDigest, StringComparison.Ordinal);
                         bool changed = first
                             ? (!markerMatches || _cacheUncertain)
                             : (!_fence.SameFenceIdentity(identity)
                                 || _fence.IdentityGeneration != identity.IdentityGeneration
                                 || !markerMatches
                                 || _cacheUncertain);
-                        if (first && !changed) _applied = ReadAppliedTuple();
+                        if (first && !changed) _applied = ParseAppliedTuple(policy);
                         if (changed)
                         {
                             // The durable policy is bound to the identityGeneration
-                            // that owns it. A missing/invalid/mismatched marker is
-                            // never trusted: reset to the baseline, persist the new
-                            // generation, and request with the empty tuple. The
-                            // baseline write precedes the marker write, so any partial
-                            // failure leaves a mismatch that fails closed on the next
-                            // read. This covers both the same-process identity change
-                            // and the first BeginWatch after a restart.
+                            // AND the exact content of the bytes published with the
+                            // marker. A missing/invalid/mismatched marker is never
+                            // trusted: reset to the baseline, persist the new
+                            // binding, and request with the empty tuple. The
+                            // baseline write precedes the marker write, so any
+                            // partial failure leaves a digest or generation
+                            // mismatch that fails closed on the next read. This
+                            // covers both the same-process identity change and the
+                            // first BeginWatch after a restart.
                             _applied = new WatchV1Tuple();
-                            _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
-                            _generations.Save(identity.IdentityGeneration);
+                            try
+                            {
+                                _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
+                                _generations.Save(identity.IdentityGeneration,
+                                    KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline));
+                            }
+                            catch
+                            {
+                                // Recovery did not complete: no request may leave
+                                // until a proven baseline+marker pair is durable.
+                                _cacheUncertain = true;
+                                throw;
+                            }
                             _cacheUncertain = false;
                         }
                         _fence = identity.Clone();
@@ -486,23 +601,35 @@ namespace NetGuard.Kylin
                         {
                             if (completion.Response.Status == 200 && !string.IsNullOrEmpty(completion.Response.Kv))
                             {
-                                // Fixed order: policy bytes first, then the owning
-                                // identityGeneration, then the in-memory tuple. A failure
-                                // leaves an old/mismatched marker that fails closed on
-                                // the next BeginWatch instead of offering this tuple.
+                                // Fixed order: policy bytes first, then the marker
+                                // binding the owning identityGeneration to the exact
+                                // content of those bytes, then the in-memory tuple.
+                                // The marker is only valid for the content its
+                                // writer published, so a failed or interleaved write
+                                // leaves a digest mismatch that fails closed on the
+                                // next BeginWatch instead of offering this tuple.
                                 _policies.SavePolicy(completion.Response.Kv);
-                                _generations.Save(operation.Call.IdentityGeneration);
+                                _generations.Save(operation.Call.IdentityGeneration,
+                                    KylinPolicyGenerationStore.ComputePolicyDigest(completion.Response.Kv));
                                 _applied = CloneTuple(completion.Response.Tuple);
                             }
                             else if (string.Equals(completion.Response.ErrorCode, "device_revoked", StringComparison.Ordinal))
                             {
                                 _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
-                                _generations.Save(operation.Call.IdentityGeneration);
+                                _generations.Save(operation.Call.IdentityGeneration,
+                                    KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline));
                                 _applied = new WatchV1Tuple();
                             }
                         }
                     }
-                    catch { /* A local write failure never authorizes a stale/new identity. */ }
+                    catch
+                    {
+                        // A local policy/marker persistence failure leaves the
+                        // cache untrusted: no request may carry the pre-failure
+                        // tuple until a proven SafeBaseline+marker pair is durable.
+                        _cacheUncertain = true;
+                        _applied = new WatchV1Tuple();
+                    }
                     _inFlight = null;
                 }
             }
@@ -542,12 +669,16 @@ namespace NetGuard.Kylin
             };
         }
 
-        private WatchV1Tuple ReadAppliedTuple()
+        /// <summary>
+        /// Parses the applied tuple from the policy text that was already read
+        /// and digest-verified for this trust decision; the cache's bytes are
+        /// never re-read unverified.
+        /// </summary>
+        private static WatchV1Tuple ParseAppliedTuple(string policy)
         {
             WatchV1Tuple empty = new WatchV1Tuple();
-            Dictionary<string, string> fields = new Dictionary<string, string>(StringComparer.Ordinal);
-            string policy = _policies.LoadPolicy();
             if (policy == null || policy == KylinPolicyStore.SafeBaseline) return empty;
+            Dictionary<string, string> fields = new Dictionary<string, string>(StringComparer.Ordinal);
             string[] lines = policy.Split(new char[] { '\n' }, StringSplitOptions.None);
             for (int i = 0; i < lines.Length; i++)
             {

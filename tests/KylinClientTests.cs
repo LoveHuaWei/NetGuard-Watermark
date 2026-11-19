@@ -500,12 +500,17 @@ internal static class KylinClientTests
             generations ?? new KylinPolicyGenerationStore(store, new FakePosixPermissions()));
     }
 
-    private static void SaveCanonicalTuple(KylinPolicyStore store)
+    private static string CanonicalPolicyText()
     {
-        store.SavePolicy("template={username}\n" +
+        return "template={username}\n" +
             "effective_policy_id=pol-default-01\n" +
             "effective_rev=41\n" +
-            "effective_hash=sha256:" + new string('a', 64) + "\n");
+            "effective_hash=sha256:" + new string('a', 64) + "\n";
+    }
+
+    private static void SaveCanonicalTuple(KylinPolicyStore store)
+    {
+        store.SavePolicy(CanonicalPolicyText());
     }
 
     private static WatchV1Tuple CanonicalTuple()
@@ -1177,10 +1182,11 @@ internal static class KylinClientTests
             KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
-            // The durable cache's owning generation must match NoActiveIdentity(7),
-            // otherwise the first BeginWatch would (correctly) reset the tuple.
+            // The durable cache's owning generation/content binding must match
+            // NoActiveIdentity(7), otherwise the first BeginWatch would
+            // (correctly) reset the tuple.
             KylinPolicyGenerationStore canonicalGenerations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
-            canonicalGenerations.Save(7);
+            canonicalGenerations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeApmWire wire = new FakeApmWire();
             FixedWatchWallClock wall = new FixedWatchWallClock
@@ -1241,7 +1247,7 @@ internal static class KylinClientTests
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
             KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
-            generations.Save(7);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
             byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
@@ -1313,8 +1319,10 @@ internal static class KylinClientTests
                 "retry/timeout/abort allowed more than one fake transport request in flight");
             Expect(identities.SaveCount == 0 && source.ReadCount == 4,
                 "callbacks or suppressed retries unexpectedly resolved or advanced identity");
-            Expect(generations.Load() == 7,
-                "a stale, timeout or abort stage moved the durable policy generation binding");
+            KylinPolicyGenerationRecord retryMarker = generations.Load();
+            Expect(retryMarker.IdentityGeneration == 7
+                && retryMarker.PolicyDigest == KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()),
+                "a stale, timeout or abort stage moved the durable policy generation/content binding");
             client.Abort();
         }
     }
@@ -1328,49 +1336,140 @@ internal static class KylinClientTests
             KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, permissions);
             Directory.CreateDirectory(store.MachineDataRoot);
 
+            string hex64 = new string('a', 64);
+            string otherHex64 = new string('0', 64);
             string[] invalid = new string[]
             {
                 "",
                 "not-json",
                 "7",
-                "{\"identityGeneration\":\"7\"}",
-                "{\"identityGeneration\":-1}",
-                "{\"identityGeneration\":7.5}",
-                "{\"identityGeneration\":7,\"identityGeneration\":8}",
-                "{\"identityGeneration\":7,\"extra\":1}",
-                "{\"generation\":7}",
+                "{\"identityGeneration\":7}",
+                "{\"policyDigest\":\"" + hex64 + "\"}",
+                "{\"identityGeneration\":\"7\",\"policyDigest\":\"" + hex64 + "\"}",
+                "{\"identityGeneration\":-1,\"policyDigest\":\"" + hex64 + "\"}",
+                "{\"identityGeneration\":7.5,\"policyDigest\":\"" + hex64 + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + hex64.ToUpper(CultureInfo.InvariantCulture) + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + new string('a', 63) + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + new string('a', 65) + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + new string('g', 64) + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + hex64 + "\"x\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":" + hex64 + "}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + hex64 + "\",\"identityGeneration\":8}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + hex64 + "\",\"policyDigest\":\"" + otherHex64 + "\"}",
+                "{\"identityGeneration\":7,\"policyDigest\":\"" + hex64 + "\",\"extra\":1}",
+                "{\"generation\":7,\"policyDigest\":\"" + hex64 + "\"}",
                 "[7]",
                 "null"
             };
             for (int i = 0; i < invalid.Length; i++)
             {
                 File.WriteAllText(generations.GenerationPath, invalid[i], Encoding.UTF8);
-                Expect(generations.Load() == 0,
+                KylinPolicyGenerationRecord loaded = generations.Load();
+                Expect(loaded.IdentityGeneration == 0 && loaded.PolicyDigest.Length == 0,
                     "an invalid policy-generation marker was trusted at fixture index " + i);
             }
             File.WriteAllBytes(generations.GenerationPath, new byte[257]);
-            Expect(generations.Load() == 0, "an oversized policy-generation marker was trusted");
+            Expect(generations.Load().IdentityGeneration == 0 && generations.Load().PolicyDigest.Length == 0,
+                "an oversized policy-generation marker was trusted");
             File.WriteAllBytes(generations.GenerationPath, new byte[] { 0xff, 0xfe, 0x7b });
-            Expect(generations.Load() == 0, "invalid UTF-8 in the policy-generation marker was trusted");
+            Expect(generations.Load().IdentityGeneration == 0 && generations.Load().PolicyDigest.Length == 0,
+                "invalid UTF-8 in the policy-generation marker was trusted");
 
-            ExpectThrows<ArgumentOutOfRangeException>(() => generations.Save(-1),
+            // The digest is the standard SHA-256 over the exact strict no-BOM
+            // UTF-8 bytes the policy store writes (a fixed reference vector plus
+            // the real bytes SavePolicy produced on disk).
+            Expect(KylinPolicyGenerationStore.ComputePolicyDigest("abc")
+                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "the policy digest was not the standard SHA-256 of the strict UTF-8 bytes");
+            store.SavePolicy(KylinPolicyStore.SafeBaseline);
+            byte[] baselineBytes = File.ReadAllBytes(store.PolicyPath);
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                Expect(KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline)
+                    == BitConverter.ToString(sha.ComputeHash(baselineBytes)).Replace("-", "").ToLowerInvariant(),
+                    "the policy digest did not match the exact bytes KylinPolicyStore writes");
+            }
+
+            ExpectThrows<ArgumentOutOfRangeException>(() => generations.Save(-1, hex64),
                 "a negative policy-generation marker was accepted");
-            generations.Save(12);
-            Expect(generations.Load() == 12, "a valid policy-generation marker did not round trip");
-            Expect(File.ReadAllText(generations.GenerationPath, Encoding.UTF8) == "{\"identityGeneration\":12}",
-                "the policy-generation marker did not persist the exact single-record bytes");
+            ExpectThrows<ArgumentNullException>(() => generations.Save(12, null),
+                "a null policy digest was accepted");
+            ExpectThrows<ArgumentException>(() => generations.Save(12, "not-a-digest"),
+                "a malformed policy digest was accepted");
+            ExpectThrows<ArgumentException>(() => generations.Save(12, hex64.ToUpper(CultureInfo.InvariantCulture)),
+                "an uppercase policy digest was accepted");
+            generations.Save(12, hex64);
+            KylinPolicyGenerationRecord roundTrip = generations.Load();
+            Expect(roundTrip.IdentityGeneration == 12 && roundTrip.PolicyDigest == hex64,
+                "a valid policy-generation marker did not round trip");
+            Expect(File.ReadAllText(generations.GenerationPath, Encoding.UTF8)
+                == "{\"identityGeneration\":12,\"policyDigest\":\"" + hex64 + "\"}",
+                "the policy-generation marker did not persist the exact two-record bytes");
             ExpectNoTemporaryFiles(store.MachineDataRoot);
-            bool modeRequested = false;
+            bool temporaryModeRequested = false;
+            bool publishedModeRequested = false;
             for (int i = 0; i < permissions.Requests.Count; i++)
-                if (permissions.Requests[i].Path == generations.GenerationPath
-                    && permissions.Requests[i].Mode == KylinPolicyStore.CredentialMode)
-                    modeRequested = true;
-            Expect(modeRequested, "the published policy-generation marker did not request 0600");
+            {
+                Expect(permissions.Requests[i].Mode == KylinPolicyStore.CredentialMode,
+                    "a policy-generation write requested a mode other than 0600");
+                if (permissions.Requests[i].Path == generations.GenerationPath) publishedModeRequested = true;
+                if (permissions.Requests[i].Path.EndsWith(".tmp", StringComparison.Ordinal)) temporaryModeRequested = true;
+            }
+            Expect(temporaryModeRequested,
+                "the pre-publication temporary marker did not request 0600");
+            Expect(publishedModeRequested,
+                "the published policy-generation marker did not request 0600");
 
-            generations.Save(KylinPolicyGenerationStore.Unowned);
-            Expect(generations.Load() == 0, "the unowned marker value did not load back as 0");
+            generations.Save(KylinPolicyGenerationStore.Unowned, hex64);
+            KylinPolicyGenerationRecord unowned = generations.Load();
+            Expect(unowned.IdentityGeneration == 0 && unowned.PolicyDigest == hex64,
+                "the unowned marker value did not load back as generation 0 with its content binding");
             Expect(File.Exists(generations.GenerationPath),
                 "the unowned marker value was persisted by deleting the record");
+        }
+
+        // Windows atomic-failure coverage: hold the published marker open so the
+        // replacement reaches File.Move and fails; the old raw bytes must survive
+        // and the temporary file must be cleaned up. The success path having no
+        // tmp leftover does not prove this by itself.
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.WriteLine("NOT_RUN Kylin policy-generation marker replace-failure coverage requires Windows replacement semantics");
+            return;
+        }
+
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            FakePosixPermissions permissions = new FakePosixPermissions();
+            KylinPolicyStore store = new KylinPolicyStore(permissions);
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, permissions);
+            string oldDigest = KylinPolicyGenerationStore.ComputePolicyDigest("old-policy");
+            string newDigest = KylinPolicyGenerationStore.ComputePolicyDigest("new-policy");
+            generations.Save(3, oldDigest);
+            byte[] oldMarker = File.ReadAllBytes(generations.GenerationPath);
+            int requestsBeforeFailure = permissions.Requests.Count;
+            using (FileStream held = new FileStream(
+                generations.GenerationPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Exception replaceFailure = ExpectThrows<Exception>(
+                    () => generations.Save(9, newDigest),
+                    "the locked marker did not fail at the replacement");
+                Expect(replaceFailure is IOException || replaceFailure is UnauthorizedAccessException,
+                    "the marker replacement failed with an unexpected exception: " + replaceFailure.GetType().Name);
+                Expect(permissions.Requests.Count == requestsBeforeFailure + 1,
+                    "the marker replacement failed before the temporary-file mode request completed");
+                Expect(permissions.Requests[requestsBeforeFailure].Path.EndsWith(".tmp", StringComparison.Ordinal),
+                    "the marker replacement did not proceed through temporary-file setup before File.Move");
+                Expect(SameBytes(ReadBytesThrough(held), oldMarker),
+                    "a failed marker replacement damaged the previous marker bytes");
+                ExpectNoTemporaryFiles(store.MachineDataRoot);
+            }
+            generations.Save(9, newDigest);
+            KylinPolicyGenerationRecord recovered = generations.Load();
+            Expect(recovered.IdentityGeneration == 9 && recovered.PolicyDigest == newDigest,
+                "the marker store did not recover after the replacement failure");
+            ExpectNoTemporaryFiles(store.MachineDataRoot);
         }
     }
 
@@ -1382,7 +1481,7 @@ internal static class KylinClientTests
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
             KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
-            generations.Save(7);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
             byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
@@ -1418,8 +1517,11 @@ internal static class KylinClientTests
             Expect(callbacks == 1, "a tracked-but-not-current completion skipped its callback");
             Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
                 "a tracked-but-not-current signed 200 changed the durable policy bytes");
-            Expect(generations.Load() == 7 && identities.SaveCount == 0,
-                "a tracked-but-not-current signed 200 moved the generation binding or identity");
+            KylinPolicyGenerationRecord lateMarker = generations.Load();
+            Expect(lateMarker.IdentityGeneration == 7
+                && lateMarker.PolicyDigest == KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText())
+                && identities.SaveCount == 0,
+                "a tracked-but-not-current signed 200 moved the generation/content binding or identity");
 
             Expect(client.Retry(completion => { lock (transport) { callbacks++; } }).Status
                 == KylinWatchStartStatus.Started && transport.Calls.Count == 2,
@@ -1436,7 +1538,8 @@ internal static class KylinClientTests
                 "a tracked-but-not-current device_revoked did not retire the operation with its callback");
             Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
                 "a tracked-but-not-current device_revoked wrote the SafeBaseline");
-            Expect(generations.Load() == 7,
+            KylinPolicyGenerationRecord revokedMarker = generations.Load();
+            Expect(revokedMarker.IdentityGeneration == 7,
                 "a tracked-but-not-current device_revoked moved the generation binding");
 
             Expect(client.Retry().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 3,
@@ -1482,8 +1585,11 @@ internal static class KylinClientTests
             aliceTransports.Transport.Fire(0, WatchV1CompletionKind.ValidResponse, alicePolicy);
             Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), Encoding.UTF8.GetBytes(alicePolicy.Kv)),
                 "the signed 200 for alice did not persist her policy bytes");
-            Expect(generations.Load() == 1 && !aliceClient.InFlight,
-                "the signed 200 for alice did not bind her policy to generation 1");
+            KylinPolicyGenerationRecord aliceMarker = generations.Load();
+            Expect(aliceMarker.IdentityGeneration == 1
+                && aliceMarker.PolicyDigest == KylinPolicyGenerationStore.ComputePolicyDigest(alicePolicy.Kv)
+                && !aliceClient.InFlight,
+                "the signed 200 for alice did not bind her policy content to generation 1");
             KylinIdentity persistedAlice = new KylinIdentityFileStore(store, new FakePosixPermissions()).Load();
             Expect(persistedAlice.IdentityGeneration == 1 && persistedAlice.Username == "alice",
                 "the alice identity record was not durable");
@@ -1505,8 +1611,11 @@ internal static class KylinClientTests
             Expect(bobCall.AppliedTuple.PolicyId.Length == 0 && bobCall.AppliedTuple.EffectiveRev == 0
                 && bobCall.AppliedTuple.EffectiveHash.Length == 0,
                 "the restart with bob re-offered the previous generation's applied tuple");
-            Expect(generations.Load() == 2,
+            Expect(generations.Load().IdentityGeneration == 2,
                 "the baseline after the restart was not bound to bob's generation");
+            Expect(generations.Load().PolicyDigest
+                == KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline),
+                "the baseline after the restart was not bound to its exact content");
             KylinIdentity persistedBob = new KylinIdentityFileStore(store, new FakePosixPermissions()).Load();
             Expect(persistedBob.IdentityGeneration == 2 && persistedBob.Username == "bob",
                 "the bob identity record was not durable at generation 2");
@@ -1527,7 +1636,10 @@ internal static class KylinClientTests
             bobTransports.Transport.Fire(0, WatchV1CompletionKind.ValidResponse, bobPolicy);
             Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), Encoding.UTF8.GetBytes(bobPolicy.Kv)),
                 "the signed 200 for bob did not persist his policy bytes");
-            Expect(generations.Load() == 2, "the signed 200 for bob did not keep his generation binding");
+            KylinPolicyGenerationRecord bobMarker = generations.Load();
+            Expect(bobMarker.IdentityGeneration == 2
+                && bobMarker.PolicyDigest == KylinPolicyGenerationStore.ComputePolicyDigest(bobPolicy.Kv),
+                "the signed 200 for bob did not bind his policy content to generation 2");
             bobClient.Abort();
         }
     }
@@ -1546,7 +1658,7 @@ internal static class KylinClientTests
             KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
-            generations.Save(7);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
             byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
@@ -1569,6 +1681,12 @@ internal static class KylinClientTests
                     "the failed scrub damaged the previous-user policy bytes");
                 Expect(transports.CreateCount == 0 && transports.Transport.Calls.Count == 0,
                     "the missing-credential path created a transport or request");
+                // The scrub attempts the unowned marker BEFORE the baseline, so
+                // even this impossible-baseline state leaves a marker bound to no
+                // identity: no reader, in this or any other process, can trust
+                // the leftover policy bytes after a restart.
+                Expect(generations.Load().IdentityGeneration == KylinPolicyGenerationStore.Unowned,
+                    "the failed scrub left the marker bound to the previous identity");
 
                 // Re-provision while the policy write is still impossible: the begin
                 // must not send a request that carries the untrusted tuple.
@@ -1589,12 +1707,223 @@ internal static class KylinClientTests
             Expect(SameBytes(File.ReadAllBytes(store.PolicyPath),
                 Encoding.UTF8.GetBytes(KylinPolicyStore.SafeBaseline)),
                 "the first valid begin after a failed scrub did not rewrite SafeBaseline bytes");
-            Expect(generations.Load() == 7,
-                "the first valid begin after a failed scrub did not rebind the marker to the current generation");
+            KylinPolicyGenerationRecord scrubbedMarker = generations.Load();
+            Expect(scrubbedMarker.IdentityGeneration == 7
+                && scrubbedMarker.PolicyDigest
+                    == KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline),
+                "the first valid begin after a failed scrub did not rebind the marker to the current generation/content");
             Expect(transports.Transport.Calls.Count == 1, "the scrubbed begin issued more than one request");
             WatchV1Tuple applied = transports.Transport.Calls[0].AppliedTuple;
             Expect(applied.PolicyId.Length == 0 && applied.EffectiveRev == 0 && applied.EffectiveHash.Length == 0,
                 "the first valid begin after a failed scrub re-offered the previous-user tuple");
+            client.Abort();
+        }
+    }
+
+    // The RED form of this regression ran against the old one-field marker
+    // design: the marker only named identityGeneration, so a policy.cache
+    // replaced by another writer (cross-process interleaving of the two
+    // independent atomic writes) without a marker update was still trusted.
+    // The GREEN form additionally seeds the fixed design's interleaved final
+    // state: a marker published for the current generation bound to the
+    // SafeBaseline its writer wrote, with the policy bytes then replaced by a
+    // late old-generation completion - the pair must still fail closed.
+    private static void Kylin_WatchCrossProcessPolicyPoisonFailsClosed()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            string alicePolicy = "template={username:alice}\neffective_policy_id=pol-alice-01\n"
+                + "effective_rev=5\neffective_hash=sha256:" + new string('c', 64) + "\n";
+            store.SavePolicy(alicePolicy);
+            Directory.CreateDirectory(store.MachineDataRoot);
+            File.WriteAllText(generations.GenerationPath, "{\"identityGeneration\":7}", Encoding.UTF8);
+
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            KylinWatchStartResult started = client.BeginWatch();
+            Expect(started.Status == KylinWatchStartStatus.Started && transports.Transport.Calls.Count == 1,
+                "the poisoned-cache fixture request did not start");
+            WatchV1TransportCall call = transports.Transport.Calls[0];
+            Expect(call.IdentityGeneration == 7,
+                "the poisoned-cache request changed the identity generation");
+            Expect(call.AppliedTuple.PolicyId.Length == 0 && call.AppliedTuple.EffectiveRev == 0
+                && call.AppliedTuple.EffectiveHash.Length == 0,
+                "BeginWatch trusted a previous-generation policy behind a current-generation marker");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "BeginWatch left a previous-generation policy in the durable cache behind a matching marker");
+            KylinPolicyGenerationRecord resetMarker = generations.Load();
+            Expect(resetMarker.IdentityGeneration == 7
+                && resetMarker.PolicyDigest
+                    == KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline),
+                "BeginWatch did not rebind the marker to the current generation and baseline content");
+
+            // The fixed design's interleaved final state: the marker for this
+            // generation was published bound to the SafeBaseline its writer
+            // wrote, then a late old-generation completion replaced the policy
+            // bytes without updating the marker. The digest mismatch must fail
+            // closed exactly like the generation mismatch above.
+            transports.Transport.Fire(0, WatchV1CompletionKind.Timeout);
+            store.SavePolicy(alicePolicy);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline));
+            KylinWatchStartResult second = client.Retry();
+            Expect(second.Status == KylinWatchStartStatus.Started && transports.Transport.Calls.Count == 2,
+                "the interleaved-state retry did not start exactly one replacement");
+            WatchV1TransportCall secondCall = transports.Transport.Calls[1];
+            Expect(secondCall.IdentityGeneration == 7,
+                "the interleaved-state retry changed the identity generation");
+            Expect(secondCall.AppliedTuple.PolicyId.Length == 0 && secondCall.AppliedTuple.EffectiveRev == 0
+                && secondCall.AppliedTuple.EffectiveHash.Length == 0,
+                "BeginWatch trusted a current-generation marker over a different generation's policy content");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "the interleaved-state retry left a previous generation's policy bytes in the durable cache");
+            client.Abort();
+        }
+    }
+
+    private static void Kylin_WatchSigned200MarkerFailureRequiresCleanBaseline()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            FakePosixPermissions generationPermissions = new FakePosixPermissions();
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, generationPermissions);
+            SaveWatchTestCredential(store);
+            SaveCanonicalTuple(store);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
+            byte[] markerBefore = File.ReadAllBytes(generations.GenerationPath);
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            ScriptedWatchTransport transport = transports.Transport;
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            Expect(client.BeginWatch().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 1,
+                "the marker-failure fixture request did not start");
+            ExpectTuple(transport.Calls[0].AppliedTuple, CanonicalTuple(), "the marker-failure fixture first tuple");
+
+            string revision42 = "template={username}\neffective_policy_id=pol-next-42\n"
+                + "effective_rev=42\neffective_hash=sha256:" + new string('b', 64) + "\n";
+            generationPermissions.FailNextTemporaryWrite = true;
+            WatchV1ValidatedResponse signed = new WatchV1ValidatedResponse
+            {
+                Status = 200,
+                Tuple = new WatchV1Tuple
+                {
+                    PolicyId = "pol-next-42",
+                    EffectiveRev = 42,
+                    EffectiveHash = "sha256:" + new string('b', 64)
+                },
+                Kv = revision42
+            };
+            transport.Fire(0, WatchV1CompletionKind.ValidResponse, signed);
+            Expect(!client.InFlight, "the failed-marker completion did not retire the operation");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), Encoding.UTF8.GetBytes(revision42)),
+                "the signed 200 policy bytes did not land before the marker failure");
+            Expect(SameBytes(File.ReadAllBytes(generations.GenerationPath), markerBefore),
+                "the failed marker write damaged the previous marker bytes");
+
+            KylinWatchStartResult recovered = client.Retry();
+            Expect(recovered.Status == KylinWatchStartStatus.Started && transport.Calls.Count == 2,
+                "the retry after a failed marker write did not start one replacement");
+            WatchV1TransportCall retryCall = transport.Calls[1];
+            Expect(retryCall.IdentityGeneration == 7,
+                "the retry after a failed marker write changed the identity generation");
+            Expect(retryCall.AppliedTuple.PolicyId.Length == 0 && retryCall.AppliedTuple.EffectiveRev == 0
+                && retryCall.AppliedTuple.EffectiveHash.Length == 0,
+                "the retry after a failed marker write carried the pre-failure tuple");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "the retry after a failed marker write did not restore the SafeBaseline");
+            KylinPolicyGenerationRecord recoveredMarker = generations.Load();
+            Expect(recoveredMarker.IdentityGeneration == 7
+                && recoveredMarker.PolicyDigest
+                    == KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline),
+                "the recovery after a failed marker write did not rebind the marker to the baseline content");
+
+            // A recovery that fails again must fail closed with zero new
+            // transport calls: the durable policy is re-poisoned (an
+            // interleaved writer) and the marker write fails once more.
+            transport.Fire(1, WatchV1CompletionKind.Timeout);
+            int createCountBeforeBlockedRecovery = transports.CreateCount;
+            generationPermissions.FailNextTemporaryWrite = true;
+            store.SavePolicy(revision42);
+            KylinWatchStartResult blocked = client.Retry();
+            Expect(blocked.Status == KylinWatchStartStatus.TransportUnavailable && blocked.Attempt == null,
+                "a recovery whose marker write fails was not failed closed");
+            Expect(transport.Calls.Count == 2 && transports.CreateCount == createCountBeforeBlockedRecovery,
+                "a failed recovery issued a new transport call");
+
+            KylinWatchStartResult secondRecovery = client.Retry();
+            Expect(secondRecovery.Status == KylinWatchStartStatus.Started && transport.Calls.Count == 3,
+                "the retry after a failed recovery did not start one replacement");
+            WatchV1TransportCall secondRecoveryCall = transport.Calls[2];
+            Expect(secondRecoveryCall.IdentityGeneration == 7,
+                "the retry after a failed recovery changed the identity generation");
+            Expect(secondRecoveryCall.AppliedTuple.PolicyId.Length == 0 && secondRecoveryCall.AppliedTuple.EffectiveRev == 0
+                && secondRecoveryCall.AppliedTuple.EffectiveHash.Length == 0,
+                "the retry after a failed recovery carried a pre-failure tuple");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "the retry after a failed recovery did not restore the SafeBaseline");
+            client.Abort();
+        }
+    }
+
+    private static void Kylin_WatchDeviceRevokedMarkerFailureRequiresCleanBaseline()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            FakePosixPermissions generationPermissions = new FakePosixPermissions();
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, generationPermissions);
+            SaveWatchTestCredential(store);
+            SaveCanonicalTuple(store);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
+            byte[] markerBefore = File.ReadAllBytes(generations.GenerationPath);
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            ScriptedWatchTransport transport = transports.Transport;
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            Expect(client.BeginWatch().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 1,
+                "the revoked marker-failure fixture request did not start");
+            ExpectTuple(transport.Calls[0].AppliedTuple, CanonicalTuple(), "the revoked marker-failure fixture tuple");
+
+            generationPermissions.FailNextTemporaryWrite = true;
+            WatchV1ValidatedResponse revoked = new WatchV1ValidatedResponse { Status = 401, ErrorCode = "device_revoked" };
+            transport.Fire(0, WatchV1CompletionKind.ValidResponse, revoked);
+            Expect(!client.InFlight, "the failed-marker revoked completion did not retire the operation");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "the revoked SafeBaseline bytes did not land before the marker failure");
+            Expect(SameBytes(File.ReadAllBytes(generations.GenerationPath), markerBefore),
+                "the failed marker write damaged the previous marker bytes");
+
+            KylinWatchStartResult recovered = client.Retry();
+            Expect(recovered.Status == KylinWatchStartStatus.Started && transport.Calls.Count == 2,
+                "the retry after a failed revoked marker write did not start one replacement");
+            WatchV1TransportCall retryCall = transport.Calls[1];
+            Expect(retryCall.IdentityGeneration == 7,
+                "the retry after a failed revoked marker write changed the identity generation");
+            Expect(retryCall.AppliedTuple.PolicyId.Length == 0 && retryCall.AppliedTuple.EffectiveRev == 0
+                && retryCall.AppliedTuple.EffectiveHash.Length == 0,
+                "the retry after a failed revoked marker write carried the pre-failure tuple");
+            Expect(File.ReadAllText(store.PolicyPath, Encoding.UTF8) == KylinPolicyStore.SafeBaseline,
+                "the retry after a failed revoked marker write did not keep the SafeBaseline");
+            KylinPolicyGenerationRecord revokedMarker = generations.Load();
+            Expect(revokedMarker.IdentityGeneration == 7
+                && revokedMarker.PolicyDigest
+                    == KylinPolicyGenerationStore.ComputePolicyDigest(KylinPolicyStore.SafeBaseline),
+                "the recovery after a failed revoked marker write did not rebind the marker to the baseline content");
             client.Abort();
         }
     }
@@ -1649,6 +1978,53 @@ internal static class KylinClientTests
             "the 64-session boundary enumeration did not use exactly one list plus 64 bounded show commands");
     }
 
+    private static string RunBoundedLogindRead(byte[] bytes)
+    {
+        using (MemoryStream stream = new MemoryStream(bytes))
+        using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false, true)))
+        {
+            return SystemLogindProcessRunner.ReadBoundedAsync(reader, SystemLogindProcessRunner.MaxStreamBytes)
+                .GetAwaiter().GetResult();
+        }
+    }
+
+    private static void Kylin_LogindStreamReadIsBounded()
+    {
+        int cap = SystemLogindProcessRunner.MaxStreamBytes;
+        string atCap = new string('a', cap);
+        string atCapResult = RunBoundedLogindRead(Encoding.UTF8.GetBytes(atCap));
+        Expect(atCapResult != null && atCapResult.Length == cap
+            && atCapResult[0] == 'a' && atCapResult[cap - 1] == 'a',
+            "a loginctl stream exactly at the cap was rejected or not returned exactly");
+        string overCap = new string('b', cap + 1);
+        Expect(RunBoundedLogindRead(Encoding.UTF8.GetBytes(overCap)) == null,
+            "a loginctl stream one byte over the cap was accepted");
+        string unicode = "登录会话-loginctl-会话1\n" + new string('中', 100);
+        string unicodeResult = RunBoundedLogindRead(Encoding.UTF8.GetBytes(unicode));
+        Expect(string.Equals(unicodeResult, unicode, StringComparison.Ordinal),
+            "the bounded loginctl read changed multi-byte UTF-8 content");
+        Expect(RunBoundedLogindRead(Encoding.UTF8.GetBytes("7 1000 alice seat0 tty1\n"))
+            == "7 1000 alice seat0 tty1\n",
+            "the bounded loginctl read changed small content");
+        Expect(RunBoundedLogindRead(new byte[0]) == "",
+            "the bounded loginctl read did not return empty for an empty stream");
+        ExpectThrows<ArgumentNullException>(
+            () => SystemLogindProcessRunner.ReadBoundedAsync(null, cap).GetAwaiter().GetResult(),
+            "a null reader was accepted");
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => SystemLogindProcessRunner.ReadBoundedAsync(
+                new StreamReader(new MemoryStream(new byte[0]), Encoding.UTF8), 0).GetAwaiter().GetResult(),
+            "a non-positive byte cap was accepted");
+
+        // A normally succeeding process whose output overflowed the cap is
+        // unresolved end to end (LogindSessionSource rejects Overflow results).
+        FakeLogindProcess overflowing = new FakeLogindProcess(
+            new LogindProcessResult { Overflow = true, ExitCode = 0, StandardOutput = "untrusted" });
+        LogindSessionSource overflowSource = new LogindSessionSource(overflowing, new FakeLoginUidReader(1001));
+        Expect(overflowSource.ReadActiveSession() == null,
+            "a loginctl read that overflowed the stream cap was resolved");
+    }
+
     private static string BuildCapListing(int sessions)
     {
         StringBuilder listing = new StringBuilder();
@@ -1666,7 +2042,7 @@ internal static class KylinClientTests
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
             KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
-            generations.Save(7);
+            generations.Save(7, KylinPolicyGenerationStore.ComputePolicyDigest(CanonicalPolicyText()));
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
                 KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession,
@@ -1851,8 +2227,12 @@ internal static class KylinClientTests
             new TestEntry("Kylin_WatchRestartIdentityChangeResetsPolicyCache", Kylin_WatchRestartIdentityChangeResetsPolicyCache),
             new TestEntry("Kylin_PolicyGenerationStoreStrictLoadAndAtomicSave", Kylin_PolicyGenerationStoreStrictLoadAndAtomicSave),
             new TestEntry("Kylin_WatchCredentialScrubFailureRequiresCleanBaseline", Kylin_WatchCredentialScrubFailureRequiresCleanBaseline),
+            new TestEntry("Kylin_WatchCrossProcessPolicyPoisonFailsClosed", Kylin_WatchCrossProcessPolicyPoisonFailsClosed),
+            new TestEntry("Kylin_WatchSigned200MarkerFailureRequiresCleanBaseline", Kylin_WatchSigned200MarkerFailureRequiresCleanBaseline),
+            new TestEntry("Kylin_WatchDeviceRevokedMarkerFailureRequiresCleanBaseline", Kylin_WatchDeviceRevokedMarkerFailureRequiresCleanBaseline),
             new TestEntry("Kylin_WatchTimeStoreRejectsOversizedFile", Kylin_WatchTimeStoreRejectsOversizedFile),
             new TestEntry("Kylin_LogindSessionEnumerationIsBounded", Kylin_LogindSessionEnumerationIsBounded),
+            new TestEntry("Kylin_LogindStreamReadIsBounded", Kylin_LogindStreamReadIsBounded),
             new TestEntry("Kylin_WatchSingleInFlightConcurrentBeginRace", Kylin_WatchSingleInFlightConcurrentBeginRace),
             new TestEntry("Kylin_WatchCredentialFailuresPrintNoSecrets", Kylin_WatchCredentialFailuresPrintNoSecrets),
             new TestEntry("Kylin_SelfCheckOutputsCapabilityTruth", Kylin_SelfCheckOutputsCapabilityTruth),
