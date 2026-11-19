@@ -4,16 +4,21 @@
     <TargetFramework>net8.0</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>NetGuardKylinClientTests</AssemblyName>
-    <StartupObject>WatchV1GuardTests</StartupObject>
+    <StartupObject>KylinClientTests</StartupObject>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NuGetAudit>false</NuGetAudit>
-    <!-- RijndaelManaged is intentional: the NGSV1 compatibility contract requires it. -->
-    <NoWarn>$(NoWarn);SYSLIB0022</NoWarn>
+    <!-- Legacy shared protocol APIs are intentional on the Watch v1 compatibility path. -->
+    <NoWarn>$(NoWarn);SYSLIB0014;SYSLIB0022;SYSLIB0023</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="KylinClient.Core.cs" Link="KylinClient.Core.cs" />
+    <Compile Include="KylinClient.PolicyStore.cs" Link="KylinClient.PolicyStore.cs" />
+    <Compile Include="KylinClient.Capabilities.cs" Link="KylinClient.Capabilities.cs" />
     <Compile Include="..\EvidenceCrypto.cs" Link="EvidenceCrypto.cs" />
+    <Compile Include="..\WatchV1Protocol.cs" Link="WatchV1Protocol.cs" />
     <Compile Include="..\tests\WatchV1GuardTests.cs" Link="WatchV1GuardTests.cs" />
+    <Compile Include="..\tests\KylinClientTests.cs" Link="KylinClientTests.cs" />
   </ItemGroup>
 </Project>
