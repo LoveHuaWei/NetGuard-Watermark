@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -41,6 +42,8 @@ namespace NetGuard.Kylin
             "watch_state=safe-baseline\n";
 
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly ConcurrentDictionary<string, object> ProcessLocks =
+            new ConcurrentDictionary<string, object>();
         private readonly IPosixPermissions _permissions;
 
         public KylinPolicyStore(IPosixPermissions permissions, string userDataRoot = null)
@@ -51,7 +54,8 @@ namespace NetGuard.Kylin
             string fullInstallRoot = Path.GetFullPath(installRoot);
             MachineConfigRoot = Path.Combine(fullInstallRoot, "etc", "netguard");
             MachineDataRoot = Path.Combine(fullInstallRoot, "var", "lib", "netguard");
-            UserDataRoot = ResolveUserDataRoot(userDataRoot);
+            string homeRoot = ResolveHomeRoot();
+            UserDataRoot = ResolveUserDataRoot(userDataRoot, homeRoot);
             UserStagingRoot = Path.Combine(UserDataRoot, "staging");
 
             RejectSystemProfile(MachineConfigRoot);
@@ -59,6 +63,8 @@ namespace NetGuard.Kylin
             RejectSystemProfile(UserDataRoot);
             if (PathsOverlap(UserDataRoot, MachineConfigRoot) || PathsOverlap(UserDataRoot, MachineDataRoot))
                 throw new InvalidOperationException("user and machine data roots must be separate");
+            if (homeRoot != null && (PathsOverlap(MachineConfigRoot, homeRoot) || PathsOverlap(MachineDataRoot, homeRoot)))
+                throw new InvalidOperationException("machine data roots must not overlap the resolved HOME");
 
             PolicyPath = Path.Combine(MachineDataRoot, "policy.cache");
             CredentialPath = Path.Combine(MachineConfigRoot, "device.credential");
@@ -99,6 +105,7 @@ namespace NetGuard.Kylin
             try { return File.ReadAllText(PolicyPath, Utf8); }
             catch (FileNotFoundException) { return SafeBaseline; }
             catch (DirectoryNotFoundException) { return SafeBaseline; }
+            catch (DecoderFallbackException) { return SafeBaseline; }
         }
 
         public void SavePolicy(string policyText)
@@ -126,7 +133,24 @@ namespace NetGuard.Kylin
             if (Directory.Exists(fullDestination) && Directory.GetFileSystemEntries(fullDestination).Length != 0)
                 throw new InvalidOperationException("public package destination must be empty");
             Directory.CreateDirectory(fullDestination);
-            File.WriteAllText(Path.Combine(fullDestination, "policy.cache"), LoadPolicy(), Utf8);
+            string destination = Path.Combine(fullDestination, "policy.cache");
+            string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            byte[] bytes = Utf8.GetBytes(LoadPolicy());
+            try
+            {
+                using (FileStream stream = new FileStream(
+                    temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                File.Move(temporary, destination, true);
+            }
+            catch
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                throw;
+            }
         }
 
         private void AtomicWrite(string destination, byte[] bytes, bool credential)
@@ -134,68 +158,77 @@ namespace NetGuard.Kylin
             if (OperatingSystem.IsMacOS())
                 throw new PlatformNotSupportedException("Kylin policy file locking supports Linux and Windows tests only");
             string directory = Path.GetDirectoryName(destination);
-            Directory.CreateDirectory(MachineDataRoot);
-            Directory.CreateDirectory(directory);
-            using (FileStream lockStream = new FileStream(
-                LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.WriteThrough))
+            object processLock = ProcessLocks.GetOrAdd(Path.GetFullPath(LockPath), _ => new object());
+            lock (processLock)
             {
-                lockStream.Lock(0, 1);
-                bool emptyCredentialPlaceholder = false;
-                string temporary = Path.Combine(directory,
-                    Path.GetFileName(destination) + "." + Guid.NewGuid().ToString("N") + ".tmp");
-                try
+                Directory.CreateDirectory(MachineDataRoot);
+                Directory.CreateDirectory(directory);
+                using (FileStream lockStream = new FileStream(
+                    LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.WriteThrough))
                 {
-                    if (credential)
+                    lockStream.Lock(0, 1);
+                    bool emptyCredentialPlaceholder = false;
+                    string temporary = Path.Combine(directory,
+                        Path.GetFileName(destination) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+                    try
                     {
-                        // Tighten an existing destination, or create an empty 0600
-                        // placeholder before any secret bytes are written. A failed
-                        // replacement therefore leaves the previous credential intact.
-                        if (!File.Exists(destination))
+                        if (credential)
                         {
-                            using (FileStream placeholder = new FileStream(
-                                destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.WriteThrough))
-                            { }
-                            emptyCredentialPlaceholder = true;
+                            // Tighten an existing destination, or create an empty 0600
+                            // placeholder before any secret bytes are written. A failed
+                            // replacement therefore leaves the previous credential intact.
+                            if (!File.Exists(destination))
+                            {
+                                using (FileStream placeholder = new FileStream(
+                                    destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.WriteThrough))
+                                { }
+                                emptyCredentialPlaceholder = true;
+                            }
+                            _permissions.SetMode(destination, CredentialMode);
                         }
-                        _permissions.SetMode(destination, CredentialMode);
-                    }
 
-                    using (FileStream stream = new FileStream(
-                        temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-                    {
-                        if (credential) _permissions.SetMode(temporary, CredentialMode);
-                        stream.Write(bytes, 0, bytes.Length);
-                        stream.Flush(true);
-                    }
-                    // Same-directory rename/replace is the atomic publication point.
-                    File.Move(temporary, destination, true);
-                    emptyCredentialPlaceholder = false;
-                }
-                catch
-                {
-                    try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
-                    if (emptyCredentialPlaceholder)
-                    {
-                        try
+                        using (FileStream stream = new FileStream(
+                            temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
                         {
-                            if (File.Exists(destination) && new FileInfo(destination).Length == 0)
-                                File.Delete(destination);
+                            if (credential) _permissions.SetMode(temporary, CredentialMode);
+                            stream.Write(bytes, 0, bytes.Length);
+                            stream.Flush(true);
                         }
-                        catch { }
+                        // Same-directory rename/replace is the atomic publication point.
+                        File.Move(temporary, destination, true);
+                        emptyCredentialPlaceholder = false;
                     }
-                    throw;
+                    catch
+                    {
+                        try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                        if (emptyCredentialPlaceholder)
+                        {
+                            try
+                            {
+                                if (File.Exists(destination) && new FileInfo(destination).Length == 0)
+                                    File.Delete(destination);
+                            }
+                            catch { }
+                        }
+                        throw;
+                    }
                 }
             }
         }
 
-        private static string ResolveUserDataRoot(string explicitRoot)
+        private static string ResolveHomeRoot()
         {
-            if (!string.IsNullOrWhiteSpace(explicitRoot)) return Path.GetFullPath(explicitRoot);
             string home = Environment.GetEnvironmentVariable("HOME");
             if (string.IsNullOrWhiteSpace(home)) home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (string.IsNullOrWhiteSpace(home))
+            return string.IsNullOrWhiteSpace(home) ? null : Path.GetFullPath(home);
+        }
+
+        private static string ResolveUserDataRoot(string explicitRoot, string homeRoot)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitRoot)) return Path.GetFullPath(explicitRoot);
+            if (string.IsNullOrWhiteSpace(homeRoot))
                 throw new InvalidOperationException("a per-user HOME is required");
-            return Path.Combine(Path.GetFullPath(home), ".local", "share", "netguard");
+            return Path.Combine(homeRoot, ".local", "share", "netguard");
         }
 
         private static void RejectSystemProfile(string path)
