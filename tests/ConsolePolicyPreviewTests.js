@@ -348,6 +348,13 @@ function createConsole(options) {
     options = options || {};
     var parsed = parseElements();
     var elements = parsed.elements;
+    if (options.bootGateStyleFailure && elements.bootGate) {
+        Object.defineProperty(elements.bootGate.style, "display", {
+            configurable: true,
+            get: function () { return "table"; },
+            set: function () { throw new Error("injected bootGate style failure " + options.bootGateStyleFailure); }
+        });
+    }
     var server = fakeServer();
     var documentListeners = {};
     function addDocumentListener(name, callback) {
@@ -372,7 +379,12 @@ function createConsole(options) {
         activeElement: null,
         documentElement: options.modernEditor ? { contentEditable: "" } : {},
         body: element("body", ""),
-        getElementById: function (id) { return elements[id] || null; },
+        getElementById: function (id) {
+            if (options.bootGateLookupFailure && id === "bootGate") {
+                throw new Error("injected bootGate lookup failure " + options.bootGateLookupFailure);
+            }
+            return elements[id] || null;
+        },
         getElementsByTagName: function (tagName) {
             if (options.initFailure && String(tagName).toLowerCase() === "label") {
                 throw new Error("injected initialization failure " + options.initFailure);
@@ -463,7 +475,13 @@ function createConsole(options) {
     var context = {
         document: document,
         navigator: {},
-        location: { replace: function (url) { redirects.push(String(url)); }, hash: "" },
+        location: {
+            replace: function (url) {
+                redirects.push(String(url));
+                if (options.redirectFailure) throw new Error("injected login redirect failure " + options.redirectFailure);
+            },
+            hash: ""
+        },
         localStorage: localStorage,
         console: {
             log: function () { recordConsole("log", arguments); },
@@ -4818,6 +4836,54 @@ function BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad(
     assert.deepStrictEqual(c.redirects, [], "deferred authenticated loaders redirected to login");
 }
 
+function bootRecoveryHTML(c) {
+    var gateHTML = String(c.elements.bootGate.innerHTML || "");
+    if (gateHTML.indexOf('href="/login.html"') >= 0) return gateHTML;
+    for (var i = 0; i < c.context.document.body.children.length; i++) {
+        var childHTML = String(c.context.document.body.children[i].innerHTML || "");
+        if (childHTML.indexOf('href="/login.html"') >= 0) return childHTML;
+    }
+    return "";
+}
+
+function BootGate_AuthenticatedGateFailuresReachRecoveryWithoutDuplicateLoaders() {
+    var scenarios = ["bootGateLookupFailure", "bootGateStyleFailure"];
+    for (var i = 0; i < scenarios.length; i++) {
+        var secret = "BOOT-SECRET-DO-NOT-LOG-gate-" + i;
+        var options = { authenticated: true };
+        options[scenarios[i]] = secret;
+        var c = createConsole(options);
+        var escaped = emitBootLoad(c);
+        assert.strictEqual(escaped, null, scenarios[i] + " escaped the load handler");
+        assert.deepStrictEqual(c.redirects, [], scenarios[i] + " logged out a valid token");
+        assert.strictEqual(JSON.parse(c.context.localStorage.getItem("netguard_admin")).token, "workspace-test-token",
+            scenarios[i] + " removed or changed the token");
+        assert.ok(c.elements.bootGate.style.display === "none" || bootRecoveryHTML(c).indexOf('href="/login.html"') >= 0,
+            scenarios[i] + " left neither a hidden gate nor a usable manual login link");
+        assertSafeBootError(c, secret);
+        assert.strictEqual(workspaceRequestCount(c, "/api/summary?"), 1, scenarios[i] + " duplicated or dropped summary loading");
+        assert.strictEqual(workspaceRequestCount(c, "/api/policy/get?"), 1, scenarios[i] + " duplicated or dropped policy loading");
+        c.flushTimeouts();
+        assertInitialWorkspaceRequests(c);
+        assert.deepStrictEqual(c.redirects, [], scenarios[i] + " redirected during deferred loaders");
+    }
+}
+
+function BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin() {
+    var secret = "BOOT-SECRET-DO-NOT-LOG-redirect";
+    var c = createConsole({ redirectFailure: secret });
+    var escaped = emitBootLoad(c);
+    assert.strictEqual(escaped, null, "redirect failure escaped the load handler");
+    for (var generation = 0; generation < 4; generation++) c.flushTimeouts();
+    assert.strictEqual(c.redirects.length, 2, "login redirect was not limited to the initial attempt plus one retry");
+    assert.strictEqual(c.timeouts.length, 0, "terminal redirect failure left a pending retry timer");
+    assert.ok(bootRecoveryHTML(c).indexOf('href="/login.html"') >= 0,
+        "terminal redirect failure did not replace the spinner with a manual login link");
+    assertSafeBootError(c, secret);
+    assert.strictEqual(c.server.requests.length, 0, "terminal redirect failure issued business loaders");
+    assert.strictEqual(c.intervals.length, 0, "terminal redirect failure started polling");
+}
+
 var TESTS = [
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
@@ -4834,6 +4900,8 @@ var TESTS = [
     { name: "BootGate_FallbackRedirectsOnlyVisibleUnauthenticatedBoot", run: BootGate_FallbackRedirectsOnlyVisibleUnauthenticatedBoot },
     { name: "BootGate_FallbackPreservesValidTokenWithoutStartingLoaders", run: BootGate_FallbackPreservesValidTokenWithoutStartingLoaders },
     { name: "BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad", run: BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad },
+    { name: "BootGate_AuthenticatedGateFailuresReachRecoveryWithoutDuplicateLoaders", run: BootGate_AuthenticatedGateFailuresReachRecoveryWithoutDuplicateLoaders },
+    { name: "BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin", run: BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin },
     { name: "Workspace_LegacyFallbackAndAccessibility", run: Workspace_LegacyFallbackAndAccessibility },
     { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },

@@ -6879,7 +6879,11 @@ table.data tr:hover td { background: #f8fbff; }
   }
   var _bootFallbackTimer = null;
   var _bootRedirectStarted = false;
+  var _bootRedirectAttempts = 0;
+  var _bootGateHideAttempts = 0;
+  var _bootRecoveryShown = false;
   var _bootInitStarted = false;
+  var _BOOT_RECOVERY_HTML = '<div role="alert" style="display:table-cell;vertical-align:middle;text-align:center;color:#e6edf7;font-family:\'Microsoft YaHei\',\'Segoe UI\',Arial,sans-serif;"><div style="font-size:18px;font-weight:700;">控制台启动未完成</div><div style="font-size:13px;color:#b7c5da;margin:12px 0 18px;">自动恢复已停止，请手动继续。</div><a href="/login.html" style="display:inline-block;padding:10px 18px;background:#2456e6;color:#ffffff;text-decoration:none;border-radius:6px;">手动打开登录页</a></div>';
   function logBootError(stage) {
     // 只记录固定的内部阶段名；异常原文可能包含 URL、用户信息或凭证，不能写入控制台。
     try {
@@ -6899,7 +6903,7 @@ table.data tr:hover td { background: #f8fbff; }
     _bootFallbackTimer = null;
   }
   function armBootFallback() {
-    if (_bootFallbackTimer !== null || _bootRedirectStarted) return;
+    if (_bootFallbackTimer !== null || _bootRedirectStarted || _bootRecoveryShown || _bootRedirectAttempts >= 2) return;
     _bootFallbackTimer = window.setTimeout(function () {
       _bootFallbackTimer = null;
       var visible = true;
@@ -6907,20 +6911,73 @@ table.data tr:hover td { background: #f8fbff; }
         var boot = document.getElementById("bootGate");
         visible = !!boot && boot.style.display !== "none";
       } catch (e) { logBootError("boot-gate-check"); }
-      if (visible) redirectUnauthenticated();
+      if (!visible) return;
+      var a = authInfo();
+      if (a && a.token) { resolveAuthenticatedBootGate(); return; }
+      redirectUnauthenticated();
     }, 5000);
+  }
+  function showBootRecovery() {
+    if (_bootRecoveryShown) return true;
+    try {
+      var gate = document.getElementById("bootGate");
+      if (gate) {
+        if (gate.style.display === "none") gate.style.display = "table";
+        gate.innerHTML = _BOOT_RECOVERY_HTML;
+        _bootRecoveryShown = true;
+        return true;
+      }
+    } catch (e) { logBootError("recovery-gate"); }
+    try {
+      // 查找或修改原 gate 失败时，用更高层级静态恢复层覆盖 spinner，不包含现场数据。
+      var recovery = document.createElement("div");
+      recovery.id = "bootRecovery";
+      recovery.style.cssText = "position:fixed;left:0;top:0;width:100%;height:100%;z-index:10001;background:#0b1220;display:table;text-align:center;";
+      recovery.innerHTML = _BOOT_RECOVERY_HTML;
+      document.body.appendChild(recovery);
+      _bootRecoveryShown = true;
+      return true;
+    } catch (e2) { logBootError("recovery-ui"); return false; }
+  }
+  function resolveAuthenticatedBootGate() {
+    // 有效 token 下最多隐藏两次；仍失败则显示终止恢复 UI，绝不清除会话或自动跳转。
+    while (_bootGateHideAttempts < 2) {
+      _bootGateHideAttempts++;
+      try {
+        var gate = document.getElementById("bootGate");
+        if (!gate || gate.style.display === "none") { clearBootFallback(); return true; }
+        gate.style.display = "none";
+        if (gate.style.display === "none") { clearBootFallback(); return true; }
+        logBootError("boot-gate-visible");
+      } catch (e) { logBootError("boot-gate"); }
+    }
+    if (showBootRecovery()) { clearBootFallback(); return true; }
+    return false;
   }
   function redirectUnauthenticated() {
     var a = authInfo();
-    if (a && a.token) return false;             // 兜底绝不清除或登出仍有效的会话
-    if (_bootRedirectStarted) return true;
+    if (a && a.token) { resolveAuthenticatedBootGate(); return false; }
+    if (_bootRedirectStarted || _bootRecoveryShown) return true;
     clearBootFallback();
     _bootRedirectStarted = true;
+    _bootRedirectAttempts++;
     try { location.replace("/login.html"); }
     catch (e) {
-      _bootRedirectStarted = false;
       logBootError("login-redirect");
-      try { armBootFallback(); } catch (e2) { logBootError("fallback-arm"); }
+      if (_bootRedirectAttempts < 2) {
+        _bootRedirectStarted = false;
+        try { armBootFallback(); }
+        catch (e2) {
+          logBootError("fallback-arm");
+          _bootRedirectStarted = true;
+          showBootRecovery();
+          clearBootFallback();
+        }
+      } else {
+        // 初次加一次重试后进入终止状态，不再创建自动计时器。
+        showBootRecovery();
+        clearBootFallback();
+      }
     }
     return true;
   }
@@ -6937,11 +6994,7 @@ table.data tr:hover td { background: #f8fbff; }
       redirectUnauthenticated();
       return;                                               // 未登录不启动业务 loader 或轮询
     }
-    clearBootFallback();
-    runBootStep("boot-gate", function () {
-      var _boot = document.getElementById("bootGate");
-      if (_boot) _boot.style.display = "none";
-    });
+    resolveAuthenticatedBootGate();
     runBootStep("workspace-route", function () { restoreTabFromHash(true); });
     runBootStep("initial-data", loadData);
     runBootStep("initial-workspace", function () { loadInitialWorkspaceRoute(_activeWorkspaceRoute); });
