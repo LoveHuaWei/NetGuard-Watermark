@@ -288,6 +288,18 @@ internal static class WatchV1GuardTests
             ScreenVault_MultiRootExportCountingAndExitCodesStayHonest));
         tests.Add(new TestEntry("Install_ParentTakeoverAndNormStayAligned", "Install",
             Install_ParentTakeoverAndNormStayAligned));
+        // Visual installer Task 1: the NG_INSTALL_DEST destination channel + the
+        // unified validation both sources share (spec 2026-11-19-visual-installer).
+        tests.Add(new TestEntry("Install_EnvDestinationChannelPrefersExplicitDest", "Install",
+            Install_EnvDestinationChannelPrefersExplicitDest));
+        tests.Add(new TestEntry("Install_EnvDestinationValidatedLikeDestRejectsUnsafeForms", "Install",
+            Install_EnvDestinationValidatedLikeDestRejectsUnsafeForms));
+        tests.Add(new TestEntry("Install_EnvDestinationKeepsEvidencePathsSeparate", "Install",
+            Install_EnvDestinationKeepsEvidencePathsSeparate));
+        tests.Add(new TestEntry("Install_EnvDestinationAddsNoEnvDumpOrSecretLeak", "Install",
+            Install_EnvDestinationAddsNoEnvDumpOrSecretLeak));
+        tests.Add(new TestEntry("Install_EnvDestinationKeepsAnsiEncodingAndBlockShape", "Install",
+            Install_EnvDestinationKeepsAnsiEncodingAndBlockShape));
         return tests;
     }
 
@@ -4306,6 +4318,262 @@ internal static class WatchV1GuardTests
                 docs[d] + " does not document the migration source rule");
         }
         Console.WriteLine("PASS Install_BatchParenthesesAndEvidenceDocsStayConsistent");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1: install.cmd accepts the setup destination through the
+    /// NG_INSTALL_DEST environment variable when /dest is absent - explicit /dest
+    /// always wins - and the value never flows through percent expansion or a command
+    /// line: it is captured and stripped through delayed substring syntax only, which
+    /// passes ! and ^ through verbatim, so the unified validation can reject them
+    /// instead of installing into a parser-corrupted directory. The /dest arguments
+    /// are additionally double-staged (delayed expansion ON vs OFF) so a silent !/^
+    /// corruption is rejected instead of slipping through, and an invalid destination
+    /// from either source exits 11 - the historical /dest rejection code.
+    /// </summary>
+    private static void Install_EnvDestinationChannelPrefersExplicitDest()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string caller = ScriptSection(install, "\r\nrem v3.2: unified setup destination channel", "\r\n:NGD_DESTDONE\r\n");
+
+        // Explicit /dest is captured through the delayed substring channel (indirect
+        // position access; no shift - shift overwrites %0 and would break %~dp0).
+        Expect(caller.IndexOf("if /i \"!NGD_P%%P:~0,6!\"==\"/dest:\" set \"DEST=!NGD_P%%P:~6!\"", StringComparison.Ordinal) >= 0,
+            "install.cmd does not capture /dest through the delayed substring channel (verbatim for ! and ^)");
+        // The environment channel is only read when /dest was NOT supplied: explicit
+        // /dest wins over NG_INSTALL_DEST.
+        Expect(caller.IndexOf("if not defined DEST if defined NG_INSTALL_DEST set \"DEST=!NG_INSTALL_DEST!\"", StringComparison.Ordinal) >= 0,
+            "install.cmd does not read NG_INSTALL_DEST (delayed, verbatim) only when /dest is absent - explicit /dest must win");
+        // A silent ! / ^ corruption of an argument must be REJECTED, not installed:
+        // each of the first nine arguments is staged with delayed expansion ON
+        // (NGD_P1..NGD_P9 - a ! is dropped from that copy) and OFF (NGD_R1..NGD_R9 -
+        // a ! survives, a ^ is dropped); the two copies only agree when the
+        // argument carries no ! or ^. The copies are compared with percent expansion
+        // INSIDE the OFF scope - an endlocal & set chain would re-parse the value
+        // under delayed expansion and silently eat the ! again.
+        Expect(caller.IndexOf("set \"NGD_R1=%~1\"", StringComparison.Ordinal) >= 0
+            && caller.IndexOf("set \"NGD_P1=%~1\"", StringComparison.Ordinal) >= 0
+            && caller.IndexOf("if not \"%NGD_P1%\"==\"%NGD_R1%\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0
+            && caller.IndexOf("if not \"%NGD_P9%\"==\"%NGD_R9%\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0,
+            "install.cmd does not double-stage the arguments (delayed ON vs OFF) to reject a silently corrupted ! or ^ value");
+        // The OFF copies MUST be staged inside the disabledelayedexpansion scope:
+        // staged under ON they would lose the ! the same way and the comparison
+        // would never fire.
+        int rFirstAt = caller.IndexOf("set \"NGD_R1=%~1\"", StringComparison.Ordinal);
+        int offAt = caller.IndexOf("setlocal disabledelayedexpansion", StringComparison.Ordinal);
+        int backAt = caller.IndexOf("\r\nendlocal\r\n", StringComparison.Ordinal);
+        Expect(offAt >= 0 && rFirstAt > offAt && backAt > rFirstAt,
+            "the OFF-side argument copies are not staged inside the disabledelayedexpansion scope - they would drop the ! identically and the corruption check would never fire");
+        // No shift anywhere in the channel: it would clobber %0 / %~dp0.
+        Expect(caller.IndexOf("\r\nshift\r\n", StringComparison.Ordinal) < 0,
+            "the destination channel uses shift, which overwrites %0 and breaks the later %~dp0 resolution");
+        // Both sources run through the SAME validation subroutine.
+        Expect(caller.IndexOf("if defined DEST call :NGD_VALIDATE", StringComparison.Ordinal) >= 0,
+            "install.cmd does not route both destination sources through the shared :NGD_VALIDATE validation");
+        // Rejection keeps the historical /dest exit code 11.
+        int rejectAt = caller.IndexOf(":NGD_REJECT", StringComparison.Ordinal);
+        Expect(rejectAt >= 0 && caller.IndexOf("exit /b 11", StringComparison.Ordinal) > rejectAt,
+            "an invalid setup destination no longer exits 11 (the historical /dest rejection code)");
+        Console.WriteLine("PASS Install_EnvDestinationChannelPrefersExplicitDest");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1: the shared :NGD_VALIDATE rejects relative, UNC, root,
+    /// device and newline paths and the two characters the delayed parser would
+    /// silently corrupt (! and ^), while spaces, parentheses and non-ASCII pass. All
+    /// value access uses delayed substring/compare syntax or the raw `set` output
+    /// piped as data - the value is never re-parsed as command text, so ! and ^
+    /// cannot corrupt or inject anything before the validation rejects them.
+    /// </summary>
+    private static void Install_EnvDestinationValidatedLikeDestRejectsUnsafeForms()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
+
+        // Trailing backslashes are stripped first so D:\ and D:\sub\ normalize.
+        Expect(sub.IndexOf("if not \"!DEST:~-1!\"==\"\\\" goto :NGD_STRIPPED", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set \"DEST=!DEST:~0,-1!\"", StringComparison.Ordinal) >= 0,
+            "the destination validation does not strip trailing backslashes before the shape checks");
+        // Drive letter + :\ + at least one component: rejects relative paths, UNC and
+        // device namespaces (shape) and bare drive roots (minimum length).
+        Expect(sub.IndexOf("if not \"!DEST:~1,2!\"==\":\\\" goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "the destination validation lost the drive-absolute shape check (relative / UNC / device rejected here)");
+        Expect(sub.IndexOf("if \"!DEST:~3,1!\"==\"\" goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "the destination validation lost the root-directory rejection (X:\\ must not be accepted)");
+        Expect(sub.IndexOf("for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if /i \"!DEST:~0,1!\"==\"%%L\" set \"NGD_DRV=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("if \"!NGD_DRV!\"==\"0\" goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "the destination validation lost the drive-LETTER check (UNC and device forms must not pass as pseudo-drives)");
+        // Newline: the value is piped as raw `set` output data - any line that does
+        // not carry the variable prefix proves an embedded newline. No stderr
+        // redirect on the pipe's left side (it swallows the pipe on real cmd) and
+        // no trailing backslash-quote (findstr's CRT argv parse eats it).
+        Expect(sub.IndexOf("set \"NGD_SCAN=!DEST!\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set NGD_SCAN | findstr /v /b /l /c:\"NGD_SCAN=\" >nul && set \"NGD_NL=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("if \"!NGD_NL!\"==\"1\" goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "the destination validation lost the newline rejection through the raw `set` output pipe");
+        // ! and ^: per-character delayed scan (the :WATCH_VS_CHAR idiom) - the two
+        // characters delayed expansion would silently corrupt are REJECTED before
+        // the value ever reaches percent expansion or a command line.
+        Expect(sub.IndexOf("set \"NGD_BANG=^!\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set \"NGD_CARET=^^\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set \"NGD_CARET=!NGD_CARET:~0,1!\"", StringComparison.Ordinal) >= 0,
+            "the destination validation does not build the ! and ^ comparison literals without re-parsing the value");
+        Expect(sub.IndexOf("set \"NGD_C=!DEST:~%NGD_I%,1!\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("if \"!NGD_C!\"==\"!NGD_BANG!\" set \"NGD_BAD=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("if \"!NGD_C!\"==\"!NGD_CARET!\" set \"NGD_BAD=1\"", StringComparison.Ordinal) >= 0,
+            "the destination validation lost the per-character ! / ^ rejection scan");
+        // Percent expansion of the raw value only happens AFTER the ! / ^ scan has
+        // accepted it (the vault/staging ancestor pipes) - never before.
+        int scanEndAt = sub.IndexOf(":NGD_SCANEND", StringComparison.Ordinal);
+        int vaultAt = sub.IndexOf("%DEST%", StringComparison.Ordinal);
+        Expect(scanEndAt >= 0 && vaultAt > scanEndAt,
+            "the destination is percent-expanded before the ! / ^ scan accepted it - the parser would corrupt it first");
+        Console.WriteLine("PASS Install_EnvDestinationValidatedLikeDestRejectsUnsafeForms");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1: the destination channel cannot aim the install at the
+    /// evidence stores - the validation rejects the machine Vault and the per-user
+    /// Staging path whether the destination equals them, lies inside them or contains
+    /// them - and the existing evidence paths, defaults and PickDrive flow stay
+    /// untouched: only the destination channel and its validation were added.
+    /// </summary>
+    private static void Install_EnvDestinationKeepsEvidencePathsSeparate()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
+
+        Expect(sub.IndexOf("set \"NGD_VAULT=%ALLUSERSPROFILE%\\NetGuard\\Vault\"", StringComparison.Ordinal) >= 0,
+            "the validation does not compare the destination against the machine Vault path");
+        Expect(sub.IndexOf("set \"NGD_STAG=%LOCALAPPDATA%\\NetGuard\\Evidence\\Staging\"", StringComparison.Ordinal) >= 0,
+            "the validation does not compare the destination against the per-user Staging path");
+        // Equal, inside (dest starts with vault\ / staging\) and ancestor
+        // (vault / staging starts with dest\) - all three directions, both paths.
+        // The path patterns end with a doubled backslash: findstr's C-runtime argv
+        // parse turns \\ into one literal backslash, while a single \ before the
+        // closing quote would be read as an escaped quote and swallow the pattern.
+        Expect(sub.IndexOf("if /i \"!DEST!\"==\"!NGD_VAULT!\" set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("if /i \"!DEST!\"==\"!NGD_STAG!\" set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0,
+            "the validation lost the equal-to-Vault / equal-to-Staging rejection");
+        Expect(sub.IndexOf("set NGD_SCAN | findstr /i /b /l /c:\"NGD_SCAN=%NGD_VAULT%\\\\\" >nul && set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set NGD_SCAN | findstr /i /b /l /c:\"NGD_SCAN=%NGD_STAG%\\\\\" >nul && set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0,
+            "the validation lost the install-inside-Vault / install-inside-Staging rejection");
+        Expect(sub.IndexOf("set NGD_VAULT | findstr /i /b /l /c:\"NGD_VAULT=%DEST%\\\\\" >nul && set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0
+            && sub.IndexOf("set NGD_STAG | findstr /i /b /l /c:\"NGD_STAG=%DEST%\\\\\" >nul && set \"NGD_EV=1\"", StringComparison.Ordinal) >= 0,
+            "the validation lost the destination-contains-Vault / destination-contains-Staging (ancestor) rejection");
+        // The validation itself never creates, hardens or deletes evidence paths.
+        Expect(NoLineCreates(sub, "NetGuard\\Vault") && NoLineCreates(sub, "Evidence\\Staging"),
+            "the destination validation itself creates, hardens or deletes an evidence path");
+        // The existing evidence paths and defaults stay untouched.
+        Expect(install.IndexOf("set \"MACHVAULT=%ALLUSERSPROFILE%\\NetGuard\\Vault\"", StringComparison.Ordinal) >= 0,
+            "the machine vault path moved (only the destination channel was allowed to change)");
+        Expect(install.IndexOf("if not defined DEST call :PickDrive admin", StringComparison.Ordinal) >= 0,
+            "the admin PickDrive default flow changed");
+        Expect(install.IndexOf("if not defined DEST set \"DEST=%LOCALAPPDATA%\\NetGuardWatermark\"", StringComparison.Ordinal) >= 0,
+            "the user-mode default directory changed");
+        string body = ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK");
+        Expect(body.IndexOf("%LOCALAPPDATA%\\NetGuard\\Evidence\\Staging", StringComparison.Ordinal) >= 0,
+            "the admin body lost its Staging documentation comment");
+        Console.WriteLine("PASS Install_EnvDestinationKeepsEvidencePathsSeparate");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1: the new destination channel adds no secret or
+    /// environment dumping, no test-only exit bypass, and never echoes or logs the raw
+    /// destination value - the rejection message is static text and NG_INSTALL_DEST
+    /// never reaches the log, the console output or a command line.
+    /// </summary>
+    private static void Install_EnvDestinationAddsNoEnvDumpOrSecretLeak()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string caller = ScriptSection(install, "\r\nrem v3.2: unified setup destination channel", "\r\n:NGD_DESTDONE\r\n");
+        string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
+        string[] sections = new string[] { caller, sub };
+
+        for (int i = 0; i < sections.Length; i++)
+        {
+            Expect(sections[i].IndexOf("NG_WATCH_DEVICE_SECRET", StringComparison.Ordinal) < 0,
+                "the destination channel must not touch the device secret variable");
+            Expect(sections[i].IndexOf("%LOG%", StringComparison.Ordinal) < 0,
+                "the destination channel must not write to the install log");
+            Expect(sections[i].IndexOf("NG_INSTALL_TEST", StringComparison.OrdinalIgnoreCase) < 0,
+                "the destination channel must not grow a test-only variable or exit bypass");
+            Expect(sections[i].IndexOf("exit /b 0", StringComparison.Ordinal) < 0,
+                "the destination channel must not add an exit-0 bypass");
+        }
+        // The rejection message is static text: no %DEST% / !DEST! interpolation, so a
+        // hostile value can never be echoed, logged or executed through it.
+        int echoAt = caller.IndexOf("echo [X] invalid setup destination", StringComparison.Ordinal);
+        Expect(echoAt >= 0, "the destination channel lost its static rejection message");
+        int echoEnd = caller.IndexOf("\n", echoAt, StringComparison.Ordinal);
+        string echoLine = caller.Substring(echoAt, echoEnd - echoAt);
+        Expect(echoLine.IndexOf("%DEST%", StringComparison.Ordinal) < 0
+            && echoLine.IndexOf("!DEST!", StringComparison.Ordinal) < 0
+            && echoLine.IndexOf("!NGD_ARG!", StringComparison.Ordinal) < 0,
+            "the rejection message interpolates the raw destination value instead of staying static");
+        Console.WriteLine("PASS Install_EnvDestinationAddsNoEnvDumpOrSecretLeak");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1: install.cmd stays ANSI/GBK - the insertion is pure
+    /// ASCII with CRLF endings, the file is NOT re-encoded (it still fails UTF-8
+    /// decoding and carries no BOM), the old in-block percent /dest strip is fully
+    /// gone, and the new code keeps the D1/D1b block shape: balanced parentheses, no
+    /// echo line inside a parenthesized block carries a raw ')'.
+    /// </summary>
+    private static void Install_EnvDestinationKeepsAnsiEncodingAndBlockShape()
+    {
+        string path = RepoFile("templates\\install.cmd");
+        string install = ReadScript(path);
+        byte[] bytes = File.ReadAllBytes(path);
+
+        // Still ANSI/GBK: the GBK comment bytes must fail STRICT UTF-8 decoding (the
+        // default UTF-8 decoder silently replaces them), and no BOM.
+        bool utf8Failed = false;
+        try { File.ReadAllText(path, new UTF8Encoding(false, true)); }
+        catch (DecoderFallbackException) { utf8Failed = true; }
+        Expect(utf8Failed, "install.cmd decodes as strict UTF-8 - the file was re-encoded away from ANSI/GBK");
+        Expect(bytes.Length >= 3 && !(bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF),
+            "install.cmd gained a UTF-8 BOM");
+
+        // The inserted regions are pure ASCII with CRLF line endings.
+        Encoding latin1 = Encoding.GetEncoding(28591);
+        string raw = latin1.GetString(bytes);
+        int regionAt = raw.IndexOf("\r\nrem v3.2: unified setup destination channel", StringComparison.Ordinal);
+        int doneAt = raw.IndexOf("\r\n:NGD_DESTDONE\r\n", StringComparison.Ordinal);
+        int subAt = raw.IndexOf("\r\n:NGD_VALIDATE\r\n", StringComparison.Ordinal);
+        Expect(regionAt >= 0 && doneAt > regionAt && subAt >= 0,
+            "the destination channel labels are missing from install.cmd");
+        int callerEnd = raw.IndexOf("\r\n:: ", doneAt, StringComparison.Ordinal);
+        Expect(callerEnd > doneAt,
+            "the destination channel region does not end where the original script resumes");
+        int bad = 0;
+        int loneLf = 0;
+        for (int i = regionAt; i < callerEnd; i++)
+        {
+            if (raw[i] > 127) bad++;
+            if (raw[i] == '\n' && raw[i - 1] != '\r') loneLf++;
+        }
+        for (int i = subAt; i < raw.Length; i++)
+        {
+            if (raw[i] > 127) bad++;
+            if (raw[i] == '\n' && raw[i - 1] != '\r') loneLf++;
+        }
+        Expect(bad == 0, "the inserted destination-channel code carries a non-ASCII byte (" + bad + " found) - install.cmd must stay ANSI/GBK with ASCII-only insertions");
+        Expect(loneLf == 0, "the inserted destination-channel code carries a bare LF (CRLF endings required)");
+
+        // The old in-block percent /dest strip is fully gone.
+        Expect(install.IndexOf("set \"DEST=!DEST:/dest:=!\"", StringComparison.Ordinal) < 0,
+            "the old in-block percent /dest strip survives - it silently corrupts ! and ^ before any check can reject them");
+
+        // D1/D1b block shape over the whole file.
+        List<string> violations = new List<string>();
+        int depth = ScanBatchBlocksForRawEchoCloseParen(install, "install.cmd", violations);
+        Expect(depth == 0, "the destination channel left an unbalanced parenthesized block in install.cmd");
+        Expect(violations.Count == 0,
+            "the destination channel added an echo line inside a parenthesized block carrying a RAW ')': "
+            + string.Join(" | ", violations.ToArray()));
+        Console.WriteLine("PASS Install_EnvDestinationKeepsAnsiEncodingAndBlockShape");
     }
 
     private static int Main(string[] args)

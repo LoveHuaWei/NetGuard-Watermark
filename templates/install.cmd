@@ -38,18 +38,69 @@ if not errorlevel 1 set "DOWNGRADE_WATCH=1"
 set "MODE=interactive"
 if "!SILENT!"=="1" set "MODE=silent"
 :: v3.0: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
+rem v3.2: unified setup destination channel (visual installer Task 1): explicit
+rem /dest wins; without /dest the GUI-injected NG_INSTALL_DEST environment
+rem variable is used. BOTH sources run through the SAME validation: a local
+rem drive-letter absolute directory only; spaces, parentheses and non-ASCII
+rem stay allowed; relative, UNC, root, device, newline, ! and ^ are rejected
+rem (install.cmd runs with delayed expansion, so ! and ^ would otherwise be
+rem silently corrupted into a DIFFERENT directory). The value is only ever
+rem handled through delayed expansion - which passes ! and ^ through verbatim -
+rem or as raw `set` output piped as data; it never enters a command line, an
+rem environment dump or the install log.
+rem Each of the first nine arguments is staged twice: NGD_P1..NGD_P9 with
+rem delayed expansion ON (a ! is dropped from the copy, a ^ survives) and
+rem NGD_R1..NGD_R9 with delayed expansion OFF (a ! survives, a ^ is dropped).
+rem The two copies only agree when the argument carries no ! or ^; a
+rem disagreement means the parser would silently corrupt the value, so the
+rem install is rejected instead of installing into a mangled directory.
+rem Position access is used instead of a walk: the shift command overwrites
+rem %0 and would break the %~dp0 resolution below, and the copies are
+rem compared with percent expansion inside the OFF scope (an endlocal & set
+rem chain would re-parse the value under delayed expansion and eat the !).
 set "DEST="
-for %%A in (%*) do (
-    echo %%A | findstr /i /b "/dest:" >nul 2>&1
-    if not errorlevel 1 (
-        set "DEST=%%~A"
-        set "DEST=!DEST:/dest:=!"
-    )
+set "NGD_P1=%~1"
+set "NGD_P2=%~2"
+set "NGD_P3=%~3"
+set "NGD_P4=%~4"
+set "NGD_P5=%~5"
+set "NGD_P6=%~6"
+set "NGD_P7=%~7"
+set "NGD_P8=%~8"
+set "NGD_P9=%~9"
+setlocal disabledelayedexpansion
+set "NGD_R1=%~1"
+set "NGD_R2=%~2"
+set "NGD_R3=%~3"
+set "NGD_R4=%~4"
+set "NGD_R5=%~5"
+set "NGD_R6=%~6"
+set "NGD_R7=%~7"
+set "NGD_R8=%~8"
+set "NGD_R9=%~9"
+if not "%NGD_P1%"=="%NGD_R1%" goto :NGD_REJECT
+if not "%NGD_P2%"=="%NGD_R2%" goto :NGD_REJECT
+if not "%NGD_P3%"=="%NGD_R3%" goto :NGD_REJECT
+if not "%NGD_P4%"=="%NGD_R4%" goto :NGD_REJECT
+if not "%NGD_P5%"=="%NGD_R5%" goto :NGD_REJECT
+if not "%NGD_P6%"=="%NGD_R6%" goto :NGD_REJECT
+if not "%NGD_P7%"=="%NGD_R7%" goto :NGD_REJECT
+if not "%NGD_P8%"=="%NGD_R8%" goto :NGD_REJECT
+if not "%NGD_P9%"=="%NGD_R9%" goto :NGD_REJECT
+endlocal
+for %%P in (1 2 3 4 5 6 7 8 9) do (
+    if /i "!NGD_P%%P:~0,6!"=="/dest:" set "DEST=!NGD_P%%P:~6!"
 )
-if defined DEST if not "!DEST:~1,2!"==":\" (
-    echo [X] /dest 必须是盘符绝对路径, 例如 /dest:D:\NetGuardWatermark
-    exit /b 11
-)
+for %%P in (1 2 3 4 5 6 7 8 9) do set "NGD_P%%P="
+if not defined DEST if defined NG_INSTALL_DEST set "DEST=!NG_INSTALL_DEST!"
+if defined DEST call :NGD_VALIDATE
+if defined DEST if not "%NGD_RC%"=="0" goto :NGD_REJECT
+goto :NGD_DESTDONE
+:NGD_REJECT
+echo [X] invalid setup destination - use a local drive absolute directory; UNC, relative, root, device, newline, exclamation and caret are rejected
+exit /b 11
+:NGD_DESTDONE
+set "NGD_RC="
 
 :: -- 名称来源: 构建生成的 _names.cmd (与 exe 编译名同源); 缺失则回退默认 --
 set "NG_OVERLAY=WatermarkOverlay.exe"
@@ -854,3 +905,72 @@ set "WATCH_VS="
 set "WATCH_VS_C="
 set "WATCH_VS_POS="
 goto :eof
+
+rem ============ setup destination validation (visual installer Task 1) ============
+rem Validates DEST (from /dest or NG_INSTALL_DEST): a local drive-letter absolute
+rem directory only. The value is touched ONLY through delayed substring/compare
+rem syntax - which passes ! and ^ through verbatim; percent expansion would
+rem silently corrupt them - and through the raw `set` output piped as data.
+rem Rejects relative, UNC, root, device and newline paths plus the two
+rem characters the delayed parser would corrupt (! and ^); spaces, parentheses
+rem and non-ASCII pass. Refuses to install at, into or above the machine Vault
+rem and the per-user Staging evidence paths. Sets NGD_RC=0 (accept) or 1
+rem (reject); DEST keeps the validated, backslash-stripped form.
+:NGD_VALIDATE
+set "NGD_RC=1"
+:NGD_STRIP
+if not "!DEST:~-1!"=="\" goto :NGD_STRIPPED
+set "DEST=!DEST:~0,-1!"
+goto :NGD_STRIP
+:NGD_STRIPPED
+if not "!DEST:~1,2!"==":\" goto :NGD_VREJECT
+if "!DEST:~3,1!"=="" goto :NGD_VREJECT
+set "NGD_DRV=0"
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if /i "!DEST:~0,1!"=="%%L" set "NGD_DRV=1"
+if "!NGD_DRV!"=="0" goto :NGD_VREJECT
+set "NGD_SCAN=!DEST!"
+set "NGD_NL=0"
+set NGD_SCAN | findstr /v /b /l /c:"NGD_SCAN=" >nul && set "NGD_NL=1"
+if "!NGD_NL!"=="1" goto :NGD_VREJECT
+set "NGD_BANG=^!"
+set "NGD_CARET=^^"
+set "NGD_CARET=!NGD_CARET:~0,1!"
+set "NGD_BAD=0"
+set "NGD_I=0"
+:NGD_SCANCHAR
+set "NGD_C=!DEST:~%NGD_I%,1!"
+if not defined NGD_C goto :NGD_SCANEND
+if "!NGD_C!"=="!NGD_BANG!" set "NGD_BAD=1"
+if "!NGD_C!"=="!NGD_CARET!" set "NGD_BAD=1"
+if "!NGD_BAD!"=="1" goto :NGD_SCANEND
+set /a "NGD_I+=1"
+goto :NGD_SCANCHAR
+:NGD_SCANEND
+if "!NGD_BAD!"=="1" goto :NGD_VREJECT
+set "NGD_VAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
+set "NGD_STAG=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
+set "NGD_EV=0"
+if /i "!DEST!"=="!NGD_VAULT!" set "NGD_EV=1"
+if /i "!DEST!"=="!NGD_STAG!" set "NGD_EV=1"
+set NGD_SCAN | findstr /i /b /l /c:"NGD_SCAN=%NGD_VAULT%\\" >nul && set "NGD_EV=1"
+set NGD_SCAN | findstr /i /b /l /c:"NGD_SCAN=%NGD_STAG%\\" >nul && set "NGD_EV=1"
+set NGD_VAULT | findstr /i /b /l /c:"NGD_VAULT=%DEST%\\" >nul && set "NGD_EV=1"
+set NGD_STAG | findstr /i /b /l /c:"NGD_STAG=%DEST%\\" >nul && set "NGD_EV=1"
+if "!NGD_EV!"=="1" goto :NGD_VREJECT
+set "NGD_RC=0"
+:NGD_VCLEAN
+set "NGD_SCAN="
+set "NGD_NL="
+set "NGD_DRV="
+set "NGD_BANG="
+set "NGD_CARET="
+set "NGD_BAD="
+set "NGD_I="
+set "NGD_C="
+set "NGD_EV="
+set "NGD_VAULT="
+set "NGD_STAG="
+goto :eof
+:NGD_VREJECT
+set "NGD_RC=1"
+goto :NGD_VCLEAN
