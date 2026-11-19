@@ -3,6 +3,7 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseAppHost>false</UseAppHost>
     <AssemblyName>NetGuardKylinClientTests</AssemblyName>
     <StartupObject>KylinClientTests</StartupObject>
     <Nullable>disable</Nullable>

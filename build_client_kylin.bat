@@ -73,8 +73,16 @@ if defined NG_NUGET_PACKAGES (
 )
 echo.
 
-echo [2/5] Publishing linux-arm64 self-contained single-file (1-3 min)...
-"%DOTNET%" publish client-dotnet\NetGuardKylinClient.csproj -c Release -r linux-arm64 --self-contained true ^
+echo [2/5] Restoring and publishing linux-arm64 from the local cache only...
+if not exist "%ROOT%client-dotnet\publish\.offline-source" mkdir "%ROOT%client-dotnet\publish\.offline-source"
+"%DOTNET%" restore client-dotnet\NetGuardKylinClient.csproj -r linux-arm64 --source "%ROOT%client-dotnet\publish\.offline-source"
+if errorlevel 1 (
+    color 0C
+    echo [X] linux-arm64 offline restore failed - populate the NuGet cache first.
+    pause
+    exit /b 2
+)
+"%DOTNET%" publish client-dotnet\NetGuardKylinClient.csproj -c Release -r linux-arm64 --self-contained true --no-restore ^
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false ^
   -o client-dotnet\publish\linux-arm64
 if errorlevel 1 (
@@ -86,8 +94,15 @@ if errorlevel 1 (
 echo       done.
 echo.
 
-echo [3/5] Publishing win-x64 self-contained single-file (local smoke build)...
-"%DOTNET%" publish client-dotnet\NetGuardKylinClient.csproj -c Release -r win-x64 --self-contained true ^
+echo [3/5] Restoring and publishing win-x64 from the local cache only...
+"%DOTNET%" restore client-dotnet\NetGuardKylinClient.csproj -r win-x64 --source "%ROOT%client-dotnet\publish\.offline-source"
+if errorlevel 1 (
+    color 0C
+    echo [X] win-x64 offline restore failed - populate the NuGet cache first.
+    pause
+    exit /b 3
+)
+"%DOTNET%" publish client-dotnet\NetGuardKylinClient.csproj -c Release -r win-x64 --self-contained true --no-restore ^
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false ^
   -o client-dotnet\publish\win-x64
 if errorlevel 1 (

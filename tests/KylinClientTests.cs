@@ -2304,6 +2304,8 @@ internal static class KylinClientTests
             Expect(homeLines[i].StartsWith("ProtectHome", StringComparison.Ordinal),
                 "the Kylin systemd unit opened /home through: " + homeLines[i]);
         byte[] serviceTemplateBytes = File.ReadAllBytes(serviceTemplatePath);
+        for (int i = 0; i < serviceTemplateBytes.Length; i++)
+            Expect(serviceTemplateBytes[i] != 0x0D, "the Kylin systemd template must use LF, not CRLF");
 
         string[][] packages = new string[][]
         {
@@ -2479,6 +2481,12 @@ internal static class KylinClientTests
         Expect(script.IndexOf("release\\", StringComparison.OrdinalIgnoreCase) < 0
             && script.IndexOf("release/", StringComparison.OrdinalIgnoreCase) < 0,
             "the build script writes into the release tree");
+        Expect(script.IndexOf(".offline-source", StringComparison.Ordinal) >= 0
+            && script.IndexOf("--no-restore", StringComparison.Ordinal) >= 0,
+            "the build does not pin restore to a local empty source and --no-restore publish");
+        string testProject = File.ReadAllText(Path.Combine(repoRoot, "client-dotnet", "NetGuardKylinClient.Tests.csproj"), Encoding.UTF8);
+        Expect(testProject.IndexOf("<UseAppHost>false</UseAppHost>", StringComparison.Ordinal) >= 0,
+            "the test project can regress to apphost after self-contained publish leaves hostfxr in its output");
     }
 
     private static void Kylin_DocsDoNotClaimWdaOrX11Complete()
