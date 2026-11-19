@@ -373,7 +373,12 @@ function createConsole(options) {
         documentElement: options.modernEditor ? { contentEditable: "" } : {},
         body: element("body", ""),
         getElementById: function (id) { return elements[id] || null; },
-        getElementsByTagName: function (tagName) { return parsed.tags[String(tagName).toLowerCase()] || []; },
+        getElementsByTagName: function (tagName) {
+            if (options.initFailure && String(tagName).toLowerCase() === "label") {
+                throw new Error("injected initialization failure " + options.initFailure);
+            }
+            return parsed.tags[String(tagName).toLowerCase()] || [];
+        },
         createElement: function (tag) { var created = element(tag, ""); created.ownerDocument = document; return created; },
         createTextNode: function (text) {
             return { nodeType: 3, nodeValue: String(text), parentNode: null, previousSibling: null, nextSibling: null };
@@ -450,12 +455,21 @@ function createConsole(options) {
         for (var i = 0; i < deferredRequests.length; i++) paths.push(deferredRequests[i].xhr.requestPath);
         return paths;
     }
+    var redirects = [];
+    var consoleMessages = [];
+    function recordConsole(level, args) {
+        consoleMessages.push({ level: level, message: Array.prototype.slice.call(args).join(" ") });
+    }
     var context = {
         document: document,
         navigator: {},
-        location: { replace: function () {}, hash: "" },
+        location: { replace: function (url) { redirects.push(String(url)); }, hash: "" },
         localStorage: localStorage,
-        console: { log: function () {} },
+        console: {
+            log: function () { recordConsole("log", arguments); },
+            error: function () { recordConsole("error", arguments); },
+            warn: function () { recordConsole("warn", arguments); }
+        },
         setTimeout: function (callback, delay) {
             timerId++;
             timeouts.push({ id: timerId, callback: callback, delay: delay });
@@ -567,6 +581,9 @@ function createConsole(options) {
         emit: emit,
         emitDocument: emitDocument,
         intervals: intervals,
+        timeouts: timeouts,
+        redirects: redirects,
+        consoleMessages: consoleMessages,
         flushTimeouts: flushTimeouts,
         flushNextXHR: flushNextXHR,
         flushXHRAt: flushXHRAt,
@@ -4725,6 +4742,82 @@ function Workspace_ManualInvalidHashUsesReplaceStateWithoutDuplicateLoad() {
         "legal policy navigation did not use exactly its normal loader calls");
 }
 
+function emitBootLoad(c) {
+    var escaped = null;
+    try { c.emit("load"); } catch (error) { escaped = error; }
+    return escaped;
+}
+
+function bootTimeoutDelays(c) {
+    var delays = [];
+    for (var i = 0; i < c.timeouts.length; i++) delays.push(c.timeouts[i].delay);
+    return delays;
+}
+
+function assertSafeBootError(c, secret) {
+    var messages = JSON.stringify(c.consoleMessages);
+    assert.ok(messages.indexOf("console initialization failed") >= 0,
+        "initialization failure was not recorded");
+    assert.strictEqual(messages.indexOf(secret), -1, "initialization logs exposed the exception secret");
+    assert.strictEqual(messages.indexOf("workspace-test-token"), -1, "initialization logs exposed the auth token");
+    assert.strictEqual(JSON.stringify(c.redirects).indexOf(secret), -1, "login redirect exposed the exception secret");
+    assert.strictEqual(JSON.stringify(c.redirects).indexOf("workspace-test-token"), -1, "login redirect exposed the auth token");
+}
+
+function BootGate_UnauthenticatedInitFailureRedirectsOnceWithoutSensitiveLogs() {
+    var secret = "BOOT-SECRET-DO-NOT-LOG-9f27";
+    var c = createConsole({ initFailure: secret });
+    var escaped = emitBootLoad(c);
+    assert.deepStrictEqual(c.redirects, ["/login.html"],
+        "initialization exception left the unauthenticated console on bootGate=" + c.elements.bootGate.style.display);
+    assert.strictEqual(escaped, null, "initialization exception escaped the load handler");
+    assertSafeBootError(c, secret);
+    assert.strictEqual(c.server.requests.length, 0, "unauthenticated recovery issued business loaders");
+    assert.strictEqual(c.intervals.length, 0, "unauthenticated recovery started polling");
+    assert.strictEqual(c.timeouts.length, 0, "login redirect did not clear the boot fallback");
+    c.flushTimeouts();
+    assert.deepStrictEqual(c.redirects, ["/login.html"], "boot fallback redirected more than once");
+}
+
+function BootGate_FallbackRedirectsOnlyVisibleUnauthenticatedBoot() {
+    var c = createConsole();
+    assert.deepStrictEqual(bootTimeoutDelays(c), [5000], "boot fallback was not armed for five seconds");
+    assert.notStrictEqual(c.elements.bootGate.style.display, "none", "fixture bootGate must begin visible");
+    c.flushTimeouts();
+    assert.deepStrictEqual(c.redirects, ["/login.html"], "visible unauthenticated bootGate did not reach login");
+    assert.strictEqual(c.server.requests.length, 0, "boot fallback issued business loaders");
+    c.flushTimeouts();
+    assert.deepStrictEqual(c.redirects, ["/login.html"], "completed boot fallback redirected again");
+}
+
+function BootGate_FallbackPreservesValidTokenWithoutStartingLoaders() {
+    var c = createConsole({ authenticated: true });
+    assert.deepStrictEqual(bootTimeoutDelays(c), [5000], "authenticated fixture lacks the boot fallback");
+    c.flushTimeouts();
+    assert.deepStrictEqual(c.redirects, [], "boot fallback logged out a valid token");
+    assert.strictEqual(c.server.requests.length, 0, "boot fallback duplicated startup loaders");
+    assert.strictEqual(JSON.parse(c.context.localStorage.getItem("netguard_admin")).token, "workspace-test-token",
+        "boot fallback removed or changed the auth token");
+}
+
+function BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad() {
+    var secret = "BOOT-SECRET-DO-NOT-LOG-51c8";
+    var c = createConsole({ authenticated: true, initFailure: secret });
+    var escaped = emitBootLoad(c);
+    assert.strictEqual(escaped, null, "authenticated initialization exception escaped the load handler");
+    assert.deepStrictEqual(c.redirects, [], "authenticated initialization failure redirected to login");
+    assert.strictEqual(c.elements.bootGate.style.display, "none", "authenticated recovery left bootGate visible");
+    assert.strictEqual(JSON.parse(c.context.localStorage.getItem("netguard_admin")).token, "workspace-test-token",
+        "authenticated recovery removed or changed the token");
+    assertSafeBootError(c, secret);
+    assert.strictEqual(workspaceRequestCount(c, "/api/summary?"), 1, "authenticated recovery did not continue summary loading");
+    assert.strictEqual(workspaceRequestCount(c, "/api/policy/get?"), 1, "authenticated recovery did not continue policy loading");
+    assert.strictEqual(bootTimeoutDelays(c).indexOf(5000), -1, "authenticated startup did not clear the fallback");
+    c.flushTimeouts();
+    assertInitialWorkspaceRequests(c);
+    assert.deepStrictEqual(c.redirects, [], "deferred authenticated loaders redirected to login");
+}
+
 var TESTS = [
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
@@ -4737,6 +4830,10 @@ var TESTS = [
     { name: "Policy_EditorAndBadgeViewsKeepIndependentDispatch", run: Policy_EditorAndBadgeViewsKeepIndependentDispatch },
     { name: "Policy_DualMonitorPreviewRemainsAvailable", run: Policy_DualMonitorPreviewRemainsAvailable },
     { name: "Workspace_InventoryHasUniqueCardsAndSingletons", run: Workspace_InventoryHasUniqueCardsAndSingletons },
+    { name: "BootGate_UnauthenticatedInitFailureRedirectsOnceWithoutSensitiveLogs", run: BootGate_UnauthenticatedInitFailureRedirectsOnceWithoutSensitiveLogs },
+    { name: "BootGate_FallbackRedirectsOnlyVisibleUnauthenticatedBoot", run: BootGate_FallbackRedirectsOnlyVisibleUnauthenticatedBoot },
+    { name: "BootGate_FallbackPreservesValidTokenWithoutStartingLoaders", run: BootGate_FallbackPreservesValidTokenWithoutStartingLoaders },
+    { name: "BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad", run: BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad },
     { name: "Workspace_LegacyFallbackAndAccessibility", run: Workspace_LegacyFallbackAndAccessibility },
     { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },

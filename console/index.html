@@ -6877,44 +6877,105 @@ table.data tr:hover td { background: #f8fbff; }
     if (route === "fleet") refreshGroups();
     if (route === "settings") refreshAdmins();
   }
+  var _bootFallbackTimer = null;
+  var _bootRedirectStarted = false;
+  var _bootInitStarted = false;
+  function logBootError(stage) {
+    // 只记录固定的内部阶段名；异常原文可能包含 URL、用户信息或凭证，不能写入控制台。
+    try {
+      if (!window.console) return;
+      var message = "NetGuard console initialization failed [" + stage + "]; safe startup recovery applied.";
+      if (window.console.error) window.console.error(message);
+      else if (window.console.log) window.console.log(message);
+    } catch (e) {}
+  }
+  function runBootStep(stage, callback) {
+    try { callback(); return true; }
+    catch (e) { logBootError(stage); return false; }
+  }
+  function clearBootFallback() {
+    if (_bootFallbackTimer === null) return;
+    try { window.clearTimeout(_bootFallbackTimer); } catch (e) { logBootError("fallback-clear"); }
+    _bootFallbackTimer = null;
+  }
+  function armBootFallback() {
+    if (_bootFallbackTimer !== null || _bootRedirectStarted) return;
+    _bootFallbackTimer = window.setTimeout(function () {
+      _bootFallbackTimer = null;
+      var visible = true;
+      try {
+        var boot = document.getElementById("bootGate");
+        visible = !!boot && boot.style.display !== "none";
+      } catch (e) { logBootError("boot-gate-check"); }
+      if (visible) redirectUnauthenticated();
+    }, 5000);
+  }
+  function redirectUnauthenticated() {
+    var a = authInfo();
+    if (a && a.token) return false;             // 兜底绝不清除或登出仍有效的会话
+    if (_bootRedirectStarted) return true;
+    clearBootFallback();
+    _bootRedirectStarted = true;
+    try { location.replace("/login.html"); }
+    catch (e) {
+      _bootRedirectStarted = false;
+      logBootError("login-redirect");
+      try { armBootFallback(); } catch (e2) { logBootError("fallback-arm"); }
+    }
+    return true;
+  }
   function init() {
-    state.nowMs = new Date().getTime();
-    initAccessibleLabels();
-    initTemplateEditor();     // contentEditable 能力检测须先于策略回显
-    initCollapsibleCards();   // v3.0: 卡片折叠(须在业务定时器前完成 DOM 包裹)
-    refreshAdminUI();
+    if (_bootInitStarted || _bootRedirectStarted) return;
+    _bootInitStarted = true;
+    runBootStep("clock", function () { state.nowMs = new Date().getTime(); });
+    runBootStep("accessible-labels", initAccessibleLabels);
+    runBootStep("template-editor", initTemplateEditor);     // contentEditable 能力检测须先于策略回显
+    runBootStep("collapsible-cards", initCollapsibleCards); // v3.0: 卡片折叠(须在业务定时器前完成 DOM 包裹)
+    runBootStep("admin-ui", refreshAdminUI);
     var _a = authInfo();
-    if (_a && _a.token) {
+    if (!_a || !_a.token) {
+      redirectUnauthenticated();
+      return;                                               // 未登录不启动业务 loader 或轮询
+    }
+    clearBootFallback();
+    runBootStep("boot-gate", function () {
       var _boot = document.getElementById("bootGate");
       if (_boot) _boot.style.display = "none";
-      restoreTabFromHash(true);
-      loadData();
-      loadInitialWorkspaceRoute(_activeWorkspaceRoute);
-    } else {
-      location.replace("/login.html");
-    }
+    });
+    runBootStep("workspace-route", function () { restoreTabFromHash(true); });
+    runBootStep("initial-data", loadData);
+    runBootStep("initial-workspace", function () { loadInitialWorkspaceRoute(_activeWorkspaceRoute); });
     state.countdown = 10;   // FIX-B B-8
-    window.setInterval(tick, 1000);
-    window.setInterval(auditTick, 15000);       // FIX-B B-8: 10 秒 -> 15 秒
-    window.setInterval(clientErrTick, 30000);   // FIX-B 2.3: 客户端错误 30 秒
-    // v2.27: 运行日志独立 10 秒轮询(仅页签激活+页面可见), 不与 tick/auditTick/clientErrTick 耦合
-    if ($("logDate") && !$("logDate").value) $("logDate").value = logToday();   // IE8 无 placeholder/date 控件, 预填当天
-    window.setInterval(logTick, LOG_AUTO_MS);
-    // v3.1 Task 14: Watch 只读状态 30 秒轮询(仅部署页签激活+页面可见); 只 GET, 不触发策略下发
-    window.setInterval(function () {
-      try {
-        if (pageHidden()) return;
-        var sec = $("tab-deploy");
-        if (sec && String(sec.className || "").indexOf("active") >= 0) refreshWatchStatus();
-      } catch (e) {}
-    }, 30000);
-    if (document.addEventListener) {
-      document.addEventListener("visibilitychange", logOnShow, false);
-    } else if (document.attachEvent) {
-      document.attachEvent("onmsvisibilitychange", logOnShow);   // IE10 前缀兜底
-    }
+    runBootStep("polling", function () {
+      window.setInterval(tick, 1000);
+      window.setInterval(auditTick, 15000);       // FIX-B B-8: 10 秒 -> 15 秒
+      window.setInterval(clientErrTick, 30000);   // FIX-B 2.3: 客户端错误 30 秒
+    });
+    runBootStep("log-default", function () {
+      // v2.27: 运行日志独立 10 秒轮询(仅页签激活+页面可见), 不与 tick/auditTick/clientErrTick 耦合
+      if ($("logDate") && !$("logDate").value) $("logDate").value = logToday();   // IE8 无 placeholder/date 控件, 预填当天
+      window.setInterval(logTick, LOG_AUTO_MS);
+    });
+    runBootStep("watch-polling", function () {
+      // v3.1 Task 14: Watch 只读状态 30 秒轮询(仅部署页签激活+页面可见); 只 GET, 不触发策略下发
+      window.setInterval(function () {
+        try {
+          if (pageHidden()) return;
+          var sec = $("tab-deploy");
+          if (sec && String(sec.className || "").indexOf("active") >= 0) refreshWatchStatus();
+        } catch (e) {}
+      }, 30000);
+    });
+    runBootStep("visibility-events", function () {
+      if (document.addEventListener) {
+        document.addEventListener("visibilitychange", logOnShow, false);
+      } else if (document.attachEvent) {
+        document.attachEvent("onmsvisibilitychange", logOnShow);   // IE10 前缀兜底
+      }
+    });
   }
 
+  try { armBootFallback(); } catch (e) { logBootError("fallback-arm"); }
   if (window.addEventListener) {
     window.addEventListener("load", init, false);
     window.addEventListener("hashchange", handleWorkspaceHashChange, false);
