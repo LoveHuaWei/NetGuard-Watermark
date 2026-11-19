@@ -89,6 +89,12 @@ internal static class WatermarkRenderingTests
         new TestEntry("Client_JsonAndKvApplySameSmartPolicy", Client_JsonAndKvApplySameSmartPolicy),
         new TestEntry("Client_AdaptiveScopeAndPerfApplyFromJsonAndKv", Client_AdaptiveScopeAndPerfApplyFromJsonAndKv),
         new TestEntry("Client_AdaptivePolicyDrivesScopeGridAndInterval", Client_AdaptivePolicyDrivesScopeGridAndInterval),
+        // 办公优先水印 Task 2 fix round 1: independently filterable adaptive-interval behaviors.
+        new TestEntry("Client_AdaptivePerfSwitchRestoresConfiguredInterval", Client_AdaptivePerfSwitchRestoresConfiguredInterval),
+        new TestEntry("Client_AdaptiveIntervalInvalidAndMissingKeepCurrent", Client_AdaptiveIntervalInvalidAndMissingKeepCurrent),
+        new TestEntry("Client_AdaptiveKvBatchFieldOrderIsIrrelevant", Client_AdaptiveKvBatchFieldOrderIsIrrelevant),
+        new TestEntry("Client_AdaptiveJsonHeartbeatZeroRedraw", Client_AdaptiveJsonHeartbeatZeroRedraw),
+        new TestEntry("Client_AdaptiveIntervalClosedBoundariesApplyFromJsonAndKv", Client_AdaptiveIntervalClosedBoundariesApplyFromJsonAndKv),
         new TestEntry("Client_EmptyOutlineColorResetsAutomaticMode", Client_EmptyOutlineColorResetsAutomaticMode),
         new TestEntry("Client_MalformedFieldsRetainOnlyTheirPreviousValues", Client_MalformedFieldsRetainOnlyTheirPreviousValues),
         new TestEntry("Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState", Client_OutOfRangeAndForbiddenAliasValuesDoNotReplaceValidState),
@@ -3533,10 +3539,11 @@ internal static class WatermarkRenderingTests
     // policy parser. Defaults are Local+Smart, JSON and KV agree, and missing or illegal
     // values preserve the current values independently.
     // 办公优先水印 Task 2: adaptiveIntervalMs (KV adaptive_interval_ms, 2000~60000, 默认 6000)
-    // joins the same parser. A pre-Task-2 client has no mapping for the new key: unknown keys
-    // never mutate state, so present-but-unknown is indistinguishable from absent - the
-    // missing-key assertions below pin exactly the state every old binary computes for the new
-    // policy text (its interval survives untouched) - while this implementation applies it.
+    // joins the same parser; the missing/illegal assertions below document THIS client's
+    // keep-current semantics only. 旧客户端兼容是源码分析 (非执行旧二进制): pre-Task-2
+    // 客户端对新键无映射 —— 未知键不改变状态, 其 smart 档是固定 4000 映射而非可配置值
+    // (0bdce54 WatermarkOverlay.cs AdaptiveSamplingIntervalMs), 新键不影响其 HMAC 验签
+    // (验签覆盖整段 KV 文本, 与业务键无关); 真实旧二进制执行 not_run。
     private static void Client_AdaptiveScopeAndPerfApplyFromJsonAndKv()
     {
         SmartWatermarkClientPolicy fresh = new SmartWatermarkClientPolicy();
@@ -3639,9 +3646,9 @@ internal static class WatermarkRenderingTests
     // watermarkRefreshMs or the content refresh interval, and no policy change replaces the
     // bucket cache or the sampling worker. Perf-only and interval-only JSON heartbeats request
     // NO immediate Policy redraw at all; the KV batch path keeps its existing one-shot redraw.
-    // A pre-Task-2 client has no mapping for the new keys, so for it they are indistinguishable
-    // from absent (unknown keys never mutate state) - the missing-key states below pin exactly
-    // what an old binary computes for every new policy - while this implementation applies them.
+    // The missing-key states below document THIS client's keep-current semantics; the new
+    // fixtures do not execute or emulate a pre-Task-2 binary (旧客户端兼容是源码分析:
+    // 旧二进制无新键映射、smart 档固定 4000, 见 0bdce54; 真实旧二进制 not_run)。
     private static void Client_AdaptivePolicyDrivesScopeGridAndInterval()
     {
         Assert(WatermarkForm.AdaptiveSamplingIntervalMs("fast") == 2000, "fast interval is not 2000");
@@ -3819,8 +3826,8 @@ internal static class WatermarkRenderingTests
             Assert(!Scheduler(form).ConsumeImmediateRedraw(),
                 "an interval-only JSON change requested an immediate Policy redraw");
             // Switching back to smart with no interval field: the last configured value (8000)
-            // becomes the actual interval again - a pre-Task-2 client computes exactly this
-            // state for every new JSON policy (the interval field is unknown to it).
+            // becomes the actual interval again - THIS client's missing-key semantics; it does
+            // not emulate a pre-Task-2 binary (whose smart mapping is a fixed 4000).
             ApplyServerConfigResponse(form, "{\"adaptivePerf\":\"smart\"}");
             Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
                 "JSON adaptivePerf=smart did not set smart grid confirmation");
@@ -3910,6 +3917,288 @@ internal static class WatermarkRenderingTests
                 "a scope heartbeat did not update the applied rev");
             Assert(Scheduler(form).ConsumeImmediateRedraw(),
                 "a scope heartbeat with fresh rev/hash lost the existing Policy redraw");
+        }
+        finally
+        {
+            form.Dispose();
+        }
+    }
+
+    // 办公优先水印 Task 2 fix round 1: the key behaviors of the adaptive interval are split
+    // into independently filterable tests, each with its own RED evidence (see
+    // task-2-report.txt): perf switching keeps and restores the CONFIGURED smart interval,
+    // illegal/missing values keep the current state, one KV batch is field-order independent,
+    // JSON perf-only/interval-only heartbeats request zero redraw, and the 2000/60000 closed
+    // boundaries apply through both transports.
+    private static WatermarkForm NewAdaptiveIntervalForm()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1920, 1080));
+        return CreateComposeForm(OneMonitorTopology(key),
+            new FakeFrameSurfaceFactory(), new FakeLayeredFramePresenter(), true, false);
+    }
+
+    private static void AssertAdaptiveInterval(WatermarkForm form, int smartIntervalMs,
+        int samplingIntervalMs, string label)
+    {
+        Assert((int)GetPrivateField(form, "_adaptiveSmartIntervalMs") == smartIntervalMs,
+            label + ": expected the configured smart interval " + smartIntervalMs);
+        Assert((int)GetPrivateField(form, "_adaptiveSamplingIntervalMs") == samplingIntervalMs,
+            label + ": expected the sampling interval " + samplingIntervalMs);
+    }
+
+    // smart -> fast -> smart -> eco -> smart: fast/eco apply the fixed 2000/10000 actual
+    // intervals while the configured smart value survives, and every switch back to smart
+    // restores the CONFIGURED value (never a static default, never a value derived from the
+    // fast/eco actual interval). watermarkRefreshMs and the content refresh interval never move.
+    private static void Client_AdaptivePerfSwitchRestoresConfiguredInterval()
+    {
+        WatermarkForm form = NewAdaptiveIntervalForm();
+        try
+        {
+            AssertAdaptiveInterval(form, 6000, 6000, "fresh form defaults");
+            int refreshMs = (int)GetPrivateField(form, "_watermarkRefreshMs");
+            int contentInterval = (int)GetPrivateField(Scheduler(form), "_contentIntervalMs");
+
+            // Establish the configured smart value 5000 while smart.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=5000\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "interval-only batch while smart");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the interval-only KV batch lost the existing one-shot redraw");
+
+            // fast: the fixed 2000 applies, the configured 5000 survives.
+            ApplyPolicyKvLines(form, "adaptive_perf=fast\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Fast,
+                "the fast batch did not set fast grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 2000, "fast switch");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the fast KV batch lost the existing one-shot redraw");
+
+            // back to smart: the CONFIGURED 5000 returns (not 6000, not a fast-derived value).
+            ApplyPolicyKvLines(form, "adaptive_perf=smart\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "the smart restore batch did not restore smart grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 5000, "smart restore after fast");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the smart restore KV batch lost the existing one-shot redraw");
+
+            // eco: the fixed 10000 applies, the configured 5000 survives.
+            ApplyPolicyKvLines(form, "adaptive_perf=eco\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "the eco batch did not set eco grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 10000, "eco switch");
+
+            // back to smart again: the configured 5000 returns once more.
+            ApplyPolicyKvLines(form, "adaptive_perf=smart\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "the second smart restore batch did not restore smart grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 5000, "smart restore after eco");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the perf KV batches lost the existing one-shot redraw");
+
+            Assert((int)GetPrivateField(form, "_watermarkRefreshMs") == refreshMs,
+                "a perf switch leaked into watermarkRefreshMs");
+            Assert((int)GetPrivateField(Scheduler(form), "_contentIntervalMs") == contentInterval,
+                "a perf switch leaked into the content refresh interval");
+        }
+        finally
+        {
+            form.Dispose();
+        }
+    }
+
+    // Illegal values (1999/60001/non-number) and missing keys keep the current configured and
+    // actual intervals on both transports (KV batch and JSON heartbeat) while smart.
+    private static void Client_AdaptiveIntervalInvalidAndMissingKeepCurrent()
+    {
+        WatermarkForm form = NewAdaptiveIntervalForm();
+        try
+        {
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=5000\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "interval-only batch while smart");
+
+            // KV illegal values keep both the configured and the actual smart interval.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=1999\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "KV 1999");
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=60001\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "KV 60001");
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=not-a-number\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "KV non-number");
+            // A KV batch without the interval key (unrelated line) keeps the current values.
+            ApplyPolicyKvLines(form, "opacity=200\n");
+            AssertAdaptiveInterval(form, 5000, 5000, "KV missing key");
+
+            // JSON illegal values keep both values (the heartbeat path).
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":1999}");
+            AssertAdaptiveInterval(form, 5000, 5000, "JSON 1999");
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":60001}");
+            AssertAdaptiveInterval(form, 5000, 5000, "JSON 60001");
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":\"bad\"}");
+            AssertAdaptiveInterval(form, 5000, 5000, "JSON non-number");
+            // A JSON heartbeat without the interval field keeps the current values.
+            ApplyServerConfigResponse(form, "{\"adaptivePerf\":\"smart\"}");
+            AssertAdaptiveInterval(form, 5000, 5000, "JSON missing field");
+        }
+        finally
+        {
+            form.Dispose();
+        }
+    }
+
+    // Field order inside one KV batch never changes the outcome: from the same (smart, 8000)
+    // starting state, {perf=fast, interval=5000} in BOTH orders ends at fast with the
+    // configured 5000 and the fixed actual 2000 - the smart actual interval is always the last
+    // CONFIGURED value, never a static default re-read from a perf line.
+    private static void Client_AdaptiveKvBatchFieldOrderIsIrrelevant()
+    {
+        WatermarkForm form = NewAdaptiveIntervalForm();
+        try
+        {
+            // Start from (smart, 8000).
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=8000\n");
+            AssertAdaptiveInterval(form, 8000, 8000, "interval-only batch while smart");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the interval-only KV batch lost the existing one-shot redraw");
+
+            // Perf BEFORE interval.
+            ApplyPolicyKvLines(form, "adaptive_perf=fast\nadaptive_interval_ms=5000\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Fast,
+                "the ordered fast batch did not set fast grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 2000, "ordered fast batch");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the ordered fast batch lost the existing one-shot redraw");
+
+            // Re-establish the same (smart, 8000) starting state.
+            ApplyPolicyKvLines(form, "adaptive_perf=smart\nadaptive_interval_ms=8000\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "the re-establish batch did not restore smart grid confirmation");
+            AssertAdaptiveInterval(form, 8000, 8000, "re-established smart 8000");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the re-establish batch lost the existing one-shot redraw");
+
+            // Interval BEFORE perf: the outcome must be identical to the ordered batch.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=5000\nadaptive_perf=fast\n");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Fast,
+                "the reversed-order fast batch did not set fast grid confirmation");
+            AssertAdaptiveInterval(form, 5000, 2000, "reversed-order fast batch");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the reversed-order fast batch lost the existing one-shot redraw");
+        }
+        finally
+        {
+            form.Dispose();
+        }
+    }
+
+    // JSON perf-only, interval-only and switch-back heartbeats (with fresh production-shape
+    // policyRev/policyHash) apply their fields and update the reporting metadata but request
+    // ZERO immediate Policy redraw; a metadata-only heartbeat is also zero-redraw; a real
+    // render field (scope) in the same heartbeat still rides the existing Policy redraw.
+    // watermarkRefreshMs never moves for any of them.
+    private static void Client_AdaptiveJsonHeartbeatZeroRedraw()
+    {
+        WatermarkForm form = NewAdaptiveIntervalForm();
+        try
+        {
+            int refreshMs = (int)GetPrivateField(form, "_watermarkRefreshMs");
+            int contentInterval = (int)GetPrivateField(Scheduler(form), "_contentIntervalMs");
+
+            // Perf-only production heartbeat: eco applies (fixed 10000), the configured smart
+            // value does not move, the metadata updates, ZERO redraw.
+            ApplyServerConfigResponse(form,
+                "{\"adaptivePerf\":\"eco\",\"policyRev\":4451,\"policyHash\":\"fnv-zr-a\"}");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Eco,
+                "the production perf-only heartbeat did not apply the perf");
+            AssertAdaptiveInterval(form, 6000, 10000, "production perf-only heartbeat");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4451,
+                "the production perf-only heartbeat did not update the applied rev");
+            Assert((string)GetPrivateField(form, "_appliedHash") == "fnv-zr-a",
+                "the production perf-only heartbeat did not update the applied hash");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "the production perf-only heartbeat requested an immediate Policy redraw");
+
+            // Interval-only production heartbeat while eco: the config moves to 7000, the
+            // fixed eco actual interval does not move, ZERO redraw.
+            ApplyServerConfigResponse(form,
+                "{\"adaptiveIntervalMs\":7000,\"policyRev\":4452,\"policyHash\":\"fnv-zr-b\"}");
+            AssertAdaptiveInterval(form, 7000, 10000, "production interval-only heartbeat");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4452,
+                "the production interval-only heartbeat did not update the applied rev");
+            Assert((string)GetPrivateField(form, "_appliedHash") == "fnv-zr-b",
+                "the production interval-only heartbeat did not update the applied hash");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "the production interval-only heartbeat requested an immediate Policy redraw");
+
+            // Switch back to smart with NO interval field: the configured 7000 returns as the
+            // actual interval, ZERO redraw.
+            ApplyServerConfigResponse(form,
+                "{\"adaptivePerf\":\"smart\",\"policyRev\":4453,\"policyHash\":\"fnv-zr-c\"}");
+            Assert(Buckets(form).GridConfirmation == GridConfirmationMode.Smart,
+                "the JSON smart switch-back did not restore smart grid confirmation");
+            AssertAdaptiveInterval(form, 7000, 7000, "production smart switch-back heartbeat");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "the production smart switch-back heartbeat requested an immediate Policy redraw");
+
+            // Metadata-only heartbeat: the reporting values update, ZERO redraw.
+            ApplyServerConfigResponse(form, "{\"policyRev\":4454,\"policyHash\":\"fnv-zr-d\"}");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4454,
+                "the metadata-only heartbeat did not update the applied rev");
+            Assert((string)GetPrivateField(form, "_appliedHash") == "fnv-zr-d",
+                "the metadata-only heartbeat did not update the applied hash");
+            Assert(!Scheduler(form).ConsumeImmediateRedraw(),
+                "the metadata-only heartbeat requested an immediate Policy redraw");
+
+            // A real render field (scope) in the same heartbeat still rides the Policy redraw.
+            ApplyServerConfigResponse(form,
+                "{\"adaptiveScope\":\"global\",\"policyRev\":4455,\"policyHash\":\"fnv-zr-e\"}");
+            Assert(Buckets(form).Scope == AdaptiveScope.Global,
+                "the scope heartbeat did not apply the scope");
+            Assert((int)GetPrivateField(form, "_appliedRev") == 4455,
+                "the scope heartbeat did not update the applied rev");
+            Assert(Scheduler(form).ConsumeImmediateRedraw(),
+                "the scope heartbeat lost the existing Policy redraw");
+
+            Assert((int)GetPrivateField(form, "_watermarkRefreshMs") == refreshMs,
+                "a JSON adaptive heartbeat leaked into watermarkRefreshMs");
+            Assert((int)GetPrivateField(Scheduler(form), "_contentIntervalMs") == contentInterval,
+                "a JSON adaptive heartbeat leaked into the content refresh interval");
+        }
+        finally
+        {
+            form.Dispose();
+        }
+    }
+
+    // Closed boundaries: 2000 and 60000 APPLY through both transports (configured AND actual
+    // smart interval), and the just-below/just-above values 1999/60001 are rejected so the
+    // just-established endpoint is retained (2000 stays 2000, 60000 stays 60000).
+    private static void Client_AdaptiveIntervalClosedBoundariesApplyFromJsonAndKv()
+    {
+        WatermarkForm form = NewAdaptiveIntervalForm();
+        try
+        {
+            // KV lower boundary: 2000 applies.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=2000\n");
+            AssertAdaptiveInterval(form, 2000, 2000, "KV 2000 closed boundary");
+            // 1999 just below: the just-established endpoint 2000 is retained.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=1999\n");
+            AssertAdaptiveInterval(form, 2000, 2000, "KV 1999 keeps the 2000 endpoint");
+            // KV upper boundary: 60000 applies.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=60000\n");
+            AssertAdaptiveInterval(form, 60000, 60000, "KV 60000 closed boundary");
+            // 60001 just above: the just-established endpoint 60000 is retained.
+            ApplyPolicyKvLines(form, "adaptive_interval_ms=60001\n");
+            AssertAdaptiveInterval(form, 60000, 60000, "KV 60001 keeps the 60000 endpoint");
+
+            // JSON lower boundary: 2000 applies, 1999 is rejected.
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":2000}");
+            AssertAdaptiveInterval(form, 2000, 2000, "JSON 2000 closed boundary");
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":1999}");
+            AssertAdaptiveInterval(form, 2000, 2000, "JSON 1999 keeps the 2000 endpoint");
+            // JSON upper boundary: 60000 applies, 60001 is rejected.
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":60000}");
+            AssertAdaptiveInterval(form, 60000, 60000, "JSON 60000 closed boundary");
+            ApplyServerConfigResponse(form, "{\"adaptiveIntervalMs\":60001}");
+            AssertAdaptiveInterval(form, 60000, 60000, "JSON 60001 keeps the 60000 endpoint");
         }
         finally
         {
