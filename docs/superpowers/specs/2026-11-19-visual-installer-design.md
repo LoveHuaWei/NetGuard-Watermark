@@ -24,23 +24,24 @@
 - 安装目录：只读路径框、浏览按钮、恢复默认按钮。默认管理员 `%ALLUSERSPROFILE%\NetGuardWatermark`，用户模式 `%LOCALAPPDATA%\NetGuardWatermark`。
 - 证据位置说明：随模式切换显示真实路径。管理员明确“机器保管库，SYSTEM+Administrators”；用户模式明确“当前用户暂存，加密但用户可删除”。
 - 安装/取消按钮、只读进度日志、完成后的打开目录按钮。安装进行中禁止重复启动；取消只关闭安装器，不强杀已启动的系统服务或留下半套回滚状态。
-- 保留右键“以其他用户身份运行”的使用方式。安装器自身不强制 manifest 提权，继续复用 install.cmd 的现有提升/runas 流程，避免多次 UAC。
+- 保留右键“以其他用户身份运行”的使用方式。安装器自身不强制 manifest 提权。需要管理员安装且当前未提权时，GUI 通过 `runas` 重启自身一次，由提升后的实例启动 `install.cmd /silent /elevated`；不再依赖 install.cmd 的交互提权循环，避免多次 UAC。UAC 取消只显示取消，不自动改报用户模式成功。
 
 ## 4. 目录传递与校验
 
-新增 `NG_INSTALL_DEST` 环境变量作为 GUI 到 install.cmd 的目录通道。GUI 使用 `ProcessStartInfo.EnvironmentVariables` 直接设置该值，避免把目录拼进 shell 命令。
+新增 `NG_INSTALL_DEST` 环境变量作为 GUI 到 install.cmd 的目录通道。未提权的 GUI 不直接把该变量交给 UAC 后的进程，因为环境不会跨提升继承：管理员模式下，GUI 重启自身时仅把安装目录作为带引号的自身参数传递，提升后的实例再通过 `ProcessStartInfo.EnvironmentVariables` 注入 `NG_INSTALL_DEST`。用户模式则直接注入。目录不进入设备凭据、日志环境转储或公共配置。
 
 install.cmd 在 `/dest` 未提供时读取 `NG_INSTALL_DEST`；显式 `/dest` 优先。现有 `/dest` 行为保持兼容。批处理对两种来源使用同一校验：
 
 - 仅接受本地盘符绝对目录，拒绝相对路径、UNC、根目录、空值、换行及设备路径。
-- 目录允许空格、括号和中英文，不能使用短路径替代。
+- 目录允许空格、括号和中英文，不能使用短路径替代；因 install.cmd 使用延迟展开，`!` 与 `^` 在 GUI 和批处理双侧显式拒绝并在文档说明。
 - 安装目录与现有证据目录继续分离，不能通过环境变量间接指定 Vault/Staging。
 
 安装器在启动前做相同预检，但最终权限、写测试、ACL、迁移和回滚仍以 install.cmd 为准。
 
 ## 5. 进程、日志与错误处理
 
-- GUI 启动 `cmd.exe` 执行现有批处理，管理员/用户模式参数与当前脚本一致；使用静默退出语义避免后台等待输入。
+- GUI 启动 `cmd.exe` 执行现有批处理，管理员/用户模式参数与当前脚本一致；使用静默退出语义避免后台等待输入，并设置 `NG_INSTALL_UI=1` 保持当前安装后启动行为。
+- 用户模式先检查 HKLM InstallMode/Installed；已存在管理员安装时明确阻止并提示改用管理员模式。安装成功必须同时满足退出码 0 和日志 `[RESULT] SUCCESS rc=0`，不得把 ALREADY_ADMIN 的退出码 0 误报为成功。
 - 安装器读取既有 `%TEMP%\NetGuard_install.log` 和退出码，展示阶段与失败原因。不得记录或展示 `NG_WATCH_DEVICE_SECRET`、设备凭据、注册表 secret 或完整环境变量。
 - 安装器不把设备 secret 写入自身配置、日志、命令行或公共包。
 - 批处理失败时保留其现有回滚结果，GUI 只呈现失败，不擅自二次回滚或删除目录。
