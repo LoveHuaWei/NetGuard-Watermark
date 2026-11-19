@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -140,6 +141,21 @@ internal static class KylinClientTests
         throw new Exception(message + " No exception was thrown.");
     }
 
+    private static byte[] ReadBytesThrough(FileStream stream)
+    {
+        stream.Position = 0;
+        byte[] bytes = new byte[stream.Length];
+        int read = 0;
+        while (read < bytes.Length)
+        {
+            int chunk = stream.Read(bytes, read, bytes.Length - read);
+            if (chunk <= 0) break;
+            read += chunk;
+        }
+        Expect(read == bytes.Length, "the held file stream could not be read fully");
+        return bytes;
+    }
+
     private static bool SameBytes(byte[] left, byte[] right)
     {
         if (left == null || right == null || left.Length != right.Length) return false;
@@ -179,6 +195,7 @@ internal static class KylinClientTests
 
     private sealed class FakeLoginSessionSource : ILoginSessionSource
     {
+        private readonly object _gate = new object();
         private readonly Queue<KylinLoginSession> _reads = new Queue<KylinLoginSession>();
         internal int ReadCount;
 
@@ -189,13 +206,17 @@ internal static class KylinClientTests
 
         public KylinLoginSession ReadActiveSession()
         {
-            ReadCount++;
-            return _reads.Count == 0 ? null : _reads.Dequeue();
+            lock (_gate)
+            {
+                ReadCount++;
+                return _reads.Count == 0 ? null : _reads.Dequeue();
+            }
         }
     }
 
     private sealed class FakeLogindProcess : ILogindProcessRunner
     {
+        private readonly object _gate = new object();
         private readonly Queue<LogindProcessResult> _results = new Queue<LogindProcessResult>();
         internal readonly List<string> Commands = new List<string>();
 
@@ -206,14 +227,18 @@ internal static class KylinClientTests
 
         public LogindProcessResult Run(string fileName, IList<string> arguments, int timeoutMs)
         {
-            Commands.Add(fileName + " " + string.Join(" ", arguments));
-            if (_results.Count == 0) throw new IOException("no scripted loginctl result");
-            return _results.Dequeue();
+            lock (_gate)
+            {
+                Commands.Add(fileName + " " + string.Join(" ", arguments));
+                if (_results.Count == 0) throw new IOException("no scripted loginctl result");
+                return _results.Dequeue();
+            }
         }
     }
 
     private sealed class FakeLoginUidReader : ILoginUidReader
     {
+        private readonly object _gate = new object();
         private readonly Queue<uint> _values = new Queue<uint>();
         internal readonly List<int> ProcessIds = new List<int>();
         internal bool Success = true;
@@ -225,14 +250,18 @@ internal static class KylinClientTests
 
         public bool TryReadLoginUid(int processId, out uint loginUid)
         {
-            ProcessIds.Add(processId);
-            loginUid = _values.Count == 0 ? 0 : _values.Dequeue();
-            return Success;
+            lock (_gate)
+            {
+                ProcessIds.Add(processId);
+                loginUid = _values.Count == 0 ? 0 : _values.Dequeue();
+                return Success;
+            }
         }
     }
 
     private sealed class MemoryIdentityStore : IKylinIdentityStore
     {
+        private readonly object _gate = new object();
         private KylinIdentity _record;
         internal int SaveCount;
 
@@ -241,12 +270,15 @@ internal static class KylinClientTests
             _record = record == null ? null : record.Clone();
         }
 
-        public KylinIdentity Load() { return _record == null ? null : _record.Clone(); }
+        public KylinIdentity Load() { lock (_gate) { return _record == null ? null : _record.Clone(); } }
 
         public void Save(KylinIdentity identity)
         {
-            SaveCount++;
-            _record = identity.Clone();
+            lock (_gate)
+            {
+                SaveCount++;
+                _record = identity.Clone();
+            }
         }
     }
 
@@ -263,6 +295,7 @@ internal static class KylinClientTests
 
     private sealed class ScriptedWatchTransport : IWatchV1Transport
     {
+        private readonly object _gate = new object();
         private readonly List<WatchV1TransportCallback> _callbacks = new List<WatchV1TransportCallback>();
         private readonly HashSet<int> _active = new HashSet<int>();
         internal readonly List<WatchV1TransportCall> Calls = new List<WatchV1TransportCall>();
@@ -277,44 +310,77 @@ internal static class KylinClientTests
 
         public WatchV1Correlation Correlation { get; private set; }
         public WatchV1TimeRecovery Time { get { return null; } }
-        public int ActiveCount { get { return _active.Count; } }
+        public int ActiveCount { get { lock (_gate) { return _active.Count; } } }
 
         public WatchV1Attempt Begin(WatchV1TransportCall call, WatchV1TransportCallback onCompleted)
         {
-            int index = Calls.Count;
-            Calls.Add(call);
-            _callbacks.Add(onCompleted);
-            WatchV1Attempt attempt = Correlation.Begin(call.IdentityGeneration);
-            Attempts.Add(attempt);
-            _active.Add(index);
-            MaxActive = Math.Max(MaxActive, _active.Count);
-            return attempt;
+            lock (_gate)
+            {
+                int index = Calls.Count;
+                Calls.Add(call);
+                _callbacks.Add(onCompleted);
+                WatchV1Attempt attempt = Correlation.Begin(call.IdentityGeneration);
+                Attempts.Add(attempt);
+                _active.Add(index);
+                MaxActive = Math.Max(MaxActive, _active.Count);
+                return attempt;
+            }
         }
 
         public void AbortCurrent()
         {
-            AbortCount++;
-            if (Calls.Count != 0) _active.Remove(Calls.Count - 1);
+            lock (_gate)
+            {
+                AbortCount++;
+                if (Calls.Count != 0) _active.Remove(Calls.Count - 1);
+            }
         }
 
         internal void Fire(int index, WatchV1CompletionKind kind, WatchV1ValidatedResponse response = null)
         {
-            _active.Remove(index);
+            WatchV1TransportCallback callback;
+            WatchV1Attempt attempt;
+            lock (_gate)
+            {
+                _active.Remove(index);
+                callback = _callbacks[index];
+                attempt = Attempts[index];
+            }
             WatchV1AttemptCompletion completion = new WatchV1AttemptCompletion(
                 kind != WatchV1CompletionKind.Timeout && kind != WatchV1CompletionKind.Aborted
-                    && Correlation.IsCurrent(Attempts[index].Id, Attempts[index].Nonce),
-                Attempts[index], kind, response == null ? -1 : response.Status, null, response, null);
-            _callbacks[index](completion);
+                    && Correlation.IsCurrent(attempt.Id, attempt.Nonce),
+                attempt, kind, response == null ? -1 : response.Status, null, response, null);
+            callback(completion);
+        }
+
+        /// <summary>
+        /// Delivers a completion for a still-tracked operation with IsCurrent == false,
+        /// mirroring the shared transport's total-timeout versus late-response race.
+        /// </summary>
+        internal void FireNotCurrent(int index, WatchV1CompletionKind kind, WatchV1ValidatedResponse response = null)
+        {
+            WatchV1TransportCallback callback;
+            WatchV1Attempt attempt;
+            lock (_gate)
+            {
+                _active.Remove(index);
+                callback = _callbacks[index];
+                attempt = Attempts[index];
+            }
+            WatchV1AttemptCompletion completion = new WatchV1AttemptCompletion(
+                false, attempt, kind, response == null ? -1 : response.Status, null, response, null);
+            callback(completion);
         }
     }
 
     private sealed class ScriptedWatchTransportFactory : IKylinWatchTransportFactory
     {
         internal readonly ScriptedWatchTransport Transport = new ScriptedWatchTransport();
-        internal int CreateCount;
+        private int _createCount;
+        internal int CreateCount { get { return _createCount; } }
         public IWatchV1Transport Create(KylinCredential credential)
         {
-            CreateCount++;
+            System.Threading.Interlocked.Increment(ref _createCount);
             return Transport;
         }
     }
@@ -426,10 +492,12 @@ internal static class KylinClientTests
     }
 
     private static KylinWatchClient WatchClient(KylinPolicyStore store, ILoginSessionSource source,
-        IKylinIdentityStore identities, IKylinWatchTransportFactory transports)
+        IKylinIdentityStore identities, IKylinWatchTransportFactory transports,
+        KylinPolicyGenerationStore generations = null)
     {
         return new KylinWatchClient(store, new KylinIdentityTracker(source, identities),
-            "http://kylin.test", "pc-001", transports);
+            "http://kylin.test", "pc-001", transports, null,
+            generations ?? new KylinPolicyGenerationStore(store, new FakePosixPermissions()));
     }
 
     private static void SaveCanonicalTuple(KylinPolicyStore store)
@@ -438,6 +506,27 @@ internal static class KylinClientTests
             "effective_policy_id=pol-default-01\n" +
             "effective_rev=41\n" +
             "effective_hash=sha256:" + new string('a', 64) + "\n");
+    }
+
+    private static WatchV1Tuple CanonicalTuple()
+    {
+        return new WatchV1Tuple
+        {
+            PolicyId = "pol-default-01",
+            EffectiveRev = 41,
+            EffectiveHash = "sha256:" + new string('a', 64)
+        };
+    }
+
+    private static void ExpectTuple(WatchV1Tuple actual, WatchV1Tuple expected, string context)
+    {
+        if (actual == null) { throw new Exception(context + ": the applied tuple was null"); }
+        Expect(string.Equals(actual.PolicyId, expected.PolicyId, StringComparison.Ordinal),
+            context + ": PolicyId was '" + actual.PolicyId + "' instead of '" + expected.PolicyId + "'");
+        Expect(actual.EffectiveRev == expected.EffectiveRev,
+            context + ": EffectiveRev was " + actual.EffectiveRev + " instead of " + expected.EffectiveRev);
+        Expect(string.Equals(actual.EffectiveHash, expected.EffectiveHash, StringComparison.Ordinal),
+            context + ": EffectiveHash was '" + actual.EffectiveHash + "' instead of '" + expected.EffectiveHash + "'");
     }
 
     private static string Hex(byte[] bytes)
@@ -872,41 +961,60 @@ internal static class KylinClientTests
             "a proved empty logind session set did not produce the resolved no-active-user identity");
         Expect(store.SaveCount == 2, "the proved no-active-user transition was not persisted once");
 
-        List<ILoginSessionSource> failures = new List<ILoginSessionSource>();
-        failures.Add(new LogindSessionSource(
+        // Each unresolved sub-case gets its own factory so the direct source check
+        // and the tracker check each consume fresh, unexhausted fakes.
+        List<Func<LogindSessionSource>> failures = new List<Func<LogindSessionSource>>();
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(new LogindProcessResult { TimedOut = true, ExitCode = -1, StandardOutput = "" }),
             new FakeLoginUidReader(1001)));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(new LogindProcessResult { ExitCode = 1, StandardOutput = "" }),
             new FakeLoginUidReader(1001)));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("malformed\n")), new FakeLoginUidReader(1001)));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
                 LogindOutput("Name=alice\nState=active\nLeader=4321\n")),
             new FakeLoginUidReader(1001)));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
                 new LogindProcessResult { ExitCode = 1, StandardOutput = "" }),
             new FakeLoginUidReader(1001)));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
                 LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\n")),
             new FakeLoginUidReader(1001) { Success = false }));
-        failures.Add(new LogindSessionSource(
+        failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
                 LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\n")),
             new FakeLoginUidReader(uint.MaxValue)));
 
         for (int i = 0; i < failures.Count; i++)
         {
-            Expect(failures[i].ReadActiveSession() == null,
-                "a timeout, missing field, enumeration failure, show failure, or loginuid failure was resolved");
-            MemoryIdentityStore persisted = new MemoryIdentityStore(NoActiveIdentity(7));
-            KylinIdentity after = new KylinIdentityTracker(failures[i], persisted)
-                .ReadCurrent("PC-001", "pc-001", true);
-            Expect(!after.Resolved && after.IdentityGeneration == 7 && persisted.SaveCount == 0,
-                "a logind failure advanced or persisted the generation at failure index " + i);
+            Expect(failures[i]().ReadActiveSession() == null,
+                "a timeout, missing field, enumeration failure, show failure, or loginuid failure was resolved at index " + i);
+        }
+
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore policies = new KylinPolicyStore(new FakePosixPermissions());
+            KylinIdentityFileStore durable = new KylinIdentityFileStore(policies, new FakePosixPermissions());
+            KylinIdentityTracker established = new KylinIdentityTracker(
+                new FakeLoginSessionSource(LoginSession("7", 1000, 1001)), durable);
+            Expect(established.ReadCurrent("PC-001", "pc-001", true).IdentityGeneration == 1,
+                "the durable identity record was not established before the failure matrix");
+
+            for (int i = 0; i < failures.Count; i++)
+            {
+                byte[] before = File.ReadAllBytes(durable.IdentityPath);
+                KylinIdentity after = new KylinIdentityTracker(failures[i](), durable)
+                    .ReadCurrent("PC-001", "pc-001", true);
+                Expect(!after.Resolved && after.IdentityGeneration == 1 && after.Username == "alice"
+                    && after.LoginSessionId == "7" && after.LoginUid == 1001,
+                    "a logind failure advanced, replaced or fabricated the persisted identity at index " + i);
+                Expect(SameBytes(File.ReadAllBytes(durable.IdentityPath), before),
+                    "a logind failure at index " + i + " rewrote the durable identity record bytes");
+            }
         }
 
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -1069,6 +1177,10 @@ internal static class KylinClientTests
             KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
+            // The durable cache's owning generation must match NoActiveIdentity(7),
+            // otherwise the first BeginWatch would (correctly) reset the tuple.
+            KylinPolicyGenerationStore canonicalGenerations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            canonicalGenerations.Save(7);
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeApmWire wire = new FakeApmWire();
             FixedWatchWallClock wall = new FixedWatchWallClock
@@ -1083,7 +1195,7 @@ internal static class KylinClientTests
                 new WatchV1ProcessIdentity("000102030405060708090a0b0c0d0e0f"), new ZeroWatchUptimeClock());
             CapturingApmFactory transports = new CapturingApmFactory(apm);
             KylinWatchClient client = WatchClient(store,
-                new FakeLoginSessionSource(KylinLoginSession.NoActiveSession), identities, transports);
+                new FakeLoginSessionSource(KylinLoginSession.NoActiveSession), identities, transports, canonicalGenerations);
             KylinWatchStartResult started = client.BeginWatch();
             Expect(started.Status == KylinWatchStartStatus.Started && wire.Requests.Count == 1,
                 "the production APM path did not issue exactly one fake-wire Watch request");
@@ -1128,22 +1240,35 @@ internal static class KylinClientTests
             KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
             SaveWatchTestCredential(store);
             SaveCanonicalTuple(store);
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            generations.Save(7);
+            byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
             MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
             FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
                 KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
             ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
             ScriptedWatchTransport transport = transports.Transport;
-            KylinWatchClient client = WatchClient(store, source, identities, transports);
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
 
             Expect(client.BeginWatch().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 1,
                 "the first retry fixture request did not start");
+            Expect(transport.Calls[0].IdentityGeneration == 7,
+                "the first request did not carry the persisted identity generation");
+            ExpectTuple(transport.Calls[0].AppliedTuple, CanonicalTuple(), "the first request tuple");
             Expect(client.Retry().Status == KylinWatchStartStatus.AlreadyInFlight && transport.Calls.Count == 1,
                 "retry opened an overlapping request");
             transport.Fire(0, WatchV1CompletionKind.Timeout);
             Expect(!client.InFlight && transport.Calls.Count == 1,
                 "timeout completion opened an implicit overlapping retry");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "the timeout completion changed the durable policy bytes");
+            Expect(identities.SaveCount == 0, "the timeout completion persisted an identity change");
+
             Expect(client.Retry().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 2,
                 "retry after timeout did not start exactly one replacement");
+            Expect(transport.Calls[1].IdentityGeneration == 7,
+                "retry after timeout changed the identity generation");
+            ExpectTuple(transport.Calls[1].AppliedTuple, CanonicalTuple(), "the retry-after-timeout tuple");
 
             WatchV1ValidatedResponse stale = new WatchV1ValidatedResponse
             {
@@ -1158,27 +1283,496 @@ internal static class KylinClientTests
             };
             transport.Fire(0, WatchV1CompletionKind.ValidResponse, stale);
             Expect(client.InFlight && transport.Calls.Count == 2 && identities.SaveCount == 0
-                && store.LoadPolicy().Contains("effective_rev=41"),
-                "an old completion opened a request, advanced identity, or changed current policy");
+                && SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "an old completion opened a request, advanced identity, or changed current policy bytes");
 
             client.Abort();
             Expect(!client.InFlight && transport.AbortCount == 1 && transport.Calls.Count == 2,
                 "abort did not retire the current operation");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "abort changed the durable policy bytes");
             Expect(client.Retry().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 3,
                 "retry after abort did not start exactly one replacement");
+            Expect(transport.Calls[2].IdentityGeneration == 7,
+                "retry after abort changed the identity generation");
+            ExpectTuple(transport.Calls[2].AppliedTuple, CanonicalTuple(), "the retry-after-abort tuple");
             transport.Fire(1, WatchV1CompletionKind.Aborted);
-            Expect(client.InFlight && transport.Calls.Count == 3,
-                "an aborted old callback retired or replaced the current request");
+            Expect(client.InFlight && transport.Calls.Count == 3
+                && SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "an aborted old callback retired or replaced the current request, or changed policy bytes");
             transport.Fire(2, WatchV1CompletionKind.Timeout);
-            Expect(!client.InFlight && transport.Calls.Count == 3,
-                "the current timeout did not leave exactly zero requests before retry");
+            Expect(!client.InFlight && transport.Calls.Count == 3
+                && SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "the current timeout did not leave exactly zero requests before retry, or changed policy bytes");
             Expect(client.Retry().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 4,
                 "the final bounded retry did not start one request");
+            Expect(transport.Calls[3].IdentityGeneration == 7,
+                "the final retry changed the identity generation");
+            ExpectTuple(transport.Calls[3].AppliedTuple, CanonicalTuple(), "the final retry tuple");
             Expect(transport.MaxActive == 1 && transport.ActiveCount == 1,
                 "retry/timeout/abort allowed more than one fake transport request in flight");
             Expect(identities.SaveCount == 0 && source.ReadCount == 4,
                 "callbacks or suppressed retries unexpectedly resolved or advanced identity");
+            Expect(generations.Load() == 7,
+                "a stale, timeout or abort stage moved the durable policy generation binding");
             client.Abort();
+        }
+    }
+
+    private static void Kylin_PolicyGenerationStoreStrictLoadAndAtomicSave()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            FakePosixPermissions permissions = new FakePosixPermissions();
+            KylinPolicyStore store = new KylinPolicyStore(permissions);
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, permissions);
+            Directory.CreateDirectory(store.MachineDataRoot);
+
+            string[] invalid = new string[]
+            {
+                "",
+                "not-json",
+                "7",
+                "{\"identityGeneration\":\"7\"}",
+                "{\"identityGeneration\":-1}",
+                "{\"identityGeneration\":7.5}",
+                "{\"identityGeneration\":7,\"identityGeneration\":8}",
+                "{\"identityGeneration\":7,\"extra\":1}",
+                "{\"generation\":7}",
+                "[7]",
+                "null"
+            };
+            for (int i = 0; i < invalid.Length; i++)
+            {
+                File.WriteAllText(generations.GenerationPath, invalid[i], Encoding.UTF8);
+                Expect(generations.Load() == 0,
+                    "an invalid policy-generation marker was trusted at fixture index " + i);
+            }
+            File.WriteAllBytes(generations.GenerationPath, new byte[257]);
+            Expect(generations.Load() == 0, "an oversized policy-generation marker was trusted");
+            File.WriteAllBytes(generations.GenerationPath, new byte[] { 0xff, 0xfe, 0x7b });
+            Expect(generations.Load() == 0, "invalid UTF-8 in the policy-generation marker was trusted");
+
+            ExpectThrows<ArgumentOutOfRangeException>(() => generations.Save(-1),
+                "a negative policy-generation marker was accepted");
+            generations.Save(12);
+            Expect(generations.Load() == 12, "a valid policy-generation marker did not round trip");
+            Expect(File.ReadAllText(generations.GenerationPath, Encoding.UTF8) == "{\"identityGeneration\":12}",
+                "the policy-generation marker did not persist the exact single-record bytes");
+            ExpectNoTemporaryFiles(store.MachineDataRoot);
+            bool modeRequested = false;
+            for (int i = 0; i < permissions.Requests.Count; i++)
+                if (permissions.Requests[i].Path == generations.GenerationPath
+                    && permissions.Requests[i].Mode == KylinPolicyStore.CredentialMode)
+                    modeRequested = true;
+            Expect(modeRequested, "the published policy-generation marker did not request 0600");
+
+            generations.Save(KylinPolicyGenerationStore.Unowned);
+            Expect(generations.Load() == 0, "the unowned marker value did not load back as 0");
+            Expect(File.Exists(generations.GenerationPath),
+                "the unowned marker value was persisted by deleting the record");
+        }
+    }
+
+    private static void Kylin_WatchStaleNotCurrentCompletionNeverPersists()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            SaveCanonicalTuple(store);
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            generations.Save(7);
+            byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            ScriptedWatchTransport transport = transports.Transport;
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            int callbacks = 0;
+            Expect(client.BeginWatch(completion => { lock (transport) { callbacks++; } }).Status
+                == KylinWatchStartStatus.Started && transport.Calls.Count == 1,
+                "the stale-completion fixture request did not start");
+            Expect(transport.Calls[0].IdentityGeneration == 7 && client.InFlight,
+                "the fixture did not begin a tracked request for the current identity");
+
+            // The shared transport's total-timeout raced a late signed 200: the
+            // response wins the terminal CAS and is delivered with IsCurrent == false
+            // while the operation is still tracked.
+            WatchV1ValidatedResponse late = new WatchV1ValidatedResponse
+            {
+                Status = 200,
+                Tuple = new WatchV1Tuple
+                {
+                    PolicyId = "pol-late-after-timeout",
+                    EffectiveRev = 77,
+                    EffectiveHash = "sha256:" + new string('d', 64)
+                },
+                Kv = "template={username}\neffective_policy_id=pol-late-after-timeout\n"
+                    + "effective_rev=77\neffective_hash=sha256:" + new string('d', 64) + "\n"
+            };
+            transport.FireNotCurrent(0, WatchV1CompletionKind.ValidResponse, late);
+            Expect(!client.InFlight, "a tracked-but-not-current completion did not retire the operation");
+            Expect(callbacks == 1, "a tracked-but-not-current completion skipped its callback");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "a tracked-but-not-current signed 200 changed the durable policy bytes");
+            Expect(generations.Load() == 7 && identities.SaveCount == 0,
+                "a tracked-but-not-current signed 200 moved the generation binding or identity");
+
+            Expect(client.Retry(completion => { lock (transport) { callbacks++; } }).Status
+                == KylinWatchStartStatus.Started && transport.Calls.Count == 2,
+                "retry after the stale completion did not start exactly one request");
+            Expect(transport.Calls[1].IdentityGeneration == 7,
+                "retry after the stale completion changed the identity generation");
+            ExpectTuple(transport.Calls[1].AppliedTuple, CanonicalTuple(),
+                "the tuple after a stale completion");
+
+            // A stale device_revoked must not write the SafeBaseline either.
+            WatchV1ValidatedResponse revoked = new WatchV1ValidatedResponse { Status = 401, ErrorCode = "device_revoked" };
+            transport.FireNotCurrent(1, WatchV1CompletionKind.ValidResponse, revoked);
+            Expect(!client.InFlight && callbacks == 2,
+                "a tracked-but-not-current device_revoked did not retire the operation with its callback");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), canonicalBytes),
+                "a tracked-but-not-current device_revoked wrote the SafeBaseline");
+            Expect(generations.Load() == 7,
+                "a tracked-but-not-current device_revoked moved the generation binding");
+
+            Expect(client.Retry().Status == KylinWatchStartStatus.Started && transport.Calls.Count == 3,
+                "retry after the stale device_revoked did not start exactly one request");
+            Expect(transport.Calls[2].IdentityGeneration == 7,
+                "retry after the stale device_revoked changed the identity generation");
+            ExpectTuple(transport.Calls[2].AppliedTuple, CanonicalTuple(),
+                "the tuple after a stale device_revoked");
+            client.Abort();
+        }
+    }
+
+    private static void Kylin_WatchRestartIdentityChangeResetsPolicyCache()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+
+            // Process 1 (alice): watch, then a signed 200 persists her policy at generation 1.
+            FakeLoginSessionSource aliceSource = new FakeLoginSessionSource(LoginSession("7", 1000, 1001, "alice"));
+            ScriptedWatchTransportFactory aliceTransports = new ScriptedWatchTransportFactory();
+            KylinWatchClient aliceClient = WatchClient(store, aliceSource,
+                new KylinIdentityFileStore(store, new FakePosixPermissions()), aliceTransports, generations);
+            Expect(aliceClient.BeginWatch().Status == KylinWatchStartStatus.Started,
+                "the alice fixture request did not start");
+            Expect(aliceTransports.Transport.Calls[0].IdentityGeneration == 1
+                && aliceTransports.Transport.Calls[0].AppliedTuple.PolicyId.Length == 0,
+                "the first alice request did not use generation 1 with the empty tuple");
+            WatchV1ValidatedResponse alicePolicy = new WatchV1ValidatedResponse
+            {
+                Status = 200,
+                Tuple = new WatchV1Tuple
+                {
+                    PolicyId = "pol-alice-01",
+                    EffectiveRev = 5,
+                    EffectiveHash = "sha256:" + new string('c', 64)
+                },
+                Kv = "template={username:alice}\neffective_policy_id=pol-alice-01\n"
+                    + "effective_rev=5\neffective_hash=sha256:" + new string('c', 64) + "\n"
+            };
+            aliceTransports.Transport.Fire(0, WatchV1CompletionKind.ValidResponse, alicePolicy);
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), Encoding.UTF8.GetBytes(alicePolicy.Kv)),
+                "the signed 200 for alice did not persist her policy bytes");
+            Expect(generations.Load() == 1 && !aliceClient.InFlight,
+                "the signed 200 for alice did not bind her policy to generation 1");
+            KylinIdentity persistedAlice = new KylinIdentityFileStore(store, new FakePosixPermissions()).Load();
+            Expect(persistedAlice.IdentityGeneration == 1 && persistedAlice.Username == "alice",
+                "the alice identity record was not durable");
+
+            // Process 2 (bob) over the same real identity/policy/generation stores.
+            FakeLoginSessionSource bobSource = new FakeLoginSessionSource(LoginSession("8", 1001, 1002, "bob"));
+            ScriptedWatchTransportFactory bobTransports = new ScriptedWatchTransportFactory();
+            KylinWatchClient bobClient = WatchClient(store, bobSource,
+                new KylinIdentityFileStore(store, new FakePosixPermissions()), bobTransports, generations);
+            Expect(bobClient.BeginWatch().Status == KylinWatchStartStatus.Started,
+                "the bob fixture request did not start");
+            // Before any server response: alice's policy must be gone.
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath),
+                Encoding.UTF8.GetBytes(KylinPolicyStore.SafeBaseline)),
+                "the first BeginWatch after the alice-to-bob restart left alice's policy bytes");
+            WatchV1TransportCall bobCall = bobTransports.Transport.Calls[0];
+            Expect(bobCall.IdentityGeneration == 2,
+                "the restart with bob did not advance to generation 2 (alice's was 1)");
+            Expect(bobCall.AppliedTuple.PolicyId.Length == 0 && bobCall.AppliedTuple.EffectiveRev == 0
+                && bobCall.AppliedTuple.EffectiveHash.Length == 0,
+                "the restart with bob re-offered the previous generation's applied tuple");
+            Expect(generations.Load() == 2,
+                "the baseline after the restart was not bound to bob's generation");
+            KylinIdentity persistedBob = new KylinIdentityFileStore(store, new FakePosixPermissions()).Load();
+            Expect(persistedBob.IdentityGeneration == 2 && persistedBob.Username == "bob",
+                "the bob identity record was not durable at generation 2");
+
+            // A signed 200 for bob rebinds the cache to generation 2.
+            WatchV1ValidatedResponse bobPolicy = new WatchV1ValidatedResponse
+            {
+                Status = 200,
+                Tuple = new WatchV1Tuple
+                {
+                    PolicyId = "pol-bob-01",
+                    EffectiveRev = 3,
+                    EffectiveHash = "sha256:" + new string('e', 64)
+                },
+                Kv = "template={username:bob}\neffective_policy_id=pol-bob-01\n"
+                    + "effective_rev=3\neffective_hash=sha256:" + new string('e', 64) + "\n"
+            };
+            bobTransports.Transport.Fire(0, WatchV1CompletionKind.ValidResponse, bobPolicy);
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath), Encoding.UTF8.GetBytes(bobPolicy.Kv)),
+                "the signed 200 for bob did not persist his policy bytes");
+            Expect(generations.Load() == 2, "the signed 200 for bob did not keep his generation binding");
+            bobClient.Abort();
+        }
+    }
+
+    private static void Kylin_WatchCredentialScrubFailureRequiresCleanBaseline()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.WriteLine("NOT_RUN Kylin_WatchCredentialScrubFailureRequiresCleanBaseline requires Windows replacement semantics");
+            return;
+        }
+
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            SaveCanonicalTuple(store);
+            generations.Save(7);
+            byte[] canonicalBytes = File.ReadAllBytes(store.PolicyPath);
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            // Remove the credential while policy.cache is held open: the SafeBaseline
+            // scrub must fail (the open handle denies replacement), and the stale
+            // tuple must not be trusted afterwards. Bytes are read through the held
+            // stream because any fresh open conflicts with the write access.
+            FileStream held = new FileStream(store.PolicyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            try
+            {
+                File.Delete(store.CredentialPath);
+                KylinWatchStartResult missing = client.BeginWatch();
+                Expect(missing.Status == KylinWatchStartStatus.CredentialRequired && missing.Attempt == null,
+                    "a missing credential did not fail closed with CredentialRequired");
+                Expect(SameBytes(ReadBytesThrough(held), canonicalBytes),
+                    "the failed scrub damaged the previous-user policy bytes");
+                Expect(transports.CreateCount == 0 && transports.Transport.Calls.Count == 0,
+                    "the missing-credential path created a transport or request");
+
+                // Re-provision while the policy write is still impossible: the begin
+                // must not send a request that carries the untrusted tuple.
+                SaveWatchTestCredential(store);
+                KylinWatchStartResult blocked = client.BeginWatch();
+                Expect(blocked.Status == KylinWatchStartStatus.TransportUnavailable && blocked.Attempt == null,
+                    "a begin with an untrusted cache and a failing scrub was not failed closed");
+                Expect(transports.CreateCount == 0 && transports.Transport.Calls.Count == 0,
+                    "a begin with an untrusted cache created a transport or request");
+            }
+            finally { held.Dispose(); }
+
+            // Once the write is possible again, the first valid begin must prove the
+            // SafeBaseline + generation-marker persistence before requesting anything.
+            KylinWatchStartResult started = client.Retry();
+            Expect(started.Status == KylinWatchStartStatus.Started && started.Attempt != null,
+                "the first valid begin after a failed scrub did not start");
+            Expect(SameBytes(File.ReadAllBytes(store.PolicyPath),
+                Encoding.UTF8.GetBytes(KylinPolicyStore.SafeBaseline)),
+                "the first valid begin after a failed scrub did not rewrite SafeBaseline bytes");
+            Expect(generations.Load() == 7,
+                "the first valid begin after a failed scrub did not rebind the marker to the current generation");
+            Expect(transports.Transport.Calls.Count == 1, "the scrubbed begin issued more than one request");
+            WatchV1Tuple applied = transports.Transport.Calls[0].AppliedTuple;
+            Expect(applied.PolicyId.Length == 0 && applied.EffectiveRev == 0 && applied.EffectiveHash.Length == 0,
+                "the first valid begin after a failed scrub re-offered the previous-user tuple");
+            client.Abort();
+        }
+    }
+
+    private static void Kylin_WatchTimeStoreRejectsOversizedFile()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinWatchTimeStore timeStore = new KylinWatchTimeStore(store, new FakePosixPermissions());
+            Directory.CreateDirectory(store.MachineDataRoot);
+            File.WriteAllText(timeStore.TimePath,
+                new string('x', 1024 * 1024 + 1), Encoding.UTF8);
+            Expect(timeStore.Load() == null,
+                "an oversized trusted-time file was not rejected with a bounded read");
+            File.WriteAllText(timeStore.TimePath, "{\"oversized\":true}", Encoding.UTF8);
+            Expect(timeStore.Load() == null,
+                "a non-NGTM1 trusted-time file was accepted");
+            timeStore.Save(new WatchV1TimeRecord { ServerTimeUnixMs = 1700000000000, OffsetMs = -25 });
+            WatchV1TimeRecord record = timeStore.Load();
+            Expect(record != null && record.ServerTimeUnixMs == 1700000000000 && record.OffsetMs == -25,
+                "a valid trusted-time record stopped round-tripping after the bound was added");
+        }
+    }
+
+    private static void Kylin_LogindSessionEnumerationIsBounded()
+    {
+        StringBuilder overCap = new StringBuilder();
+        for (int i = 0; i < 65; i++)
+            overCap.Append((i + 1).ToString(CultureInfo.InvariantCulture))
+                .Append(" 1000 user").Append(i.ToString(CultureInfo.InvariantCulture)).Append(" seat0 tty1\n");
+        FakeLogindProcess overCapProcess = new FakeLogindProcess(LogindOutput(overCap.ToString()));
+        LogindSessionSource overCapSource = new LogindSessionSource(overCapProcess, new FakeLoginUidReader(1001));
+        Expect(overCapSource.ReadActiveSession() == null,
+            "a 65-session enumeration was resolved instead of failing unresolved");
+        Expect(overCapProcess.Commands.Count == 1
+            && overCapProcess.Commands[0].StartsWith("loginctl list-sessions ", StringComparison.Ordinal),
+            "the over-cap enumeration issued per-session show-session commands");
+
+        StringBuilder atCap = new StringBuilder();
+        LogindProcessResult[] scripted = new LogindProcessResult[65];
+        scripted[0] = LogindOutput(BuildCapListing(64));
+        for (int i = 0; i < 64; i++)
+            scripted[i + 1] = LogindOutput("Name=user" + i.ToString(CultureInfo.InvariantCulture)
+                + "\nState=closing\nActive=no\nLeader=4321\n");
+        FakeLogindProcess atCapProcess = new FakeLogindProcess(scripted);
+        LogindSessionSource atCapSource = new LogindSessionSource(atCapProcess, new FakeLoginUidReader(1001));
+        KylinLoginSession resolved = atCapSource.ReadActiveSession();
+        Expect(resolved != null && !resolved.HasActiveSession,
+            "a 64-session enumeration of inactive sessions was not the resolved no-active-user state");
+        Expect(atCapProcess.Commands.Count == 65,
+            "the 64-session boundary enumeration did not use exactly one list plus 64 bounded show commands");
+    }
+
+    private static string BuildCapListing(int sessions)
+    {
+        StringBuilder listing = new StringBuilder();
+        for (int i = 0; i < sessions; i++)
+            listing.Append((i + 1).ToString(CultureInfo.InvariantCulture))
+                .Append(" 1000 user").Append(i.ToString(CultureInfo.InvariantCulture)).Append(" seat0 tty1\n");
+        return listing.ToString();
+    }
+
+    private static void Kylin_WatchSingleInFlightConcurrentBeginRace()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            SaveCanonicalTuple(store);
+            KylinPolicyGenerationStore generations = new KylinPolicyGenerationStore(store, new FakePosixPermissions());
+            generations.Save(7);
+            MemoryIdentityStore identities = new MemoryIdentityStore(NoActiveIdentity(7));
+            FakeLoginSessionSource source = new FakeLoginSessionSource(KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession,
+                KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession, KylinLoginSession.NoActiveSession);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            KylinWatchClient client = WatchClient(store, source, identities, transports, generations);
+
+            const int racers = 8;
+            ManualResetEventSlim start = new ManualResetEventSlim(false);
+            KylinWatchStartStatus[] results = new KylinWatchStartStatus[racers];
+            Task[] racersTasks = new Task[racers];
+            for (int i = 0; i < racers; i++)
+            {
+                int index = i;
+                bool retry = i % 2 == 1;
+                racersTasks[i] = Task.Run(() =>
+                {
+                    start.Wait();
+                    KylinWatchStartResult result = retry ? client.Retry() : client.BeginWatch();
+                    results[index] = result.Status;
+                });
+            }
+            try
+            {
+                start.Set();
+                Expect(Task.WaitAll(racersTasks, 30000), "the concurrent BeginWatch/Retry race did not finish");
+            }
+            finally { start.Dispose(); }
+
+            int started = 0;
+            int alreadyInFlight = 0;
+            for (int i = 0; i < racers; i++)
+            {
+                if (results[i] == KylinWatchStartStatus.Started) started++;
+                else if (results[i] == KylinWatchStartStatus.AlreadyInFlight) alreadyInFlight++;
+                else throw new Exception("racer " + i + " returned an unexpected status: " + results[i]);
+            }
+            Expect(started == 1 && alreadyInFlight == racers - 1,
+                "the synchronized race produced " + started + " started and " + alreadyInFlight
+                    + " already-in-flight results instead of exactly 1/" + (racers - 1));
+            Expect(transports.CreateCount == 1 && transports.Transport.Calls.Count == 1,
+                "the synchronized race created more than one transport request");
+            Expect(transports.Transport.MaxActive == 1,
+                "the synchronized race had more than one request active at once");
+            Expect(identities.SaveCount == 0 && source.ReadCount == 1,
+                "the synchronized race read or persisted the identity more than once");
+            client.Abort();
+        }
+    }
+
+    private static void Kylin_WatchCredentialFailuresPrintNoSecrets()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            store.SavePolicy("previous-user-policy");
+            FakeLoginSessionSource source = new FakeLoginSessionSource(null, KylinLoginSession.NoActiveSession);
+            MemoryIdentityStore identities = new MemoryIdentityStore();
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            KylinWatchClient client = WatchClient(store, source, identities, transports);
+
+            const string MalformedSentinel = "kylin-malformed-credential-sentinel-4a7f";
+            string malformed = "{\"deviceId\":\"PC-001\",\"keyId\":\"key-001\",\"secretHex\":\""
+                + WatchTestSecretHex + "\",\"extraField\":\"" + MalformedSentinel + "\"}";
+            TextWriter originalOut = Console.Out;
+            TextWriter originalError = Console.Error;
+            StringWriter capturedOut = new StringWriter();
+            StringWriter capturedError = new StringWriter();
+            try
+            {
+                Console.SetOut(capturedOut);
+                Console.SetError(capturedError);
+
+                KylinWatchStartResult missing = client.BeginWatch();
+                Expect(missing.Status == KylinWatchStartStatus.CredentialRequired && missing.Attempt == null,
+                    "a missing credential did not fail closed with CredentialRequired");
+
+                store.SaveCredential(Encoding.UTF8.GetBytes(malformed));
+                KylinWatchStartResult malformedResult = client.BeginWatch();
+                Expect(malformedResult.Status == KylinWatchStartStatus.CredentialRequired
+                    && malformedResult.Attempt == null,
+                    "a malformed credential with a duplicate-free extra field was accepted");
+                Expect(store.LoadPolicy() == ExpectedSafeBaseline,
+                    "a malformed credential did not force the SafeBaseline");
+
+                string output = capturedOut.ToString();
+                string errorText = capturedError.ToString();
+                Expect(output.IndexOf(MalformedSentinel, StringComparison.Ordinal) < 0
+                    && errorText.IndexOf(MalformedSentinel, StringComparison.Ordinal) < 0,
+                    "the malformed credential sentinel leaked to stdout or stderr");
+                Expect(output.IndexOf(WatchTestSecretHex, StringComparison.Ordinal) < 0
+                    && errorText.IndexOf(WatchTestSecretHex, StringComparison.Ordinal) < 0,
+                    "the credential secretHex leaked to stdout or stderr");
+                Expect(output.IndexOf("extraField", StringComparison.Ordinal) < 0
+                    && errorText.IndexOf("extraField", StringComparison.Ordinal) < 0,
+                    "the raw malformed credential JSON leaked to stdout or stderr");
+                Expect(transports.CreateCount == 0 && transports.Transport.Calls.Count == 0
+                    && identities.SaveCount == 0,
+                    "a missing or malformed credential created a transport, request or identity");
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Console.SetError(originalError);
+            }
         }
     }
 
@@ -1253,6 +1847,14 @@ internal static class KylinClientTests
             new TestEntry("Kylin_WatchRequiresProvisionedCredentialAndValidIdentity", Kylin_WatchRequiresProvisionedCredentialAndValidIdentity),
             new TestEntry("Kylin_WatchCanonicalRequestMatchesExistingProtocol", Kylin_WatchCanonicalRequestMatchesExistingProtocol),
             new TestEntry("Kylin_WatchRetryKeepsSingleInFlightRequest", Kylin_WatchRetryKeepsSingleInFlightRequest),
+            new TestEntry("Kylin_WatchStaleNotCurrentCompletionNeverPersists", Kylin_WatchStaleNotCurrentCompletionNeverPersists),
+            new TestEntry("Kylin_WatchRestartIdentityChangeResetsPolicyCache", Kylin_WatchRestartIdentityChangeResetsPolicyCache),
+            new TestEntry("Kylin_PolicyGenerationStoreStrictLoadAndAtomicSave", Kylin_PolicyGenerationStoreStrictLoadAndAtomicSave),
+            new TestEntry("Kylin_WatchCredentialScrubFailureRequiresCleanBaseline", Kylin_WatchCredentialScrubFailureRequiresCleanBaseline),
+            new TestEntry("Kylin_WatchTimeStoreRejectsOversizedFile", Kylin_WatchTimeStoreRejectsOversizedFile),
+            new TestEntry("Kylin_LogindSessionEnumerationIsBounded", Kylin_LogindSessionEnumerationIsBounded),
+            new TestEntry("Kylin_WatchSingleInFlightConcurrentBeginRace", Kylin_WatchSingleInFlightConcurrentBeginRace),
+            new TestEntry("Kylin_WatchCredentialFailuresPrintNoSecrets", Kylin_WatchCredentialFailuresPrintNoSecrets),
             new TestEntry("Kylin_SelfCheckOutputsCapabilityTruth", Kylin_SelfCheckOutputsCapabilityTruth),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),

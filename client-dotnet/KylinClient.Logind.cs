@@ -80,7 +80,12 @@ namespace NetGuard.Kylin
                 {
                     try { process.Kill(true); } catch { }
                     try { process.WaitForExit(1000); } catch { }
-                    try { stderr.GetAwaiter().GetResult(); } catch { }
+                    // Bounded drain only: an unkillable loginctl (hung dbus) must
+                    // not pin the identity gate forever on stream completion. The
+                    // outputs are discarded on this path; only the successful path
+                    // below drains both streams.
+                    try { stdout.Wait(1000); } catch { }
+                    try { stderr.Wait(1000); } catch { }
                     return new LogindProcessResult { TimedOut = true, ExitCode = -1 };
                 }
                 process.WaitForExit();
@@ -123,6 +128,8 @@ namespace NetGuard.Kylin
     public sealed class LogindSessionSource : ILoginSessionSource
     {
         public const int DefaultTimeoutMs = 2000;
+        /// <summary>Nonempty list-sessions rows above this cap fail unresolved before any show-session.</summary>
+        public const int MaxEnumeratedSessions = 64;
         private readonly ILogindProcessRunner _process;
         private readonly ILoginUidReader _loginuids;
         private readonly int _timeoutMs;
@@ -150,6 +157,14 @@ namespace NetGuard.Kylin
             if (string.IsNullOrWhiteSpace(listed.StandardOutput)) return KylinLoginSession.NoActiveSession;
 
             string[] lines = listed.StandardOutput.Split(new char[] { '\n' }, StringSplitOptions.None);
+            // Bounded enumeration: a local user piling up logind sessions must not
+            // slow every identity read by one show-session spawn (each with its own
+            // timeout) per row. Above the cap the whole read is unresolved, decided
+            // before any per-session command is issued.
+            int nonemptyRows = 0;
+            for (int i = 0; i < lines.Length; i++)
+                if (lines[i].Trim().Length != 0) nonemptyRows++;
+            if (nonemptyRows > MaxEnumeratedSessions) return null;
             List<SessionCandidate> candidates = new List<SessionCandidate>();
             HashSet<string> enumerated = new HashSet<string>(StringComparer.Ordinal);
             bool sawEntry = false;

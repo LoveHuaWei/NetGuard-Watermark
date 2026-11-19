@@ -163,6 +163,10 @@ namespace NetGuard.Kylin
         public WatchV1TimeRecord Load()
         {
             if (!File.Exists(TimePath)) return null;
+            // Bounded read: a multi-gigabyte trusted-time file in the root-owned
+            // machine data root is rejected before any allocation (like the identity
+            // and credential readers).
+            if (new FileInfo(TimePath).Length > 1024 * 1024) return null;
             return WatchV1TimeRecord.Decode(File.ReadAllText(TimePath, Utf8));
         }
 
@@ -183,6 +187,85 @@ namespace NetGuard.Kylin
                 }
                 File.Move(temporary, TimePath, true);
                 _permissions.SetMode(TimePath, KylinPolicyStore.CredentialMode);
+            }
+            catch
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Durable binding between the policy cache and the identityGeneration that
+    /// owns it (the Kylin equivalent of the Windows cache.IdentityGeneration).
+    /// A separate strict, bounded, atomic 0600 non-secret sidecar under the
+    /// machine data root; the signed policy.cache bytes are never altered. Zero
+    /// (or a missing/invalid record) means the cache is bound to no identity:
+    /// it is a permanent mismatch for every resolved generation.
+    /// </summary>
+    public sealed class KylinPolicyGenerationStore
+    {
+        public const long Unowned = 0;
+        public const int MaxRecordBytes = 256;
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private readonly IPosixPermissions _permissions;
+
+        public KylinPolicyGenerationStore(KylinPolicyStore policyStore, IPosixPermissions permissions = null)
+        {
+            if (policyStore == null) throw new ArgumentNullException("policyStore");
+            GenerationPath = Path.Combine(policyStore.MachineDataRoot, "policy-generation-v1.json");
+            _permissions = permissions ?? new NativePosixPermissions();
+        }
+
+        public string GenerationPath { get; private set; }
+
+        /// <summary>The owning identityGeneration, or 0 when the record is missing, invalid or oversized.</summary>
+        public long Load()
+        {
+            try
+            {
+                if (!File.Exists(GenerationPath)) return 0;
+                if (new FileInfo(GenerationPath).Length > MaxRecordBytes) return 0;
+                using (JsonDocument document = JsonDocument.Parse(File.ReadAllText(GenerationPath, Utf8)))
+                {
+                    if (document.RootElement.ValueKind != JsonValueKind.Object) return 0;
+                    int fields = 0;
+                    foreach (JsonProperty property in document.RootElement.EnumerateObject())
+                    {
+                        fields++;
+                        if (!string.Equals(property.Name, "identityGeneration", StringComparison.Ordinal)) return 0;
+                    }
+                    if (fields != 1) return 0;
+                    JsonElement value = document.RootElement.GetProperty("identityGeneration");
+                    long generation;
+                    if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out generation) || generation < 0)
+                        return 0;
+                    return generation;
+                }
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>ONE atomic single-value write; any failure leaves the previous record untouched.</summary>
+        public void Save(long generation)
+        {
+            if (generation < 0) throw new ArgumentOutOfRangeException("generation");
+            byte[] bytes = Utf8.GetBytes("{\"identityGeneration\":"
+                + generation.ToString(CultureInfo.InvariantCulture) + "}");
+            Directory.CreateDirectory(Path.GetDirectoryName(GenerationPath));
+            string temporary = GenerationPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (FileStream stream = new FileStream(temporary, FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    _permissions.SetMode(temporary, KylinPolicyStore.CredentialMode);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                File.Move(temporary, GenerationPath, true);
+                _permissions.SetMode(GenerationPath, KylinPolicyStore.CredentialMode);
             }
             catch
             {
@@ -225,6 +308,7 @@ namespace NetGuard.Kylin
         private readonly KylinIdentityTracker _identities;
         private readonly IKylinCredentialProvider _credentials;
         private readonly IKylinWatchTransportFactory _transportFactory;
+        private readonly KylinPolicyGenerationStore _generations;
         private readonly string _urlBase;
         private readonly string _hostname;
         private readonly object _gate = new object();
@@ -235,10 +319,11 @@ namespace NetGuard.Kylin
         private KylinIdentity _fence;
         private WatchV1Tuple _applied = new WatchV1Tuple();
         private long _nextOperation;
+        private bool _cacheUncertain;
 
         public KylinWatchClient(KylinPolicyStore policies, KylinIdentityTracker identities,
             string urlBase, string hostname, IKylinWatchTransportFactory transportFactory,
-            IKylinCredentialProvider credentials = null)
+            IKylinCredentialProvider credentials = null, KylinPolicyGenerationStore generations = null)
         {
             _policies = policies ?? throw new ArgumentNullException("policies");
             _identities = identities ?? throw new ArgumentNullException("identities");
@@ -248,6 +333,7 @@ namespace NetGuard.Kylin
             _hostname = hostname;
             _credentials = credentials ?? new KylinCredentialProvider(policies);
             _transportFactory = transportFactory ?? new KylinApmTransportFactory(new KylinWatchTimeStore(policies));
+            _generations = generations ?? new KylinPolicyGenerationStore(policies);
         }
 
         public bool InFlight { get { lock (_gate) { return _inFlight != null; } } }
@@ -277,7 +363,18 @@ namespace NetGuard.Kylin
                         _applied = new WatchV1Tuple();
                         // Persist the baseline too: otherwise a later provisioning
                         // read would make the previous-user cache visible again.
-                        try { _policies.SavePolicy(KylinPolicyStore.SafeBaseline); } catch { }
+                        // The marker is reset to 0 (bound to no identity) so even a
+                        // restart cannot re-offer the scrubbed tuple. A failure of
+                        // either durable write leaves the cache untrusted: the
+                        // in-memory flag forces a proven SafeBaseline+marker write
+                        // before the next request in this process, and any marker
+                        // mismatch fails closed on the next read after a restart.
+                        try
+                        {
+                            _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
+                            _generations.Save(KylinPolicyGenerationStore.Unowned);
+                        }
+                        catch { _cacheUncertain = true; }
                     }
                     return Finish(operation, KylinWatchStartStatus.CredentialRequired);
                 }
@@ -293,13 +390,29 @@ namespace NetGuard.Kylin
                     lock (_gate)
                     {
                         bool first = _fence == null;
-                        bool changed = !first && (!_fence.SameFenceIdentity(identity)
-                            || _fence.IdentityGeneration != identity.IdentityGeneration);
-                        if (first) _applied = ReadAppliedTuple();
+                        long marker = _generations.Load();
+                        bool markerMatches = marker == identity.IdentityGeneration;
+                        bool changed = first
+                            ? (!markerMatches || _cacheUncertain)
+                            : (!_fence.SameFenceIdentity(identity)
+                                || _fence.IdentityGeneration != identity.IdentityGeneration
+                                || !markerMatches
+                                || _cacheUncertain);
+                        if (first && !changed) _applied = ReadAppliedTuple();
                         if (changed)
                         {
+                            // The durable policy is bound to the identityGeneration
+                            // that owns it. A missing/invalid/mismatched marker is
+                            // never trusted: reset to the baseline, persist the new
+                            // generation, and request with the empty tuple. The
+                            // baseline write precedes the marker write, so any partial
+                            // failure leaves a mismatch that fails closed on the next
+                            // read. This covers both the same-process identity change
+                            // and the first BeginWatch after a restart.
                             _applied = new WatchV1Tuple();
                             _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
+                            _generations.Save(identity.IdentityGeneration);
+                            _cacheUncertain = false;
                         }
                         _fence = identity.Clone();
                         if (_transport == null || !SameCredential(_credential, credential))
@@ -353,24 +466,45 @@ namespace NetGuard.Kylin
             lock (_gate)
             {
                 if (!object.ReferenceEquals(_inFlight, operation)) return;
-                try
+                if (!completion.IsCurrent
+                    && completion.Kind != WatchV1CompletionKind.Timeout
+                    && completion.Kind != WatchV1CompletionKind.Aborted)
                 {
-                    if (completion.Kind == WatchV1CompletionKind.ValidResponse && completion.Response != null)
+                    // Watch v1 completion contract (and the Windows supervisor's
+                    // tracked-not-current gate): a content completion delivered
+                    // IsCurrent == false for the still-tracked operation - the
+                    // total-timeout raced a late response - is a stale drop. Retire
+                    // the operation and invoke the callback, but never persist KV,
+                    // revoke the baseline, adopt a tuple or advance identity.
+                    _inFlight = null;
+                }
+                else
+                {
+                    try
                     {
-                        if (completion.Response.Status == 200 && !string.IsNullOrEmpty(completion.Response.Kv))
+                        if (completion.Kind == WatchV1CompletionKind.ValidResponse && completion.Response != null)
                         {
-                            _policies.SavePolicy(completion.Response.Kv);
-                            _applied = CloneTuple(completion.Response.Tuple);
-                        }
-                        else if (string.Equals(completion.Response.ErrorCode, "device_revoked", StringComparison.Ordinal))
-                        {
-                            _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
-                            _applied = new WatchV1Tuple();
+                            if (completion.Response.Status == 200 && !string.IsNullOrEmpty(completion.Response.Kv))
+                            {
+                                // Fixed order: policy bytes first, then the owning
+                                // identityGeneration, then the in-memory tuple. A failure
+                                // leaves an old/mismatched marker that fails closed on
+                                // the next BeginWatch instead of offering this tuple.
+                                _policies.SavePolicy(completion.Response.Kv);
+                                _generations.Save(operation.Call.IdentityGeneration);
+                                _applied = CloneTuple(completion.Response.Tuple);
+                            }
+                            else if (string.Equals(completion.Response.ErrorCode, "device_revoked", StringComparison.Ordinal))
+                            {
+                                _policies.SavePolicy(KylinPolicyStore.SafeBaseline);
+                                _generations.Save(operation.Call.IdentityGeneration);
+                                _applied = new WatchV1Tuple();
+                            }
                         }
                     }
+                    catch { /* A local write failure never authorizes a stale/new identity. */ }
+                    _inFlight = null;
                 }
-                catch { /* A local write failure never authorizes a stale/new identity. */ }
-                _inFlight = null;
             }
             if (operation.Callback != null)
             {
