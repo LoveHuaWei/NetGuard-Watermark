@@ -1,69 +1,75 @@
-# 水印办公优先性能优化设计
+# 水印办公优先性能优化设计（简化修订版）
 
 - 日期：2026-11-19
-- 目标：拖拽文件、Word 滚动和连续桌面变化时，水印不能明显影响办公；优化不得隐藏水印或削弱 WDA。
+- 目标：拖拽文件、Word 滚动和连续桌面变化时减少水印开销；优化不得隐藏水印或削弱 WDA。
 - 技术约束：Windows 7 / XP、.NET Framework 3.5、C# 3、单虚拟 Form/frame、每接受帧最多一次 ULW。
+- 修订原因：否决上一版“连续变化自动退避”状态机，改用固定 6 秒与整轮合并，避免复杂规则和过长错误配色窗口。
 
-## 1. 当前事实与未证明事项
+## 1. 当前事实
 
-默认 `adaptive_scope=local`、`adaptive_perf=smart`。采样线程按 4000ms 休眠并逐屏执行 128×72 `StretchBlt` 和网格统计；明显格桶变化立即提交。每个屏幕变化都会调用 `RequestImmediateRedraw`，UI 只合并尚未处理的 Invoke，不能阻止一轮多屏之间发生多次全帧。
+默认 `adaptive_scope=local`、`adaptive_perf=smart`。采样线程按 4000ms 休眠并逐屏执行 128×72 `StretchBlt` 和网格统计；明显格桶变化立即提交。
 
-接受帧包含全虚拟屏 Clear、局部 Region/填充、全尺寸 `GetHbitmap` 和一次全帧 ULW。BelowNormal 线程优先级不能消除 GDI/DWM 读回与 UI 合成尖峰。
+每个屏幕变化都会调用 `RequestImmediateRedraw`。UI 只合并尚未处理的 Invoke，不能阻止一轮多屏之间发生多次全帧 Clear、Region/填充、全尺寸 `GetHbitmap` 和 ULW。BelowNormal 只能降低 CPU 调度优先级，不能消除 GDI/DWM 读回与 UI 合成尖峰。
 
-默认时间格式为 `yyyy-MM-dd HH:mm`，所以默认不是每秒重绘；只有策略配置秒级时间格式时才会按秒改变内容。尚未取得用户现场的分段计时，不能预先断言局部反色就是唯一根因。
+默认时间格式为 `yyyy-MM-dd HH:mm`，默认不是每秒重绘；只有配置秒级时间格式时才会按秒改变内容。局部反色不是唯一可能的卡顿来源，整帧合成和逐屏重复提交必须一起处理。
 
-## 2. 原则
+## 2. 简化方案总览
 
-- 水印始终可见，继续使用最后可信的颜色和帧；只延后采样、反色与重绘，不隐藏水印、不绕过 WDA、不降低截图审计。
-- 不安装全局键鼠钩子，不读取文档内容，不记录屏幕像素。允许记录操作耗时、帧尺寸、计数和 dirty reason。
-- 优先减少重复工作，而不是降低文字质量、透明度或分辨率。保持现有 golden、DPI、负原点、透明度和 local/global 语义。
-- 先做可测量的小改动；现场未对比前不得宣称卡顿已解决。
+只做两项行为修改和必要诊断：
 
-## 3. 分段诊断
+1. **smart 固定为 6000ms**：fast 保持 2000ms，eco 保持 10000ms，不改变三档的格桶确认规则。
+2. **每轮最多一次反色重绘**：整轮所有显示器处理完成后，若本轮有已提交变化，只发一次轮级重绘通知。
 
-在现有诊断中增加速率受限的耗时字段：
+不增加动态退避、隐藏档位、全局键鼠钩子或新的输入检测。水印始终显示最后可信的颜色和帧，WDA、透明度、截图审计、DPI 和 local/global 语义不变。
 
-- 每屏 `StretchBlt`、`LockBits+网格`、整轮采样。
-- UI 的 Clear、period 构建、Region+fill、`GetHbitmap`、ULW。
-- 每次调用的 dirty reason、拓扑尺寸、FrameClearCount、PeriodBuildCount、UlwCallCount 和 PresentedSequence。
+## 3. smart 固定 6000ms
 
-不新增抓屏，不记录像素、水印正文、用户、部门或设备 secret。诊断使用既有日志限流，避免日志本身制造卡顿。
+- `AdaptiveSamplingIntervalMs("smart")` 和启动默认值均改为 6000；fast/eco 不变。
+- 明显变化仍在下一次可信采样时提交，通常约 6 秒加单轮耗时可见。
+- 临界变化仍需连续两轮确认，通常约 12 秒加单轮耗时，继续防止边界闪烁。
+- 策略切换不重启采样线程，不改变 `watermarkRefreshMs`、内容刷新、Topology、Policy、Hover 或 ULW 重试。
+- 控制台“智能”档位说明同步显示 6000ms；需要更快可选 fast，需要更省可选 eco。
 
-现场验收时分别记录闲置、文件拖拽、Word 滚动各 30 秒的 local/smart、global/smart、local/eco 对照；自动化性能测试不能冒充这些实测。
+固定间隔把默认采样频率降低约三分之一，没有“进入/退出退避”的阈值、恢复延迟或策略状态歧义。
 
 ## 4. 每轮最多一次反色重绘
 
-`MonitorSamplingWorker.RunOnce` 继续逐屏采样、验证和提交缓存，但在整轮所有显示器完成后，最多发送一次“本轮桶变化”通知。`SampleCommitted` 保留逐屏状态更新语义，重绘改由轮次完成事件驱动。
+`MonitorSamplingWorker.RunOnce` 继续逐屏采样、验证、更新缓存并发送逐屏 `SampleCommitted`。循环内只记录本轮是否有已提交桶变化，整轮结束后最多发送一次新的轮级通知，窗体由该通知请求一次 `BucketChanged` 重绘。
 
 要求：
 
 - 同一轮一个或多个屏变化都只产生一次重绘请求。
-- 拓扑/affinity/session 验证仍在每屏提交前执行；失败屏保留 last-known-good。
-- 不改变 fast/smart/eco 的采样间隔和格桶确认规则，不改变采样次数。
-- 新增双屏同时从 fallback 改变的真实消息调度回归，证明不是仅 pending Invoke 的表面合并。
+- 逐屏拓扑/affinity/session 验证不变，失败屏保留 last-known-good。
+- 单屏 legacy `_bgLuminance`、逐屏缓存和测试计数保持兼容。
+- Topology/Policy/Startup/Hover/UlwRetry/ContentTick 不经过该轮级事件，行为不变。
+- 帧签名短路、period 缓存、局部 Region 合成和每接受帧一次 ULW 保持。
 
-## 5. 连续变化自动降频
+这项修改消除的是结构性重复：不再依赖 UI 是否碰巧在两屏之间排空 Invoke。
 
-在默认 smart 档增加连续变化退避，不引入全局输入检测：
+## 5. 为什么否决动态退避
 
-- 连续两轮产生已提交网格签名变化时，判定为持续交互/动画，后续采样暂按 eco 的 10000ms 间隔执行。
-- 连续两轮无可提交网格签名变化后，恢复策略原始档位。
-- fast 与 eco 的显式语义保持不变；smart 的首轮明显变化仍可快速生效。
-- 退避期间保留最后可信颜色，内容、拓扑、策略和 ULW 失败恢复不被退避阻塞。
+上一版在连续变化时把采样推迟到 10000ms，稳定后还需等待两轮恢复，会让最需要配色的拖拽/动画阶段出现 10–20 秒以上的不适配窗口。白底 Word 滚动又可能始终处于同一亮度桶，根本不触发该退避，复杂状态机未必命中真实卡顿场景。
 
-该机制针对 Word 滚动等无法可靠用鼠标键状态识别的场景，避免全局钩子和“按住鼠标就绕过反色”的新旁路。它不保证识别每一种交互，只限制持续变化时的重复开销。
+固定 6000ms 与整轮合并更直接：最坏多屏重复全帧降为每轮一次，轮频再降约三分之一，且行为容易解释和测试。
 
-## 6. 回退与后续边界
+## 6. 诊断与降级
 
-首轮实现只做第 4、5 节及诊断，不引入局部 ULW 子矩形、不降低 GDI+ 文字质量、不修改 Region 分桶、DPI、WDA 或透明度算法。
+首轮复用现有 FrameClearCount、PeriodBuildCount、UlwCallCount、PresentedSequence、slow-redraw 和 UI stall 诊断，只补充必要的轮次计数与耗时。不得新增抓屏，不记录像素、水印正文、用户、部门或 secret。
 
-若现场仍明显卡顿，优先把默认档调整为 eco，并评估进一步的呈现节流；不能把禁用局部反色或隐藏水印作为默认答案。局部 ULW 和不同采样器属于后续独立设计。
+若真实办公仍明显卡顿，按现场数据选择：
+
+1. 将策略改为 eco（10000ms）；
+2. 后续独立评估 badge 采样复用，减少每轮额外的整屏读回；
+3. 后续独立设计局部 ULW 子矩形，避免全尺寸帧上传。
+
+不得通过隐藏水印、降低透明度、绕过 WDA 或恢复复杂退避来换取流畅度。
 
 ## 7. 测试与验收
 
-- 双屏同时变化只产生一次轮次通知/重绘；单屏行为不变。
-- smart 连续两轮变化进入退避，两轮稳定恢复；fast/eco 不漂移，采样失败不误判稳定。
-- 退避期间水印最后帧保持，Policy/Topology/Hover/ContentTick 不被错误阻塞。
-- 现有四份 legacy golden、复杂网格逐像素参考、负原点、奇分辨率、period 失败、透明度和 WDA 竞态全部通过。
+- fast/smart/eco 间隔分别为 2000/6000/10000，启动默认值与策略映射一致。
+- 双屏同一轮同时变化只产生一次轮级通知和一次真实重绘；无变化、被拒绝采样不触发轮级重绘。
+- 单屏行为、现有采样次数、格桶迟滞和 last-known-good 不变。
+- 四份 legacy golden、复杂网格逐像素参考、负原点、奇分辨率、period 失败、透明度和 WDA 竞态全部通过。
 - Guard、Rendering、Watch client、Console 全量回归及独立 spec/quality 复审通过。
-- 真实办公对比记录采样/帧/ULW 次数、分阶段耗时和 UI 看门狗 stall；未执行前全部标 `not_run`。
+- 真实闲置/文件拖拽/Word 滚动各 30 秒，对比 local/smart、global/smart、local/eco 的帧/ULW 次数、耗时和 UI stall；肉眼与手机实拍可读性仍需验收。
+- 所有真实现场项目未执行前均为 `not_run`，不得仅凭自动化测试宣称卡顿已解决。
