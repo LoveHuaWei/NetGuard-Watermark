@@ -87,9 +87,12 @@ if not exist "!TOOL!" (
     echo     Ä¬ÈÏÄ¿Â¼: ¹ÜÀíÔ± %ALLUSERSPROFILE%\NetGuardWatermark, ÓÃ»§ %LOCALAPPDATA%\NetGuardWatermark
     exit /b 1
 )
+:: ÖÕÉó(¼æÈÝ²¹¶¡): exe/Ö¤¾Ý¸ùÂ·¾¶¿ÉÄÜº¬À¨ºÅ/¿Õ¸ñµÈÌØÊâ×Ö·û ¡ª¡ª È«²¿ for /f ÃüÁî¸ÄÓÃ
+::        usebackq ·´ÒýºÅÐÎÊ½, ÒýºÅÄÚµÄÀ¨ºÅ/¿Õ¸ñ°²È« (Êµ²â %%~sI ¶ÌÂ·¾¶¿ÉÄÜÈÔº¬À¨ºÅ,
+::        Èç TOOLS(~1, ²»¿É¿¿; usebackq+ÒýºÅÎªµÈÐ§°²È«·½Ê½, ±£ÁôÔ­ for /f ½âÎö)¡£
 
 set "VAULT="
-for /f "delims=" %%P in ('"!TOOL!" /vaultpath') do set "VAULT=%%P"
+for /f "usebackq delims=" %%P in (`"!TOOL!" /vaultpath`) do set "VAULT=%%P"
 if "!VAULT!"=="" (
     echo [X] ÎÞ·¨½âÎö±£¹Ü¿âÂ·¾¶¡£
     exit /b 1
@@ -121,13 +124,20 @@ if "!MULTIROOT!"=="1" echo   ¶à¸ùÄ£Ê½: Ê×Ñ¡¸ù !VAULT!, µ¥²éÓëÈ«²¿µ¼³ö»á¾ÛºÏÈ«²¿Ó
 :: (Êµ²â: for /r "!V!" = 0 ¸ö, for /f + dir "!V!\*.ngs" = ÕýÈ·ÊýÁ¿)¡£
 set /a ALL_N=0
 if "!MULTIROOT!"=="1" (
-    for /f "delims=" %%R in ('"!TOOL!" /vaultpaths 2^>nul') do (
-        for /f "delims=" %%F in ('dir /b /s "%%R\*.ngs" 2^>nul') do set /a ALL_N+=1
+    for /f "usebackq delims=" %%R in (`"!TOOL!" /vaultpaths 2^>nul`) do (
+        for /f "usebackq delims=" %%F in (`dir /b /s "%%R\*.ngs" 2^>nul`) do set /a ALL_N+=1
     )
 ) else (
-    for /f "delims=" %%F in ('dir /b /s "!VAULT!\*.ngs" 2^>nul') do set /a ALL_N+=1
+    for /f "usebackq delims=" %%F in (`dir /b /s "!VAULT!\*.ngs" 2^>nul`) do set /a ALL_N+=1
 )
-echo   ¿âÄÚ´æÖ¤×ÜÊý: !ALL_N! ¸ö
+:: ÖÕÉó(¼æÈÝ²¹¶¡): ¶à¸ùÄ£Ê½ÏÂÖð¸ù¼ÆÊý½öÓÃÓÚ"ÎÞÖ¤¾Ý"ÅÐ¶¨ ¡ª¡ª Í¬ÃûÎÄ¼þ»á±»µ¼³öÈ¥ÖØ,
+::        ÌáÊ¾²»ÔÙ³ÐÅµ¿ÉÄÜ¹ý¼ÆÊýµÄ !ALL_N! (Êµ¼Êµ¼³öÊýÒÔ Guard Êä³ö active roots /
+::        merged shots Îª×¼); µ¥¸ùÄ£Ê½ÑØÓÃÔ­¼ÆÊýÌáÊ¾¡£
+if "!MULTIROOT!"=="1" (
+    echo   ¶à¸ùÄ£Ê½: µ¥²éÓëÈ«²¿µ¼³ö¾ÛºÏÈ«²¿ÓÐÐ§Ö¤¾Ý¸ù, µ¼³öÊýÒÔ Guard Êä³öÎª×¼¡£
+) else (
+    echo   ¿âÄÚ´æÖ¤×ÜÊý: !ALL_N! ¸ö
+)
 if !ALL_N!==0 (
     echo.
     echo [X] ±£¹Ü¿âÖÐÃ»ÓÐ¿É¶ÁµÄ .ngs ´æÖ¤¡£
@@ -143,7 +153,11 @@ if "!WANT!"=="" (
     echo   Òªµ¼³ö¡¾µ¥ÕÅ¡¿: ÊäÈë´æÖ¤ ID »òÂ·¾¶, Àý:
     echo       NG_20261011_180734_705d
     echo       Vault\2026\10\11\NG_20261011_180734_705d.ngs
-    echo   Ö±½Ó»Ø³µ = µ¼³ö¡¾È«²¿¡¿!ALL_N! ÕÅ
+    if "!MULTIROOT!"=="1" (
+        echo   Ö±½Ó»Ø³µ = µ¼³ö¡¾È«²¿¡¿´æÖ¤ £¨¶à¸ù¾ÛºÏ, µ¼³öÊýÒÔ Guard Êä³öÎª×¼£©
+    ) else (
+        echo   Ö±½Ó»Ø³µ = µ¼³ö¡¾È«²¿¡¿!ALL_N! ÕÅ
+    )
     echo.
     set /p "WANT=   ÇëÊäÈë ID »ò»Ø³µ: "
 )
@@ -157,13 +171,13 @@ if "!WANT!"=="" goto :EXPORT_ALL
 set "ONE="
 if exist "!WANT!" set "ONE=!WANT!"
 if "!MULTIROOT!"=="1" (
-    for /f "delims=" %%R in ('"!TOOL!" /vaultpaths 2^>nul') do (
+    for /f "usebackq delims=" %%R in (`"!TOOL!" /vaultpaths 2^>nul`) do (
         if "!ONE!"=="" if exist "%%R\!WANT!" set "ONE=%%R\!WANT!"
-        if "!ONE!"=="" for /f "delims=" %%F in ('dir /b /s "%%R\*!WANT!*.ngs" 2^>nul') do if "!ONE!"=="" set "ONE=%%F"
+        if "!ONE!"=="" for /f "usebackq delims=" %%F in (`dir /b /s "%%R\*!WANT!*.ngs" 2^>nul`) do if "!ONE!"=="" set "ONE=%%F"
     )
 ) else (
     if "!ONE!"=="" if exist "!VAULT!\!WANT!" set "ONE=!VAULT!\!WANT!"
-    if "!ONE!"=="" for /f "delims=" %%F in ('dir /b /s "!VAULT!\*!WANT!*.ngs" 2^>nul') do if "!ONE!"=="" set "ONE=%%F"
+    if "!ONE!"=="" for /f "usebackq delims=" %%F in (`dir /b /s "!VAULT!\*!WANT!*.ngs" 2^>nul`) do if "!ONE!"=="" set "ONE=%%F"
 )
 :: µ¥ÕÅËÑË÷Í¬Ñù±Ü¿ª for /r µÄÑÓ³ÙÕ¹¿ªÏÝÚå
 if "!ONE!"=="" (

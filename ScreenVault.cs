@@ -786,11 +786,20 @@ namespace NetGuard.Guard
                     }
                 }
                 Console.WriteLine("active roots: " + roots.Length + "  merged shots: " + merged.Count);
+                if (roots.Length == 0)
+                {
+                    // 终审(兼容补丁): 保管库/根不可解析时保持原单根语义的退出码 1,
+                    // 多根聚合默认导出绝不静默成功。
+                    Console.WriteLine("[FAIL] 没有可用的证据根: 保管库/暂存目录不存在或未找到。");
+                    Console.WriteLine("       保管库为 SYSTEM 独占 —— 请以【管理员身份】运行");
+                    Console.WriteLine("       (或直接右键以管理员运行 export_shots.cmd)。");
+                    return 1;
+                }
                 if (merged.Count == 0)
                 {
-                    Console.WriteLine("no .ngs files under the active roots");
-                    Console.WriteLine("提示: 截图存证在受保护保管库中, 需以【管理员】运行才能读取。");
-                    return 0;
+                    Console.WriteLine("[FAIL] 活动证据根中没有可读的 .ngs 存证。");
+                    Console.WriteLine("       三种可能: 还没有截图 / 水印服务未运行 / 当前不是管理员 —— 保管库为 SYSTEM 独占, 需以【管理员身份】运行。");
+                    return 1;
                 }
                 int ok = 0, fail = 0;
                 for (int i = 0; i < merged.Count; i++)

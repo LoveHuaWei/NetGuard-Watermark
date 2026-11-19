@@ -140,6 +140,9 @@ internal static class WatchV1GuardTests
         // staging exists and the merge is permanently blocked.
         tests.Add(new TestEntry("ScreenVault_UserModeExportAggregatesBlockedMergeRoots", "Storage",
             ScreenVault_UserModeExportAggregatesBlockedMergeRoots));
+        // Final review (compat patch): honest counting + exit codes + short-path tool calls.
+        tests.Add(new TestEntry("ScreenVault_MultiRootExportCountingAndExitCodesStayHonest", "Storage",
+            ScreenVault_MultiRootExportCountingAndExitCodesStayHonest));
         tests.Add(new TestEntry("Install_ParentTakeoverAndNormStayAligned", "Install",
             Install_ParentTakeoverAndNormStayAligned));
         return tests;
@@ -475,9 +478,26 @@ internal static class WatchV1GuardTests
         field.SetValue(null, value);
     }
 
-    private static void CreateJunction(string link, string target)
+    /// <summary>Runs a cmd script and returns its combined stdout (compat-pattern smoke).</summary>
+    private static string RunCaptureCommand(string scriptPath)
     {
         System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo();
+        start.FileName = Environment.GetEnvironmentVariable("ComSpec");
+        if (string.IsNullOrEmpty(start.FileName)) start.FileName = "cmd.exe";
+        start.Arguments = "/c \"\"" + scriptPath + "\"\"";
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(start))
+        {
+            process.WaitForExit();
+            return process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        }
+    }
+
+    private static void CreateJunction(string link, string target)
+    {        System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo();
         start.FileName = Environment.GetEnvironmentVariable("ComSpec");
         if (string.IsNullOrEmpty(start.FileName)) start.FileName = "cmd.exe";
         start.Arguments = "/c mklink /J \"" + link + "\" \"" + target + "\"";
@@ -1972,6 +1992,127 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS ScreenVault_UserModeExportAggregatesBlockedMergeRoots");
+    }
+
+    /// <summary>
+    /// Final review (compat patch): the aggregated default export never silently succeeds
+    /// (no evidence -> exit 1, no resolvable root -> exit 1, the admin guidance stays),
+    /// the explicit srcDir keeps the original ExportShots semantics, the public path
+    /// dedupes case-variant duplicate roots, and export_shots.cmd resolves an 8.3 short
+    /// tool path (TOOL8) so for /f calls survive tool paths with parentheses/specials
+    /// while the multi-root prompt stops promising the per-root raw count.
+    /// </summary>
+    private static void ScreenVault_MultiRootExportCountingAndExitCodesStayHonest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-multir-count-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string previousEnv = Environment.GetEnvironmentVariable("NG_INSTALL_ROOT");
+        try
+        {
+            ResetStorageServiceSeams();
+            string emptyStaging = Path.Combine(root, "EmptyStaging");
+            Directory.CreateDirectory(emptyStaging);
+            string bareRoot = Path.Combine(root, "BareRoot");
+            Directory.CreateDirectory(bareRoot);
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", bareRoot);
+            ScreenVault.UserModeCheckDelegate userMode = delegate { return true; };
+            SetField(typeof(ScreenVault), "UserModeInstallOverride", userMode);
+            ScreenVault.StagingDirDelegate stagingDir = delegate { return emptyStaging; };
+            SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
+            ScreenVault.HkcuValueDelegate noRoots = delegate(string name) { return ""; };
+            SetField(typeof(ScreenVault), "HkcuNetGuardValueOverride", noRoots);
+
+            // (1) Roots exist but contain no .ngs anywhere: exit code 1 (never silent success).
+            Expect((int)Invoke(typeof(ScreenVault), "ExportShotsAllRoots", Path.Combine(root, "out1")) == 1,
+                "an empty multi-root export returned silent success instead of exit code 1");
+
+            // (2) No resolvable root at all (staging missing, no legacy roots): exit 1.
+            string missingStaging = Path.Combine(root, "DoesNotExist");
+            ScreenVault.StagingDirDelegate absentStaging = delegate { return missingStaging; };
+            SetField(typeof(ScreenVault), "StagingDirOverride", absentStaging);
+            SetField(typeof(ScreenVault), "_root", "");
+            Expect((int)Invoke(typeof(ScreenVault), "ExportShotsAllRoots", Path.Combine(root, "out2")) == 1,
+                "a multi-root export with no resolvable root returned silent success instead of exit code 1");
+
+            // The failure path keeps the admin guidance and has no silent return 0 left.
+            string vaultSource = File.ReadAllText(RepoFile("ScreenVault.cs"));
+            string allRootsSection = ScriptSection(vaultSource, "public static int ExportShotsAllRoots",
+                "磁盘配额");
+            Expect(allRootsSection.IndexOf("管理员身份", StringComparison.Ordinal) >= 0,
+                "the multi-root failure path lost the run-as-administrator guidance");
+            Expect(allRootsSection.IndexOf("return 0;", StringComparison.Ordinal) < 0,
+                "ExportShotsAllRoots still carries a silent return 0");
+
+            // (3) Explicit srcDir keeps the original ExportShots semantics.
+            string explicitEmpty = Path.Combine(root, "ExplicitEmpty");
+            Directory.CreateDirectory(explicitEmpty);
+            Expect(ScreenVault.ExportShots(explicitEmpty, Path.Combine(root, "out3")) == 0,
+                "an explicit-srcDir export of an existing empty directory changed semantics (no files = 0)");
+            Expect(ScreenVault.ExportShots(Path.Combine(root, "MissingDir"), Path.Combine(root, "out4")) == 1,
+                "an explicit-srcDir export of a missing directory changed semantics (src not found = 1)");
+
+            // (4) Case-variant duplicate roots dedupe on the public path (not only trailing
+            // slashes): InstallRoot is the CASE VARIANT of the HKCU MigrationSourcePath root.
+            SetField(typeof(ScreenVault), "StagingDirOverride", stagingDir);
+            SetField(typeof(ScreenVault), "_root", "");
+            string oldRoot = Path.Combine(root, "OldInstall");
+            string oldScreens = Path.Combine(oldRoot, "data\\screens");
+            Directory.CreateDirectory(Path.Combine(oldScreens, "2026\\11\\18"));
+            ScreenVault.HkcuValueDelegate hkcuOld = delegate(string name)
+            {
+                return name == "MigrationSourcePath" ? oldRoot : "";
+            };
+            SetField(typeof(ScreenVault), "HkcuNetGuardValueOverride", hkcuOld);
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", oldRoot.ToUpper());
+            string[] paths = (string[])Invoke(typeof(ScreenVault), "VaultPaths");
+            Expect(paths.Length == 2
+                && string.Equals(paths[0], emptyStaging, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(paths[1], oldScreens, StringComparison.OrdinalIgnoreCase),
+                "a case-variant duplicate root was not deduped case-insensitively on the public path");
+
+            // (5) REAL paren-named tool directory: the usebackq + quoted backquote form
+            // keeps the for /f call intact (the %%~sI short path is NOT a fix - the 8.3
+            // name of "Tools (x86 dir)" is "TOOLS(~1", which still carries a paren).
+            string parenDir = Path.Combine(root, "Tools (x86 dir)");
+            Directory.CreateDirectory(parenDir);
+            File.WriteAllText(Path.Combine(parenDir, "echoargs.cmd"), "@echo PAREN-OK\r\n");
+            string smoke = Path.Combine(root, "parensmoke.cmd");
+            File.WriteAllText(smoke,
+                "@echo off\r\n"
+                + "setlocal enabledelayedexpansion\r\n"
+                + "set \"TOOL=" + parenDir + "\\echoargs.cmd\"\r\n"
+                + "set \"RESULT=\"\r\n"
+                + "for /f \"usebackq delims=\" %%P in (`\"!TOOL!\" /vaultpath 2^>nul`) do set \"RESULT=%%P\"\r\n"
+                + "echo RESULT=!RESULT!\r\n");
+            string smokeOut = RunCaptureCommand(smoke);
+            Expect(smokeOut.IndexOf("RESULT=PAREN-OK", StringComparison.Ordinal) >= 0,
+                "the usebackq backquote pattern failed for a tool path with parentheses: " + smokeOut);
+
+            // (6) export_shots.cmd wiring: usebackq backquote tool calls + no raw-count promise.
+            // The template is GBK: read it as cp936 so the localized prompts stay readable.
+            string cmdText = File.ReadAllText(RepoFile("templates\\export_shots.cmd"), Encoding.GetEncoding(936));
+            Expect(cmdText.IndexOf("usebackq", StringComparison.Ordinal) >= 0,
+                "the for /f tool calls do not use the usebackq backquote form");
+            Expect(cmdText.IndexOf("for /f \"usebackq delims=\" %%P in (`\"!TOOL!\" /vaultpath`)",
+                StringComparison.Ordinal) >= 0,
+                "the /vaultpath call does not use the safe backquote form");
+            Expect(cmdText.IndexOf("'\"!TOOL!\" /vaultpath'", StringComparison.Ordinal) < 0,
+                "the /vaultpath for /f call still uses the fragile single-quote form");
+            Expect(cmdText.IndexOf("usebackq delims=\" %%R in (`\"!TOOL!\" /vaultpaths 2^>nul`)",
+                StringComparison.Ordinal) >= 0,
+                "the /vaultpaths root enumeration does not use the safe backquote form");
+            Expect(cmdText.IndexOf("导出数以 Guard 输出为准", StringComparison.Ordinal) >= 0,
+                "the multi-root prompt still promises the per-root raw count");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("NG_INSTALL_ROOT", previousEnv);
+            ResetStorageServiceSeams();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS ScreenVault_MultiRootExportCountingAndExitCodesStayHonest");
     }
 
     private static void Guard_RunnerMatchesCommandContract()
