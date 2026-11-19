@@ -489,6 +489,9 @@ function createConsole(options) {
             warn: function () { recordConsole("warn", arguments); }
         },
         setTimeout: function (callback, delay) {
+            if (options.setTimeoutFailure && timerId > 0) {
+                throw new Error("injected fallback timer creation failure " + options.setTimeoutFailure);
+            }
             timerId++;
             timeouts.push({ id: timerId, callback: callback, delay: delay });
             return timerId;
@@ -4884,6 +4887,25 @@ function BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin() {
     assert.strictEqual(c.intervals.length, 0, "terminal redirect failure started polling");
 }
 
+function BootGate_FallbackTimerCreationFailureTerminatesAfterInitialRedirect() {
+    var secret = "BOOT-SECRET-DO-NOT-LOG-timer-create";
+    var c = createConsole({ redirectFailure: secret, setTimeoutFailure: secret });
+    var escaped = emitBootLoad(c);
+    assert.strictEqual(escaped, null, "fallback timer creation failure escaped the load handler");
+    assert.deepStrictEqual(c.redirects, ["/login.html"], "timer creation failure did not stop after the initial redirect");
+    assert.strictEqual(c.timeouts.length, 0, "timer creation failure left a pending timeout");
+    assert.ok(bootRecoveryHTML(c).indexOf('href="/login.html"') >= 0,
+        "timer creation failure did not expose a manual login link");
+    assert.ok(JSON.stringify(c.consoleMessages).indexOf("fallback-arm") >= 0,
+        "the injected setTimeout failure did not exercise the fallback-arm boundary");
+    assertSafeBootError(c, secret);
+    assert.strictEqual(c.server.requests.length, 0, "timer creation failure issued business loaders");
+    assert.strictEqual(c.intervals.length, 0, "timer creation failure started polling");
+    c.flushTimeouts();
+    assert.deepStrictEqual(c.redirects, ["/login.html"], "terminal timer failure retried the redirect");
+    assert.strictEqual(c.timeouts.length, 0, "terminal timer failure created another timeout");
+}
+
 var TESTS = [
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
@@ -4902,6 +4924,7 @@ var TESTS = [
     { name: "BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad", run: BootGate_AuthenticatedInitFailureContinuesWithoutLogoutOrDuplicateLoad },
     { name: "BootGate_AuthenticatedGateFailuresReachRecoveryWithoutDuplicateLoaders", run: BootGate_AuthenticatedGateFailuresReachRecoveryWithoutDuplicateLoaders },
     { name: "BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin", run: BootGate_PersistentRedirectFailureStopsAfterOneRetryWithManualLogin },
+    { name: "BootGate_FallbackTimerCreationFailureTerminatesAfterInitialRedirect", run: BootGate_FallbackTimerCreationFailureTerminatesAfterInitialRedirect },
     { name: "Workspace_LegacyFallbackAndAccessibility", run: Workspace_LegacyFallbackAndAccessibility },
     { name: "Workspace_ViewportAndKeyboardInteractions", run: Workspace_ViewportAndKeyboardInteractions },
     { name: "Workspace_LoadingEmptyAndErrorStatesNeverInventData", run: Workspace_LoadingEmptyAndErrorStatesNeverInventData },
