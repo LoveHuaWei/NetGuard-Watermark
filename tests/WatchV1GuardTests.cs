@@ -497,7 +497,8 @@ internal static class WatchV1GuardTests
     }
 
     private static void CreateJunction(string link, string target)
-    {        System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo();
+    {
+        System.Diagnostics.ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo();
         start.FileName = Environment.GetEnvironmentVariable("ComSpec");
         if (string.IsNullOrEmpty(start.FileName)) start.FileName = "cmd.exe";
         start.Arguments = "/c mklink /J \"" + link + "\" \"" + target + "\"";
@@ -1998,9 +1999,10 @@ internal static class WatchV1GuardTests
     /// Final review (compat patch): the aggregated default export never silently succeeds
     /// (no evidence -> exit 1, no resolvable root -> exit 1, the admin guidance stays),
     /// the explicit srcDir keeps the original ExportShots semantics, the public path
-    /// dedupes case-variant duplicate roots, and export_shots.cmd resolves an 8.3 short
-    /// tool path (TOOL8) so for /f calls survive tool paths with parentheses/specials
-    /// while the multi-root prompt stops promising the per-root raw count.
+    /// dedupes case-variant duplicate roots, and export_shots.cmd runs every for /f tool
+    /// call in the usebackq BACKQUOTE form with the path kept in double quotes, so for /f
+    /// calls survive tool paths with parentheses/specials while the multi-root prompt
+    /// stops promising the per-root raw count.
     /// </summary>
     private static void ScreenVault_MultiRootExportCountingAndExitCodesStayHonest()
     {
