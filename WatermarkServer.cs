@@ -400,6 +400,7 @@ namespace NetGuard.Server
                 "  \"adaptiveStrength\": 80,\n" +
                 "  \"adaptiveScope\": \"local\",\n" +
                 "  \"adaptivePerf\": \"smart\",\n" +
+                "  \"adaptiveIntervalMs\": 6000,\n" +
                 "  \"spacingY\": 240,\n" +
                 "  \"angle\": -22,\n" +
                 "  \"antiCapture\": false,\n" +
@@ -4101,6 +4102,10 @@ namespace NetGuard.Server
                 // 绝不整行缺失让终端保留旧值)。
                 sb.AppendLine("adaptive_scope=" + CanonicalAdaptiveEnumValue(json, "{}", "adaptiveScope"));
                 sb.AppendLine("adaptive_perf=" + CanonicalAdaptiveEnumValue(json, "{}", "adaptivePerf"));
+                // 办公优先水印 Task 1: smart 采样间隔必须下行 —— 缺键/非法回退规范默认 6000,
+                // 绝不整行缺失让终端保留旧间隔 (与 adaptive_scope/perf 同理由)。
+                sb.AppendLine("adaptive_interval_ms=" + CanonicalPolicyInt(json, "adaptiveIntervalMs", 6000, 2000, 60000)
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture));
                 string adapt = ExtractJsonVal(json, "adaptiveColor");
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
                 string wm = ExtractJsonVal(json, "watermarkEnabled");
@@ -5639,6 +5644,13 @@ namespace NetGuard.Server
                 else if (TryCanonicalAdaptiveEnum(currentFlat, "adaptivePerf", out parsed)) adaptivePerf = parsed;
             }
 
+            // 办公优先水印 Task 1: smart 采样间隔 (整数, 默认 6000, 范围 2000~60000)。
+            // 与 watermarkRefreshMs 相同的逐层规则: 策略原件 → 当前 flat → 默认, 现值越界钳回范围,
+            // 非数字回默认 —— 1999/60001/非数字绝不以原值进入有效策略。
+            int adaptiveIntervalMs = CanonicalPolicyInt(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "adaptiveIntervalMs"),
+                "adaptiveIntervalMs", 6000, 2000, 60000);
+
             // 5) 截图管控策略 (四级): block=完全禁止 / audit=允许+水印+审计上报 / watermark=允许+强制水印 / allow=完全放开
             //    兼容旧 antiCapture 布尔与 antiScreenshot 子对象
             string screenshotPolicy;
@@ -5798,6 +5810,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"adaptiveStrength\": ").Append(adaptiveStrength).Append(",\n");
             sbFlat.Append("  \"adaptiveScope\": ").Append(JsonQuote(adaptiveScope)).Append(",\n");
             sbFlat.Append("  \"adaptivePerf\": ").Append(JsonQuote(adaptivePerf)).Append(",\n");
+            sbFlat.Append("  \"adaptiveIntervalMs\": ").Append(adaptiveIntervalMs).Append(",\n");
             sbFlat.Append("  \"spacingY\": ").Append(spacingY).Append(",\n");
             sbFlat.Append("  \"angle\": ").Append(angle).Append(",\n");
             sbFlat.Append("  \"antiCapture\": ").Append(screenshotPolicy == "block" ? "true" : "false").Append(",\n");
@@ -5854,6 +5867,7 @@ namespace NetGuard.Server
             "badgeFontSize", "badgeMarginRight", "badgeMarginTop", "badgePosX", "badgePosY",
             "badgeBgAlpha", "badgeTextAlpha",
             "tileOffsetX", "tileOffsetY", "adaptiveStrength",   // v3.0.2: 补齐——否则定向策略丢失三键
+            "adaptiveIntervalMs",                               // 办公优先 Task 1: smart 采样间隔
             "shot_vault_max_mb", "shot_vault_days"
         };
         internal static readonly string[] FlatBoolFields = new string[] {
@@ -5867,6 +5881,7 @@ namespace NetGuard.Server
                 case "wmOutlineColorRgb": return "";
                 case "adaptiveScope": return "local";          // Task 4: 新运行时默认局部 4x3 网格
                 case "adaptivePerf": return "smart";           // Task 4: 新运行时默认智能档
+                case "adaptiveIntervalMs": return "6000";     // 办公优先 Task 1: smart 默认 6 秒采样
                 case "opacity": return "31";                 // 0.12 * 255，同 BuildFlatConfigFromPolicy
                 case "fontSize": return "16";
                 case "lineSpacing": return "1.45";
@@ -5954,8 +5969,12 @@ namespace NetGuard.Server
                 double d;
                 if (IsSmartWatermarkField(key))
                 {
-                    int minimum = key == "watermarkRefreshMs" ? 1000 : 0;
-                    int maximum = key == "watermarkRefreshMs" ? 60000 : (key == "wmOutlineWidth" ? 8 : 255);
+                    // 办公优先 Task 1: adaptiveIntervalMs 与 watermarkRefreshMs 同表驱动 ——
+                    // override → base → DefaultFlatValue, 现值越界/非整数一律拒绝继承 (绝不钳入)。
+                    int minimum = key == "watermarkRefreshMs" ? 1000 : (key == "adaptiveIntervalMs" ? 2000 : 0);
+                    int maximum = key == "watermarkRefreshMs" ? 60000 :
+                        (key == "adaptiveIntervalMs" ? 60000 :
+                        (key == "wmOutlineWidth" ? 8 : 255));
                     int smartValue;
                     if (!TryValidStoredPolicyInt(overrideJson, key, minimum, maximum, out smartValue) &&
                         !TryValidStoredPolicyInt(baseFlat, key, minimum, maximum, out smartValue) &&
@@ -6025,7 +6044,8 @@ namespace NetGuard.Server
             return key == "watermarkRefreshMs" || key == "wmOutline" ||
                 key == "wmOutlineWidth" || key == "wmOutlineColorRgb" ||
                 key == "wmOutlineAlpha" || key == "fontFamily" ||
-                key == "adaptiveScope" || key == "adaptivePerf";   // Task 4: 枚举字段走定向三态投影
+                key == "adaptiveScope" || key == "adaptivePerf" ||   // Task 4: 枚举字段走定向三态投影
+                key == "adaptiveIntervalMs";                        // 办公优先 Task 1: 定向稀疏继承同 refresh
         }
 
         /// <summary>计算 fullFlat 相对 baseFlat 的差异字段; 相同字段不落库, 让它继承全局。</summary>
@@ -6192,6 +6212,11 @@ namespace NetGuard.Server
                 TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptiveScope"), previousOverride);
             AppendTargetedEnum(sb, ref first, "adaptivePerf",
                 TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptivePerf"), previousOverride);
+            // 办公优先 Task 1: smart 采样间隔走与 watermarkRefreshMs 相同的稀疏三态语义
+            // (缺键=继承; 现值越界按 watermarkRefreshMs 规则钳入范围后记住;
+            //  非数字只保留上一有效覆盖, 没有则继承)。
+            AppendTargetedInt(sb, ref first, "adaptiveIntervalMs",
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptiveIntervalMs"), previousOverride, 2000, 60000);
             sb.Append("}");
             return sb.ToString();
         }

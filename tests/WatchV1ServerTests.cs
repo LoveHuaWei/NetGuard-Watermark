@@ -42,6 +42,8 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_CrashRestoresOnlyCompleteGeneration", "WatchV1Publisher", Publisher_CrashRestoresOnlyCompleteGeneration));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration", "WatchV1Publisher", Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_PreFeatureDurableStateUpgradesExactlyOnce", "WatchV1Publisher", Publisher_PreFeatureDurableStateUpgradesExactlyOnce));
+        tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted", "WatchV1Snapshot", PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted));
+        tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes", "WatchV1Publisher", PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce", "WatchV1Registry", Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_StaleRequestAndForeignOwnerCannotReplace", "WatchV1Registry", Registry_StaleRequestAndForeignOwnerCannotReplace));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_SameOwnerNewerSequenceReplacesOnce", "WatchV1Registry", Registry_SameOwnerNewerSequenceReplacesOnce));
@@ -963,6 +965,7 @@ internal static class WatchV1ServerTests
         expected.Fields["wmOutlineColorRgb"] = null;
         expected.Fields["adaptiveScope"] = "local";
         expected.Fields["adaptivePerf"] = "smart";
+        expected.Fields["adaptiveIntervalMs"] = 6000L;
         expected.Fields["badgeHoverAction"] = "hide";
         expected.Fields["badgeText"] = null;
         expected.Fields["badgeColorRgb"] = null;
@@ -1000,7 +1003,7 @@ internal static class WatchV1ServerTests
         expected.Fields["badgeHideOnHover"] = true;
         expected.Fields["badgePerMonitor"] = true;
         AssertBytes(WatchV1Canonical.PolicyBytes(expected), canonical, "NGPOL1 model bytes");
-        Expect(snapshot.Model.Fields.Count == 45, "model field count is " + snapshot.Model.Fields.Count);
+        Expect(snapshot.Model.Fields.Count == 46, "model field count is " + snapshot.Model.Fields.Count);
         Expect(ContainsBytes(canonical, Bytes("key=11:lineSpacing\ntype=1:s\nvalue=4:1.45\n")),
             "lineSpacing is not carried as the canonical decimal string");
         Expect(!ContainsBytes(canonical, Bytes("updatedAt")), "updatedAt leaked into the NGPOL1 model");
@@ -1029,6 +1032,7 @@ internal static class WatchV1ServerTests
         Expect(ContainsBytes(kvBytes, Bytes("line_spacing=1.45")), "KV is missing the line_spacing decimal");
         Expect(ContainsBytes(kvBytes, Bytes("adaptive_scope=local")), "KV is missing the canonical adaptive_scope default");
         Expect(ContainsBytes(kvBytes, Bytes("adaptive_perf=smart")), "KV is missing the canonical adaptive_perf default");
+        Expect(ContainsBytes(kvBytes, Bytes("adaptive_interval_ms=6000")), "KV is missing the canonical adaptive_interval_ms default");
         Expect(ContainsBytes(kvBytes, Bytes("watermark_enabled=1")), "KV is missing watermark_enabled");
         Expect(ContainsBytes(kvBytes, Bytes("badge_hover_action=hide")), "KV is missing badge_hover_action");
         Expect(ContainsBytes(kvBytes, Bytes("policy_rev=9")), "KV is missing the legacy policy_rev");
@@ -1850,22 +1854,35 @@ internal static class WatchV1ServerTests
 
     // --- Task 4: pre-feature durable state upgrade -----------------------------------------------
     //
-    // The recovery exemption the publisher owns (mirrored here so the test can compute the
-    // OLD canonical hashes of a pre-feature flat): a wrong publisher-side set cannot match
-    // the stored old hashes, so the upgrade verification fails closed on any drift.
+    // The recovery exemptions the publisher owns (mirrored here so the test can compute the
+    // OLD canonical hashes of a legacy flat): a wrong publisher-side set cannot match the
+    // stored old hashes, so the upgrade verification fails closed on any drift.
+    // adaptiveIntervalMs (office-first watermark Task 1) adds the SECOND known legacy
+    // shape: the older state lacks all three fields, the previous version already carries
+    // scope/perf and lacks only the interval.
+
+    // The OLDER legacy shape: strictly lacks adaptiveScope/adaptivePerf/adaptiveIntervalMs.
     private static HashSet<string> TestRecoveryExemptFields()
     {
         HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
         fields.Add("adaptiveScope");
         fields.Add("adaptivePerf");
+        fields.Add("adaptiveIntervalMs");
         return fields;
     }
 
-    // Removes the two adaptive members from a machine-generated effective flat (BuildEffectiveFlat
-    // output): the exact shape a pre-feature server persisted.
-    private static string StripAdaptiveMembers(string flat)
+    // The PREVIOUS-version legacy shape: carries scope/perf, strictly lacks the interval.
+    private static HashSet<string> TestPreIntervalRecoveryExemptFields()
     {
-        string[] keys = new string[] { "adaptiveScope", "adaptivePerf" };
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+        fields.Add("adaptiveIntervalMs");
+        return fields;
+    }
+
+    // Removes the listed members from a machine-generated effective flat (BuildEffectiveFlat
+    // output): the exact shape an older server persisted.
+    private static string StripFlatMembers(string flat, string[] keys)
+    {
         string result = flat;
         for (int i = 0; i < keys.Length; i++)
         {
@@ -1880,6 +1897,17 @@ internal static class WatchV1ServerTests
                 result = result.Substring(0, at).TrimEnd(',') + result.Substring(end);
         }
         return result;
+    }
+
+    private static string StripAdaptiveMembers(string flat)
+    {
+        return StripFlatMembers(flat, new string[] { "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs" });
+    }
+
+    // The previous-version shape: scope/perf stay, only the interval member goes.
+    private static string StripAdaptiveIntervalMember(string flat)
+    {
+        return StripFlatMembers(flat, new string[] { "adaptiveIntervalMs" });
     }
 
     // Task 5 (Minor 复审): 手写 BASE (13c920d) canonical oracle —— 升级夹具存的旧 hash
@@ -1942,6 +1970,23 @@ internal static class WatchV1ServerTests
     private static string OraclePreFeatureHash(string policyId, long opacity)
     {
         return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(HandBuiltPreFeaturePolicy(policyId, opacity)));
+    }
+
+    // The PREVIOUS-version (scope/perf, no interval) hand-built model: the 42-field BASE
+    // oracle plus the canonical adaptiveScope=local / adaptivePerf=smart strings. Its
+    // canonical bytes are the exact old model a previous-version server wrote tuples with.
+    private static WatchV1Policy HandBuiltPreIntervalPolicy(string policyId, long opacity)
+    {
+        WatchV1Policy policy = HandBuiltPreFeaturePolicy(policyId, opacity);
+        policy.Fields["adaptiveScope"] = "local";
+        policy.Fields["adaptivePerf"] = "smart";
+        Expect(policy.Fields.Count == 44, "the hand-written previous-version oracle is not the 44-field model");
+        return policy;
+    }
+
+    private static string OraclePreIntervalHash(string policyId, long opacity)
+    {
+        return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(HandBuiltPreIntervalPolicy(policyId, opacity)));
     }
 
     private static string StrictProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
@@ -2263,6 +2308,340 @@ internal static class WatchV1ServerTests
         ExpectReject(delegate { new WatchV1Publisher(rollbackRoot, null).Recover(PublisherDefs(newGlobal)); },
             "a legacy state whose stored effectiveRev exceeds its generation recovered instead of failing closed");
         EvidenceServerTests.Pass("Publisher_PreFeatureDurableStateUpgradesExactlyOnce");
+    }
+
+    // Office-first watermark Task 1: adaptiveIntervalMs (default 6000, range 2000-60000) is a
+    // canonical top-level policy field with the same per-layer rules as watermarkRefreshMs.
+    // 5000 propagates consistently through the flat, the KV, the effective inheritance and
+    // the sparse targeted override; a missing or invalid value never enters the effective
+    // policy; the strict projector model carries the field so an interval-only change moves
+    // the effective hash; the KV line is emitted even for raw legacy JSON (an old client
+    // never keeps a stale interval through a missing line).
+    private static void PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted()
+    {
+        // (1) Default 6000 through every projection.
+        string flatDefault = NetGuard.Server.Program.BuildEffectiveFlat("{}", "{}");
+        Expect(FlatIntValue(flatDefault, "adaptiveIntervalMs") == 6000L,
+            "the default effective flat does not carry adaptiveIntervalMs=6000");
+        string kvDefault = NetGuard.Server.Program.BuildPolicyKvText(flatDefault);
+        Expect(kvDefault.IndexOf("adaptive_interval_ms=6000", StringComparison.Ordinal) >= 0 &&
+               kvDefault.IndexOf("adaptive_interval_ms=", StringComparison.Ordinal) ==
+                   kvDefault.LastIndexOf("adaptive_interval_ms=", StringComparison.Ordinal),
+            "the default KV projection does not carry exactly one adaptive_interval_ms=6000 line");
+        string legacyRaw = "{\"template\":\"Legacy\",\"dept\":\"D\",\"opacity\":22}";
+        string kvLegacy = NetGuard.Server.Program.BuildPolicyKvText(legacyRaw);
+        Expect(kvLegacy.IndexOf("adaptive_interval_ms=6000", StringComparison.Ordinal) >= 0,
+            "the legacy raw KV projection omitted the canonical adaptive_interval_ms default");
+        Expect((string)PublisherInvokeProgram("DefaultFlatValue", new Type[] { typeof(string) },
+            new object[] { "adaptiveIntervalMs" }) == "6000",
+            "DefaultFlatValue does not carry the 6000 ms smart interval default");
+        string flatFromRaw = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{}", "{}" });
+        Expect(FlatIntValue(flatFromRaw, "adaptiveIntervalMs") == 6000L,
+            "the raw policy flat does not carry the adaptiveIntervalMs default");
+
+        // (2) 5000 propagates consistently: flat -> KV -> effective inheritance -> sparse targeted.
+        string globalDefault = flatFromRaw;
+        string global5000 = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{\"adaptiveIntervalMs\":5000}", "{}" });
+        Expect(FlatIntValue(global5000, "adaptiveIntervalMs") == 5000L,
+            "a valid adaptiveIntervalMs=5000 did not reach the flat");
+        string kv5000 = NetGuard.Server.Program.BuildPolicyKvText(global5000);
+        Expect(kv5000.IndexOf("adaptive_interval_ms=5000", StringComparison.Ordinal) >= 0,
+            "a valid adaptiveIntervalMs=5000 did not reach the KV");
+        string nested5000 = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) },
+            new object[] { "{\"visibleWatermark\":{\"adaptiveIntervalMs\":5000}}", "{}" });
+        Expect(FlatIntValue(nested5000, "adaptiveIntervalMs") == 5000L,
+            "a nested visibleWatermark adaptiveIntervalMs did not take precedence");
+        string effective5000 = NetGuard.Server.Program.BuildEffectiveFlat("{\"adaptiveIntervalMs\":5000}", global5000);
+        Expect(FlatIntValue(effective5000, "adaptiveIntervalMs") == 5000L,
+            "the sparse interval override did not reach the effective flat");
+        Expect(FlatIntValue(effective5000, "opacity") == FlatIntValue(global5000, "opacity"),
+            "the sparse interval override changed an unrelated inherited field");
+        string targetedOverride = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"adaptiveIntervalMs\":5000}", globalDefault, "{}" });
+        Expect(targetedOverride == "{\"adaptiveIntervalMs\":5000}",
+            "the targeted override is not exactly the sparse interval: " + targetedOverride);
+
+        // (3) Per-layer range rules: an invalid value never enters the effective policy.
+        // Global raw policy: the watermarkRefreshMs rules apply (clamp into 2000..60000,
+        // non-numeric falls back to the default 6000).
+        string flat1999 = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{\"adaptiveIntervalMs\":1999}", "{}" });
+        Expect(FlatIntValue(flat1999, "adaptiveIntervalMs") == 2000L,
+            "adaptiveIntervalMs=1999 was not clamped at the flat boundary");
+        string flat60001 = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{\"adaptiveIntervalMs\":60001}", "{}" });
+        Expect(FlatIntValue(flat60001, "adaptiveIntervalMs") == 60000L,
+            "adaptiveIntervalMs=60001 was not clamped at the flat boundary");
+        string flatBad = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{\"adaptiveIntervalMs\":\"bad\"}", "{}" });
+        Expect(FlatIntValue(flatBad, "adaptiveIntervalMs") == 6000L,
+            "a non-numeric adaptiveIntervalMs did not fall back to the default");
+        // Effective inheritance: an out-of-range override is REJECTED, the base survives;
+        // a malformed value is rejected the same way.
+        string effRejected = NetGuard.Server.Program.BuildEffectiveFlat("{\"adaptiveIntervalMs\":1999}", global5000);
+        Expect(FlatIntValue(effRejected, "adaptiveIntervalMs") == 5000L,
+            "an out-of-range interval override replaced the base value instead of being rejected");
+        string effMalformed = NetGuard.Server.Program.BuildEffectiveFlat("{\"adaptiveIntervalMs\":\"bad\"}", global5000);
+        Expect(FlatIntValue(effMalformed, "adaptiveIntervalMs") == 5000L,
+            "a malformed interval override replaced the base value instead of being rejected");
+        // Targeted sparse three-state: out-of-range is not remembered (inherit), a malformed
+        // value keeps the previous valid override, a later absence drops the override.
+        // Targeted sparse three-state (the watermarkRefreshMs semantics): an out-of-range
+        // value is CLAMPED into the remembered override, a malformed value keeps the
+        // previous valid override, and a later absence drops the override.
+        string clampedOverride = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"adaptiveIntervalMs\":1999}", globalDefault, "{}" });
+        Expect(clampedOverride == "{\"adaptiveIntervalMs\":2000}",
+            "an out-of-range interval was not clamped into the targeted override: " + clampedOverride);
+        string highClampedOverride = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"adaptiveIntervalMs\":60001}", globalDefault, "{}" });
+        Expect(highClampedOverride == "{\"adaptiveIntervalMs\":60000}",
+            "an over-maximum interval was not clamped into the targeted override: " + highClampedOverride);
+        string keptOverride = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"adaptiveIntervalMs\":\"bad\"}", globalDefault, "{\"adaptiveIntervalMs\":5000}" });
+        Expect(keptOverride == "{\"adaptiveIntervalMs\":5000}",
+            "a malformed interval did not keep the previous valid override: " + keptOverride);
+        string droppedOverride = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{}", globalDefault, "{\"adaptiveIntervalMs\":5000}" });
+        Expect(droppedOverride.IndexOf("adaptiveIntervalMs", StringComparison.Ordinal) < 0,
+            "a later interval absence retained the stale override");
+
+        // (4) The strict projector model carries the field (the 45-field default effective
+        // model below omits the optional badgeHoverAction, so 44 BASE fields + the interval)
+        // and an interval-only change changes the effective hash.
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot snapshot6000 = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flatDefault, 7, LegacyFnvOf(flatDefault), identity);
+        Expect(snapshot6000.Model.Fields["adaptiveIntervalMs"] is long &&
+               (long)snapshot6000.Model.Fields["adaptiveIntervalMs"] == 6000L,
+            "the projector model does not carry adaptiveIntervalMs as Int64");
+        Expect(snapshot6000.Model.Fields.Count == 45,
+            "the projector model field count is " + snapshot6000.Model.Fields.Count);
+        string flat5000eff = NetGuard.Server.Program.BuildEffectiveFlat("{\"adaptiveIntervalMs\":5000}", flatDefault);
+        EffectivePolicyV1Snapshot snapshot5000 = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, flat5000eff, 7, LegacyFnvOf(flat5000eff), identity);
+        Expect(snapshot5000.EffectiveHash != snapshot6000.EffectiveHash,
+            "an adaptiveIntervalMs-only change did not change the effective hash");
+        EvidenceServerTests.Pass("PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted");
+    }
+
+    // Office-first watermark Task 1: the durable recovery knows exactly TWO legacy shapes
+    // and each is exempted ONLY for the fields its raw durable GlobalFlat actually lacks -
+    // a blanket three-field skip can never forge the previous-version old hash:
+    //   older state      : GlobalFlat strictly lacks scope/perf/interval -> exempt all three.
+    //   previous version: GlobalFlat carries scope/perf, strictly lacks the interval -> exempt the interval only.
+    // Both verify the OLD stored tuple hashes, catch up atomically exactly once, and a
+    // second restart grows nothing. Half upgrades (interval without scope/perf, perf+interval
+    // without scope), a state carrying all three fields with a pre-interval hash, unknown
+    // fields, a forged blanket-skip hash and a wrong stored hash all fail closed.
+    private static void PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes()
+    {
+        string newGlobal = PublisherGlobalFlat("{}");                       // new schema: local/smart/6000
+        string targetedFlat = "{\"opacity\":200}";                           // sparse targeted override
+        WatchV1IdentityBinding pc1 = new WatchV1IdentityBinding("PC-001", "pc-001", "user-a", 1, 100, 7);
+        WatchV1IdentityBinding pc2 = new WatchV1IdentityBinding("PC-002", "pc-002", "user-b", 2, 200, 8);
+
+        // ── Shape B: the PREVIOUS-version durable state (scope/perf, no interval) ──
+        string prevGlobal = StripAdaptiveIntervalMember(newGlobal);
+        string prevTargetedEffective = StripAdaptiveIntervalMember(
+            NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, prevGlobal));
+        // The stored OLD hashes come from the independent hand-built 44-field oracle - never
+        // from the exempt projector under test.
+        string oldTargetedHash = OraclePreIntervalHash("pol-t1", 200L);
+        string oldDefaultHash = OraclePreIntervalHash("pol-default-01", 31L);
+        WatchV1IdentityBinding oracleIdentity = new WatchV1IdentityBinding("oracle", "", "", 0, 0, 0);
+        Expect(EffectivePolicyV1Projector.Project("pol-t1", 0, prevTargetedEffective, 0,
+            LegacyFnvOf(prevTargetedEffective), oracleIdentity, TestPreIntervalRecoveryExemptFields()).EffectiveHash == oldTargetedHash,
+            "the interval-only exempt projection disagrees with the 44-field oracle for the targeted flat");
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 0, prevGlobal, 0,
+            LegacyFnvOf(prevGlobal), oracleIdentity, TestPreIntervalRecoveryExemptFields()).EffectiveHash == oldDefaultHash,
+            "the interval-only exempt projection disagrees with the 44-field oracle for the global flat");
+        // The blanket three-field skip CANNOT reproduce the previous-version old hash: dropping
+        // scope/perf changes the canonical model, so only the exact per-shape set verifies.
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 0, prevGlobal, 0,
+            LegacyFnvOf(prevGlobal), oracleIdentity, TestRecoveryExemptFields()).EffectiveHash != oldDefaultHash,
+            "the blanket three-field skip forged the previous-version old hash");
+
+        string rootPrev = PublisherRoot("adaptive-interval-prev-shape");
+        LegacyPublisherState prev = new LegacyPublisherState();
+        prev.GlobalFlat = prevGlobal;
+        prev.TargetedIds = new string[] { "pol-t1" };
+        prev.TargetedScopes = new string[] { "PC-001" };
+        prev.TargetedFlats = new string[] { targetedFlat };
+        prev.DeviceId = "PC-001";
+        prev.PolicyId = "pol-t1";
+        prev.EffectiveRev = 29;
+        prev.EffectiveHash = oldTargetedHash;
+        prev.LegacyHash = LegacyFnvOf(prevTargetedEffective);
+        prev.SecondDeviceId = "PC-002";
+        prev.SecondPolicyId = "pol-default-01";
+        prev.SecondEffectiveHash = oldDefaultHash;
+        prev.SecondLegacyHash = LegacyFnvOf(prevGlobal);
+        prev.Write(rootPrev);
+
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", targetedFlat);
+        WatchV1Definitions defs = PublisherDefs(newGlobal, t1);
+
+        CountingPublisherObserver firstObserver = new CountingPublisherObserver();
+        WatchV1Publisher first = new WatchV1Publisher(rootPrev, null);
+        first.RegisterObserver(firstObserver);
+        Expect(first.HasPersistedState, "the previous-version durable state was not written");
+        first.Recover(defs);
+        Expect(first.IsUsable, "the previous-version upgrade failed closed");
+        Expect(first.Generation.Value == 31,
+            "the previous-version catch-up did not allocate exactly one generation (got " + first.Generation.Value + ")");
+        Expect(first.LegacyRev == 26,
+            "the previous-version catch-up did not advance the compat rev exactly once (got " + first.LegacyRev + ")");
+        Expect(firstObserver.Count == 1,
+            "the previous-version catch-up did not notify exactly once (" + firstObserver.Count + ")");
+        WatchV1EffectiveTuple prevPc1 = first.LookupEffective("PC-001");
+        WatchV1EffectiveTuple prevPc2 = first.LookupEffective("PC-002");
+        Expect(prevPc1.PolicyId == "pol-t1" && prevPc2.PolicyId == "pol-default-01",
+            "the previous-version catch-up lost the targeted match");
+        Expect(prevPc1.EffectiveHash != oldTargetedHash && prevPc2.EffectiveHash != oldDefaultHash,
+            "the previous-version catch-up kept a pre-interval effective hash");
+        // The new tuples are the STRICT projections of the normalized definitions (interval present).
+        string newTargetedEffective = NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, newGlobal);
+        Expect(StrictProjectedHash("pol-t1", newTargetedEffective, pc1) == prevPc1.EffectiveHash,
+            "the upgraded targeted tuple is not the strict projection of the normalized definitions");
+        Expect(StrictProjectedHash("pol-default-01", newGlobal, pc2) == prevPc2.EffectiveHash,
+            "the upgraded default tuple is not the strict projection of the normalized definitions");
+
+        // Second restart: the strict path recovers with ZERO growth.
+        CountingPublisherObserver secondObserver = new CountingPublisherObserver();
+        WatchV1Publisher second = new WatchV1Publisher(rootPrev, null);
+        second.RegisterObserver(secondObserver);
+        Expect(second.HasPersistedState, "the previous-version catch-up generation did not persist");
+        second.Recover(defs);
+        Expect(second.IsUsable, "the previous-version second restart failed");
+        Expect(second.Generation.Value == 31,
+            "the previous-version second restart grew the generation (" + second.Generation.Value + ")");
+        Expect(secondObserver.Count == 0,
+            "the previous-version second restart notified an observer (" + secondObserver.Count + ")");
+        Expect(second.LookupEffective("PC-001").EffectiveHash == prevPc1.EffectiveHash &&
+               second.LookupEffective("PC-002").EffectiveHash == prevPc2.EffectiveHash,
+            "the previous-version second restart changed a device tuple");
+
+        // ── Shape A: the OLDER durable state (no scope/perf/interval) through the same flow ──
+        string legacyGlobal = StripAdaptiveMembers(newGlobal);
+        string legacyTargetedEffective = StripAdaptiveMembers(
+            NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, legacyGlobal));
+        string olderTargetedHash = OraclePreFeatureHash("pol-t1", 200L);
+        string olderDefaultHash = OraclePreFeatureHash("pol-default-01", 31L);
+        string rootOlder = PublisherRoot("adaptive-interval-older-shape");
+        LegacyPublisherState older = new LegacyPublisherState();
+        older.GlobalFlat = legacyGlobal;
+        older.TargetedIds = new string[] { "pol-t1" };
+        older.TargetedScopes = new string[] { "PC-001" };
+        older.TargetedFlats = new string[] { targetedFlat };
+        older.DeviceId = "PC-001";
+        older.PolicyId = "pol-t1";
+        older.EffectiveRev = 29;
+        older.EffectiveHash = olderTargetedHash;
+        older.LegacyHash = LegacyFnvOf(legacyTargetedEffective);
+        older.SecondDeviceId = "PC-002";
+        older.SecondPolicyId = "pol-default-01";
+        older.SecondEffectiveHash = olderDefaultHash;
+        older.SecondLegacyHash = LegacyFnvOf(legacyGlobal);
+        older.Write(rootOlder);
+
+        CountingPublisherObserver olderObserver = new CountingPublisherObserver();
+        WatchV1Publisher olderPublisher = new WatchV1Publisher(rootOlder, null);
+        olderPublisher.RegisterObserver(olderObserver);
+        olderPublisher.Recover(defs);
+        Expect(olderPublisher.IsUsable, "the older-state upgrade failed closed");
+        Expect(olderPublisher.Generation.Value == 31,
+            "the older-state catch-up did not allocate exactly one generation (got " + olderPublisher.Generation.Value + ")");
+        Expect(olderObserver.Count == 1,
+            "the older-state catch-up did not notify exactly once (" + olderObserver.Count + ")");
+        WatchV1Publisher olderSecond = new WatchV1Publisher(rootOlder, null);
+        olderSecond.Recover(defs);
+        Expect(olderSecond.IsUsable && olderSecond.Generation.Value == 31,
+            "the older-state second restart grew the generation (" + olderSecond.Generation.Value + ")");
+
+        // ── Fail closed: no other shape is ever migratable ──
+        // (a) a half-upgraded state carrying the interval but NEITHER scope nor perf; the
+        //     stored 42-field hash is exactly what a blanket three-field skip would verify.
+        string intervalOnlyGlobal = legacyGlobal.Replace("{\"template\"", "{\"adaptiveIntervalMs\":5000,\"template\"");
+        LegacyPublisherState intervalOnly = new LegacyPublisherState();
+        intervalOnly.GlobalFlat = intervalOnlyGlobal;
+        intervalOnly.PolicyId = "pol-default-01";
+        intervalOnly.EffectiveHash = OraclePreFeatureHash("pol-default-01", 31L);
+        intervalOnly.LegacyHash = LegacyFnvOf(intervalOnlyGlobal);
+        string intervalOnlyRoot = PublisherRoot("adaptive-interval-half-interval");
+        intervalOnly.Write(intervalOnlyRoot);
+        ExpectReject(delegate { new WatchV1Publisher(intervalOnlyRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a half-upgraded state with the interval but no scope/perf recovered instead of failing closed");
+
+        // (b) a half-upgraded state carrying perf+interval but no scope.
+        string perfIntervalGlobal = legacyGlobal.Replace("{\"template\"",
+            "{\"adaptivePerf\":\"smart\",\"adaptiveIntervalMs\":6000,\"template\"");
+        LegacyPublisherState perfInterval = new LegacyPublisherState();
+        perfInterval.GlobalFlat = perfIntervalGlobal;
+        perfInterval.PolicyId = "pol-default-01";
+        perfInterval.EffectiveHash = OraclePreIntervalHash("pol-default-01", 31L);
+        perfInterval.LegacyHash = LegacyFnvOf(perfIntervalGlobal);
+        string perfIntervalRoot = PublisherRoot("adaptive-interval-half-perf");
+        perfInterval.Write(perfIntervalRoot);
+        ExpectReject(delegate { new WatchV1Publisher(perfIntervalRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a half-upgraded state with perf+interval but no scope recovered instead of failing closed");
+
+        // (c) a state carrying ALL THREE fields with a PRE-INTERVAL stored hash: the strict
+        //     projection works, no exemption ever applies, the old hash can never verify.
+        LegacyPublisherState newerShape = new LegacyPublisherState();
+        newerShape.GlobalFlat = newGlobal;
+        newerShape.PolicyId = "pol-default-01";
+        newerShape.EffectiveHash = oldDefaultHash;
+        newerShape.LegacyHash = LegacyFnvOf(newGlobal);
+        string newerShapeRoot = PublisherRoot("adaptive-interval-all-present");
+        newerShape.Write(newerShapeRoot);
+        ExpectReject(delegate { new WatchV1Publisher(newerShapeRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a state carrying all three fields with a pre-interval hash recovered instead of failing closed");
+
+        // (d) a previous-version state whose stored hash is the 42-FIELD blanket-skip hash:
+        //     the interval-only exemption recomputes the 44-field model and rejects it.
+        LegacyPublisherState forged = new LegacyPublisherState();
+        forged.GlobalFlat = prevGlobal;
+        forged.PolicyId = "pol-default-01";
+        forged.EffectiveHash = OraclePreFeatureHash("pol-default-01", 31L);
+        forged.LegacyHash = LegacyFnvOf(prevGlobal);
+        string forgedRoot = PublisherRoot("adaptive-interval-forged");
+        forged.Write(forgedRoot);
+        ExpectReject(delegate { new WatchV1Publisher(forgedRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a forged blanket-skip hash recovered instead of failing closed");
+
+        // (e) a previous-version state with an unknown extra field: the exemption stays
+        //     strict about everything else.
+        string unknownGlobal = prevGlobal.Replace("{\"template\"", "{\"bogusField\":\"x\",\"template\"");
+        LegacyPublisherState unknown = new LegacyPublisherState();
+        unknown.GlobalFlat = unknownGlobal;
+        unknown.PolicyId = "pol-default-01";
+        unknown.EffectiveHash = oldDefaultHash;
+        unknown.LegacyHash = LegacyFnvOf(unknownGlobal);
+        string unknownRoot = PublisherRoot("adaptive-interval-unknown");
+        unknown.Write(unknownRoot);
+        ExpectReject(delegate { new WatchV1Publisher(unknownRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a previous-version state with an unknown field recovered instead of failing closed");
+
+        // (f) a previous-version state whose stored tuple hash does not reproject.
+        LegacyPublisherState wrongHash = new LegacyPublisherState();
+        wrongHash.GlobalFlat = prevGlobal;
+        wrongHash.PolicyId = "pol-default-01";
+        wrongHash.EffectiveHash = "sha256:" + new string('f', 64);
+        wrongHash.LegacyHash = LegacyFnvOf(prevGlobal);
+        string wrongHashRoot = PublisherRoot("adaptive-interval-wrong-hash");
+        wrongHash.Write(wrongHashRoot);
+        ExpectReject(delegate { new WatchV1Publisher(wrongHashRoot, null).Recover(PublisherDefs(newGlobal)); },
+            "a previous-version state with a wrong stored tuple hash recovered instead of failing closed");
+        EvidenceServerTests.Pass("PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes");
     }
 
     private static void Publisher_MigrationStartsAboveEveryLegacyRevision()
@@ -4655,6 +5034,21 @@ internal static class WatchV1ServerTests
         return json.Substring(index, end - index);
     }
 
+    /// <summary>
+    /// An integer flat field value. Unlike WatchJsonNumber this tolerates the space after
+    /// the colon the BuildFlatConfigFromPolicy pretty flat uses ("adaptiveIntervalMs": 6000).
+    /// </summary>
+    private static long FlatIntValue(string flat, string key)
+    {
+        int index = flat.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) throw new Exception("missing flat integer field: " + key);
+        index += key.Length + 3;
+        while (index < flat.Length && (flat[index] == ' ' || flat[index] == '\t')) index++;
+        int end = index;
+        while (end < flat.Length && (char.IsDigit(flat[end]) || flat[end] == '-')) end++;
+        return WatchV1StrictJson.Int64(flat.Substring(index, end - index));
+    }
+
     private static WatchV1Response WatchRebuildSignedResponse(WatchHttpResponse wire, string path, WatchTestRequest request)
     {
         WatchV1Response response = new WatchV1Response();
@@ -5713,6 +6107,7 @@ internal static class WatchV1ServerTests
             "  \"adaptiveStrength\": 80,\n" +
             "  \"adaptiveScope\": \"local\",\n" +
             "  \"adaptivePerf\": \"smart\",\n" +
+            "  \"adaptiveIntervalMs\": 6000,\n" +
             "  \"spacingY\": 240,\n" +
             "  \"angle\": -22,\n" +
             "  \"antiCapture\": false,\n" +
@@ -5773,9 +6168,13 @@ internal static class WatchV1ServerTests
             Expect(defaultConfig.IndexOf("\"adaptiveScope\": \"local\"", StringComparison.Ordinal) >= 0 &&
                    defaultConfig.IndexOf("\"adaptivePerf\": \"smart\"", StringComparison.Ordinal) >= 0,
                 "the production default policy literal does not carry the canonical adaptive defaults");
+            Expect(defaultConfig.IndexOf("\"adaptiveIntervalMs\": 6000", StringComparison.Ordinal) >= 0,
+                "the production default policy literal does not carry the canonical 6000 ms smart interval");
             Expect(defs.GlobalFlat.IndexOf("\"adaptiveScope\":\"local\"", StringComparison.Ordinal) >= 0 &&
                    defs.GlobalFlat.IndexOf("\"adaptivePerf\":\"smart\"", StringComparison.Ordinal) >= 0,
                 "the normalized global flat lost the canonical adaptive defaults");
+            Expect(defs.GlobalFlat.IndexOf("\"adaptiveIntervalMs\":6000", StringComparison.Ordinal) >= 0,
+                "the normalized global flat lost the canonical 6000 ms smart interval");
             WatchV1Publisher first = new WatchV1Publisher(policyRoot, null);
             Expect(!first.HasPersistedState, "a fresh root must not carry persisted watch state");
             WatchV1PublishResult migrated = first.MigrateFromLegacy(defs, new WatchV1DeviceIdentity[0], 0, 0);
@@ -5800,6 +6199,8 @@ internal static class WatchV1ServerTests
             Expect(legacyKvText.IndexOf("adaptive_scope=local", StringComparison.Ordinal) >= 0 &&
                    legacyKvText.IndexOf("adaptive_perf=smart", StringComparison.Ordinal) >= 0,
                 "the legacy KV projection of a legacy raw config lost the canonical adaptive defaults");
+            Expect(legacyKvText.IndexOf("adaptive_interval_ms=6000", StringComparison.Ordinal) >= 0,
+                "the legacy KV projection of a legacy raw config lost the canonical 6000 ms smart interval");
             PublisherSetProgramField("_currentConfigJson", defaultConfig);
             PublisherInvokeProgram("RebuildResponseCache", new Type[0], new object[0]);
 

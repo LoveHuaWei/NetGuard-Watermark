@@ -1104,6 +1104,9 @@ internal static class WatchV1ClientTests
     // Task 4: the fixed SafeBaseline carries the adaptive policy keys exactly once with the
     // canonical local/smart defaults, so the previous user's global/fast residue can never
     // survive an identity switch through the incremental legacy line parser.
+    // Office-first watermark Task 1 adds adaptive_interval_ms=6000: the baseline resets the
+    // previous user's smart interval the same way, and a ready KV carrying the new key stays
+    // verifiable by the OLD v2.15 verifier and the old line parser (old binaries ignore it).
     private static void Cache_SafeBaselineCarriesAdaptiveDefaults()
     {
         string kv = WatchV1SafeBaseline.KvText;
@@ -1111,10 +1114,14 @@ internal static class WatchV1ClientTests
             "the SafeBaseline does not carry adaptive_scope=local");
         Expect(kv.IndexOf("adaptive_perf=smart\n", StringComparison.Ordinal) >= 0,
             "the SafeBaseline does not carry adaptive_perf=smart");
+        Expect(kv.IndexOf("adaptive_interval_ms=6000\n", StringComparison.Ordinal) >= 0,
+            "the SafeBaseline does not carry adaptive_interval_ms=6000");
         Expect(CountKvLines(kv, "adaptive_scope=") == 1,
             "the SafeBaseline does not carry exactly one adaptive_scope line");
         Expect(CountKvLines(kv, "adaptive_perf=") == 1,
             "the SafeBaseline does not carry exactly one adaptive_perf line");
+        Expect(CountKvLines(kv, "adaptive_interval_ms=") == 1,
+            "the SafeBaseline does not carry exactly one adaptive_interval_ms line");
         Expect(kv.EndsWith("\n", StringComparison.Ordinal),
             "the extended SafeBaseline lost its trailing LF");
 
@@ -1127,9 +1134,20 @@ internal static class WatchV1ClientTests
         WatchV1Identity userA = CacheId("user-a", 1, 100, 7);
         string kvA = BuildReadyKv("dept-adaptive", "pol-adaptive", 4711, ShaHex('a'))
             + "adaptive_scope=global\r\n"
-            + "adaptive_perf=fast\r\n";
+            + "adaptive_perf=fast\r\n"
+            + "adaptive_interval_ms=5000\r\n";
         Expect(writer.WriteReady("pol-adaptive", 4711, ShaHex('a'), kvA, userA, "10.1.2.3", "watch")
             == WatchV1CacheWriteResult.Written, "the ready write before the pending switch failed");
+        // Old-binary compatibility: the ready wire carrying the NEW key still verifies with
+        // the OLD v2.15 HMAC verifier shape, and the old line parser keeps reading the
+        // known smart fields next to the unknown line (old consumers ignore the new key).
+        string readyWire = store.Load();
+        Expect(VerifyHmacAndLf(readyWire), "the ready wire with adaptive_interval_ms failed the OLD verifier shape");
+        Dictionary<string, string> readyLegacy = LegacyParseLines(readyWire);
+        Expect(readyLegacy["adaptive_scope"] == "global" && readyLegacy["adaptive_perf"] == "fast",
+            "the old parser lost the ready adaptive values next to the new key");
+        Expect(readyLegacy["adaptive_interval_ms"] == "5000",
+            "the old parser lost the new adaptive_interval_ms line");
         Expect(writer.WriteIdentityPending(CacheId("user-b", 2, 200, 8), "10.1.2.3")
             == WatchV1CacheWriteResult.Written, "the identity-pending write failed");
         WatchV1CacheSnapshot pending = reader.ReadVerified();
@@ -1142,6 +1160,8 @@ internal static class WatchV1ClientTests
             "the old parser did not see the baseline adaptive_scope default");
         Expect(legacy["adaptive_perf"] == "smart",
             "the old parser did not see the baseline adaptive_perf default");
+        Expect(legacy["adaptive_interval_ms"] == "6000",
+            "the old parser did not see the baseline adaptive_interval_ms default");
         Console.WriteLine("PASS Cache_SafeBaselineCarriesAdaptiveDefaults");
     }
 

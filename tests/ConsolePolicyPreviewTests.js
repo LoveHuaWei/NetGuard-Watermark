@@ -1832,6 +1832,10 @@ function countPosts(server) {
 // Hydration whitelists fall back to local/smart; badge/screenshot/vault dispatches and
 // the effective preview stay decoupled from dirty editor adaptive values; targeted
 // dispatch uses the SAVED policy values; save-only keeps its saveOnly=1 route.
+// Office-first watermark Task 1 adds #f_adaptiveIntervalMs (2000-60000, step 1000,
+// default 6000): smart values round-trip through fill/build/save/dispatch/targeted/summary,
+// fast/eco disable the input but retain the last smart value, and the effective summary
+// shows the ACTUAL smart interval.
 function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
     var c = createConsole();
 
@@ -1846,6 +1850,16 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
         "the adaptive perf option set is not fast|smart|eco");
     assert.strictEqual(scope.value, "local", "the adaptive scope default is not local");
     assert.strictEqual(perf.value, "smart", "the adaptive perf default is not smart");
+    // Task 1: the smart interval number input exists with the exact bounds and default,
+    // enabled while the perf select is smart.
+    var interval = c.elements.f_adaptiveIntervalMs;
+    assert.ok(interval && interval.tagName === "INPUT", "the console has no #f_adaptiveIntervalMs number input");
+    assert.strictEqual(interval.getAttribute("type"), "number", "the smart interval input is not type=number");
+    assert.strictEqual(interval.getAttribute("min"), "2000", "the smart interval min is not 2000");
+    assert.strictEqual(interval.getAttribute("max"), "60000", "the smart interval max is not 60000");
+    assert.strictEqual(interval.getAttribute("step"), "1000", "the smart interval step is not 1000");
+    assert.strictEqual(interval.value, "6000", "the smart interval default is not 6000");
+    assert.strictEqual(interval.disabled, false, "the smart interval starts disabled while perf is smart");
 
     // (b) hydration whitelist: valid server flat values map in, invalid or absent fall back.
     c.api.fillFormFromFlat(flatFixture({ adaptiveScope: "global", adaptivePerf: "eco" }));
@@ -1857,25 +1871,65 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
     c.api.fillFormFromFlat(flatFixture({}));
     assert.strictEqual(c.elements.f_adaptiveScope.value, "local", "an absent flat adaptiveScope did not default to local");
     assert.strictEqual(c.elements.f_adaptivePerf.value, "smart", "an absent flat adaptivePerf did not default to smart");
+    // Task 1: the interval hydration whitelist behaves the same way, and fast/eco
+    // hydration disables the input while keeping the smart value.
+    c.api.fillFormFromFlat(flatFixture({ adaptiveIntervalMs: 5000 }));
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "a valid flat adaptiveIntervalMs did not hydrate");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, false, "the smart interval stayed disabled after smart hydration");
+    c.api.fillFormFromFlat(flatFixture({ adaptiveIntervalMs: 1999 }));
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "6000", "an out-of-range flat adaptiveIntervalMs did not fall back to 6000");
+    c.api.fillFormFromFlat(flatFixture({ adaptiveIntervalMs: "bad" }));
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "6000", "a non-numeric flat adaptiveIntervalMs did not fall back to 6000");
+    c.api.fillFormFromFlat(flatFixture({}));
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "6000", "an absent flat adaptiveIntervalMs did not default to 6000");
+    c.api.fillFormFromFlat(flatFixture({ adaptivePerf: "fast", adaptiveIntervalMs: 5000 }));
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "fast", "a fast flat adaptivePerf did not hydrate");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, true, "the smart interval stayed enabled while perf is fast");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "fast hydration lost the smart interval value");
+    c.api.fillFormFromFlat(flatFixture({ adaptivePerf: "eco", adaptiveIntervalMs: 5000 }));
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, true, "the smart interval stayed enabled while perf is eco");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "eco hydration lost the smart interval value");
+    c.api.fillFormFromFlat(flatFixture({ adaptivePerf: "smart", adaptiveIntervalMs: 5000 }));
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "smart", "a smart flat adaptivePerf did not hydrate");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, false, "the smart interval stayed disabled after smart hydration returned");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "the return to smart lost the smart interval value");
 
     // (c) buildPolicyObject carries them TOP-LEVEL; visibleWatermark never sees them.
     c.elements.f_adaptiveScope.value = "global";
-    c.elements.f_adaptivePerf.value = "fast";
     var built = c.api.buildPolicyObject();
     assert.strictEqual(built.adaptiveScope, "global", "buildPolicyObject lost the top-level adaptiveScope");
-    assert.strictEqual(built.adaptivePerf, "fast", "buildPolicyObject lost the top-level adaptivePerf");
+    assert.strictEqual(built.adaptivePerf, "smart", "buildPolicyObject lost the top-level adaptivePerf");
+    assert.strictEqual(built.adaptiveIntervalMs, 5000, "buildPolicyObject lost the top-level adaptiveIntervalMs");
     assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "adaptiveScope"),
         "adaptiveScope was nested into visibleWatermark");
     assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "adaptivePerf"),
         "adaptivePerf was nested into visibleWatermark");
+    assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "adaptiveIntervalMs"),
+        "adaptiveIntervalMs was nested into visibleWatermark");
     assertNoForbiddenAliases(built);
+
+    // Task 1: fast/eco disable the interval input but retain the last smart value; a
+    // return to smart re-enables it with the value intact.
+    c.elements.f_adaptivePerf.value = "fast";
+    c.context.onStyleChange();
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, true, "fast perf did not disable the smart interval input");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "fast perf lost the smart interval value");
+    c.elements.f_adaptivePerf.value = "eco";
+    c.context.onStyleChange();
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, true, "eco perf did not disable the smart interval input");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "eco perf lost the smart interval value");
+    c.elements.f_adaptivePerf.value = "smart";
+    c.context.onStyleChange();
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, false, "returning to smart did not re-enable the interval input");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "returning to smart lost the smart interval value");
 
     // (d) save-only keeps its saveOnly=1 route and carries the adaptive values.
     c.context.savePolicyOnly();
     var savePost = c.server.lastPolicyPost();
     assert.ok(savePost, "the save-only route did not POST");
     assert.strictEqual(savePost.adaptiveScope, "global", "the save-only body lost adaptiveScope");
-    assert.strictEqual(savePost.adaptivePerf, "fast", "the save-only body lost adaptivePerf");
+    assert.strictEqual(savePost.adaptivePerf, "smart", "the save-only body lost adaptivePerf");
+    assert.strictEqual(savePost.adaptiveIntervalMs, 5000, "the save-only body lost adaptiveIntervalMs");
     var savePostPath = null;
     for (var d = c.server.requests.length - 1; d >= 0; d--)
         if (c.server.requests[d].method === "POST") { savePostPath = c.server.requests[d].path; break; }
@@ -1887,7 +1941,8 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
     var dispatchPost = c.server.lastPolicyPost();
     assert.ok(dispatchPost, "the dispatch route did not POST");
     assert.strictEqual(dispatchPost.adaptiveScope, "global", "the dispatch body lost adaptiveScope");
-    assert.strictEqual(dispatchPost.adaptivePerf, "fast", "the dispatch body lost adaptivePerf");
+    assert.strictEqual(dispatchPost.adaptivePerf, "smart", "the dispatch body lost adaptivePerf");
+    assert.strictEqual(dispatchPost.adaptiveIntervalMs, 5000, "the dispatch body lost adaptiveIntervalMs");
     var dispatchPostPath = null;
     for (var e = c.server.requests.length - 1; e >= 0; e--)
         if (c.server.requests[e].method === "POST") { dispatchPostPath = c.server.requests[e].path; break; }
@@ -1911,6 +1966,8 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
             "a badge/screenshot/vault dispatch carried adaptiveScope");
         assert.ok(!allPosts[j].body || !Object.prototype.hasOwnProperty.call(allPosts[j].body, "adaptivePerf"),
             "a badge/screenshot/vault dispatch carried adaptivePerf");
+        assert.ok(!allPosts[j].body || !Object.prototype.hasOwnProperty.call(allPosts[j].body, "adaptiveIntervalMs"),
+            "a badge/screenshot/vault dispatch carried adaptiveIntervalMs");
     }
 
     // (g) targeted dispatch uses the SAVED policy adaptive values, not the dirty editor.
@@ -1922,13 +1979,18 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
     assert.strictEqual(targeted.targetScope, "PC-ADAPTIVE", "the targeted dispatch lost its scope");
     assert.strictEqual(targeted.adaptiveScope, "global",
         "the targeted dispatch used the dirty editor adaptiveScope instead of the saved policy");
-    assert.strictEqual(targeted.adaptivePerf, "fast",
+    assert.strictEqual(targeted.adaptivePerf, "smart",
         "the targeted dispatch used the dirty editor adaptivePerf instead of the saved policy");
+    assert.strictEqual(targeted.adaptiveIntervalMs, 5000,
+        "the targeted dispatch used the dirty editor adaptiveIntervalMs instead of the saved policy");
 
     // (h) loading the saved policy round-trips the adaptive values back into the selects.
     c.context.applySavedPolicy(built.id, false);
     assert.strictEqual(c.elements.f_adaptiveScope.value, "global", "the saved adaptiveScope did not round-trip");
-    assert.strictEqual(c.elements.f_adaptivePerf.value, "fast", "the saved adaptivePerf did not round-trip");
+    assert.strictEqual(c.elements.f_adaptivePerf.value, "smart", "the saved adaptivePerf did not round-trip");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.value, "5000", "the saved adaptiveIntervalMs did not round-trip");
+    assert.strictEqual(c.elements.f_adaptiveIntervalMs.disabled, false,
+        "the saved smart perf did not re-enable the interval input");
 
     // (i) the effective preview displays the SERVER flat values and issues no mutation;
     // dirty editor adaptive values must not leak into the read-only preview.
@@ -1954,11 +2016,41 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
         "the effective preview leaked the dirty editor adaptive perf");
     assert.strictEqual(countPosts(c.server), postsBefore, "the effective preview dispatched a mutation");
 
+    // Task 1: the summary shows the ACTUAL smart interval (never the stale fixed 4000ms),
+    // and the fixed fast/eco intervals stay labeled with their own values.
+    c.server.effective = {
+        source: "targeted",
+        policyName: "Targeted adaptive",
+        policyId: built.id,
+        scope: "device",
+        rev: 7,
+        hash: "abc",
+        flat: flatFixture({ adaptiveScope: "local", adaptivePerf: "smart", adaptiveIntervalMs: 5000 })
+    };
+    c.context.previewEffective();
+    var smartHtml = c.elements.effResult.innerHTML;
+    assert.ok(smartHtml.indexOf("智能 (5000ms)") >= 0, "the effective summary did not show the actual smart interval");
+    assert.ok(smartHtml.indexOf("4000ms") < 0, "the effective summary showed the stale fixed 4000ms smart interval");
+    c.server.effective = {
+        source: "targeted",
+        policyName: "Targeted adaptive",
+        policyId: built.id,
+        scope: "device",
+        rev: 7,
+        hash: "abc",
+        flat: flatFixture({ adaptivePerf: "fast", adaptiveIntervalMs: 5000 })
+    };
+    c.context.previewEffective();
+    var fastHtml = c.elements.effResult.innerHTML;
+    assert.ok(fastHtml.indexOf("快速 (2000ms)") >= 0, "the effective summary did not show the fixed fast interval");
+    assert.ok(fastHtml.indexOf("5000ms") < 0, "the effective summary showed the smart interval while perf is fast");
+
     // (j) the dual preview effective flat carries them, but they are NOT dual-preview style
     // keys: flipping the selects never changes the deterministic preview signature.
     var flatBefore = c.api.buildDualPreviewEffectiveFlat();
     assert.strictEqual(flatBefore.adaptiveScope, "local", "the dual preview flat lost adaptiveScope");
     assert.strictEqual(flatBefore.adaptivePerf, "fast", "the dual preview flat lost adaptivePerf");
+    assert.strictEqual(flatBefore.adaptiveIntervalMs, 5000, "the dual preview flat lost adaptiveIntervalMs");
     var modelBefore = c.api.buildDualMonitorPreviewModel(flatBefore, null);
     c.elements.f_adaptiveScope.value = "global";
     c.elements.f_adaptivePerf.value = "eco";
@@ -3282,6 +3374,7 @@ function dirtyTileFields(c, marker) {
     c.elements.f_fontFamily.value = marker + " Dirty Font";
     c.elements.f_adaptiveScope.value = "global";
     c.elements.f_adaptivePerf.value = "eco";
+    c.elements.f_adaptiveIntervalMs.value = "3000";
     c.elements.f_watermark_enabled.value = "0";
 }
 
@@ -3713,7 +3806,7 @@ function Policy_UnifiedActionsDoNotLeakDirtyFields() {
     dirtyTileFields(c, "UNIFIED");
     var fullPolicyKeys = [
         "id", "name", "dept", "enabled", "visibleWatermark", "watermarkEnabled", "screenshotPolicy",
-        "adaptiveColor", "adaptiveScope", "adaptivePerf", "source", "updatedAt", "shot_vault",
+        "adaptiveColor", "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs", "source", "updatedAt", "shot_vault",
         "shot_vault_max_mb", "shot_vault_days", "forensic_fetch", "shot_auto_sync", "badgeEnabled",
         "badgeHoverAction", "badgePerMonitor", "badgeText", "badgeFontSize", "badgeColorRgb",
         "badgeTextAlpha", "badgeBgColorRgb", "badgeBgAlpha", "badgePosX", "badgePosY"
@@ -3728,6 +3821,7 @@ function Policy_UnifiedActionsDoNotLeakDirtyFields() {
         "unified dispatch ignored the dirty tile template");
     assert.strictEqual(dispatchRequest.body.adaptiveScope, "global", "unified dispatch lost adaptiveScope");
     assert.strictEqual(dispatchRequest.body.adaptivePerf, "eco", "unified dispatch lost adaptivePerf");
+    assert.strictEqual(dispatchRequest.body.adaptiveIntervalMs, 3000, "unified dispatch lost adaptiveIntervalMs");
 
     c.context.savePolicyOnly();
     var saveRequest = lastPolicyPostRequest(c.server);

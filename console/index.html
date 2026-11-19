@@ -752,10 +752,15 @@ table.data tr:hover td { background: #f8fbff; }
           <label>采样性能档位</label>
           <select id="f_adaptivePerf" onchange="onStyleChange()">
             <option value="fast">快速 (2 秒采样)</option>
-            <option value="smart" selected>智能 (4 秒采样)</option>
+            <option value="smart" selected>智能 (默认 6 秒, 可调)</option>
             <option value="eco">节能 (10 秒采样)</option>
           </select>
           <div class="hint" style="margin:4px 0 0;">只影响背景亮度采样间隔与分桶确认速度，不重启采样线程。</div>
+        </div>
+        <div class="form-item">
+          <label>智能采样间隔 (ms)</label>
+          <input type="number" id="f_adaptiveIntervalMs" min="2000" max="60000" step="1000" value="6000" title="smart 档的背景亮度采样间隔 (2000~60000ms)；fast/eco 固定 2000/10000ms" oninput="onStyleChange()" onchange="normalizeSmartWatermarkControls()">
+          <div class="hint" style="margin:4px 0 0;">仅 smart 档生效；fast/eco 时输入禁用并保留此值，切回 smart 自动恢复。范围 2000~60000ms，步进 1000。</div>
         </div>
         <div class="form-item">
           <label>平铺水印</label>
@@ -2439,6 +2444,37 @@ table.data tr:hover td { background: #f8fbff; }
     el.setAttribute("data-last-valid", String(next));
     return next;
   }
+  /* ── 办公优先水印 Task 1: smart 采样间隔 (adaptiveIntervalMs, 2000~60000, 默认 6000) ── */
+  function canonicalAdaptiveIntervalValue(value) {
+    var n = null;
+    if (typeof value === "number") {
+      if (isFinite(value) && Math.floor(value) === value) n = value;
+    } else {
+      var text = String(value === undefined || value === null ? "" : value).replace(/^\s+|\s+$/g, "");
+      if (/^[+-]?\d+$/.test(text)) n = Number(text);
+    }
+    if (n === null || n < 2000 || n > 60000) return null;
+    return n;
+  }
+  // 服务器 flat 回填白名单: 合法值原样进表单, 越界/非数字/缺键一律回默认 6000
+  // (与作用域/档位枚举白名单一致, 绝不把非法值带进表单)。
+  function setAdaptiveIntervalControl(value) {
+    var el = $("f_adaptiveIntervalMs");
+    if (!el) return;
+    var next = canonicalAdaptiveIntervalValue(value);
+    if (next === null) next = 6000;
+    el.value = String(next);
+    el.setAttribute("data-last-valid", String(next));
+  }
+  // fast/eco 禁用输入但保留 smart 值 (切回 smart 恢复可编辑)。
+  function syncAdaptiveIntervalControl() {
+    var el = $("f_adaptiveIntervalMs");
+    if (!el) return;
+    var perf = $("f_adaptivePerf");
+    var smart = !!perf && perf.value === "smart";
+    el.disabled = !smart;
+    el.setAttribute("aria-disabled", smart ? "false" : "true");
+  }
   function readSmartIntegerControl(id, defaultValue, min, max) {
     var el = $(id);
     if (!el) return defaultValue;
@@ -2563,6 +2599,8 @@ table.data tr:hover td { background: #f8fbff; }
     readSmartIntegerControl("f_watermarkRefreshMs", 1000, 1000, 60000);
     readSmartIntegerControl("f_wmOutlineWidth", 0, 0, 8);
     readSmartIntegerControl("f_wmOutlineAlpha", 0, 0, 255);
+    readSmartIntegerControl("f_adaptiveIntervalMs", 6000, 2000, 60000);
+    syncAdaptiveIntervalControl();
     var color;
     try { color = normalizeOutlineColorInput($("f_wmOutlineColorRgb").value); }
     catch (e) { color = _lastValidOutlineColorRgb; }
@@ -2600,6 +2638,8 @@ table.data tr:hover td { background: #f8fbff; }
     // Task 4: 作用域/性能档位白名单回填 —— 非法/缺省一律回默认 local/smart。
     $("f_adaptiveScope").value = (flat.adaptiveScope === "global") ? "global" : "local";
     $("f_adaptivePerf").value = (flat.adaptivePerf === "fast" || flat.adaptivePerf === "eco") ? flat.adaptivePerf : "smart";
+    // 办公优先 Task 1: smart 采样间隔白名单回填 —— 越界/非数字/缺键一律回默认 6000。
+    setAdaptiveIntervalControl(flat.adaptiveIntervalMs);
     $("f_watermark_enabled").value = (flat.watermarkEnabled === false) ? "0" : "1";
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
@@ -2756,6 +2796,7 @@ table.data tr:hover td { background: #f8fbff; }
   window.onStyleChange = function () {
     syncPickerFromText();
     setOutlineControlsEnabled($("f_outline").value === "1");
+    syncAdaptiveIntervalControl();
     var op = parseInt($("f_opacity").value, 10) || 0;
     $("f_opacityPct").innerHTML = "≈" + (Math.round(op / 255 * 1000) / 10) + "% 不透明";
     renderPreview();
@@ -4252,6 +4293,8 @@ table.data tr:hover td { background: #f8fbff; }
       // Task 4: 作用域/性能档位随预览 flat 下发 (不在 DUAL_PREVIEW_STYLE_KEYS 里, 不影响画布像素与签名)。
       adaptiveScope: $("f_adaptiveScope").value,
       adaptivePerf: $("f_adaptivePerf").value,
+      // 办公优先 Task 1: smart 采样间隔随预览 flat 下发 (同样不是样式键, 不影响签名)。
+      adaptiveIntervalMs: readSmartIntegerForPreview("f_adaptiveIntervalMs", 6000, 2000, 60000),
       watermarkEnabled: vw.enabled,
       templateIsHtml: templateEditorSupported
     };
@@ -4763,6 +4806,8 @@ table.data tr:hover td { background: #f8fbff; }
       // Task 4: 作用域/性能档位是顶层策略字段 (不属于 visibleWatermark)。
       adaptiveScope: $("f_adaptiveScope").value,
       adaptivePerf: $("f_adaptivePerf").value,
+      // 办公优先 Task 1: smart 采样间隔同样是顶层字段 (fast/eco 保留最后 smart 配置)。
+      adaptiveIntervalMs: readSmartIntegerControl("f_adaptiveIntervalMs", 6000, 2000, 60000),
       source: "web-console-v27",
       updatedAt: formatNow()
     };
@@ -5760,7 +5805,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["间距 X×Y", (f.spacingX || "-") + " × " + (f.spacingY || "-")],
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
         ["自适应作用域", f.adaptiveScope === "global" ? "全局 (每屏一桶)" : "局部 (4x3 网格)"],
-        ["采样性能档位", f.adaptivePerf === "fast" ? "快速 (2000ms)" : (f.adaptivePerf === "eco" ? "节能 (10000ms)" : "智能 (4000ms)")],
+        ["采样性能档位", f.adaptivePerf === "fast" ? "快速 (2000ms)" : (f.adaptivePerf === "eco" ? "节能 (10000ms)" : "智能 (" + (f.adaptiveIntervalMs === undefined ? 6000 : f.adaptiveIntervalMs) + "ms)")],
         ["内容刷新间隔", (f.watermarkRefreshMs === undefined ? 1000 : f.watermarkRefreshMs) + " ms"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],

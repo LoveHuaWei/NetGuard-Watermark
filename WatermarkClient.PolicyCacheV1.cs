@@ -226,6 +226,9 @@ public static class WatchV1SafeBaseline
         // 固定基线重置 (增量行解析器缺键即保留旧值, 这里显式重置为默认 local/smart)。
         "adaptive_scope=local\n" +
         "adaptive_perf=smart\n" +
+        // 办公优先水印 Task 1: 上一用户的 smart 采样间隔同样必须被固定基线重置为默认
+        // 6000ms —— 增量行解析器缺键即保留旧值, 这里显式重置; 旧二进制忽略该新键。
+        "adaptive_interval_ms=6000\n" +
         "adaptive_color=1\n" +
         "watermark_refresh_ms=1000\n" +
         "wm_outline=0\n" +
