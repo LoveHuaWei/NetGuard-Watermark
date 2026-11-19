@@ -96,6 +96,21 @@ internal static class KylinClientTests
         }
     }
 
+    private sealed class ThrowingDestinationLinkGuard : IDestinationLinkGuard
+    {
+        private readonly Exception _failure;
+
+        internal ThrowingDestinationLinkGuard(Exception failure)
+        {
+            _failure = failure;
+        }
+
+        public bool IsSymbolicLink(string path)
+        {
+            throw _failure;
+        }
+    }
+
     private sealed class IsolatedInstall : IDisposable
     {
         private readonly string _tempRoot;
@@ -2259,6 +2274,234 @@ internal static class KylinClientTests
         }
     }
 
+    private static string ReplaceFirst(string text, string oldValue, string newValue)
+    {
+        int offset = text.IndexOf(oldValue, StringComparison.Ordinal);
+        Expect(offset >= 0, "mutation fixture did not contain: " + oldValue);
+        return text.Substring(0, offset) + newValue + text.Substring(offset + oldValue.Length);
+    }
+
+    private static Dictionary<string, List<string>> ParseSystemdDirectives(string text)
+    {
+        Dictionary<string, List<string>> directives =
+            new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        string[] lines = text.Split(new char[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)) continue;
+            if (line.StartsWith("[", StringComparison.Ordinal)
+                && line.EndsWith("]", StringComparison.Ordinal)) continue;
+            int equals = line.IndexOf('=');
+            Expect(equals > 0, "invalid non-comment systemd directive line: " + line);
+            string key = line.Substring(0, equals).Trim();
+            string value = line.Substring(equals + 1).Trim();
+            Expect(key.Length > 0, "systemd directive has an empty name: " + line);
+            List<string> values;
+            if (!directives.TryGetValue(key, out values))
+            {
+                values = new List<string>();
+                directives.Add(key, values);
+            }
+            values.Add(value);
+        }
+        return directives;
+    }
+
+    private static void ExpectSingleSystemdDirective(
+        Dictionary<string, List<string>> directives, string key, string expectedValue)
+    {
+        List<string> values;
+        Expect(directives.TryGetValue(key, out values)
+            && values.Count == 1 && values[0] == expectedValue,
+            "the Kylin systemd unit must contain exactly " + key + "=" + expectedValue
+                + " with no missing or duplicate directive");
+    }
+
+    private static void ExpectSystemdUnitContract(string serviceText)
+    {
+        Dictionary<string, List<string>> directives = ParseSystemdDirectives(serviceText);
+        ExpectSingleSystemdDirective(directives, "Type", "oneshot");
+        ExpectSingleSystemdDirective(directives, "ExecStart",
+            "/opt/netguard/client/NetGuardKylinClient --self-check");
+        ExpectSingleSystemdDirective(directives, "NoNewPrivileges", "true");
+        ExpectSingleSystemdDirective(directives, "ProtectSystem", "strict");
+        ExpectSingleSystemdDirective(directives, "ReadOnlyPaths", "/etc/netguard");
+        ExpectSingleSystemdDirective(directives, "ProtectHome", "true");
+        ExpectSingleSystemdDirective(directives, "ReadWritePaths", "/var/lib/netguard");
+        Expect(!directives.ContainsKey("Restart"),
+            "the oneshot self-check unit must not contain any actual Restart directive");
+
+        const string extractionDirective =
+            "DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract";
+        List<string> environment;
+        Expect(directives.TryGetValue("Environment", out environment),
+            "the Kylin systemd unit is missing Environment=" + extractionDirective);
+        int extractionCount = 0;
+        for (int i = 0; i < environment.Count; i++)
+        {
+            if (!environment[i].StartsWith("DOTNET_BUNDLE_EXTRACT_BASE_DIR=", StringComparison.Ordinal))
+                continue;
+            extractionCount++;
+            Expect(environment[i] == extractionDirective,
+                "the Kylin systemd unit has a conflicting bundle extraction directory");
+        }
+        Expect(extractionCount == 1,
+            "the Kylin systemd unit must contain exactly Environment=" + extractionDirective);
+
+        foreach (KeyValuePair<string, List<string>> directive in directives)
+        {
+            for (int i = 0; i < directive.Value.Count; i++)
+                Expect(directive.Value[i].IndexOf("/home", StringComparison.Ordinal) < 0,
+                    "the Kylin systemd unit opened /home through " + directive.Key);
+        }
+    }
+
+    private static void ExpectSystemdMutationRejected(
+        string valid, string oldValue, string newValue, string mutation)
+    {
+        string changed = ReplaceFirst(valid, oldValue, newValue);
+        ExpectThrows<Exception>(() => ExpectSystemdUnitContract(changed),
+            "the systemd parser accepted the mutation: " + mutation);
+    }
+
+    private static List<string> ParseBatchLogicalCommands(string script)
+    {
+        List<string> commands = new List<string>();
+        string logical = null;
+        string[] lines = script.Split(new char[] { '\n' }, StringSplitOptions.None);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string part = lines[i].Trim();
+            if (part.Length == 0 && logical == null) continue;
+            bool continued = part.EndsWith("^", StringComparison.Ordinal);
+            if (continued) part = part.Substring(0, part.Length - 1).TrimEnd();
+            logical = logical == null ? part : logical + " " + part;
+            if (continued) continue;
+            if (logical.Length > 0) commands.Add(logical);
+            logical = null;
+        }
+        Expect(logical == null, "the build script has an unterminated caret continuation");
+        return commands;
+    }
+
+    private static List<string> TokenizeBatchCommand(string command)
+    {
+        List<string> tokens = new List<string>();
+        StringBuilder token = new StringBuilder();
+        bool quoted = false;
+        for (int i = 0; i < command.Length; i++)
+        {
+            char c = command[i];
+            if (c == '"')
+            {
+                quoted = !quoted;
+                continue;
+            }
+            if (char.IsWhiteSpace(c) && !quoted)
+            {
+                if (token.Length > 0)
+                {
+                    tokens.Add(token.ToString());
+                    token.Clear();
+                }
+                continue;
+            }
+            token.Append(c);
+        }
+        Expect(!quoted, "the build script has an unterminated quoted command: " + command);
+        if (token.Length > 0) tokens.Add(token.ToString());
+        return tokens;
+    }
+
+    private static List<string> BatchOptionValues(List<string> tokens, string option)
+    {
+        List<string> values = new List<string>();
+        for (int i = 0; i + 1 < tokens.Count; i++)
+            if (tokens[i] == option) values.Add(tokens[i + 1]);
+        return values;
+    }
+
+    private static void ExpectBatchOption(
+        List<string> tokens, string option, string expectedValue, string commandDescription)
+    {
+        List<string> values = BatchOptionValues(tokens, option);
+        Expect(values.Count == 1 && values[0] == expectedValue,
+            commandDescription + " must contain exactly " + option + " " + expectedValue);
+    }
+
+    private static void ExpectBatchFlag(
+        List<string> tokens, string flag, string commandDescription)
+    {
+        int count = 0;
+        for (int i = 0; i < tokens.Count; i++) if (tokens[i] == flag) count++;
+        Expect(count == 1, commandDescription + " must contain exactly " + flag);
+    }
+
+    private static bool IsDotnetBatchCommand(List<string> tokens, string verb)
+    {
+        return tokens.Count >= 2 && tokens[0] == "%DOTNET%" && tokens[1] == verb;
+    }
+
+    private static void ExpectOfflineBuildContract(string script)
+    {
+        List<string> commands = ParseBatchLogicalCommands(script);
+        List<List<string>> restores = new List<List<string>>();
+        List<List<string>> publishes = new List<List<string>>();
+        for (int i = 0; i < commands.Count; i++)
+        {
+            List<string> tokens = TokenizeBatchCommand(commands[i]);
+            if (IsDotnetBatchCommand(tokens, "restore")) restores.Add(tokens);
+            if (IsDotnetBatchCommand(tokens, "publish")) publishes.Add(tokens);
+        }
+        Expect(restores.Count == 2 && publishes.Count == 2,
+            "the build script must contain exactly one restore and one publish for each of the two RIDs");
+
+        string[] rids = new string[] { "linux-arm64", "win-x64" };
+        const string offlineSource = "%ROOT%client-dotnet\\publish\\.offline-source";
+        for (int r = 0; r < rids.Length; r++)
+        {
+            string rid = rids[r];
+            List<string> restore = null;
+            List<string> publish = null;
+            for (int i = 0; i < restores.Count; i++)
+            {
+                if (!BatchOptionValues(restores[i], "-r").Contains(rid)) continue;
+                Expect(restore == null, "duplicate " + rid + " restore command");
+                restore = restores[i];
+            }
+            for (int i = 0; i < publishes.Count; i++)
+            {
+                if (!BatchOptionValues(publishes[i], "-r").Contains(rid)) continue;
+                Expect(publish == null, "duplicate " + rid + " publish command");
+                publish = publishes[i];
+            }
+            Expect(restore != null, "the build script has no restore command for " + rid);
+            Expect(publish != null, "the build script has no publish command for " + rid);
+            ExpectBatchOption(restore, "-r", rid, rid + " restore");
+            ExpectBatchOption(restore, "--source", offlineSource, rid + " offline restore");
+            for (int i = 0; i < restore.Count; i++)
+            {
+                Expect(!restore[i].StartsWith("-s", StringComparison.Ordinal)
+                    || restore[i].StartsWith("--", StringComparison.Ordinal),
+                    rid + " restore contains an additional NuGet source alias");
+                Expect(restore[i].IndexOf("RestoreSources", StringComparison.OrdinalIgnoreCase) < 0,
+                    rid + " restore must use its sole --source rather than a RestoreSources override");
+            }
+            ExpectBatchOption(publish, "-r", rid, rid + " publish");
+            ExpectBatchOption(publish, "--self-contained", "true", rid + " publish");
+            ExpectBatchFlag(publish, "--no-restore", rid + " offline publish");
+        }
+    }
+
+    private static void ExpectOfflineMutationRejected(
+        string valid, string oldValue, string newValue, string mutation)
+    {
+        string changed = ReplaceFirst(valid, oldValue, newValue);
+        ExpectThrows<Exception>(() => ExpectOfflineBuildContract(changed),
+            "the offline batch parser accepted the mutation: " + mutation);
+    }
+
     // Real published packages, not script text: the binary and systemd unit must
     // exist on disk, carry the right image identity, and contain no credential or
     // runtime state. The linux-arm64 binary is NEVER executed on Windows - its
@@ -2271,38 +2514,63 @@ internal static class KylinClientTests
         Expect(File.Exists(serviceTemplatePath), "templates/netguard-kylin-client.service is missing");
         string serviceText = File.ReadAllText(serviceTemplatePath, Encoding.UTF8);
 
-        // The unit must match the real phase 0/1 headless capability: the core
-        // supports --self-check/--version only, so the unit is a oneshot
-        // self-check, never a fabricated long-running Watch/watermark daemon.
-        Expect(serviceText.IndexOf("Type=oneshot", StringComparison.Ordinal) >= 0,
-            "the Kylin systemd unit is not a oneshot self-check unit");
-        Expect(serviceText.IndexOf("--self-check", StringComparison.Ordinal) >= 0,
-            "the Kylin systemd unit does not run the real --self-check entry point");
-        Expect(serviceText.IndexOf("Restart=", StringComparison.Ordinal) < 0,
-            "the oneshot self-check unit must not configure a service-style restart");
-        Expect(serviceText.IndexOf("NoNewPrivileges=true", StringComparison.Ordinal) >= 0,
-            "the Kylin systemd unit does not set NoNewPrivileges=true");
-        Expect(serviceText.IndexOf("ProtectSystem=strict", StringComparison.Ordinal) >= 0,
-            "the Kylin systemd unit does not set ProtectSystem=strict");
-        Expect(serviceText.IndexOf("ReadOnlyPaths=/etc/netguard", StringComparison.Ordinal) >= 0,
-            "the Kylin systemd unit does not keep /etc/netguard read-only");
-        string[] serviceLines = serviceText.Split(new char[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-        List<string> writableLines = new List<string>();
-        List<string> homeLines = new List<string>();
-        for (int i = 0; i < serviceLines.Length; i++)
+        // Parse effective non-comment directives rather than accepting comments,
+        // prefixes or a conflicting duplicate. The mutation fixture proves that
+        // comments cannot satisfy the contract and cannot cause false failures.
+        ExpectSystemdUnitContract(serviceText);
+        string validUnit = string.Join("\n", new string[]
         {
-            string line = serviceLines[i].Trim();
-            if (line.StartsWith("ReadWritePaths", StringComparison.Ordinal)) writableLines.Add(line);
-            // Directive lines only: /home may legitimately be named inside comments.
-            bool directive = line.Length > 0
-                && (char.IsLetter(line[0]) || line[0] == '-');
-            if (directive && line.IndexOf("/home", StringComparison.Ordinal) >= 0) homeLines.Add(line);
-        }
-        Expect(writableLines.Count == 1 && writableLines[0] == "ReadWritePaths=/var/lib/netguard",
-            "the Kylin systemd unit must declare exactly /var/lib/netguard as the writable path");
-        for (int i = 0; i < homeLines.Count; i++)
-            Expect(homeLines[i].StartsWith("ProtectHome", StringComparison.Ordinal),
-                "the Kylin systemd unit opened /home through: " + homeLines[i]);
+            "[Service]",
+            "# Type=oneshot",
+            "# ExecStart=/opt/netguard/client/NetGuardKylinClient --self-check",
+            "# Restart=always and ReadWritePaths=/home are comments only",
+            "# NoNewPrivileges=true ProtectSystem=strict ProtectHome=true",
+            "# ReadOnlyPaths=/etc/netguard ReadWritePaths=/var/lib/netguard",
+            "# Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract",
+            "Type=oneshot",
+            "ExecStart=/opt/netguard/client/NetGuardKylinClient --self-check",
+            "NoNewPrivileges=true",
+            "ProtectSystem=strict",
+            "ReadOnlyPaths=/etc/netguard",
+            "ProtectHome=true",
+            "ReadWritePaths=/var/lib/netguard",
+            "Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract"
+        });
+        ExpectSystemdUnitContract(validUnit);
+        ExpectSystemdMutationRejected(validUnit,
+            "\nEnvironment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract",
+            "\n# Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract",
+            "missing bundle extraction directive");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nExecStart=/opt/netguard/client/NetGuardKylinClient --self-check",
+            "\nExecStart=/bin/false", "comment-only self-check");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nType=oneshot", "\nType=simple", "comment-only oneshot");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nNoNewPrivileges=true", "\nNoNewPrivileges=false", "disabled NoNewPrivileges");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nProtectSystem=strict", "\nProtectSystem=full", "weakened ProtectSystem");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nReadOnlyPaths=/etc/netguard", "\nReadOnlyPaths=/etc/other", "wrong read-only path");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nProtectHome=true", "\nProtectHome=false", "ProtectHome=false");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nType=oneshot", "\nType=oneshot\nRestart=always", "actual Restart directive");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nProtectHome=true", "\nProtectHome=true\nProtectHome=false",
+            "conflicting ProtectHome duplicates");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nReadWritePaths=/var/lib/netguard",
+            "\nReadWritePaths=/var/lib/netguard\nReadWritePaths=/var/lib/other",
+            "conflicting writable-path duplicates");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nEnvironment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract",
+            "\nEnvironment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract"
+                + "\nEnvironment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/root/.net",
+            "conflicting extraction-directory duplicates");
+        ExpectSystemdMutationRejected(validUnit,
+            "\nReadWritePaths=/var/lib/netguard", "\nReadWritePaths=/home",
+            "actual /home directive");
         byte[] serviceTemplateBytes = File.ReadAllBytes(serviceTemplatePath);
         for (int i = 0; i < serviceTemplateBytes.Length; i++)
             Expect(serviceTemplateBytes[i] != 0x0D, "the Kylin systemd template must use LF, not CRLF");
@@ -2481,9 +2749,28 @@ internal static class KylinClientTests
         Expect(script.IndexOf("release\\", StringComparison.OrdinalIgnoreCase) < 0
             && script.IndexOf("release/", StringComparison.OrdinalIgnoreCase) < 0,
             "the build script writes into the release tree");
-        Expect(script.IndexOf(".offline-source", StringComparison.Ordinal) >= 0
-            && script.IndexOf("--no-restore", StringComparison.Ordinal) >= 0,
-            "the build does not pin restore to a local empty source and --no-restore publish");
+        ExpectOfflineBuildContract(script);
+        ExpectOfflineMutationRejected(script,
+            " --source \"%ROOT%client-dotnet\\publish\\.offline-source\"", "",
+            "linux-arm64 restore lost its sole local source while win-x64 retained one");
+        ExpectOfflineMutationRejected(script,
+            " --no-restore", "", "linux-arm64 publish lost --no-restore while win-x64 retained it");
+        ExpectOfflineMutationRejected(script,
+            "--self-contained true", "--self-contained false",
+            "linux-arm64 publish was not self-contained while win-x64 remained self-contained");
+        ExpectOfflineMutationRejected(script,
+            "-r linux-arm64 --source", "-r win-x64 --source",
+            "linux-arm64 restore was replaced by a duplicate win-x64 restore");
+        ExpectOfflineMutationRejected(script,
+            "--source \"%ROOT%client-dotnet\\publish\\.offline-source\"",
+            "--source \"%ROOT%client-dotnet\\publish\\.other-source\"",
+            "linux-arm64 restore used a different source");
+        Expect(script.IndexOf("set \"DOTNET_CLI_TELEMETRY_OPTOUT=1\"", StringComparison.Ordinal) >= 0,
+            "the offline build script does not disable .NET CLI telemetry");
+        Expect(script.IndexOf("set \"DOTNET_NOLOGO=1\"", StringComparison.Ordinal) >= 0,
+            "the offline build script does not disable the .NET CLI logo");
+        Expect(script.IndexOf("README section 17.6", StringComparison.Ordinal) >= 0,
+            "the SDK hint does not point to the offline SDK recipe in README 17.6");
         string testProject = File.ReadAllText(Path.Combine(repoRoot, "client-dotnet", "NetGuardKylinClient.Tests.csproj"), Encoding.UTF8);
         Expect(testProject.IndexOf("<UseAppHost>false</UseAppHost>", StringComparison.Ordinal) >= 0,
             "the test project can regress to apphost after self-contained publish leaves hostfxr in its output");
@@ -2517,6 +2804,7 @@ internal static class KylinClientTests
             "只证明",
             "not_run",
             "oneshot",
+            "DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract",
             "/etc/netguard",
             "/var/lib/netguard",
             "root 所有"
@@ -2552,16 +2840,35 @@ internal static class KylinClientTests
             Expect(!native.IsSymbolicLink(Path.Combine(plainDir, "missing.txt")),
                 "the native link guard reported a missing file as a link");
             string realLink = Path.Combine(plainDir, "real-link");
+            bool realLinkCreated = false;
             try
             {
                 File.CreateSymbolicLink(realLink, plainFile);
-                Expect(native.IsSymbolicLink(realLink),
-                    "the native link guard missed a real symlink");
+                realLinkCreated = true;
             }
-            catch (Exception)
+            catch (IOException ex)
             {
-                Console.WriteLine(
-                    "NOT_RUN real-symlink detection requires OS symlink creation privilege; verified via the injected guard");
+                Console.WriteLine("NOT_RUN real-symlink creation failed with " + ex.GetType().Name
+                    + "; injected rejection checks follow");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                Console.WriteLine("NOT_RUN real-symlink creation requires privilege ("
+                    + ex.GetType().Name + "); injected rejection checks follow");
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                Console.WriteLine("NOT_RUN real-symlink creation is unsupported ("
+                    + ex.GetType().Name + "); injected rejection checks follow");
+            }
+            if (realLinkCreated)
+            {
+                Console.WriteLine("PASS real-symlink creation");
+                // Detection is deliberately outside every creation catch: a false
+                // native result is a suite failure, never a NOT_RUN creation skip.
+                Expect(native.IsSymbolicLink(realLink),
+                    "the native link guard missed a real symlink after successful creation");
+                Console.WriteLine("PASS real-symlink detection");
             }
 
             FakePosixPermissions permissions = new FakePosixPermissions();
@@ -2581,6 +2888,26 @@ internal static class KylinClientTests
             Expect(SameBytes(File.ReadAllBytes(store.CredentialPath),
                 Encoding.UTF8.GetBytes("first-real-credential")),
                 "the rejected symlink write replaced or damaged the existing credential bytes");
+            ExpectNoTemporaryFiles(store.MachineConfigRoot);
+
+            // Link-state read failures are fail-closed through the same injected
+            // seam. Neither exception may turn into "not a link" and reach chmod.
+            permissions.Requests.Clear();
+            KylinPolicyStore ioFailureStore = new KylinPolicyStore(permissions, null,
+                new ThrowingDestinationLinkGuard(new IOException("injected link-state read failure")));
+            ExpectThrows<IOException>(
+                () => ioFailureStore.SaveCredential(Encoding.UTF8.GetBytes("credential-after-io-failure")),
+                "an IOException while reading link state was accepted as a non-link destination");
+            KylinPolicyStore accessFailureStore = new KylinPolicyStore(permissions, null,
+                new ThrowingDestinationLinkGuard(new UnauthorizedAccessException("injected link-state access failure")));
+            ExpectThrows<UnauthorizedAccessException>(
+                () => accessFailureStore.SaveCredential(Encoding.UTF8.GetBytes("credential-after-access-failure")),
+                "an UnauthorizedAccessException while reading link state was accepted as a non-link destination");
+            Expect(permissions.Requests.Count == 0,
+                "a link-state read failure issued chmod requests before failing closed");
+            Expect(SameBytes(File.ReadAllBytes(store.CredentialPath),
+                Encoding.UTF8.GetBytes("first-real-credential")),
+                "a link-state read failure replaced or damaged the existing credential bytes");
             ExpectNoTemporaryFiles(store.MachineConfigRoot);
             store.SavePolicy("policy-after-link-rejection");
             Expect(store.LoadPolicy() == "policy-after-link-rejection",

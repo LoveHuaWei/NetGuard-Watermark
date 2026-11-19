@@ -27,6 +27,9 @@ ProtectControlGroups=true
 RestrictRealtime=true
 ReadOnlyPaths=/etc/netguard
 ReadWritePaths=/var/lib/netguard
+# Linux single-file native-library extraction must not default to /root/.net,
+# which ProtectHome makes inaccessible. Keep it under the sole writable root.
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract
 UMask=0077
 SyslogIdentifier=netguard-kylin-client
 

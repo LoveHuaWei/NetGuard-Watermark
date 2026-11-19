@@ -14,8 +14,9 @@ namespace NetGuard.Kylin
 
     /// <summary>
     /// Rejects writing credentials through a symbolic-link destination. Reading
-    /// link state never requires elevation; Windows tests inject a fake because
-    /// creating real symlinks there needs privileges.
+    /// link state uses no elevation; unexpected read failures propagate so an
+    /// unreadable destination is never treated as safe. Windows tests inject a
+    /// fake because creating real symlinks there needs privileges.
     /// </summary>
     public interface IDestinationLinkGuard
     {
@@ -33,8 +34,10 @@ namespace NetGuard.Kylin
                 if (new FileInfo(path).LinkTarget != null) return true;
                 return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
             }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
+            // A missing destination is the normal first-write case. Every other
+            // I/O or access failure fails closed instead of becoming "not a link".
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
         }
     }
 

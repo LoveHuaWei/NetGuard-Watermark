@@ -22,6 +22,8 @@ rem            deliverable in the release folder is untouched.
 rem ============================================================================
 
 setlocal EnableExtensions EnableDelayedExpansion
+set "DOTNET_CLI_TELEMETRY_OPTOUT=1"
+set "DOTNET_NOLOGO=1"
 title NetGuard Kylin client package builder (v3.0)
 set "ROOT=%~dp0"
 cd /d "%ROOT%"
@@ -53,7 +55,7 @@ if not defined DOTNET (
     echo [X] .NET 8 SDK not found - searched NG_DOTNET, repo-local dotnet folder,
     echo     LOCALAPPDATA, ProgramFiles, all user profiles, PATH.
     echo     This script never downloads one. Install the SDK once on the build
-    echo     machine, see README section 17.5, or copy an existing user-scope SDK
+    echo     machine, see README section 17.6, or copy an existing user-scope SDK
     echo     folder into the repo-local folder "dotnet", or set NG_DOTNET to the
     echo     full path of dotnet.exe.
     echo.

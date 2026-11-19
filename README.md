@@ -536,7 +536,7 @@ v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\scree
 
 ### 18.2 systemd（templates/netguard-kylin-client.service）
 
-oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`--version`，没有长期 Watch/水印 daemon，**不伪造** simple/Restart 常驻服务。硬化：`NoNewPrivileges=true`、`ProtectSystem=strict`、`ReadOnlyPaths=/etc/netguard`、`ReadWritePaths=/var/lib/netguard`（仅此一处可写）、`ProtectHome=true`（不放开 /home，凭据文件经本单元不可写）。真实 systemd 在麒麟实机上的执行与验证为 not_run。
+oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`--version`，没有长期 Watch/水印 daemon，**不伪造** simple/Restart 常驻服务。硬化：`NoNewPrivileges=true`、`ProtectSystem=strict`、`ReadOnlyPaths=/etc/netguard`、`ReadWritePaths=/var/lib/netguard`（仅此一处可写）、`ProtectHome=true`（不放开 /home，凭据文件经本单元不可写）。Linux 单文件宿主启动前需要解包本机运行库，因此单元显式设置 `Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract`；该目录位于唯一可写机器数据根之下并受 `UMask=0077` 限制，避免默认 `/root/.net` 被 `ProtectHome=true` 阻断。真实 systemd 在麒麟实机上的执行、解包与验证为 not_run。
 
 ### 18.3 能力边界（诚实说明，not_run 清单）
 
