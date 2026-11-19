@@ -79,6 +79,7 @@ internal static class WatermarkRenderingTests
         new TestEntry("Compose_LocalOddResolutionGridSeamsSplitExactly", Compose_LocalOddResolutionGridSeamsSplitExactly),
         new TestEntry("Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw", Compose_LocalGridChangesReuseCachedPeriodsInOneRedraw),
         new TestEntry("Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal", Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal),
+        new TestEntry("Compose_TwoMonitorSamplingRoundPresentsSingleFrame", Compose_TwoMonitorSamplingRoundPresentsSingleFrame),
         new TestEntry("Compose_SingleMonitorUsesLegacyPathAndMatchesGolden", Compose_SingleMonitorUsesLegacyPathAndMatchesGolden),
         new TestEntry("Frame_EmptyTopologyDoesNotClearOrPresent", Frame_EmptyTopologyDoesNotClearOrPresent),
         new TestEntry("Schedule_60000MsOtherDutiesCauseNoContentRedraw", Schedule_60000MsOtherDutiesCauseNoContentRedraw),
@@ -1394,8 +1395,9 @@ internal static class WatermarkRenderingTests
         Assert(factory.LiveBitmapCount == 0, "cache-hit frame leaked bitmaps after disposal");
     }
 
-    // Task 3: worker 级 —— 同一轮采样里两屏网格同时提交只产生每屏一个 BucketChanged 信号,
-    // 调度器把它们合并为最多一次重绘; 网格不变的轮次不产生任何信号。
+    // Task 3: worker 级 —— 同一轮采样里两屏网格同时提交只产生每屏一个兼容 BucketChanged
+    // 信号, 轮级 RoundBucketChanged 整轮最多一次并携带最后变化屏 key; 网格不变或整轮
+    // 被拒的轮次不产生任何信号。
     private static void Compose_LocalWorkerGridCommitsCoalesceIntoOneRedrawSignal()
     {
         MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
@@ -1408,34 +1410,129 @@ internal static class WatermarkRenderingTests
         worker.Cache.SetScope(AdaptiveScope.Local);
         worker.Cache.SetGridConfirmation(GridConfirmationMode.Fast);
         int bucketChangedSignals = 0;
+        int roundSignals = 0;
+        bool roundKeySeen = false;
+        MonitorKey lastRoundKey = new MonitorKey();
         worker.BucketChanged += delegate(MonitorKey changed) { bucketChangedSignals++; };
+        worker.RoundBucketChanged += delegate(MonitorKey changed)
+        {
+            roundSignals++;
+            roundKeySeen = true;
+            lastRoundKey = changed;
+        };
         try
         {
-            // 首轮: 双屏整份网格建立 + 全屏桶 fallback 2→1 → 每屏恰一个信号。
+            // 首轮: 双屏整份网格建立 + 全屏桶 fallback 2→1 → 每屏恰一个兼容信号 +
+            // 整轮恰一次轮级信号。topology 内部按 canonical 序 (DeviceName 排序:
+            // DISPLAY1→DISPLAY2) 迭代, 双屏都变化时最后变化屏是 right。
             sampler.RespondWithCells(left, 100, UniformCells(100));
             sampler.RespondWithCells(right, 100, UniformCells(100));
             worker.RunOnce();
             Assert(bucketChangedSignals == 2, "first round did not emit exactly one signal per monitor");
+            Assert(roundSignals == 1, "first round did not emit exactly one round-level signal");
+            Assert(roundKeySeen && lastRoundKey.Equals(right),
+                "first round-level signal did not carry the last changed monitor");
 
-            // 次轮: 同一轮内两屏网格同时变复杂 → 仍每屏恰一个信号, 合并为最多一次重绘。
+            // 次轮: 同一轮内两屏网格同时变复杂 → 仍每屏恰一个信号, 整轮恰一次轮级信号。
             int[] leftMixed = UniformCells(100); leftMixed[0] = 20; leftMixed[5] = 220;
             int[] rightMixed = UniformCells(100); rightMixed[2] = 220; rightMixed[7] = 20;
             sampler.RespondWithCells(left, 100, leftMixed);
             sampler.RespondWithCells(right, 100, rightMixed);
             worker.RunOnce();
             Assert(bucketChangedSignals == 4, "grid commit round did not emit one signal per changed monitor");
+            Assert(roundSignals == 2, "grid commit round did not emit exactly one round-level signal");
+            Assert(lastRoundKey.Equals(right),
+                "second round-level signal did not carry the last changed monitor");
             RenderDutyScheduler scheduler = new RenderDutyScheduler(new FakeRenderClock());
             scheduler.MarkDirty(RenderDirtyReason.BucketChanged);
             scheduler.MarkDirty(RenderDirtyReason.BucketChanged);
             Assert(scheduler.ConsumeImmediateRedraw(), "coalesced grid signals lost the single redraw token");
             Assert(!scheduler.ConsumeImmediateRedraw(), "coalesced grid signals produced a second redraw token");
 
-            // 第三轮: 网格不变 → 无新信号。
+            // 第三轮: 网格不变 → 兼容与轮级信号都不增加。
             worker.RunOnce();
             Assert(bucketChangedSignals == 4, "unchanged grid round emitted extra redraw signals");
+            Assert(roundSignals == 2, "unchanged grid round emitted an extra round-level signal");
+
+            // 拒绝轮: 双屏捕获失败 → 整轮被拒, 兼容与轮级信号都不增加。
+            sampler.Fail(left, "capture failed");
+            sampler.Fail(right, "capture failed");
+            worker.RunOnce();
+            Assert(bucketChangedSignals == 4, "rejected round emitted per-monitor signals");
+            Assert(roundSignals == 2, "rejected round emitted a round-level signal");
         }
         finally { worker.Dispose(); }
         Assert(sampler.Disposed, "coalescing test sampler fake was not disposed");
+    }
+
+    // Task 3: 真实窗体回归 —— 通过 AttachMonitorSamplingWorker 绑定的真实 WatermarkForm
+    // (Handle 同线程创建, 不 Show/不触发 OnLoad, 不启动真实 WDA/Guard/后台采样线程),
+    // 双屏同一采样轮提交两个复杂网格只呈现一帧: 逐屏 BucketChanged 2、轮级
+    // RoundBucketChanged 1, 该轮 clear/ULW/presented/compose 各恰 +1。
+    private static void Compose_TwoMonitorSamplingRoundPresentsSingleFrame()
+    {
+        MonitorKey left = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 640, 540));
+        MonitorKey right = new MonitorKey("DISPLAY2", new Rectangle(640, 0, 640, 540));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { right, left }), 3L);
+        AffinitySessionTracker tracker = NonBlockTracker();
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); });
+        worker.Cache.SetScope(AdaptiveScope.Local);
+        worker.Cache.SetGridConfirmation(GridConfirmationMode.Fast);
+        FakeFrameSurfaceFactory factory = new FakeFrameSurfaceFactory();
+        FakeLayeredFramePresenter presenter = new FakeLayeredFramePresenter();
+        WatermarkForm form = CreateComposeForm(topology, factory, presenter, true, false);
+        int bucketChangedSignals = 0;
+        int roundSignals = 0;
+        worker.BucketChanged += delegate(MonitorKey changed) { bucketChangedSignals++; };
+        worker.RoundBucketChanged += delegate { roundSignals++; };
+        try
+        {
+            // 生产绑定: AttachMonitorSamplingWorker 同步 worker/缓存字段并订阅轮级重绘;
+            // 之后 Buckets(form) 读到的必须就是注入 worker 的缓存。
+            form.AttachMonitorSamplingWorker(worker);
+            Assert(ReferenceEquals(Buckets(form), worker.Cache),
+                "attach did not replace the form bucket cache with the worker cache");
+            // 同线程创建真实 Handle: RequestImmediateRedraw 同步排水, 无需消息泵。
+            Assert(form.Handle != IntPtr.Zero, "real form handle was not created");
+            Assert(form.IsHandleCreated && !form.InvokeRequired,
+                "real form handle must be created on the sampling thread");
+
+            // 首轮: 双屏 uniform 100 → 初始帧恰一帧。
+            sampler.RespondWithCells(left, 100, UniformCells(100));
+            sampler.RespondWithCells(right, 100, UniformCells(100));
+            worker.RunOnce();
+            RenderOperationStats stats = Stats(form);
+            Assert(bucketChangedSignals == 2, "first round did not emit one per-monitor signal per monitor");
+            Assert(roundSignals == 1, "first round did not emit exactly one round-level signal");
+            Assert(stats.FrameClearCount == 1 && stats.UlwCallCount == 1 && stats.PresentedSequence == 1 &&
+                ComposeCount(form) == 1, "initial uniform round did not present exactly one frame (clears=" +
+                stats.FrameClearCount + " ulw=" + stats.UlwCallCount + " presented=" + stats.PresentedSequence +
+                " compose=" + ComposeCount(form) + ")");
+
+            // 次轮: 双屏同一 RunOnce 变复杂网格 → 逐屏 2、轮级 1, 全帧计数各恰 +1。
+            int[] leftMixed = UniformCells(100); leftMixed[0] = 20; leftMixed[5] = 220;
+            int[] rightMixed = UniformCells(100); rightMixed[2] = 220; rightMixed[7] = 20;
+            sampler.RespondWithCells(left, 100, leftMixed);
+            sampler.RespondWithCells(right, 100, rightMixed);
+            worker.RunOnce();
+            Assert(bucketChangedSignals == 4, "complex round did not emit one per-monitor signal per monitor");
+            Assert(roundSignals == 2, "complex round did not emit exactly one round-level signal");
+            Assert(stats.FrameClearCount == 2 && stats.UlwCallCount == 2 && stats.PresentedSequence == 2 &&
+                ComposeCount(form) == 2, "two-monitor sampling round did not present exactly one more frame (clears=" +
+                stats.FrameClearCount + " ulw=" + stats.UlwCallCount + " presented=" + stats.PresentedSequence +
+                " compose=" + ComposeCount(form) + ")");
+            Assert(presenter.Frames.Count == 2,
+                "two-monitor sampling round presented " + presenter.Frames.Count + " frames");
+        }
+        finally
+        {
+            form.Dispose();
+            worker.Dispose();
+        }
+        Assert(sampler.Disposed, "real-form sampling test sampler fake was not disposed");
+        Assert(factory.LiveBitmapCount == 0, "real-form sampling frame leaked bitmaps after disposal");
     }
 
     private static GoldenRender RenderSingleGolden(bool adaptive, bool outline, bool forceVector)

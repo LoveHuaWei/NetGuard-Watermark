@@ -713,6 +713,10 @@ namespace NetGuard.Watermark
         private bool _disposed;
 
         internal event Action<MonitorKey> BucketChanged;
+        // 办公优先 Task 3: 轮级合并信号 —— 整轮采样结束后, 任一屏桶变化则最多触发一次并
+        // 携带最后变化屏 key; 无变化或整轮被拒不触发。窗体重绘只订阅它, 逐屏 BucketChanged
+        // 保留为兼容信号 (不再由窗体直接请求重绘)。
+        internal event Action<MonitorKey> RoundBucketChanged;
         // 完整样本可信时, 整份网格随一次提交一起发出(逐格提交是被禁止的)。
         internal event Action<MonitorKey, int, MonitorSampleGrid> SampleCommitted;
         internal MonitorBucketCache Cache { get { return _cache; } }
@@ -740,6 +744,10 @@ namespace NetGuard.Watermark
                 if (_disposed) return;
                 SamplingSnapshot listed = _currentSnapshot();
                 if (listed == null || listed.Topology == null) return;
+                // 办公优先 Task 3: 逐屏桶变化只做记录, 循环结束后整轮最多触发一次
+                // RoundBucketChanged (携带最后变化屏 key), 让一次采样轮只换来一帧。
+                bool roundBucketChanged = false;
+                MonitorKey roundLastChangedKey = new MonitorKey();
                 for (int i = 0; i < listed.Topology.Monitors.Count; i++)
                 {
                     MonitorKey key = listed.Topology.Monitors[i];
@@ -793,6 +801,8 @@ namespace NetGuard.Watermark
                         try { if (SampleCommitted != null) SampleCommitted(key, result.Luminance, result.Grid); } catch { }
                         if (changed)
                         {
+                            roundBucketChanged = true;
+                            roundLastChangedKey = key;
                             try { if (BucketChanged != null) BucketChanged(key); } catch { }
                         }
                     }
@@ -802,6 +812,10 @@ namespace NetGuard.Watermark
                         if (SampleTrust.ContainsKey(current.Topology, key)) _cache.MarkSampleFailed(key);
                         EmitSampleFailure(key, result, current, rejection);
                     }
+                }
+                if (roundBucketChanged)
+                {
+                    try { if (RoundBucketChanged != null) RoundBucketChanged(roundLastChangedKey); } catch { }
                 }
             }
         }
@@ -1945,9 +1959,12 @@ namespace NetGuard.Watermark
         // v3.0.16: 每屏独立悬停态。持久状态按 MonitorKey 保存, Screen.AllScreens 枚举顺序
         // 不再拥有悬停/标语区域身份; List 仅是按 canonical topology 生成的当帧渲染投影。
         private readonly TopologyTracker _topologyTracker = new TopologyTracker();
-        private readonly MonitorBucketCache _monitorBucketCache;
+        // 办公优先 Task 3: 采样 worker 与桶缓存改由 AttachMonitorSamplingWorker 统一赋值
+        // (生产构造与真实窗体回归共用同一绑定方法)。生产构造在创建 worker 后立即绑定;
+        // 测试构造默认持有独立 MonitorBucketCache, 需要 worker 的用例显式 Attach 注入。
+        private MonitorBucketCache _monitorBucketCache;
         private readonly AffinitySessionTracker _affinitySessionTracker = new AffinitySessionTracker();
-        private readonly MonitorSamplingWorker _monitorSamplingWorker;
+        private MonitorSamplingWorker _monitorSamplingWorker;
         private readonly BackgroundSamplingCoordinator _samplingCoordinator;
         private readonly Dictionary<MonitorKey, bool> _badgeHoverByMonitorKey = new Dictionary<MonitorKey, bool>();
         private readonly Dictionary<MonitorKey, Rectangle> _badgeRectByMonitorKey = new Dictionary<MonitorKey, Rectangle>();
@@ -2224,6 +2241,28 @@ namespace NetGuard.Watermark
             return new WatermarkForm(topology, frameFactory, presenter);
         }
 
+        // 办公优先 Task 3: 生产构造与真实窗体回归共用的采样绑定 —— 同步注入 worker 并把
+        // _monitorBucketCache 指向 worker.Cache。窗体重绘只订阅轮级 RoundBucketChanged
+        // (整轮最多一次, 携带最后变化屏 key), 不再由逐屏 BucketChanged 直接请求重绘。
+        internal void AttachMonitorSamplingWorker(MonitorSamplingWorker worker)
+        {
+            if (worker == null) throw new ArgumentNullException("worker");
+            _monitorSamplingWorker = worker;
+            _monitorBucketCache = worker.Cache;
+            worker.SampleCommitted += delegate(MonitorKey key, int luminance, MonitorSampleGrid grid)
+            {
+                // The global value remains only the legacy single-monitor input. Multi-monitor
+                // watermark buckets live exclusively in MonitorBucketCache.
+                TopologySnapshot topology = _topologyTracker.Current;
+                if (topology != null && topology.Monitors.Count == 1 && topology.Monitors[0].Equals(key))
+                    _bgLuminance = luminance;
+            };
+            worker.RoundBucketChanged += delegate(MonitorKey key)
+            {
+                RequestImmediateRedraw(RenderDirtyReason.BucketChanged);
+            };
+        }
+
         private void RequestImmediateRedraw(RenderDirtyReason reason)
         {
             _renderDutyScheduler.MarkDirty(reason);
@@ -2271,23 +2310,11 @@ namespace NetGuard.Watermark
             InitializeRenderScheduling(true);
             _monitorSamplingWorker = new MonitorSamplingWorker(new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
                 _renderDiagnostics, _renderDiagnosticSnapshot);
-            _monitorBucketCache = _monitorSamplingWorker.Cache;
+            AttachMonitorSamplingWorker(_monitorSamplingWorker);
             _samplingCoordinator = new BackgroundSamplingCoordinator(_monitorSamplingWorker,
                 new GdiMonitorPixelSampler(), CurrentSamplingSnapshot,
                 delegate { return _adaptiveColor; }, delegate { return _badgeBgR < 0; },
                 delegate(int luminance) { _bgLuminance = luminance; });
-            _monitorSamplingWorker.SampleCommitted += delegate(MonitorKey key, int luminance, MonitorSampleGrid grid)
-            {
-                // The global value remains only the legacy single-monitor input. Multi-monitor
-                // watermark buckets live exclusively in MonitorBucketCache.
-                TopologySnapshot topology = _topologyTracker.Current;
-                if (topology != null && topology.Monitors.Count == 1 && topology.Monitors[0].Equals(key))
-                    _bgLuminance = luminance;
-            };
-            _monitorSamplingWorker.BucketChanged += delegate(MonitorKey key)
-            {
-                RequestImmediateRedraw(RenderDirtyReason.BucketChanged);
-            };
 
             // 0. 开启高 DPI 感知 (Windows 7/8/10/11 通用，防止 125%/150% 缩放导致虚拟全屏像素错位)
             try { SetProcessDPIAware(); } catch { }
