@@ -16,6 +16,9 @@
     <Compile Include="KylinClient.Core.cs" Link="KylinClient.Core.cs" />
     <Compile Include="KylinClient.PolicyStore.cs" Link="KylinClient.PolicyStore.cs" />
     <Compile Include="KylinClient.Capabilities.cs" Link="KylinClient.Capabilities.cs" />
+    <Compile Include="KylinClient.Identity.cs" Link="KylinClient.Identity.cs" />
+    <Compile Include="KylinClient.Logind.cs" Link="KylinClient.Logind.cs" />
+    <Compile Include="KylinClient.Watch.cs" Link="KylinClient.Watch.cs" />
     <Compile Include="..\EvidenceCrypto.cs" Link="EvidenceCrypto.cs" />
     <Compile Include="..\WatchV1Protocol.cs" Link="WatchV1Protocol.cs" />
     <Compile Include="..\tests\WatchV1GuardTests.cs" Link="WatchV1GuardTests.cs" />
