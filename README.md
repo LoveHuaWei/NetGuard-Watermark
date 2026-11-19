@@ -520,3 +520,30 @@ v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\scree
 - NuGet 缓存：**NG_NUGET_PACKAGES 环境变量 → 仓库 `nuget-cache\` → 默认用户目录**（无缓存时首次发布需联网下载 linux-arm64 运行时包，缓存就位后全程离线）；
 - 也可以用环境变量显式指路：`set NG_DOTNET=D:\dotnet\dotnet.exe` + `set NG_NUGET_PACKAGES=D:\nuget-cache`。
 - 脚本为纯 ASCII（英文注释），任何 Windows 代码页下双击即可运行；每步有进度、全部退出路径 pause。
+
+## 十八、银河麒麟 V10 无界面客户端基础（阶段 0/1，v3.0）
+
+阶段 0/1 交付的是**无界面原生客户端核心**：`client-dotnet/`（.NET 8，与 Windows .NET 3.5 交付线共享 `WatchV1Protocol.cs`/`EvidenceCrypto.cs` 源码）提供能力自检（`--self-check`/`--version`）、机器级策略/凭据存储、logind 会话身份、Watch v1 客户端网络栈与可离线发布的自包含包。**这不是完整 X11 水印客户端**——设计文档见 `docs/superpowers/specs/2026-11-18-kylin-client-adaptation-design.md`。
+
+### 18.1 构建（build_client_kylin.bat，仅产出 client-dotnet\publish）
+
+在 Windows 编译机上运行 `build_client_kylin.bat`（.NET 8 SDK 探测顺序与 `build_server_linux.bat` 完全一致：NG_DOTNET → 仓库 `dotnet\` → LOCALAPPDATA → ProgramFiles → 遍历用户 → PATH；NuGet 缓存 NG_NUGET_PACKAGES → 仓库 `nuget-cache\` → 默认用户目录）。脚本**从不联网下载**任何 SDK 或运行时包，离线迁移编译机沿用 17.6 的拷贝方案。产出仅写入 `client-dotnet\publish`：
+
+- `client-dotnet\publish\win-x64\NetGuardKylinClient.exe` + `netguard-kylin-client.service`（自包含单文件，本机冒烟）；
+- `client-dotnet\publish\linux-arm64\NetGuardKylinClient` + `netguard-kylin-client.service`（自包含单文件，发往麒麟；ARM64 ELF 二进制在 Windows 上不得执行）。
+
+不写 `release\`——Windows .NET 3.5 客户端交付物不受影响。
+
+### 18.2 systemd（templates/netguard-kylin-client.service）
+
+oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`--version`，没有长期 Watch/水印 daemon，**不伪造** simple/Restart 常驻服务。硬化：`NoNewPrivileges=true`、`ProtectSystem=strict`、`ReadOnlyPaths=/etc/netguard`、`ReadWritePaths=/var/lib/netguard`（仅此一处可写）、`ProtectHome=true`（不放开 /home，凭据文件经本单元不可写）。真实 systemd 在麒麟实机上的执行与验证为 not_run。
+
+### 18.3 能力边界（诚实说明，not_run 清单）
+
+- 当前 Kylin 客户端**无 X11 可见水印**（阶段 2 独立计划交付），**无完整剪贴板管控**（阶段 3）；
+- Windows WDA 在 Linux 不存在：`wdaEffective=false`，无等效能力，不得把任何后续水印/管控宣传为等效 WDA；
+- Wayland 会话明确降级（wayland-degraded），未知显示服务器报 display-server-degraded；
+- 龙芯 LoongArch64 与 MIPS64 无官方 .NET 8 运行时，不支持；
+- win-x64 包只证明 Windows 开发机本机行为（--self-check/--version 冒烟）；linux-arm64 包在 Windows 上仅做 ELF/大小/内容静态核验，不执行；
+- 所有麒麟实机项（systemd、loginctl、/etc 权限、X11 现场、字体、剪贴板 IM、性能）not_run；
+- 机器布局：/etc/netguard（配置与 device.credential，root 所有）与 /var/lib/netguard（policy.cache、identity-v1.json、policy-generation-v1.json、watch-time-v1.txt 机器数据，root 所有）保持 root 所有、普通用户不可写；用户暂存在 HOME 下 .local/share/netguard。发布包绝不包含 device.credential、任何运行时状态文件或测试哨兵。

@@ -12,6 +12,32 @@ namespace NetGuard.Kylin
         void SetMode(string path, int mode);
     }
 
+    /// <summary>
+    /// Rejects writing credentials through a symbolic-link destination. Reading
+    /// link state never requires elevation; Windows tests inject a fake because
+    /// creating real symlinks there needs privileges.
+    /// </summary>
+    public interface IDestinationLinkGuard
+    {
+        bool IsSymbolicLink(string path);
+    }
+
+    /// <summary>Production guard. lstat-style link detection, no target resolution.</summary>
+    public sealed class NativeDestinationLinkGuard : IDestinationLinkGuard
+    {
+        public bool IsSymbolicLink(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                if (new FileInfo(path).LinkTarget != null) return true;
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+    }
+
     /// <summary>Linux production adapter. Windows tests must supply a fake instead.</summary>
     public sealed class NativePosixPermissions : IPosixPermissions
     {
@@ -45,10 +71,13 @@ namespace NetGuard.Kylin
         private static readonly ConcurrentDictionary<string, object> ProcessLocks =
             new ConcurrentDictionary<string, object>();
         private readonly IPosixPermissions _permissions;
+        private readonly IDestinationLinkGuard _linkGuard;
 
-        public KylinPolicyStore(IPosixPermissions permissions, string userDataRoot = null)
+        public KylinPolicyStore(IPosixPermissions permissions, string userDataRoot = null,
+            IDestinationLinkGuard linkGuard = null)
         {
             _permissions = permissions ?? new NativePosixPermissions();
+            _linkGuard = linkGuard ?? new NativeDestinationLinkGuard();
             string installRoot = Environment.GetEnvironmentVariable("NG_INSTALL_ROOT");
             if (string.IsNullOrWhiteSpace(installRoot)) installRoot = Path.DirectorySeparatorChar.ToString();
             string fullInstallRoot = Path.GetFullPath(installRoot);
@@ -157,6 +186,13 @@ namespace NetGuard.Kylin
         {
             if (OperatingSystem.IsMacOS())
                 throw new PlatformNotSupportedException("Kylin policy file locking supports Linux and Windows tests only");
+            // Credential destinations must be refused before any chmod or replace:
+            // chmod follows symlinks and File.Move/FileStream creation through a
+            // dangling link would write the secret bytes at the attacker-chosen
+            // target. Policy destinations are public and stay ungated.
+            if (credential && _linkGuard.IsSymbolicLink(destination))
+                throw new InvalidOperationException(
+                    "the credential destination must not be a symbolic link");
             string directory = Path.GetDirectoryName(destination);
             object processLock = ProcessLocks.GetOrAdd(Path.GetFullPath(LockPath), _ => new object());
             lock (processLock)

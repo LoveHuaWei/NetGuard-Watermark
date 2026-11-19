@@ -1,0 +1,34 @@
+[Unit]
+Description=NetGuard Kylin headless client self-check (phase 0/1 foundation)
+# Galaxy Kylin V10 headless client systemd unit (linux-arm64 self-contained build).
+# Phase 0/1 capability boundary: the native core supports --self-check and
+# --version only. There is NO long-running Watch daemon and NO X11 watermark in
+# this phase - do not convert this unit to Type=simple or add Restart to fake
+# one. The Watch loop, X11 watermark and clipboard control arrive in later
+# phases and get their own reviewed unit at that time.
+
+[Service]
+Type=oneshot
+# Runs the real capability self-check (one JSON object on stdout, exit 0) and
+# exits. --self-check probes OS/arch/display server only and writes nothing.
+ExecStart=/opt/netguard/client/NetGuardKylinClient --self-check
+# Hardening: no new privileges, the whole filesystem read-only except the
+# machine data root. /etc/netguard (config + device.credential) stays
+# read-only, /home is not exposed, and the credential file is never writable
+# through this unit. The intended install layout keeps /etc/netguard and
+# /var/lib/netguard root-owned.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+ReadOnlyPaths=/etc/netguard
+ReadWritePaths=/var/lib/netguard
+UMask=0077
+SyslogIdentifier=netguard-kylin-client
+
+[Install]
+WantedBy=multi-user.target

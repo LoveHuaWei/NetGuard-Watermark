@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -82,6 +83,16 @@ internal static class KylinClientTests
         {
             TemporaryWriteEntered.Dispose();
             ReleaseTemporaryWrite.Dispose();
+        }
+    }
+
+    private sealed class FakeDestinationLinkGuard : IDestinationLinkGuard
+    {
+        internal string LinkPath;
+
+        public bool IsSymbolicLink(string path)
+        {
+            return path == LinkPath;
         }
     }
 
@@ -2202,6 +2213,373 @@ internal static class KylinClientTests
         }
     }
 
+    private static string FindRepoRoot()
+    {
+        string candidate = AppContext.BaseDirectory;
+        for (int i = 0; i < 10 && candidate != null; i++)
+        {
+            if (File.Exists(Path.Combine(candidate, "build_server_linux.bat"))
+                && File.Exists(Path.Combine(candidate, "README.md"))
+                && Directory.Exists(Path.Combine(candidate, "client-dotnet"))
+                && Directory.Exists(Path.Combine(candidate, "templates")))
+                return candidate;
+            DirectoryInfo parent = Directory.GetParent(candidate);
+            candidate = parent == null ? null : parent.FullName;
+        }
+        throw new Exception("the NetGuard repository root was not found above " + AppContext.BaseDirectory);
+    }
+
+    private static bool ContainsAscii(byte[] haystack, string needle)
+    {
+        byte[] pattern = Encoding.ASCII.GetBytes(needle);
+        for (int offset = 0; offset + pattern.Length <= haystack.Length; offset++)
+        {
+            int matched = 0;
+            while (matched < pattern.Length && haystack[offset + matched] == pattern[matched]) matched++;
+            if (matched == pattern.Length) return true;
+        }
+        return false;
+    }
+
+    private static string RunClientExe(string exePath, string argument)
+    {
+        ProcessStartInfo start = new ProcessStartInfo(exePath, argument);
+        start.UseShellExecute = false;
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        start.CreateNoWindow = true;
+        using (Process process = Process.Start(start))
+        {
+            string output = process.StandardOutput.ReadToEnd();
+            string error = process.StandardError.ReadToEnd();
+            Expect(process.WaitForExit(60000), "the packaged win-x64 client did not exit within 60s for " + argument);
+            Expect(process.ExitCode == 0, "the packaged win-x64 client exited " + process.ExitCode + " for " + argument);
+            Expect(error.Length == 0, "the packaged win-x64 client wrote to stderr for " + argument + ": " + error);
+            return output;
+        }
+    }
+
+    // Real published packages, not script text: the binary and systemd unit must
+    // exist on disk, carry the right image identity, and contain no credential or
+    // runtime state. The linux-arm64 binary is NEVER executed on Windows - its
+    // checks are static ELF/bundle evidence, and every real Kylin execution
+    // remains not_run.
+    private static void Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets()
+    {
+        string repoRoot = FindRepoRoot();
+        string serviceTemplatePath = Path.Combine(repoRoot, "templates", "netguard-kylin-client.service");
+        Expect(File.Exists(serviceTemplatePath), "templates/netguard-kylin-client.service is missing");
+        string serviceText = File.ReadAllText(serviceTemplatePath, Encoding.UTF8);
+
+        // The unit must match the real phase 0/1 headless capability: the core
+        // supports --self-check/--version only, so the unit is a oneshot
+        // self-check, never a fabricated long-running Watch/watermark daemon.
+        Expect(serviceText.IndexOf("Type=oneshot", StringComparison.Ordinal) >= 0,
+            "the Kylin systemd unit is not a oneshot self-check unit");
+        Expect(serviceText.IndexOf("--self-check", StringComparison.Ordinal) >= 0,
+            "the Kylin systemd unit does not run the real --self-check entry point");
+        Expect(serviceText.IndexOf("Restart=", StringComparison.Ordinal) < 0,
+            "the oneshot self-check unit must not configure a service-style restart");
+        Expect(serviceText.IndexOf("NoNewPrivileges=true", StringComparison.Ordinal) >= 0,
+            "the Kylin systemd unit does not set NoNewPrivileges=true");
+        Expect(serviceText.IndexOf("ProtectSystem=strict", StringComparison.Ordinal) >= 0,
+            "the Kylin systemd unit does not set ProtectSystem=strict");
+        Expect(serviceText.IndexOf("ReadOnlyPaths=/etc/netguard", StringComparison.Ordinal) >= 0,
+            "the Kylin systemd unit does not keep /etc/netguard read-only");
+        string[] serviceLines = serviceText.Split(new char[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+        List<string> writableLines = new List<string>();
+        List<string> homeLines = new List<string>();
+        for (int i = 0; i < serviceLines.Length; i++)
+        {
+            string line = serviceLines[i].Trim();
+            if (line.StartsWith("ReadWritePaths", StringComparison.Ordinal)) writableLines.Add(line);
+            // Directive lines only: /home may legitimately be named inside comments.
+            bool directive = line.Length > 0
+                && (char.IsLetter(line[0]) || line[0] == '-');
+            if (directive && line.IndexOf("/home", StringComparison.Ordinal) >= 0) homeLines.Add(line);
+        }
+        Expect(writableLines.Count == 1 && writableLines[0] == "ReadWritePaths=/var/lib/netguard",
+            "the Kylin systemd unit must declare exactly /var/lib/netguard as the writable path");
+        for (int i = 0; i < homeLines.Count; i++)
+            Expect(homeLines[i].StartsWith("ProtectHome", StringComparison.Ordinal),
+                "the Kylin systemd unit opened /home through: " + homeLines[i]);
+        byte[] serviceTemplateBytes = File.ReadAllBytes(serviceTemplatePath);
+
+        string[][] packages = new string[][]
+        {
+            new string[] { "win-x64", "NetGuardKylinClient.exe" },
+            new string[] { "linux-arm64", "NetGuardKylinClient" }
+        };
+        for (int p = 0; p < packages.Length; p++)
+        {
+            string rid = packages[p][0];
+            string binaryName = packages[p][1];
+            string packageDir = Path.Combine(repoRoot, "client-dotnet", "publish", rid);
+            Expect(Directory.Exists(packageDir),
+                "the " + rid + " publish package directory is missing (run build_client_kylin.bat first)");
+            string binary = Path.Combine(packageDir, binaryName);
+            Expect(File.Exists(binary), "the " + rid + " package does not contain " + binaryName);
+            string serviceCopy = Path.Combine(packageDir, "netguard-kylin-client.service");
+            Expect(File.Exists(serviceCopy), "the " + rid + " package does not contain the systemd unit");
+            Expect(SameBytes(File.ReadAllBytes(serviceCopy), serviceTemplateBytes),
+                "the " + rid + " package systemd unit differs from templates/netguard-kylin-client.service");
+
+            string[] files = Directory.GetFiles(packageDir, "*", SearchOption.AllDirectories);
+            Expect(files.Length == 2,
+                "the " + rid + " package must contain exactly the binary and the systemd unit, found "
+                    + files.Length + " files");
+            for (int i = 0; i < files.Length; i++)
+            {
+                string name = Path.GetFileName(files[i]);
+                Expect(name == binaryName || name == "netguard-kylin-client.service",
+                    "the " + rid + " package contains an unexpected file: " + name);
+            }
+
+            // Runtime state and credential file names must never ship in a package.
+            string[] forbiddenNames = new string[]
+            {
+                "device.credential", "policy.cache", "policy.lock", "identity-v1.json",
+                "policy-generation-v1.json", "watch-time-v1.txt"
+            };
+            for (int i = 0; i < files.Length; i++)
+            {
+                string name = Path.GetFileName(files[i]);
+                for (int f = 0; f < forbiddenNames.Length; f++)
+                    Expect(name.IndexOf(forbiddenNames[f], StringComparison.OrdinalIgnoreCase) < 0,
+                        "the " + rid + " package contains the forbidden runtime state file " + name);
+            }
+
+            // Secret VALUES (never field names) must be absent from every file.
+            string[] secrets = new string[]
+            {
+                CredentialSentinel,
+                "kylin-malformed-credential-sentinel-4a7f",
+                WatchTestSecretHex
+            };
+            for (int i = 0; i < files.Length; i++)
+            {
+                byte[] contents = File.ReadAllBytes(files[i]);
+                for (int s = 0; s < secrets.Length; s++)
+                    Expect(!ContainsAscii(contents, secrets[s]),
+                        "the " + rid + " package file " + Path.GetFileName(files[i])
+                            + " contains the test secret sentinel value");
+            }
+
+            byte[] binaryBytes = File.ReadAllBytes(binary);
+            Expect(binaryBytes.Length > 1024 * 1024,
+                "the " + rid + " binary is implausibly small for a self-contained package");
+
+            if (rid == "win-x64")
+            {
+                Expect(binaryBytes[0] == (byte)'M' && binaryBytes[1] == (byte)'Z',
+                    "the win-x64 binary is not a PE image");
+                // Real execution of the packaged win-x64 client, not script text.
+                string selfCheck = RunClientExe(binary, "--self-check");
+                using (JsonDocument document = JsonDocument.Parse(selfCheck))
+                {
+                    JsonElement root = document.RootElement;
+                    Expect(root.ValueKind == JsonValueKind.Object,
+                        "the packaged --self-check did not emit one JSON object");
+                    HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (JsonProperty property in root.EnumerateObject())
+                        Expect(fields.Add(property.Name),
+                            "the packaged --self-check emitted a duplicate field: " + property.Name);
+                    Expect(fields.SetEquals(new string[]
+                    {
+                        "OS", "arch", "displayServer", "wdaEffective", "supported", "degraded", "reason"
+                    }), "the packaged --self-check did not emit exactly the seven capability fields");
+                    Expect(root.GetProperty("OS").GetString() == "windows",
+                        "the win-x64 package smoke did not report OS=windows");
+                    Expect(root.GetProperty("arch").GetString() == "x64",
+                        "the win-x64 package smoke did not report arch=x64");
+                    Expect(!root.GetProperty("wdaEffective").GetBoolean(),
+                        "the win-x64 package smoke did not report wdaEffective=false");
+                }
+                string version = RunClientExe(binary, "--version");
+                Expect(version.IndexOf("NetGuardKylinClient", StringComparison.Ordinal) >= 0,
+                    "the packaged --version did not identify the client");
+            }
+            else
+            {
+                // linux-arm64 must never be executed on Windows. Static evidence
+                // only: ELF identity, AArch64 machine, self-contained bundle
+                // size and the embedded .NET runtime manifest. Real execution on
+                // Kylin hardware remains not_run.
+                Expect(binaryBytes[0] == 0x7F && binaryBytes[1] == (byte)'E'
+                    && binaryBytes[2] == (byte)'L' && binaryBytes[3] == (byte)'F',
+                    "the linux-arm64 binary is not an ELF image");
+                Expect(binaryBytes[4] == 2, "the linux-arm64 binary is not ELF64");
+                Expect(binaryBytes[5] == 1, "the linux-arm64 binary is not little-endian");
+                Expect(binaryBytes[18] == 0xB7 && binaryBytes[19] == 0x00,
+                    "the linux-arm64 binary e_machine is not AArch64 (0xB7)");
+                Expect(binaryBytes.Length >= 25 * 1024 * 1024,
+                    "the linux-arm64 binary is too small to be a self-contained .NET bundle");
+                Expect(ContainsAscii(binaryBytes, "System.Runtime.dll"),
+                    "the linux-arm64 binary does not embed the .NET runtime assembly manifest");
+                Expect(ContainsAscii(binaryBytes, "System.Private.CoreLib"),
+                    "the linux-arm64 binary does not embed the .NET core library");
+            }
+        }
+    }
+
+    private static void Kylin_BuildUsesExistingOfflineDotnetAndCache()
+    {
+        string repoRoot = FindRepoRoot();
+        string scriptPath = Path.Combine(repoRoot, "build_client_kylin.bat");
+        Expect(File.Exists(scriptPath), "build_client_kylin.bat is missing");
+        byte[] scriptBytes = File.ReadAllBytes(scriptPath);
+        for (int i = 0; i < scriptBytes.Length; i++)
+            Expect(scriptBytes[i] <= 0x7F, "build_client_kylin.bat is not pure ASCII at byte " + i);
+        string script = Encoding.ASCII.GetString(scriptBytes);
+
+        // Reuses the portable SDK probe: NG_DOTNET, repo-local dotnet folder,
+        // then the existing user-scope SDK. The script never installs anything.
+        Expect(script.IndexOf("NG_DOTNET", StringComparison.Ordinal) >= 0,
+            "the build script does not honor NG_DOTNET");
+        Expect(script.IndexOf("dotnet\\dotnet.exe", StringComparison.Ordinal) >= 0,
+            "the build script does not probe the repo-local dotnet folder");
+        Expect(script.IndexOf("LOCALAPPDATA", StringComparison.Ordinal) >= 0,
+            "the build script does not probe the existing user-scope SDK");
+
+        // Offline NuGet reuse: NG_NUGET_PACKAGES / repo-local nuget-cache / default.
+        Expect(script.IndexOf("NG_NUGET_PACKAGES", StringComparison.Ordinal) >= 0,
+            "the build script does not honor NG_NUGET_PACKAGES");
+        Expect(script.IndexOf("nuget-cache", StringComparison.Ordinal) >= 0,
+            "the build script does not probe the repo-local nuget cache");
+        Expect(script.IndexOf("NUGET_PACKAGES", StringComparison.Ordinal) >= 0,
+            "the build script does not route restore through the resolved NuGet cache");
+
+        // Publishes both RIDs self-contained single-file into client-dotnet\publish.
+        Expect(script.IndexOf("NetGuardKylinClient.csproj", StringComparison.Ordinal) >= 0,
+            "the build script does not publish the client project");
+        Expect(script.IndexOf("-r linux-arm64", StringComparison.Ordinal) >= 0,
+            "the build script does not publish linux-arm64");
+        Expect(script.IndexOf("-r win-x64", StringComparison.Ordinal) >= 0,
+            "the build script does not publish win-x64");
+        Expect(script.IndexOf("--self-contained true", StringComparison.Ordinal) >= 0,
+            "the build script does not publish self-contained");
+        Expect(script.IndexOf("PublishSingleFile=true", StringComparison.Ordinal) >= 0,
+            "the build script does not publish single-file packages");
+        Expect(script.IndexOf("client-dotnet\\publish\\linux-arm64", StringComparison.Ordinal) >= 0,
+            "the build script does not target client-dotnet\\publish\\linux-arm64");
+        Expect(script.IndexOf("client-dotnet\\publish\\win-x64", StringComparison.Ordinal) >= 0,
+            "the build script does not target client-dotnet\\publish\\win-x64");
+        Expect(script.IndexOf("templates\\netguard-kylin-client.service", StringComparison.Ordinal) >= 0,
+            "the build script does not copy the systemd unit into the packages");
+
+        // Never downloads, and never writes into the release tree.
+        string[] downloads = new string[]
+        {
+            "dotnet-install", "Invoke-WebRequest", "Start-BitsTransfer", "wget", "curl",
+            "https://dot.net", "aka.ms"
+        };
+        for (int i = 0; i < downloads.Length; i++)
+            Expect(script.IndexOf(downloads[i], StringComparison.OrdinalIgnoreCase) < 0,
+                "the offline build script references " + downloads[i]);
+        Expect(script.IndexOf("release\\", StringComparison.OrdinalIgnoreCase) < 0
+            && script.IndexOf("release/", StringComparison.OrdinalIgnoreCase) < 0,
+            "the build script writes into the release tree");
+    }
+
+    private static void Kylin_DocsDoNotClaimWdaOrX11Complete()
+    {
+        string repoRoot = FindRepoRoot();
+        string[] docs = new string[]
+        {
+            Path.Combine(repoRoot, "README.md"),
+            Path.Combine(repoRoot, "使用手册.md")
+        };
+        // Both docs must state the real phase 0/1 boundary: headless foundation,
+        // no X11 visible watermark, no complete clipboard control, WDA false with
+        // no equivalent, Wayland degraded, LoongArch/MIPS unsupported, win-x64
+        // proven only on the local build machine, all physical Kylin items
+        // not_run, and the root-owned machine layout.
+        string[] requiredStatements = new string[]
+        {
+            "build_client_kylin.bat",
+            "netguard-kylin-client.service",
+            "client-dotnet\\publish",
+            "wdaEffective=false",
+            "无 X11 可见水印",
+            "剪贴板",
+            "Wayland",
+            "LoongArch",
+            "MIPS",
+            "win-x64",
+            "只证明",
+            "not_run",
+            "oneshot",
+            "/etc/netguard",
+            "/var/lib/netguard",
+            "root 所有"
+        };
+        for (int d = 0; d < docs.Length; d++)
+        {
+            Expect(File.Exists(docs[d]), "the boundary documentation is missing: " + docs[d]);
+            string text = File.ReadAllText(docs[d], Encoding.UTF8);
+            for (int s = 0; s < requiredStatements.Length; s++)
+                Expect(text.IndexOf(requiredStatements[s], StringComparison.Ordinal) >= 0,
+                    Path.GetFileName(docs[d]) + " does not state the required boundary: "
+                        + requiredStatements[s]);
+        }
+    }
+
+    // The credential destination must be refused when it is a symbolic link,
+    // BEFORE any chmod or replace is attempted. Windows cannot create symlinks
+    // without elevation, so the rejection is proven through an injected guard
+    // plus a real-file native check; a real symlink probe runs only when the OS
+    // grants creation, and real Kylin symlink/directory permission validation
+    // stays not_run.
+    private static void Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            NativeDestinationLinkGuard native = new NativeDestinationLinkGuard();
+            string plainDir = Path.Combine(isolated.TempRoot, "plain");
+            Directory.CreateDirectory(plainDir);
+            string plainFile = Path.Combine(plainDir, "ordinary.txt");
+            File.WriteAllText(plainFile, "x", Encoding.UTF8);
+            Expect(!native.IsSymbolicLink(plainFile),
+                "the native link guard reported a regular file as a link");
+            Expect(!native.IsSymbolicLink(Path.Combine(plainDir, "missing.txt")),
+                "the native link guard reported a missing file as a link");
+            string realLink = Path.Combine(plainDir, "real-link");
+            try
+            {
+                File.CreateSymbolicLink(realLink, plainFile);
+                Expect(native.IsSymbolicLink(realLink),
+                    "the native link guard missed a real symlink");
+            }
+            catch (Exception)
+            {
+                Console.WriteLine(
+                    "NOT_RUN real-symlink detection requires OS symlink creation privilege; verified via the injected guard");
+            }
+
+            FakePosixPermissions permissions = new FakePosixPermissions();
+            FakeDestinationLinkGuard guard = new FakeDestinationLinkGuard();
+            KylinPolicyStore store = new KylinPolicyStore(permissions, null, guard);
+            store.SaveCredential(Encoding.UTF8.GetBytes("first-real-credential"));
+            Expect(File.Exists(store.CredentialPath) && permissions.Requests.Count >= 1,
+                "the non-link credential write did not proceed");
+
+            guard.LinkPath = store.CredentialPath;
+            permissions.Requests.Clear();
+            ExpectThrows<InvalidOperationException>(
+                () => store.SaveCredential(Encoding.UTF8.GetBytes("credential-through-link")),
+                "a symlink credential destination was accepted");
+            Expect(permissions.Requests.Count == 0,
+                "the rejected symlink write issued chmod requests before failing");
+            Expect(SameBytes(File.ReadAllBytes(store.CredentialPath),
+                Encoding.UTF8.GetBytes("first-real-credential")),
+                "the rejected symlink write replaced or damaged the existing credential bytes");
+            ExpectNoTemporaryFiles(store.MachineConfigRoot);
+            store.SavePolicy("policy-after-link-rejection");
+            Expect(store.LoadPolicy() == "policy-after-link-rejection",
+                "policy writes were blocked by the credential link guard");
+        }
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -2235,6 +2613,10 @@ internal static class KylinClientTests
             new TestEntry("Kylin_WatchSingleInFlightConcurrentBeginRace", Kylin_WatchSingleInFlightConcurrentBeginRace),
             new TestEntry("Kylin_WatchCredentialFailuresPrintNoSecrets", Kylin_WatchCredentialFailuresPrintNoSecrets),
             new TestEntry("Kylin_SelfCheckOutputsCapabilityTruth", Kylin_SelfCheckOutputsCapabilityTruth),
+            new TestEntry("Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets", Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets),
+            new TestEntry("Kylin_BuildUsesExistingOfflineDotnetAndCache", Kylin_BuildUsesExistingOfflineDotnetAndCache),
+            new TestEntry("Kylin_DocsDoNotClaimWdaOrX11Complete", Kylin_DocsDoNotClaimWdaOrX11Complete),
+            new TestEntry("Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace", Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
