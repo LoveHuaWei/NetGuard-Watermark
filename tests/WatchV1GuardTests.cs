@@ -2595,11 +2595,17 @@ internal static class WatchV1GuardTests
     }
 
     /// <summary>
-    /// Task 4: the previous user's adaptive_scope=global / adaptive_perf=fast residue is
-    /// reset by the fixed SafeBaseline on EVERY non-consume path (identity-pending,
-    /// non-active session, identity mismatch) - the old incremental line parser keeps
-    /// no previous-user adaptive value - and a matching active session consumes the
-    /// ready adaptive values normally.
+    /// Task 4 + 办公优先水印 Task 2: the previous user's adaptive_scope=global /
+    /// adaptive_perf=fast / adaptive_interval_ms residue is reset by the fixed SafeBaseline
+    /// on EVERY non-consume path (identity-pending, non-active session, identity mismatch,
+    /// revoked) - the old incremental line parser keeps no previous-user adaptive value -
+    /// and a matching active session consumes the ready adaptive values normally. The
+    /// SafeBaseline itself carries adaptive_interval_ms=6000 (Task 1): this implementation
+    /// applies it, resetting BOTH the last smart interval config and the actual sampling
+    /// interval to 6000, while a pre-Task-2 client has no mapping for the key and keeps the
+    /// previous user's configured value - the interval-less ready wire below pins exactly
+    /// that old state (present-but-unknown is indistinguishable from absent), closing Task
+    /// 1's production-consumer compatibility evidence gap.
     /// </summary>
     private static void Overlay_AdaptiveScopePerfResetBySafeBaseline()
     {
@@ -2609,7 +2615,7 @@ internal static class WatchV1GuardTests
             SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
             MemoryStore store = new MemoryStore();
             WriteReadyWire(store, Ident("alice", 1, 100, 5), "pol-alice", 7,
-                "adaptive_scope=global\nadaptive_perf=fast\nscreenshot_policy=audit\npolicy_rev=7\n");
+                "adaptive_scope=global\nadaptive_perf=fast\nadaptive_interval_ms=5000\nscreenshot_policy=audit\npolicy_rev=7\n");
             form.WatchCacheStoreOverride = store;
             form.BundleMode = WatchV1BundleMode.Watch;
             Expect(form.RunWatchCacheTick(), "the ready wire was not applied");
@@ -2621,9 +2627,31 @@ internal static class WatchV1GuardTests
             Expect(cache.Scope == AdaptiveScope.Global, "the cached adaptive scope did not reach the bucket cache");
             Expect(cache.GridConfirmation == GridConfirmationMode.Fast,
                 "the cached adaptive perf did not reach the grid confirmation");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 5000,
+                "the active-session tick did not apply the cached smart interval config");
+            Expect((int)Field(form, "_adaptiveSamplingIntervalMs") == 2000,
+                "the active-session tick did not map fast to the fixed 2000 sampling interval");
 
-            // (a) identity switch: the pending wire carries the EXACT SafeBaseline - the
-            // previous user's global/fast adaptive values cannot survive it.
+            // (a) alice switches back to smart WITHOUT an adaptive_interval_ms key: the last
+            // configured smart value (5000) becomes the actual interval again, and the missing
+            // key keeps the current config. This is also exactly the state a pre-Task-2 client
+            // computes for EVERY new wire: the interval key is unknown to it (unknown keys
+            // never mutate state), so present-but-unknown is indistinguishable from absent and
+            // its configured value survives untouched.
+            WriteReadyWire(store, Ident("alice", 1, 100, 5), "pol-alice", 8,
+                "adaptive_perf=smart\npolicy_rev=8\n");
+            Expect(form.RunWatchCacheTick(), "the smart switch-back wire was not applied");
+            Expect((string)Field(form, "_adaptiveScope") == "global",
+                "a wire without the scope key replaced the adaptive scope");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 5000,
+                "a wire without the interval key replaced the configured smart interval");
+            Expect((int)Field(form, "_adaptiveSamplingIntervalMs") == 5000,
+                "switching back to smart did not restore the configured interval");
+            Expect(cache.GridConfirmation == GridConfirmationMode.Smart,
+                "the smart switch-back did not restore the grid confirmation");
+
+            // (b) identity switch: the pending wire carries the EXACT SafeBaseline - the
+            // previous user's global/fast/5000 adaptive values cannot survive it.
             WritePendingWire(store, Ident("bob", 2, 200, 6));
             Expect(form.RunWatchCacheTick(), "the pending wire was not applied");
             Expect((string)Field(form, "_adaptiveScope") == "local",
@@ -2633,11 +2661,15 @@ internal static class WatchV1GuardTests
             Expect(cache.Scope == AdaptiveScope.Local, "identity-pending did not reset the bucket cache scope");
             Expect(cache.GridConfirmation == GridConfirmationMode.Smart,
                 "identity-pending did not reset the grid confirmation");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 6000,
+                "identity-pending kept the previous user's smart interval config");
+            Expect((int)Field(form, "_adaptiveSamplingIntervalMs") == 6000,
+                "identity-pending did not reset the sampling interval to the SafeBaseline 6000");
 
-            // (b) bob's ready wire carries global/fast again; a NON-ACTIVE session must
+            // (c) bob's ready wire carries global/fast/5000 again; a NON-ACTIVE session must
             // consume the SafeBaseline instead of bob's adaptive values.
             WriteReadyWire(store, Ident("bob", 2, 200, 6), "pol-bob", 9,
-                "adaptive_scope=global\nadaptive_perf=fast\nscreenshot_policy=watermark\npolicy_rev=9\n");
+                "adaptive_scope=global\nadaptive_perf=fast\nadaptive_interval_ms=5000\nscreenshot_policy=watermark\npolicy_rev=9\n");
             SetField(typeof(WatermarkForm), "_uiSessionLocked", true);
             Expect(form.RunWatchCacheTick(), "the non-active-session tick did not run");
             Expect((string)Field(form, "_adaptiveScope") == "local",
@@ -2646,8 +2678,12 @@ internal static class WatchV1GuardTests
                 "a non-active session consumed the active user's adaptive perf");
             Expect(cache.Scope == AdaptiveScope.Local && cache.GridConfirmation == GridConfirmationMode.Smart,
                 "a non-active session consumed the active user's adaptive bucket state");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 6000,
+                "a non-active session consumed the active user's smart interval config");
+            Expect((int)Field(form, "_adaptiveSamplingIntervalMs") == 6000,
+                "a non-active session consumed the active user's sampling interval");
 
-            // (c) interactive again: bob's ready adaptive values apply normally.
+            // (d) interactive again: bob's ready adaptive values apply normally.
             SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
             Expect(form.RunWatchCacheTick(), "the interactivity flip back did not re-consume the ready wire");
             Expect((string)Field(form, "_adaptiveScope") == "global" &&
@@ -2655,10 +2691,13 @@ internal static class WatchV1GuardTests
                 "the re-interactive session did not restore the ready adaptive values");
             Expect(cache.Scope == AdaptiveScope.Global && cache.GridConfirmation == GridConfirmationMode.Fast,
                 "the re-interactive session did not restore the adaptive bucket state");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 5000 &&
+                   (int)Field(form, "_adaptiveSamplingIntervalMs") == 2000,
+                "the re-interactive session did not restore the ready adaptive interval state");
 
-            // (d) an identity-MISMATCHED ready wire applies the SafeBaseline adaptive values.
+            // (e) an identity-MISMATCHED ready wire applies the SafeBaseline adaptive values.
             WriteReadyWire(store, Ident("eve", 3, 300, 7), "pol-eve", 11,
-                "adaptive_scope=global\nadaptive_perf=fast\npolicy_rev=11\n");
+                "adaptive_scope=global\nadaptive_perf=fast\nadaptive_interval_ms=5000\npolicy_rev=11\n");
             using (LocalIdentityScope mismatch = new LocalIdentityScope("mallory", 9))
             {
                 Expect(form.RunWatchCacheTick(), "the identity-mismatch tick did not run");
@@ -2666,9 +2705,12 @@ internal static class WatchV1GuardTests
                     "an identity-MISMATCHED ready wire kept the overlay adaptive scope");
                 Expect((string)Field(form, "_adaptivePerf") == "smart",
                     "an identity-MISMATCHED ready wire kept the overlay adaptive perf");
+                Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 6000 &&
+                       (int)Field(form, "_adaptiveSamplingIntervalMs") == 6000,
+                    "an identity-MISMATCHED ready wire kept the overlay adaptive interval");
             }
 
-            // (e) a revoked wire applies the same fixed SafeBaseline adaptive values.
+            // (f) a revoked wire applies the same fixed SafeBaseline adaptive values.
             Expect(NewWriter(store).WriteRevoked(Ident("eve", 3, 300, 7), "10.1.1.1")
                 == WatchV1CacheWriteResult.Written, "the fixture revoked wire was rejected");
             Expect(form.RunWatchCacheTick(), "the revoked tick did not run");
@@ -2678,6 +2720,10 @@ internal static class WatchV1GuardTests
                 "a revoked wire kept the previous user's adaptive perf");
             Expect(cache.Scope == AdaptiveScope.Local && cache.GridConfirmation == GridConfirmationMode.Smart,
                 "a revoked wire kept the previous user's adaptive bucket state");
+            Expect((int)Field(form, "_adaptiveSmartIntervalMs") == 6000,
+                "a revoked wire kept the previous user's smart interval config");
+            Expect((int)Field(form, "_adaptiveSamplingIntervalMs") == 6000,
+                "a revoked wire did not reset the sampling interval to the SafeBaseline 6000");
         }
         finally
         {
