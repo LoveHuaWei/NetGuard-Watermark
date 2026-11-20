@@ -306,6 +306,8 @@ internal static class WatchV1GuardTests
             Install_EnvDestinationPreservesEnvDestThroughElevation));
         tests.Add(new TestEntry("Install_EnvDestinationLogsPhaseDestAfterValidation", "Install",
             Install_EnvDestinationLogsPhaseDestAfterValidation));
+        tests.Add(new TestEntry("Install_EnvDestinationRejectsReparseAndSubstAliases", "Install",
+            Install_EnvDestinationRejectsReparseAndSubstAliases));
         return tests;
     }
 
@@ -4701,10 +4703,15 @@ internal static class WatchV1GuardTests
     /// <summary>
     /// Visual installer Task 1 fix 1: an environment-only destination (NG_INSTALL_DEST,
     /// tagged NGD_FROMENV=1) survives the interactive self-elevation - it is not part of
-    /// %*, so it is appended to the elevation argument list as a quoted /dest: argument.
-    /// An explicit /dest stays in %* and is never duplicated. The metacharacter
-    /// validation makes the handoff safe: the destination carries no quote, apostrophe,
-    /// backtick, & or % that could break the PowerShell command line or the batch parser.
+    /// %*, so it is appended to the elevation argument list as a WHOLE-ARGUMENT quoted
+    /// /dest argument ("/dest:value"): the elevated receiver's %~1 strips only the outer
+    /// quotes and the argument walker gets the exact unquoted destination, matching the
+    /// accepted position-11 quoted form. (The earlier /dest:"value" shape kept the quotes
+    /// after %~1, split the argument at the space and was rejected by the metacharacter
+    /// scan - the elevated instance never received the destination.) An explicit /dest
+    /// stays in %* and is never duplicated. The metacharacter validation makes the
+    /// handoff safe: the destination carries no quote, apostrophe, backtick, & or % that
+    /// could break the PowerShell command line or the batch parser.
     /// </summary>
     private static void Install_EnvDestinationPreservesEnvDestThroughElevation()
     {
@@ -4713,8 +4720,10 @@ internal static class WatchV1GuardTests
 
         Expect(elev.IndexOf("set \"NGD_ELEVARGS=/elevated %*\"", StringComparison.Ordinal) >= 0,
             "the self-elevation argument list is not built in a variable");
-        Expect(elev.IndexOf("if defined DEST if \"!NGD_FROMENV!\"==\"1\" set \"NGD_ELEVARGS=/elevated %* /dest:\"!DEST!\"\"", StringComparison.Ordinal) >= 0,
-            "an environment-only destination is not appended to the self-elevation argument list - the elevated instance would lose it");
+        Expect(elev.IndexOf("if defined DEST if \"!NGD_FROMENV!\"==\"1\" set \"NGD_ELEVARGS=/elevated %* \"/dest:!DEST!\"\"", StringComparison.Ordinal) >= 0,
+            "an environment-only destination is not appended to the self-elevation argument list in the whole-argument quoted shape \"/dest:value\" - the elevated receiver would lose or reject it");
+        Expect(install.IndexOf("set \"NGD_ELEVARGS=/elevated %* /dest:\"!DEST!\"\"", StringComparison.Ordinal) < 0,
+            "the self-elevation append still uses the rejected mid-argument quote shape /dest:\"value\"");
         Expect(elev.IndexOf("-ArgumentList '!NGD_ELEVARGS!'", StringComparison.Ordinal) >= 0,
             "the self-elevation ArgumentList is not the built argument variable (delayed expansion only)");
         Expect(elev.IndexOf("set \"NGD_ELEVARGS=\"", StringComparison.Ordinal) >= 0
@@ -4755,6 +4764,74 @@ internal static class WatchV1GuardTests
         Expect(install.IndexOf("phase=dest value=\"%DEST%\"", StringComparison.Ordinal) < 0,
             "the phase=dest log entry percent-expands the destination instead of using delayed expansion");
         Console.WriteLine("PASS Install_EnvDestinationLogsPhaseDestAfterValidation");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1 fix 2: lexical canonicalization cannot see a junction or
+    /// symlink ON the accepted path, and a SUBST drive letter is an alias for another
+    /// path - so after canonicalization and BEFORE the value is accepted the validator
+    /// asks the file system itself. Every component of the destination up to (excluding)
+    /// the drive root is probed with `fsutil reparsepoint query`; a reparse point
+    /// anywhere on the accepted path means the install would land in a different
+    /// directory tree (possibly the Vault/Staging), so it is rejected. A component that
+    /// does not exist fails the probe exactly like a normal directory, so a missing tail
+    /// falls back to the nearest existing ancestor. The destination drive is also looked
+    /// up in the `subst` listing and a SUBST-mapped drive is rejected (fsutil alone does
+    /// not reveal a SUBST drive letter). The value reaches fsutil only delayed-quoted
+    /// and only AFTER the full metacharacter scan accepted it; the subst probe
+    /// percent-expands only a derived two-character drive prefix (validated drive letter
+    /// plus colon), never the raw value, so no character can splice a second command.
+    /// </summary>
+    private static void Install_EnvDestinationRejectsReparseAndSubstAliases()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
+
+        // The reparse walk runs INSIDE the validation, after the long-form
+        // canonicalization and before the accept flag is set - so a rejection exits
+        // 11 before any log line or directory is created.
+        int canonAt = sub.IndexOf("set \"DEST=!NGD_DLONG!\"", StringComparison.Ordinal);
+        int acceptAt = sub.IndexOf("set \"NGD_RC=0\"", StringComparison.Ordinal);
+        int walkAt = sub.IndexOf(":NGD_RPWALK", StringComparison.Ordinal);
+        Expect(canonAt >= 0 && acceptAt > canonAt,
+            "the validation lost its long-form canonicalization / accept sequence");
+        Expect(walkAt > canonAt && walkAt < acceptAt,
+            "the reparse-point walk is not inside the validation between canonicalization and acceptance - a junction/SUBST alias could then reach the log or the install body");
+
+        // Every walked component is probed; a reparse hit (fsutil errorlevel 0) rejects.
+        Expect(sub.IndexOf("set \"NGD_RP=!DEST!\"", StringComparison.Ordinal) >= 0,
+            "the reparse-point walk does not start from the canonicalized destination");
+        Expect(sub.IndexOf("fsutil reparsepoint query \"!NGD_RP!\" >nul 2>&1", StringComparison.Ordinal) >= 0,
+            "the validation does not probe the walked component with fsutil reparsepoint query (delayed-quoted)");
+        Expect(sub.IndexOf("if not errorlevel 1 goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "an fsutil reparse-point hit does not reject the destination");
+
+        // The ancestor walk: strip characters to the last backslash, drop it, re-probe;
+        // stop at the drive root (the root itself is never queried, a bare root is not
+        // a reparse point).
+        Expect(sub.IndexOf("if \"!NGD_RP:~-2!\"==\":\\\" goto :NGD_RPSUBST", StringComparison.Ordinal) >= 0,
+            "the ancestor walk does not stop at the drive root");
+        Expect(sub.IndexOf("if \"!NGD_RP:~-1!\"==\"\\\" goto :NGD_RPCUT", StringComparison.Ordinal) >= 0,
+            "the ancestor walk does not cut the component at the last backslash");
+        Expect(sub.IndexOf("set \"NGD_RP=!NGD_RP:~0,-1!\"", StringComparison.Ordinal) >= 0,
+            "the ancestor walk does not strip the walked component");
+
+        // SUBST: the destination drive is looked up in the subst listing. The probe
+        // uses percent expansion ONLY of the derived two-character drive prefix; the
+        // raw value never percent-expands onto a command line.
+        Expect(sub.IndexOf("set \"NGD_RPDRV=!DEST:~0,2!\"", StringComparison.Ordinal) >= 0,
+            "the validation does not derive the destination drive prefix for the subst lookup");
+        Expect(sub.IndexOf("subst | findstr /l /i /b /c:\"%NGD_RPDRV%\" >nul 2>&1", StringComparison.Ordinal) >= 0,
+            "the validation does not look the destination drive up in the subst listing");
+        Expect(sub.IndexOf("%DEST%", StringComparison.Ordinal) < 0,
+            "the reparse/subst checks percent-expand the raw %DEST% value inside a command line - command injection surface");
+
+        // The scratch variables are cleaned on both exits.
+        string clean = ScriptSection(install, "\r\n:NGD_VCLEAN\r\n", "\r\n:NGD_VREJECT\r\n");
+        Expect(clean.IndexOf("set \"NGD_RP=\"", StringComparison.Ordinal) >= 0
+            && clean.IndexOf("set \"NGD_RPDRV=\"", StringComparison.Ordinal) >= 0,
+            "the reparse/subst walk scratch variables are not cleared in the cleanup path");
+        Console.WriteLine("PASS Install_EnvDestinationRejectsReparseAndSubstAliases");
     }
 
     private static int Main(string[] args)

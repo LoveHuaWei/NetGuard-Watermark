@@ -166,15 +166,20 @@ echo     水印/截图管控照常生效, 但进程以你的身份运行, 可以被结束。
 echo.
 if not exist "%SystemRoot%\system32\windowspowershell\v1.0\powershell.exe" goto :USER_MODE
 >> "%LOG%" echo phase=elevate src="%~f0"
-rem v3.2.1: an environment-only destination (NGD_FROMENV=1) is NOT part of
-rem %* - append it to the elevation argument list as a quoted /dest:
-rem argument so the elevated instance receives the destination too. An
-rem explicit /dest stays in %* and is never duplicated. The metacharacter
-rem validation above makes this handoff safe: the accepted destination
-rem carries no quote, apostrophe, backtick, &, %, ! or ^ that could break
-rem the PowerShell command line or the batch argument parser.
+rem v3.2.2 (fix round 2): an environment-only destination (NGD_FROMENV=1) is
+rem NOT part of %%* - it is appended to the elevation argument list as a
+rem WHOLE-ARGUMENT quoted /dest argument ("/dest:...") so the elevated
+rem receiver's %%~1 strips only the OUTER quotes and the argument walker
+rem gets the exact unquoted destination (the accepted position-11 quoted
+rem form). The earlier /dest:"value" shape kept the quotes after %%~1, split
+rem the argument at the first space and the metacharacter scan rejected it -
+rem the elevated instance NEVER received the destination. An explicit /dest
+rem stays in %%* and is never duplicated. The metacharacter validation above
+rem makes this handoff safe: the accepted destination carries no quote,
+rem apostrophe, backtick, &, %%, ! or ^ that could break the PowerShell
+rem command line or the batch argument parser.
 set "NGD_ELEVARGS=/elevated %*"
-if defined DEST if "!NGD_FROMENV!"=="1" set "NGD_ELEVARGS=/elevated %* /dest:"!DEST!""
+if defined DEST if "!NGD_FROMENV!"=="1" set "NGD_ELEVARGS=/elevated %* "/dest:!DEST!""
 powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -ArgumentList '!NGD_ELEVARGS!' -Verb RunAs" >nul 2>&1
 set "NGD_ELEVARGS="
 set "NGD_FROMENV="
@@ -1051,6 +1056,39 @@ call :NGD_PFX
 if "!NGD_SW_R!"=="1" set "NGD_EV=1"
 if "!NGD_EV!"=="1" goto :NGD_VREJECT
 set "DEST=!NGD_DLONG!"
+rem (fix round 2) reparse-point and SUBST alias rejection: lexical
+rem canonicalization cannot see a junction or symlink ON the accepted path,
+rem and a SUBST drive letter is an alias for another path, so the FILE SYSTEM
+rem itself is asked after the alias checks above and before the value is
+rem accepted. Every component of the destination up to (excluding) the drive
+rem root is probed with `fsutil reparsepoint query`; a component that does
+rem not exist fails the probe exactly like a normal directory, so a missing
+rem tail simply falls back to the nearest existing ancestor. A reparse point
+rem ANYWHERE on the accepted path means the install would land in a DIFFERENT
+rem directory tree (possibly the Vault/Staging), so it is rejected. The
+rem destination drive is also looked up in the `subst` listing - a SUBST
+rem drive letter is an alias fsutil alone does not reveal. The value reaches
+rem fsutil ONLY delayed-quoted and only AFTER the full metacharacter scan
+rem accepted it, so it cannot break out of the quotes; the subst probe
+rem percent-expands ONLY a derived two-character drive prefix (validated
+rem drive letter + colon - never the raw value), so no character in the
+rem destination can splice a second command through either probe.
+set "NGD_RP=!DEST!"
+:NGD_RPWALK
+fsutil reparsepoint query "!NGD_RP!" >nul 2>&1
+if not errorlevel 1 goto :NGD_VREJECT
+:NGD_RPSTRIP
+if "!NGD_RP:~-2!"==":\" goto :NGD_RPSUBST
+if "!NGD_RP:~-1!"=="\" goto :NGD_RPCUT
+set "NGD_RP=!NGD_RP:~0,-1!"
+goto :NGD_RPSTRIP
+:NGD_RPCUT
+set "NGD_RP=!NGD_RP:~0,-1!"
+goto :NGD_RPWALK
+:NGD_RPSUBST
+set "NGD_RPDRV=!DEST:~0,2!"
+subst | findstr /l /i /b /c:"%NGD_RPDRV%" >nul 2>&1
+if not errorlevel 1 goto :NGD_VREJECT
 set "NGD_RC=0"
 :NGD_VCLEAN
 set "NGD_SCAN="
@@ -1071,6 +1109,8 @@ set "NGD_I="
 set "NGD_C="
 set "NGD_PREV="
 set "NGD_TAIL="
+set "NGD_RP="
+set "NGD_RPDRV="
 set "NGD_EV="
 set "NGD_VAULT="
 set "NGD_STAG="
@@ -1108,4 +1148,3 @@ set "NGD_SW_S="
 set "NGD_SW_N="
 set "NGD_SW_H="
 goto :eof
-
