@@ -117,7 +117,7 @@ rem earlier run cannot survive into the validator.
 set "NG_INSTALL_DEST=!DEST!"
 set "NG_VAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
 set "NG_STAG=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
-"%~dp0NetGuardSetup.exe" --validate-dest >nul 2>&1
+start "" /wait "%~dp0NetGuardSetup.exe" --validate-dest >nul 2>&1
 set "NGD_RC=!ERRORLEVEL!"
 if "!NGD_RC!"=="0" goto :NGD_DESTDONE
 if "!NGD_RC!"=="11" goto :NGD_REJECT

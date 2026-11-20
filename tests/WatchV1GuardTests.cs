@@ -297,6 +297,8 @@ internal static class WatchV1GuardTests
         // through NetGuardSetup.exe --validate-dest and drops the batch text engine.
         tests.Add(new TestEntry("Install_SharedValidatorCallPlacedBeforeLogAndAdmin", "Install",
             Install_SharedValidatorCallPlacedBeforeLogAndAdmin));
+        tests.Add(new TestEntry("Install_SharedValidatorUsesStartWaitForConsoleAndGui", "Install",
+            Install_SharedValidatorUsesStartWaitForConsoleAndGui));
         tests.Add(new TestEntry("Install_SharedValidatorInputsOverwrittenUnconditionally", "Install",
             Install_SharedValidatorInputsOverwrittenUnconditionally));
         tests.Add(new TestEntry("Install_SharedValidatorExitCodesRouteFailClosed", "Install",
@@ -4474,6 +4476,31 @@ internal static class WatchV1GuardTests
         Expect(callFileAt < adminAt && callFileAt < elevateAt,
             "the shared validation call is not placed before the admin detection and the self-elevation");
         Console.WriteLine("PASS Install_SharedValidatorCallPlacedBeforeLogAndAdmin");
+    }
+
+    /// <summary>
+    /// Visual installer Task 2 fix 1: the shared validator is launched with the
+    /// exact start "" /wait form so both console- and GUI-subsystem helpers finish
+    /// before ERRORLEVEL is captured. A direct invocation is forbidden because it
+    /// does not reliably wait for a future /target:winexe helper.
+    /// </summary>
+    private static void Install_SharedValidatorUsesStartWaitForConsoleAndGui()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string channel = ScriptSection(install, "\r\nrem v3.3 (shared validation Task 2):", "\r\n:NGD_DESTDONE\r\n");
+        const string waitedCall = "start \"\" /wait \"%~dp0NetGuardSetup.exe\" --validate-dest >nul 2>&1";
+        const string directCall = "\"%~dp0NetGuardSetup.exe\" --validate-dest";
+
+        Expect(channel.IndexOf("\r\n" + waitedCall + "\r\n", StringComparison.Ordinal) >= 0,
+            "install.cmd does not use the exact start \"\" /wait shared validator call required for console and GUI helpers");
+        string[] lines = StripComments(channel).Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim('\r').Trim();
+            Expect(!line.StartsWith(directCall, StringComparison.OrdinalIgnoreCase),
+                "install.cmd still directly invokes NetGuardSetup.exe --validate-dest instead of waiting through start \"\" /wait");
+        }
+        Console.WriteLine("PASS Install_SharedValidatorUsesStartWaitForConsoleAndGui");
     }
 
     /// <summary>
