@@ -20,8 +20,6 @@ title NetGuard 水印客户端安装 v3.0
 
 :: -- 参数 --
 set "SILENT=0"
-echo %* | findstr /i /c:"/silent" >nul 2>&1
-if not errorlevel 1 set "SILENT=1"
 set "ELEVATED=0"
 rem v3.3.1 (follow-up review fix): /user is NOT detected by a raw %* substring
 rem scan here - a destination like /dest:D:/Users/NetGuard carries "/user" as a
@@ -31,17 +29,19 @@ rem by an EXACT whole-argument case-insensitive match inside the shift /1
 rem argument walk below (a quoted "/user" argument is staged unquoted by
 rem %~1 there, consistent with the walk semantics).
 set "USERMODE=0"
-echo %* | findstr /i /c:"/elevated" >nul 2>&1
-if not errorlevel 1 set "ELEVATED=1"
 rem Task 14: standalone Watch v1 provisioning / downgrade modes (admin only).
 set "PROVISION_WATCH=0"
-echo %* | findstr /i /c:"/provision-watch" >nul 2>&1
-if not errorlevel 1 set "PROVISION_WATCH=1"
 set "DOWNGRADE_WATCH=0"
-echo %* | findstr /i /c:"/downgrade-watch" >nul 2>&1
-if not errorlevel 1 set "DOWNGRADE_WATCH=1"
-set "MODE=interactive"
-if "!SILENT!"=="1" set "MODE=silent"
+rem v3.3.2 (argument-parsing finish): SILENT, ELEVATED, PROVISION_WATCH and
+rem DOWNGRADE_WATCH are no longer detected by raw %* substring scans either -
+rem a destination like /dest:D:/silent-install or /dest:D:/elevated-backup
+rem carries the flag text as a substring and would flip the flag, and echoing
+rem the raw %* re-parses caller-controlled text (an injection surface). All
+rem four flags are set only by EXACT whole-argument case-insensitive matches
+rem inside the shift /1 argument walk below, exactly like /user.
+rem MODE=interactive/silent is derived from SILENT only AFTER the walk below
+rem completes - it is never assigned or read before the arguments are
+rem resolved.
 :: v3.0: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
 rem v3.3 (shared validation Task 2): the destination channel still collects
 rem the destination exactly as before - the argument walk uses `shift /1`,
@@ -99,6 +99,15 @@ rem here, never a raw %* substring - /dest:D:/Users/NetGuard must not set
 rem user mode. %~1 above already stripped any outer quotes, so a quoted
 rem "/user" argument matches too, consistent with the walk semantics.
 if /i "!NGD_PA!"=="/user" set "USERMODE=1"
+rem v3.3.2: the four mode flags are EXACT whole-argument matches here too -
+rem never raw %* substring scans: /dest:D:/silent-install and
+rem /dest:D:/elevated-backup carry the flag text as a substring and must not
+rem flip the flags. %~1 above already stripped any outer quotes, so a quoted
+rem flag argument matches too, consistent with the walk semantics.
+if /i "!NGD_PA!"=="/silent" set "SILENT=1"
+if /i "!NGD_PA!"=="/elevated" set "ELEVATED=1"
+if /i "!NGD_PA!"=="/provision-watch" set "PROVISION_WATCH=1"
+if /i "!NGD_PA!"=="/downgrade-watch" set "DOWNGRADE_WATCH=1"
 if /i not "!NGD_PA:~0,6!"=="/dest:" goto :NGD_WALKNEXT
 set "DEST=!NGD_PA:~6!"
 set "NGD_HAVDEST=1"
@@ -111,6 +120,11 @@ goto :NGD_REJECT
 :NGD_WALKDONE
 set "NGD_PA="
 set "NGD_RA="
+rem v3.3.2: MODE is derived from SILENT only now, after the argument walk has
+rem resolved every flag - reading it earlier would decide interactive before a
+rem /silent argument at any position was matched.
+set "MODE=interactive"
+if "!SILENT!"=="1" set "MODE=silent"
 if "!NGD_HAVDEST!"=="1" if not defined DEST goto :NGD_REJECT
 if "!NGD_HAVDEST!"=="0" if defined NG_INSTALL_DEST set "DEST=!NG_INSTALL_DEST!"
 if "!NGD_HAVDEST!"=="0" if defined DEST set "NGD_FROMENV=1"

@@ -326,6 +326,8 @@ internal static class WatchV1GuardTests
         // :NGD_DESTDONE cleanup never clears the deferred rc 12 flag.
         tests.Add(new TestEntry("Install_UserFlagIsExactWholeArgumentMatch", "Install",
             Install_UserFlagIsExactWholeArgumentMatch));
+        tests.Add(new TestEntry("Install_ModeFlagsAreExactWholeArgumentMatch", "Install",
+            Install_ModeFlagsAreExactWholeArgumentMatch));
         tests.Add(new TestEntry("Install_Rc12DeferralFlagSurvivesDestDoneCleanup", "Install",
             Install_Rc12DeferralFlagSurvivesDestDoneCleanup));
         return tests;
@@ -4967,8 +4969,10 @@ internal static class WatchV1GuardTests
     /// /dest:D:/Users/NetGuard carries "/user" as a substring and was misrouted
     /// into user mode (the shared validation accepts mixed separators, so the
     /// destination argument itself is a reachable trigger). A quoted "/user"
-    /// argument is staged unquoted by %~1 and still matches; the /silent,
-    /// /elevated, /provision-watch and /downgrade-watch raw scans are untouched.
+    /// argument is staged unquoted by %~1 and still matches. The /silent,
+    /// /elevated, /provision-watch and /downgrade-watch flags follow the same
+    /// exact-match rule inside the walk - see
+    /// Install_ModeFlagsAreExactWholeArgumentMatch.
     /// </summary>
     private static void Install_UserFlagIsExactWholeArgumentMatch()
     {
@@ -4988,12 +4992,6 @@ internal static class WatchV1GuardTests
                 "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
                 + " still scans a /user needle through findstr - a destination like /dest:D:/Users/NetGuard carries the substring and is misrouted into user mode");
         }
-        // The other four mode flags keep their historical raw scans.
-        string[] keptScans = new string[] { "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
-        for (int i = 0; i < keptScans.Length; i++)
-            Expect(install.IndexOf("echo %* | findstr /i /c:\"" + keptScans[i] + "\" >nul 2>&1", StringComparison.Ordinal) >= 0,
-                "the " + keptScans[i] + " raw %* scan disappeared - only the /user detection moves into the argument walk");
-
         // The flag starts clear before the walk runs.
         int initAt = install.IndexOf("set \"USERMODE=0\"", StringComparison.Ordinal);
         int walkLabelAt = install.IndexOf("\r\n:NGD_ARGWALK\r\n", StringComparison.Ordinal);
@@ -5068,17 +5066,155 @@ internal static class WatchV1GuardTests
     }
 
     /// <summary>
-    /// The /user walk-match semantics for one raw command-line argument (see
-    /// Install_UserFlagIsExactWholeArgumentMatch): %~1 strips exactly one pair of
-    /// surrounding quotes, then the WHOLE value is compared case-insensitively to
-    /// the /user literal.
+    /// Visual installer argument-parsing finish (v3.3.2): the /silent, /elevated,
+    /// /provision-watch and /downgrade-watch flags are detected by EXACT
+    /// whole-argument case-insensitive matches inside the shift /1 argument walk,
+    /// exactly like /user (Install_UserFlagIsExactWholeArgumentMatch) - never again
+    /// by a raw `echo %*` piped into findstr substring scan. A destination like
+    /// /dest:D:/silent-install or /dest:D:/elevated-backup carries the flag text
+    /// as a SUBSTRING and must never flip a flag, and echoing the raw %* re-parses
+    /// caller-controlled text, an injection surface. MODE=interactive/silent is
+    /// derived from SILENT only AFTER the walk completes - never assigned or read
+    /// before the arguments are resolved.
     /// </summary>
-    private static bool StagedArgEqualsUserFlag(string rawArg)
+    private static void Install_ModeFlagsAreExactWholeArgumentMatch()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string[] modeFlags = new string[] { "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
+        string[] flagVars = new string[] { "SILENT", "ELEVATED", "PROVISION_WATCH", "DOWNGRADE_WATCH" };
+        string[] allFlags = new string[] { "/user", "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
+
+        // The raw %* substring scans are gone in EVERY form: no code line feeds
+        // any flag needle to findstr and no code line echoes the raw %* into a
+        // pipe (comment lines may mention the old shape).
+        string[] allLines = install.Split('\n');
+        for (int i = 0; i < allLines.Length; i++)
+        {
+            string t = allLines[i].Trim('\r').Trim();
+            if (t.Length == 0) continue;
+            if (t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
+            if (t.StartsWith("::")) continue;
+            if (t.IndexOf("findstr", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                for (int f = 0; f < allFlags.Length; f++)
+                    Expect(t.IndexOf(allFlags[f], StringComparison.Ordinal) < 0,
+                        "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
+                        + " still scans a " + allFlags[f] + " needle through findstr - a destination like /dest:D:/silent-install carries the substring and the raw scan re-parses caller-controlled text");
+            }
+            if (t.IndexOf("echo", StringComparison.OrdinalIgnoreCase) >= 0
+                && t.IndexOf("%*", StringComparison.Ordinal) >= 0
+                && t.IndexOf("|", StringComparison.Ordinal) >= 0)
+                Expect(false,
+                    "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
+                    + " still echoes the raw %* into a pipe - the argument list is caller-controlled text");
+        }
+        for (int f = 0; f < allFlags.Length; f++)
+            Expect(install.IndexOf("echo %* | findstr /i /c:\"" + allFlags[f] + "\" >nul 2>&1", StringComparison.Ordinal) < 0,
+                "the " + allFlags[f] + " raw %* scan survives - the flag must be detected only by the exact whole-argument match in the argument walk");
+
+        // Each flag starts clear before the walk runs and is set to 1 in exactly
+        // ONE place: the exact whole-argument match inside the walk, positioned
+        // between the %~1 staging and the shift /1 so an argument at ANY position
+        // is matched.
+        int walkLabelAt = install.IndexOf("\r\n:NGD_ARGWALK\r\n", StringComparison.Ordinal);
+        string walk = ScriptSection(install, "\r\n:NGD_ARGWALK\r\n", "\r\n:NGD_WALKDONE\r\n");
+        int stageAt = walk.IndexOf("set \"NGD_PA=%~1\"", StringComparison.Ordinal);
+        int shiftAt = walk.IndexOf("\r\nshift /1\r\n", StringComparison.Ordinal);
+        for (int f = 0; f < modeFlags.Length; f++)
+        {
+            int initAt = install.IndexOf("set \"" + flagVars[f] + "=0\"", StringComparison.Ordinal);
+            Expect(initAt >= 0 && walkLabelAt > initAt,
+                "the " + flagVars[f] + " flag is not initialized to 0 before the argument walk");
+            string rule = "if /i \"!NGD_PA!\"==\"" + modeFlags[f] + "\" set \"" + flagVars[f] + "=1\"";
+            int ruleAt = walk.IndexOf(rule, StringComparison.Ordinal);
+            Expect(ruleAt >= 0,
+                "the " + modeFlags[f] + " flag is not set by an exact whole-argument match inside the argument walk");
+            Expect(ruleAt > stageAt && ruleAt < shiftAt,
+                "the " + modeFlags[f] + " exact match is not positioned between the %~1 staging and the shift /1 - an argument at any position must be matched");
+            int count = 0;
+            int find = 0;
+            while (true)
+            {
+                find = install.IndexOf("set \"" + flagVars[f] + "=1\"", find, StringComparison.Ordinal);
+                if (find < 0) break;
+                count++;
+                find++;
+            }
+            Expect(count == 1,
+                "install.cmd carries " + count.ToString(CultureInfo.InvariantCulture) + " " + flagVars[f] + "=1 setters - exactly one exact-match setter inside the walk is allowed");
+        }
+
+        // MODE is derived from SILENT only AFTER the walk completes: exactly one
+        // derivation, after :NGD_WALKDONE, and nothing assigns or reads MODE
+        // before the walk is done (an early interactive/silent decision would be
+        // made before a /silent argument at any position was matched).
+        int walkDoneAt = install.IndexOf("\r\n:NGD_WALKDONE\r\n", StringComparison.Ordinal);
+        string modeSet = "set \"MODE=interactive\"";
+        string modeSilent = "if \"!SILENT!\"==\"1\" set \"MODE=silent\"";
+        int modeSetAt = install.IndexOf(modeSet, StringComparison.Ordinal);
+        int modeSilentAt = install.IndexOf(modeSilent, StringComparison.Ordinal);
+        Expect(modeSetAt > walkDoneAt && modeSilentAt > modeSetAt,
+            "MODE is not derived from SILENT after the argument walk completes - an early read decides interactive before the /silent argument is resolved");
+        Expect(install.IndexOf(modeSet, modeSetAt + 1, StringComparison.Ordinal) < 0
+            && install.IndexOf(modeSilent, modeSilentAt + 1, StringComparison.Ordinal) < 0,
+            "MODE is derived more than once - exactly one post-walk derivation is allowed");
+        string head = install.Substring(0, walkDoneAt);
+        Expect(head.IndexOf("set \"MODE=", StringComparison.Ordinal) < 0,
+            "MODE is assigned before the argument walk completes - the derivation must happen after the walk");
+        Expect(head.IndexOf("!MODE!", StringComparison.Ordinal) < 0,
+            "MODE is read before the argument walk completes - the value would predate the resolved flags");
+        int firstModeReadAt = install.IndexOf("!MODE!", StringComparison.Ordinal);
+        Expect(firstModeReadAt > modeSilentAt,
+            "the first MODE read happens before the post-walk derivation");
+
+        // The pinned rules evaluated over the argument shapes the review called
+        // out: a destination carrying a flag text as a SUBSTRING never sets any
+        // flag; a standalone flag sets its own flag in any case, quoted or not
+        // (%~1 strips only the outer quotes, exactly like the walk stages the
+        // argument).
+        string[] destShapes = new string[]
+        {
+            "/dest:D:/silent-install",
+            "/dest:D:/elevated-backup",
+            "/dest:D:/Users/NetGuard",
+            "/dest:D:/provision-watch",
+            "/dest:D:/downgrade-watch"
+        };
+        for (int f = 0; f < allFlags.Length; f++)
+        {
+            for (int s = 0; s < destShapes.Length; s++)
+                Expect(!StagedArgEqualsFlag(destShapes[s], allFlags[f]),
+                    "the exact whole-argument " + allFlags[f] + " match fires for " + destShapes[s] + " - the substring misroute is back");
+        }
+        for (int f = 0; f < allFlags.Length; f++)
+        {
+            string upper = allFlags[f].ToUpperInvariant();
+            string[] trueShapes = new string[] { allFlags[f], upper, "\"" + allFlags[f] + "\"", "\"" + upper + "\"" };
+            for (int s = 0; s < trueShapes.Length; s++)
+                Expect(StagedArgEqualsFlag(trueShapes[s], allFlags[f]),
+                    "a standalone " + trueShapes[s] + " argument no longer sets the " + allFlags[f] + " flag");
+        }
+        Console.WriteLine("PASS Install_ModeFlagsAreExactWholeArgumentMatch");
+    }
+
+    /// <summary>
+    /// The walk-match semantics for one raw command-line argument (see
+    /// Install_UserFlagIsExactWholeArgumentMatch and
+    /// Install_ModeFlagsAreExactWholeArgumentMatch): %~1 strips exactly one pair of
+    /// surrounding quotes, then the WHOLE value is compared case-insensitively to
+    /// the flag literal.
+    /// </summary>
+    private static bool StagedArgEqualsFlag(string rawArg, string flag)
     {
         string staged = rawArg;
         if (staged.Length >= 2 && staged[0] == '"' && staged[staged.Length - 1] == '"')
             staged = staged.Substring(1, staged.Length - 2);
-        return string.Compare(staged, "/user", StringComparison.OrdinalIgnoreCase) == 0;
+        return string.Compare(staged, flag, StringComparison.OrdinalIgnoreCase) == 0;
+    }
+
+    private static bool StagedArgEqualsUserFlag(string rawArg)
+    {
+        return StagedArgEqualsFlag(rawArg, "/user");
     }
 
     /// <summary>
