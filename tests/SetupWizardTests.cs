@@ -1,11 +1,23 @@
 // ============================================================================
-// NetGuard visual installer Task 1 test bundle (tests/SetupWizardTests.cs)
+// NetGuard visual installer test bundle (tests/SetupWizardTests.cs)
 //
-// Shared destination validator contract (docs/superpowers/specs/
+// Task 1 shared destination validator contract (docs/superpowers/specs/
 // 2026-11-20-visual-installer-validation-design.md): DestValidator.Validate(
 // destination, vault, staging, out error) and the NetGuardSetup
 // --validate-dest CLI entry read NG_INSTALL_DEST/NG_VAULT/NG_STAG and return
 // 0 = valid, 11 = rejected, 12 = cannot safely validate.
+//
+// Task 3 wizard orchestration (docs/superpowers/specs/
+// 2026-11-19-visual-installer-design.md section 3/4/5): the pure helpers
+// behind the single-page WinForms wizard - mode defaults and evidence
+// explanations, the user-mode HKLM precheck through a fake store, the
+// install.cmd start construction (destination ONLY through NG_INSTALL_DEST,
+// never on the command line), the one-shot runas self-restart arguments, the
+// UAC-cancel classification, the single-instance mutex, the tail-only log
+// reader, the exit-code-plus-SUCCESS-line double gate (the ALREADY_ADMIN
+// exit 0 never counts as success) and the secret/environment-dump log
+// sanitization. The form itself is never instantiated: the real UI, UAC
+// prompt, runas elevation, XP/Win7 and high-DPI behavior is not_run.
 //
 // The fixture NEVER runs install.cmd, NEVER touches the real machine Vault
 // (%ALLUSERSPROFILE%\NetGuard\Vault), the per-user Staging evidence tree,
@@ -38,6 +50,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using NetGuard.Setup;
 
 internal static class SetupWizardTests
@@ -715,6 +728,305 @@ internal static class SetupWizardTests
     }
 
     // =====================================================================
+    // Task 3: wizard UI/orchestration. Pure/fake state only - nothing here
+    // shows a window, elevates, runs install.cmd or touches the real
+    // HKLM NetGuard key, the real install log, the real services or the
+    // real install directory. The real UI, UAC prompt, runas restart, XP and
+    // high-DPI behavior is not_run.
+    // =====================================================================
+
+    private sealed class FakeAdminStore : IAdminInstallStore
+    {
+        private readonly string mode;
+        private readonly int installed;
+        public FakeAdminStore(string mode, int installed)
+        {
+            this.mode = mode;
+            this.installed = installed;
+        }
+        public string GetInstallMode() { return mode; }
+        public int GetInstalled() { return installed; }
+    }
+
+    private static void Wizard_DefaultDestinationsMatchMode()
+    {
+        string expectedAdmin = Path.Combine(Environment.GetEnvironmentVariable("ALLUSERSPROFILE"), "NetGuardWatermark");
+        string expectedUser = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "NetGuardWatermark");
+        Check(SetupFlow.DefaultDestination(SetupFlow.ModeAdmin) == expectedAdmin,
+            "admin-mode default destination is %ALLUSERSPROFILE%\\NetGuardWatermark");
+        Check(SetupFlow.DefaultDestination(SetupFlow.ModeUser) == expectedUser,
+            "user-mode default destination is %LOCALAPPDATA%\\NetGuardWatermark");
+    }
+
+    private static void Wizard_EvidenceExplanationShowsRealPaths()
+    {
+        string adminText = SetupFlow.EvidenceExplanation(SetupFlow.ModeAdmin);
+        Check(adminText != null && adminText.IndexOf(SetupFlow.VaultPath()) >= 0,
+            "admin evidence explanation shows the real machine Vault path");
+        Check(adminText != null && adminText.IndexOf("SYSTEM") >= 0,
+            "admin evidence explanation names the SYSTEM+Administrators protection");
+        string userText = SetupFlow.EvidenceExplanation(SetupFlow.ModeUser);
+        Check(userText != null && userText.IndexOf(SetupFlow.StagingPath()) >= 0,
+            "user evidence explanation shows the real per-user staging path");
+        Check(userText != null && userText.IndexOf("当前用户") >= 0,
+            "user evidence explanation names the current-user ownership");
+    }
+
+    private static void Wizard_PrecheckUsesSharedValidator()
+    {
+        // all three inputs are ISOLATED temp roots: the precheck delegate is
+        // the shared core, but the fixture never probes the real machine
+        // Vault (which is deliberately unreadable for normal users on a
+        // machine with an admin install - probing it would be machine-state
+        // dependent, not a contract test)
+        string root = NewTempRoot("wizpre");
+        string vault = Path.Combine(Path.Combine(root, "V"), "Vault");
+        string stag = EvidenceStaging("sewizpre");
+        string err;
+        int rc = SetupFlow.PrecheckDestination("C:\\De^st", vault, stag, out err);
+        Expect(DestValidator.Rejected, rc,
+            "wizard precheck rejects a metacharacter destination through the shared core");
+        rc = SetupFlow.PrecheckDestination(vault, vault, stag, out err);
+        Expect(DestValidator.Rejected, rc,
+            "wizard precheck rejects the Vault itself as destination through the shared core");
+        rc = SetupFlow.PrecheckDestination(Path.Combine(root, "NetGuard"), vault, stag, out err);
+        Expect(DestValidator.Valid, rc,
+            "wizard precheck accepts a fresh destination through the shared core");
+    }
+
+    private static void Wizard_UserPrecheckBlocksExistingAdminInstall()
+    {
+        Check(UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore("admin", 0)),
+            "HKLM InstallMode=admin blocks the user-mode install");
+        Check(UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore("ADMIN", 0)),
+            "the InstallMode check is case-insensitive like install.cmd");
+        Check(UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore(null, 1)),
+            "HKLM Installed=1 alone blocks the user-mode install");
+        Check(UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore("user", 1)),
+            "Installed=1 blocks even when InstallMode says user");
+        Check(!UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore("user", 0)),
+            "a clean user install is not blocked");
+        Check(!UserModePrecheck.IsBlockedByAdminInstall(new FakeAdminStore(null, -1)),
+            "a machine without any NetGuard install is not blocked");
+    }
+
+    private static void Log_SanitizesSecretsAndEnvDumps()
+    {
+        string s = InstallLog.SanitizeLine("NG_WATCH_DEVICE_SECRET=0123456789abcdef");
+        Check(s == "NG_WATCH_DEVICE_SECRET=[REDACTED]", "the device secret value is redacted, got: " + s);
+        s = InstallLog.SanitizeLine("WatchDeviceSecret=1122334455");
+        Check(s == "WatchDeviceSecret=[REDACTED]", "a registry secret value is redacted, got: " + s);
+        s = InstallLog.SanitizeLine("password=hunter2");
+        Check(s == "password=[REDACTED]", "a password value is redacted, got: " + s);
+        s = InstallLog.SanitizeLine("device NG_WATCH_KEY_ID=k-9");
+        Check(s == "device NG_WATCH_KEY_ID=[REDACTED]", "watch credential material is redacted, got: " + s);
+        s = InstallLog.SanitizeLine("Token: abc");
+        Check(s == "[REDACTED]", "a secret line without '=' is fully redacted, got: " + s);
+        s = InstallLog.SanitizeLine("PATH=C:\\Windows;C:\\Windows\\System32");
+        Check(s == "[REDACTED environment value]", "an environment dump line is not displayed, got: " + s);
+        s = InstallLog.SanitizeLine("COMMONPROGRAMFILES(x86)=C:\\Program Files (x86)\\Common Files");
+        Check(s == "[REDACTED environment value]", "an env dump with a parenthesized name is redacted, got: " + s);
+        s = InstallLog.SanitizeLine(new string('A', 5000));
+        Check(s.Length == 2015 && s.EndsWith("[truncated]"),
+            "an oversized log line is truncated for display");
+        string[] batch = InstallLog.SanitizeLines(new string[] { "NG_WATCH_DEVICE_SECRET=aa", "plain line" });
+        Check(batch.Length == 2 && batch[0] == "NG_WATCH_DEVICE_SECRET=[REDACTED]" && batch[1] == "plain line",
+            "SanitizeLines redacts each line independently");
+    }
+
+    private static void Log_KeepsNormalInstallLines()
+    {
+        string[] normal = new string[]
+        {
+            "===== NetGuard install log =====",
+            "phase=pre src=\"C:\\Program Files\\NetGuard\\install.cmd\" args=/silent mode=silent time=2026-11-20 user=Administrator",
+            "phase=dest value=\"D:\\NetGuard Watermark\"",
+            "----- body start -----",
+            "  [1/7] Stopping the old watermark processes ...",
+            "dest=D:\\NetGuardWatermark",
+            "[RESULT] SUCCESS rc=0",
+            "[RESULT] FAILED rc=11"
+        };
+        for (int i = 0; i < normal.Length; i++)
+            Check(InstallLog.SanitizeLine(normal[i]) == normal[i],
+                "a normal install log line is displayed unchanged: " + normal[i]);
+    }
+
+    private static void Log_SuccessNeedsExitCodeAndResultLine()
+    {
+        string[] ok = new string[] { "phase=pre ...", "[RESULT] SUCCESS rc=0" };
+        Check(InstallLog.ParseSuccess(0, ok), "exit code 0 plus this run's SUCCESS line is success");
+        Check(!InstallLog.ParseSuccess(1, ok), "a non-zero exit code is not success");
+        Check(!InstallLog.ParseSuccess(0, new string[] { "phase=pre ..." }),
+            "exit 0 without the SUCCESS line is the ALREADY_ADMIN shape and is not success");
+        Check(!InstallLog.ParseSuccess(0, new string[0]), "exit 0 with no log lines is not success");
+        Check(!InstallLog.ParseSuccess(0, null), "exit 0 with a null log is not success");
+        Check(!InstallLog.ParseSuccess(0, new string[] { "[RESULT] SUCCESS rc=1" }), "SUCCESS rc=1 is not success");
+        Check(!InstallLog.ParseSuccess(0, new string[] { "[RESULT] FAILED rc=11" }), "FAILED is not success");
+        Check(InstallLog.ParseSuccess(0, new string[] { " ", "[RESULT] SUCCESS rc=0 ", "x" }),
+            "the SUCCESS line matches with surrounding whitespace");
+    }
+
+    private static void Launch_AdminBuildsElevatedSilentStart()
+    {
+        string installCmd = "C:\\Program Files\\NetGuard\\install.cmd";
+        string dest = Path.Combine(NewTempRoot("launch1"), "NetGuard (Watermark)");
+        ProcessStartInfo psi = InstallLauncher.BuildInstallStart(SetupFlow.ModeAdmin, installCmd, dest);
+        Check(string.Compare(psi.FileName, Path.Combine(Environment.SystemDirectory, "cmd.exe"), StringComparison.OrdinalIgnoreCase) == 0,
+            "the admin install runs through cmd.exe");
+        Check(psi.Arguments == "/c \"\"C:\\Program Files\\NetGuard\\install.cmd\" /silent /elevated\"",
+            "admin install uses /silent /elevated with a quoted script path, got: " + psi.Arguments);
+        Check(!psi.UseShellExecute, "environment injection requires UseShellExecute=false");
+        Check(psi.EnvironmentVariables["NG_INSTALL_DEST"] == dest,
+            "the destination travels through NG_INSTALL_DEST only");
+        Check(psi.EnvironmentVariables["NG_INSTALL_UI"] == "1",
+            "NG_INSTALL_UI=1 keeps the post-install launch behavior");
+    }
+
+    private static void Launch_UserBuildsUserSilentStart()
+    {
+        string installCmd = "C:\\ng\\install.cmd";
+        string root = NewTempRoot("launch2");
+        string dest = Path.Combine(root, "NetGuard");
+        ProcessStartInfo psi = InstallLauncher.BuildInstallStart(SetupFlow.ModeUser, installCmd, dest);
+        Check(psi.Arguments == "/c \"\"C:\\ng\\install.cmd\" /silent /user\"",
+            "user mode runs install.cmd /silent /user, got: " + psi.Arguments);
+        Check(psi.EnvironmentVariables["NG_INSTALL_DEST"] == dest,
+            "user mode also passes the destination through NG_INSTALL_DEST");
+    }
+
+    private static void Launch_DestinationNeverEntersCommandLine()
+    {
+        string installCmd = "C:\\ng\\install.cmd";
+        string root = NewTempRoot("launch3");
+        string dest = Path.Combine(root, "NGDestToken Dir");
+        ProcessStartInfo psi = InstallLauncher.BuildInstallStart(SetupFlow.ModeAdmin, installCmd, dest);
+        Check(psi.Arguments.IndexOf("NGDestToken") < 0,
+            "the chosen destination never appears on the child command line");
+        Check(psi.Arguments.IndexOf(dest) < 0,
+            "the raw destination string never appears on the child command line");
+    }
+
+    private static void Launch_RunasRestartQuotesDestination()
+    {
+        ProcessStartInfo psi = InstallLauncher.BuildRunasRestart("C:\\App Dir\\NetGuardSetup.exe", "D:\\Dest Dir\\NetGuard");
+        Check(psi.FileName == "C:\\App Dir\\NetGuardSetup.exe", "runas restarts the wizard itself");
+        Check(psi.Verb == "runas", "the restart asks for elevation exactly once through runas");
+        Check(psi.UseShellExecute, "runas requires UseShellExecute=true");
+        Check(psi.Arguments == "/install-admin \"D:\\Dest Dir\\NetGuard\"",
+            "the destination is passed as a quoted argument of the wizard itself, got: " + psi.Arguments);
+    }
+
+    private static void Uac_ClassifiesCancelError()
+    {
+        Check(UacResult.IsCancelled(1223), "1223 is the UAC cancel error");
+        Check(!UacResult.IsCancelled(5), "access denied is not a cancel");
+        Check(!UacResult.IsCancelled(0), "zero is not a cancel");
+    }
+
+    private static void Mutex_SingleInstanceGuardRoundTrip()
+    {
+        string name = "Local\\ng_setup_wiz_test_" + Guid.NewGuid().ToString("N");
+        SingleInstanceGuard a = new SingleInstanceGuard(name);
+        Check(a.TryAcquire(), "the first wizard instance acquires the single-instance mutex");
+        Check(a.TryAcquire(), "an acquired guard stays acquired");
+
+        // a second wizard instance is a different PROCESS: its acquisition is
+        // attempted from a different thread, because the same thread would
+        // re-enter the same mutex recursively and hide the real semantics
+        bool secondAccepted = true;
+        Thread secondThread = new Thread(new ThreadStart(delegate
+        {
+            SingleInstanceGuard b = new SingleInstanceGuard(name);
+            secondAccepted = b.TryAcquire();
+        }));
+        secondThread.Start();
+        secondThread.Join();
+        Check(!secondAccepted, "a second wizard instance cannot start");
+        a.Release();
+
+        bool thirdAccepted = false;
+        Thread thirdThread = new Thread(new ThreadStart(delegate
+        {
+            SingleInstanceGuard c = new SingleInstanceGuard(name);
+            thirdAccepted = c.TryAcquire();
+            c.Release(); // the owning thread releases what it acquired
+        }));
+        thirdThread.Start();
+        thirdThread.Join();
+        Check(thirdAccepted, "after the first instance exits, a new instance is accepted");
+    }
+
+    private static void LogTail_ReadsOnlyAppendedLines()
+    {
+        string logPath = Path.Combine(NewTempRoot("tail1"), "NetGuard_install.log");
+        File.WriteAllText(logPath, "old line 1\r\n");
+        InstallLogTail tail = InstallLogTail.Begin(logPath);
+        string[] none = tail.ReadNewLines();
+        Check(none != null && none.Length == 0, "pre-existing log content is not this run's output");
+        File.AppendAllText(logPath, "line A\r\nline B\r\n");
+        string[] appended = tail.ReadNewLines();
+        Check(appended.Length == 2 && appended[0] == "line A" && appended[1] == "line B",
+            "only the appended region is returned");
+        string[] again = tail.ReadNewLines();
+        Check(again.Length == 0, "already-read lines are not returned twice");
+        File.AppendAllText(logPath, "partial-witho");
+        string[] none2 = tail.ReadNewLines();
+        Check(none2.Length == 0, "a line without its newline is held back");
+        File.AppendAllText(logPath, "ut-newline\r\n");
+        string[] completed = tail.ReadNewLines();
+        Check(completed.Length == 1 && completed[0] == "partial-without-newline",
+            "the completed line is returned whole once written");
+        File.AppendAllText(logPath, "tail-no-newline");
+        string[] fin = tail.ReadFinalLines();
+        Check(fin.Length == 1 && fin[0] == "tail-no-newline",
+            "the final read includes the unterminated tail");
+    }
+
+    private static void Plan_DecidesElevationAndBlocking()
+    {
+        Check(InstallPlan.Decide(SetupFlow.ModeAdmin, false, false) == InstallPlan.PlanRunasRestart,
+            "unelevated admin mode restarts itself once through runas");
+        Check(InstallPlan.Decide(SetupFlow.ModeAdmin, true, false) == InstallPlan.PlanRunInstall,
+            "an already elevated admin mode runs the install without a second UAC");
+        Check(InstallPlan.Decide(SetupFlow.ModeAdmin, true, true) == InstallPlan.PlanRunInstall,
+            "admin mode may upgrade an existing admin install");
+        Check(InstallPlan.Decide(SetupFlow.ModeUser, false, false) == InstallPlan.PlanRunInstall,
+            "user mode needs no elevation");
+        Check(InstallPlan.Decide(SetupFlow.ModeUser, false, true) == InstallPlan.PlanBlockedAdminExists,
+            "user mode is blocked when an admin install already exists");
+        Check(InstallPlan.Decide(SetupFlow.ModeUser, true, true) == InstallPlan.PlanBlockedAdminExists,
+            "elevation does not unblock a user-mode double install");
+    }
+
+    private static void Plan_GatesDestinationAfterPrecheck()
+    {
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeAdmin, false, DestValidator.Valid) == InstallPlan.PlanRunInstall,
+            "a valid destination proceeds");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeAdmin, false, DestValidator.Rejected) == InstallPlan.PlanInvalidDestination,
+            "a rejected destination is a hard stop even before elevation");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeAdmin, false, DestValidator.Unsafe) == InstallPlan.PlanIndeterminateElevation,
+            "an unelevated admin precheck that cannot validate (hardened Vault) is re-checked elevated, not blocked");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeAdmin, true, DestValidator.Unsafe) == InstallPlan.PlanInvalidDestination,
+            "an elevated context stays fail-closed on 12");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeAdmin, true, DestValidator.Rejected) == InstallPlan.PlanInvalidDestination,
+            "an elevated context still rejects 11");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeUser, false, DestValidator.Unsafe) == InstallPlan.PlanInvalidDestination,
+            "user mode cannot escalate, so 12 is a stop");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeUser, false, DestValidator.Valid) == InstallPlan.PlanRunInstall,
+            "a valid user-mode destination proceeds");
+        Check(InstallPlan.DecideAfterPrecheck(SetupFlow.ModeUser, false, DestValidator.Rejected) == InstallPlan.PlanInvalidDestination,
+            "user mode rejects 11");
+    }
+
+    private static void Elevate_ReportsCurrentProcessState()
+    {
+        bool elevated = ElevationCheck.IsCurrentProcessElevated();
+        Console.WriteLine("NOTE current test process elevated=" + elevated);
+        Check(true, "the elevation check completes without throwing");
+    }
+
+    // =====================================================================
     // runner
     // =====================================================================
 
@@ -763,7 +1075,24 @@ internal static class SetupWizardTests
             "Dest_RejectsFileComponentOnDestination",
             "Dest_WildcardFailsClosed",
             "Dest_MidColonFailsClosed",
-            "Cli_ValidatesThroughEnvironmentVariables"
+            "Cli_ValidatesThroughEnvironmentVariables",
+            "Wizard_DefaultDestinationsMatchMode",
+            "Wizard_EvidenceExplanationShowsRealPaths",
+            "Wizard_PrecheckUsesSharedValidator",
+            "Wizard_UserPrecheckBlocksExistingAdminInstall",
+            "Log_SanitizesSecretsAndEnvDumps",
+            "Log_KeepsNormalInstallLines",
+            "Log_SuccessNeedsExitCodeAndResultLine",
+            "Launch_AdminBuildsElevatedSilentStart",
+            "Launch_UserBuildsUserSilentStart",
+            "Launch_DestinationNeverEntersCommandLine",
+            "Launch_RunasRestartQuotesDestination",
+            "Uac_ClassifiesCancelError",
+            "Mutex_SingleInstanceGuardRoundTrip",
+            "LogTail_ReadsOnlyAppendedLines",
+            "Plan_DecidesElevationAndBlocking",
+            "Plan_GatesDestinationAfterPrecheck",
+            "Elevate_ReportsCurrentProcessState"
         };
         Action[] bodies = new Action[]
         {
@@ -805,7 +1134,24 @@ internal static class SetupWizardTests
             new Action(Dest_RejectsFileComponentOnDestination),
             new Action(Dest_WildcardFailsClosed),
             new Action(Dest_MidColonFailsClosed),
-            new Action(Cli_ValidatesThroughEnvironmentVariables)
+            new Action(Cli_ValidatesThroughEnvironmentVariables),
+            new Action(Wizard_DefaultDestinationsMatchMode),
+            new Action(Wizard_EvidenceExplanationShowsRealPaths),
+            new Action(Wizard_PrecheckUsesSharedValidator),
+            new Action(Wizard_UserPrecheckBlocksExistingAdminInstall),
+            new Action(Log_SanitizesSecretsAndEnvDumps),
+            new Action(Log_KeepsNormalInstallLines),
+            new Action(Log_SuccessNeedsExitCodeAndResultLine),
+            new Action(Launch_AdminBuildsElevatedSilentStart),
+            new Action(Launch_UserBuildsUserSilentStart),
+            new Action(Launch_DestinationNeverEntersCommandLine),
+            new Action(Launch_RunasRestartQuotesDestination),
+            new Action(Uac_ClassifiesCancelError),
+            new Action(Mutex_SingleInstanceGuardRoundTrip),
+            new Action(LogTail_ReadsOnlyAppendedLines),
+            new Action(Plan_DecidesElevationAndBlocking),
+            new Action(Plan_GatesDestinationAfterPrecheck),
+            new Action(Elevate_ReportsCurrentProcessState)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 

@@ -64,16 +64,26 @@
 // value from an earlier run must never survive), and exit code 12 aborts the
 // install without any default-directory fallback.
 //
-// .NET 3.5 / C# 3 only: no async/await, no Task, no LINQ. The GUI itself is
-// implemented by a later task; this file provides the shared core and the
-// --validate-dest entry.
+// .NET 3.5 / C# 3 only: no async/await, no Task, no LINQ. Task 3 adds the
+// single-page WinForms wizard and the one-shot elevation flow on top of this
+// shared core: the wizard prechecks through the same DestValidator, launches
+// the existing install.cmd (never a second install engine) and passes the
+// directory only through NG_INSTALL_DEST. Real UI/UAC/runas/XP/DPI runs are
+// not_run for this task.
 // ============================================================================
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace NetGuard.Setup
 {
@@ -684,16 +694,576 @@ namespace NetGuard.Setup
         }
     }
 
+    // =====================================================================
+    // Task 3: the visual wizard and the single elevation flow
+    // =====================================================================
+    //
+    // Spec: docs/superpowers/specs/2026-11-19-visual-installer-design.md
+    // (sections 3/4/5) and the 2026-11-20 shared-validation supplement. The
+    // wizard never reimplements install logic: it prechecks the destination
+    // through the SAME DestValidator, launches the existing install.cmd
+    // through cmd.exe (/silent /elevated for admin mode, /silent /user for
+    // user mode) and passes the directory ONLY through the NG_INSTALL_DEST
+    // environment variable - it is never spliced into a command line.
+    //
+    // Single elevation: an unelevated admin-mode install restarts the wizard
+    // ITSELF once through runas, carrying the destination as a QUOTED
+    // argument of the wizard ("/install-admin \"C:\dest\""); the elevated
+    // instance injects NG_INSTALL_DEST through ProcessStartInfo.
+    // EnvironmentVariables before starting install.cmd, so no second UAC
+    // prompt happens and the environment never needs to survive the
+    // elevation boundary. A cancelled UAC prompt is reported as cancelled -
+    // never as a user-mode success.
+    //
+    // User mode first checks HKLM\SOFTWARE\NetGuard InstallMode/Installed;
+    // an existing admin install blocks the run. Success needs BOTH exit
+    // code 0 and this run's log line "[RESULT] SUCCESS rc=0", so the
+    // ALREADY_ADMIN exit 0 can never be misreported as success. The log is
+    // read tail-only (bytes appended after the child started) and every
+    // displayed line is sanitized: device secrets, credentials and
+    // environment dumps are redacted, never shown.
+    //
+    // Closing the wizard does not uninstall anything: the child install.cmd
+    // keeps running on its own, the wizard never kills it and never runs a
+    // second rollback on top of the batch's own rollback result.
+    // =====================================================================
+
     /// <summary>
-    /// NetGuardSetup.exe entry point. The visual GUI is implemented by a later
-    /// task; this file provides the --validate-dest headless entry that
-    /// install.cmd calls with NG_INSTALL_DEST/NG_VAULT/NG_STAG.
+    /// Install mode constants plus the pure planning helpers the wizard UI
+    /// binds to (defaults, evidence paths and the shared-core precheck).
+    /// </summary>
+    public static class SetupFlow
+    {
+        public const string ModeAdmin = "admin";
+        public const string ModeUser = "user";
+
+        public static string DefaultDestination(string mode)
+        {
+            if (mode == ModeUser)
+            {
+                string home = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                if (home == null || home.Length == 0)
+                    home = Environment.GetEnvironmentVariable("USERPROFILE");
+                if (home == null || home.Length == 0) home = ".";
+                return Path.Combine(home, "NetGuardWatermark");
+            }
+            string all = Environment.GetEnvironmentVariable("ALLUSERSPROFILE");
+            if (all == null || all.Length == 0)
+                all = Environment.GetEnvironmentVariable("ProgramData");
+            if (all == null || all.Length == 0) all = ".";
+            return Path.Combine(all, "NetGuardWatermark");
+        }
+
+        /// <summary>The machine Vault evidence root (admin mode).</summary>
+        public static string VaultPath()
+        {
+            string all = Environment.GetEnvironmentVariable("ALLUSERSPROFILE");
+            if (all == null || all.Length == 0)
+                all = Environment.GetEnvironmentVariable("ProgramData");
+            if (all == null || all.Length == 0) return null;
+            return Path.Combine(Path.Combine(all, "NetGuard"), "Vault");
+        }
+
+        /// <summary>The per-user staging evidence root (user mode).</summary>
+        public static string StagingPath()
+        {
+            string home = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (home == null || home.Length == 0)
+                home = Environment.GetEnvironmentVariable("USERPROFILE");
+            if (home == null || home.Length == 0) return null;
+            return Path.Combine(Path.Combine(Path.Combine(home, "NetGuard"), "Evidence"), "Staging");
+        }
+
+        /// <summary>
+        /// The real evidence path explanation shown in the wizard for the
+        /// selected mode (spec section 3): the admin mode names the machine
+        /// Vault with the SYSTEM+Administrators protection, the user mode
+        /// names the current-user staging root.
+        /// </summary>
+        public static string EvidenceExplanation(string mode)
+        {
+            if (mode == ModeUser)
+                return "用户模式证据位置:当前用户暂存 " + StagingPath() +
+                    " (证据加密保存在当前用户目录,当前用户可自行删除;不注册系统服务)";
+            return "管理员模式证据位置:机器保管库 " + VaultPath() +
+                " (仅 SYSTEM 与 Administrators 完全控制;注册系统服务,对全部用户生效)";
+        }
+
+        /// <summary>
+        /// The wizard's pre-start destination check. It delegates to the ONE
+        /// shared DestValidator with the same evidence roots install.cmd
+        /// recomputes, so there is no second validation implementation. The
+        /// three-argument overload lets the tests drive the same delegate
+        /// through isolated temp roots instead of the real machine Vault.
+        /// </summary>
+        public static int PrecheckDestination(string destination, out string error)
+        {
+            return DestValidator.Validate(destination, VaultPath(), StagingPath(), out error);
+        }
+
+        public static int PrecheckDestination(string destination, string vault, string staging, out string error)
+        {
+            return DestValidator.Validate(destination, vault, staging, out error);
+        }
+    }
+
+    /// <summary>
+    /// Read access to the HKLM NetGuard markers install.cmd itself consults
+    /// in its user-mode precheck. The registry-backed production store is
+    /// deliberately thin; tests always inject a fake.
+    /// </summary>
+    public interface IAdminInstallStore
+    {
+        /// <summary>HKLM\SOFTWARE\NetGuard InstallMode (null when absent).</summary>
+        string GetInstallMode();
+
+        /// <summary>HKLM\SOFTWARE\NetGuard Installed (-1 when absent).</summary>
+        int GetInstalled();
+    }
+
+    public sealed class RegistryAdminInstallStore : IAdminInstallStore
+    {
+        public string GetInstallMode()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
+                {
+                    if (key == null) return null;
+                    object value = key.GetValue("InstallMode");
+                    return value == null ? null : value.ToString();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public int GetInstalled()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
+                {
+                    if (key == null) return -1;
+                    object value = key.GetValue("Installed");
+                    if (value == null) return -1;
+                    if (value is int) return (int)value;
+                    int parsed;
+                    if (int.TryParse(value.ToString(), out parsed)) return parsed;
+                    return -1;
+                }
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The user-mode precheck: an existing admin install (InstallMode=admin,
+    /// case-insensitively, or Installed=1) blocks a user-mode install, the
+    /// same way install.cmd's own ALREADY_ADMIN gate blocks it. A missing or
+    /// unreadable marker does not block here - install.cmd's own gate and
+    /// the SUCCESS-line double gate below still catch it.
+    /// </summary>
+    public static class UserModePrecheck
+    {
+        public static bool IsBlockedByAdminInstall(IAdminInstallStore store)
+        {
+            if (store == null) return false;
+            string mode = store.GetInstallMode();
+            if (mode != null && string.Compare(mode, "admin", StringComparison.OrdinalIgnoreCase) == 0)
+                return true;
+            return store.GetInstalled() == 1;
+        }
+    }
+
+    /// <summary>
+    /// Log redaction and the success gate. A line is success only when the
+    /// child exited 0 AND this run's log tail carries the exact
+    /// "[RESULT] SUCCESS rc=0" line install.cmd writes on a completed silent
+    /// install - the ALREADY_ADMIN path also exits 0 but never writes it.
+    /// </summary>
+    public static class InstallLog
+    {
+        public const string SuccessLine = "[RESULT] SUCCESS rc=0";
+
+        // values with these markers are never displayed (device secrets,
+        // registry secrets, credentials, watch provisioning material)
+        private static readonly string[] SecretKeywords = new string[]
+        {
+            "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL", "NG_WATCH_"
+        };
+
+        public static string[] SanitizeLines(string[] lines)
+        {
+            if (lines == null) return new string[0];
+            string[] result = new string[lines.Length];
+            for (int i = 0; i < lines.Length; i++)
+                result[i] = SanitizeLine(lines[i]);
+            return result;
+        }
+
+        public static string SanitizeLine(string line)
+        {
+            if (line == null) return "";
+            string upper = line.ToUpperInvariant();
+            for (int i = 0; i < SecretKeywords.Length; i++)
+            {
+                if (upper.IndexOf(SecretKeywords[i]) >= 0)
+                    return RedactValue(line);
+            }
+            if (LooksLikeEnvironmentDump(line))
+                return "[REDACTED environment value]";
+            if (line.Length > 2000)
+                return line.Substring(0, 2000) + " ...[truncated]";
+            return line;
+        }
+
+        public static bool ParseSuccess(int exitCode, string[] thisRunLogLines)
+        {
+            if (exitCode != 0) return false;
+            if (thisRunLogLines == null) return false;
+            for (int i = 0; i < thisRunLogLines.Length; i++)
+            {
+                string line = thisRunLogLines[i] == null ? "" : thisRunLogLines[i].Trim();
+                if (line == SuccessLine) return true;
+            }
+            return false;
+        }
+
+        private static string RedactValue(string line)
+        {
+            int eq = line.IndexOf('=');
+            if (eq < 0) return "[REDACTED]";
+            return line.Substring(0, eq) + "=[REDACTED]";
+        }
+
+        /// <summary>
+        /// "NAME=VALUE" with an ALL-CAPS name (digits/underscore, optional
+        /// "(x86)" suffix) is a `set` environment dump line. install.cmd log
+        /// keys are lowercase (phase, mode, dest, user), so no real install
+        /// log line matches this shape.
+        /// </summary>
+        private static bool LooksLikeEnvironmentDump(string line)
+        {
+            int eq = line.IndexOf('=');
+            if (eq < 2) return false;
+            int end = eq;
+            if (end >= 5 && line[end - 1] == ')' &&
+                string.Compare(line, end - 5, "(x86)", 0, 5, StringComparison.OrdinalIgnoreCase) == 0)
+                end -= 5;
+            if (end < 2) return false;
+            for (int i = 0; i < end; i++)
+            {
+                char c = line[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Child process construction for the wizard. The destination travels
+    /// ONLY through the NG_INSTALL_DEST environment variable; the command
+    /// line carries nothing but the quoted script path and the fixed mode
+    /// flags.
+    /// </summary>
+    public static class InstallLauncher
+    {
+        public const string DestEnvVar = "NG_INSTALL_DEST";
+        public const string UiEnvVar = "NG_INSTALL_UI";
+        public const string ContinueAdminArg = "/install-admin";
+
+        public static string BuildCmdArguments(string mode, string installCmdPath)
+        {
+            if (installCmdPath == null || installCmdPath.Length == 0)
+                throw new ArgumentException("installCmdPath is required");
+            if (installCmdPath.IndexOf('"') >= 0)
+                throw new ArgumentException("install.cmd path must not contain quotes");
+            string modeArgs = mode == SetupFlow.ModeUser ? "/silent /user" : "/silent /elevated";
+            return "/c \"\"" + installCmdPath + "\" " + modeArgs + "\"";
+        }
+
+        public static ProcessStartInfo BuildInstallStart(string mode, string installCmdPath, string destination)
+        {
+            if (destination == null || destination.Length == 0)
+                throw new ArgumentException("destination is required");
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            psi.Arguments = BuildCmdArguments(mode, installCmdPath);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.EnvironmentVariables[DestEnvVar] = destination;
+            psi.EnvironmentVariables[UiEnvVar] = "1";
+            return psi;
+        }
+
+        /// <summary>
+        /// The one-shot self elevation restart: the wizard relaunches ITSELF
+        /// with the runas verb, carrying the already-validated destination as
+        /// a QUOTED argument of the wizard (the validator rejects quotes, so
+        /// the quoted form is always well formed).
+        /// </summary>
+        public static ProcessStartInfo BuildRunasRestart(string setupExePath, string destination)
+        {
+            if (setupExePath == null || setupExePath.Length == 0)
+                throw new ArgumentException("setupExePath is required");
+            if (destination == null || destination.Length == 0)
+                throw new ArgumentException("destination is required");
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = setupExePath;
+            psi.Arguments = ContinueAdminArg + " \"" + destination + "\"";
+            psi.Verb = "runas";
+            psi.UseShellExecute = true;
+            return psi;
+        }
+    }
+
+    /// <summary>Win32 error classification for the UAC prompt.</summary>
+    public static class UacResult
+    {
+        public const int CancelledNativeError = 1223;
+
+        public static bool IsCancelled(int nativeErrorCode)
+        {
+            return nativeErrorCode == CancelledNativeError;
+        }
+    }
+
+    /// <summary>
+    /// Single-instance guard behind the "no repeated launch" rule: one
+    /// wizard per session, including the elevated continuation instance.
+    /// </summary>
+    public sealed class SingleInstanceGuard
+    {
+        private readonly Mutex mutex;
+        private bool held;
+
+        public SingleInstanceGuard(string name)
+        {
+            mutex = new Mutex(false, name);
+        }
+
+        public bool TryAcquire()
+        {
+            if (held) return true;
+            try
+            {
+                held = mutex.WaitOne(TimeSpan.Zero, false);
+            }
+            catch (AbandonedMutexException)
+            {
+                // the previous holder died; the wait completed and we own it
+                held = true;
+            }
+            catch
+            {
+                held = false;
+            }
+            return held;
+        }
+
+        public void Release()
+        {
+            if (!held) return;
+            try
+            {
+                mutex.ReleaseMutex();
+            }
+            catch
+            {
+            }
+            held = false;
+        }
+    }
+
+    /// <summary>
+    /// Tail-only reader for %TEMP%\NetGuard_install.log. Begin captures the
+    /// file length BEFORE the child starts, so only bytes appended by THIS
+    /// run are ever parsed or shown: a previous run's [RESULT] line can
+    /// never fake this run's success. A line still being written is held
+    /// back until its newline arrives; ReadFinalLines drains the remaining
+    /// unterminated tail after the child exited.
+    /// </summary>
+    public sealed class InstallLogTail
+    {
+        private const int MaxChunkBytes = 4 * 1024 * 1024;
+
+        private readonly string logPath;
+        private readonly Encoding encoding;
+        private long offset;
+
+        public static InstallLogTail Begin(string logPath)
+        {
+            long length = 0;
+            try
+            {
+                FileInfo info = new FileInfo(logPath);
+                if (info.Exists) length = info.Length;
+            }
+            catch
+            {
+            }
+            return new InstallLogTail(logPath, length);
+        }
+
+        private InstallLogTail(string logPath, long offset)
+        {
+            this.logPath = logPath;
+            this.offset = offset;
+            this.encoding = Encoding.Default;
+        }
+
+        public string[] ReadNewLines()
+        {
+            return Read(false);
+        }
+
+        public string[] ReadFinalLines()
+        {
+            return Read(true);
+        }
+
+        private string[] Read(bool final)
+        {
+            List<string> lines = new List<string>();
+            try
+            {
+                long length;
+                try
+                {
+                    FileInfo info = new FileInfo(logPath);
+                    if (!info.Exists) return lines.ToArray();
+                    length = info.Length;
+                }
+                catch
+                {
+                    return lines.ToArray();
+                }
+                if (length <= offset) return lines.ToArray();
+
+                long want = length - offset;
+                if (want > MaxChunkBytes) want = MaxChunkBytes;
+                byte[] buffer = new byte[(int)want];
+                int read = 0;
+                using (FileStream stream = new FileStream(logPath, FileMode.Open,
+                    FileAccess.Read, FileShare.ReadWrite))
+                {
+                    stream.Seek(offset, SeekOrigin.Begin);
+                    while (read < buffer.Length)
+                    {
+                        int n = stream.Read(buffer, read, buffer.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                }
+                int limit = read;
+                if (!final)
+                {
+                    int lastNewline = -1;
+                    for (int i = 0; i < read; i++)
+                        if (buffer[i] == 10) lastNewline = i;
+                    if (lastNewline < 0) return lines.ToArray();
+                    limit = lastNewline + 1;
+                }
+                if (limit <= 0) return lines.ToArray();
+                offset += limit;
+                byte[] complete = new byte[limit];
+                Array.Copy(buffer, 0, complete, 0, limit);
+                string text = encoding.GetString(complete);
+                string[] parts = text.Split('\n');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string line = parts[i];
+                    if (line.EndsWith("\r")) line = line.Substring(0, line.Length - 1);
+                    if (line.Length > 0) lines.Add(line);
+                }
+            }
+            catch
+            {
+            }
+            return lines.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// The elevation decision as one pure function: admin mode without
+    /// elevation restarts itself once through runas, an already elevated
+    /// admin mode runs the install directly (no second UAC), user mode needs
+    /// no elevation but is blocked when an admin install already exists.
+    /// DecideAfterPrecheck then gates the DESTINATION: a rejection (11) is a
+    /// hard stop in every context, while an "cannot safely validate" (12) in
+    /// an UNELEVATED admin mode - the hardened machine Vault is unreadable
+    /// while unelevated on a machine with an existing admin install - is
+    /// re-checked by the elevated instance (which can read the Vault) and by
+    /// install.cmd itself, instead of blocking a legitimate admin upgrade.
+    /// Every other 12 stays a fail-closed stop.
+    /// </summary>
+    public static class InstallPlan
+    {
+        public const string PlanRunasRestart = "runas-restart";
+        public const string PlanRunInstall = "run-install";
+        public const string PlanBlockedAdminExists = "blocked-admin-exists";
+        public const string PlanInvalidDestination = "invalid-destination";
+        public const string PlanIndeterminateElevation = "indeterminate-elevation";
+
+        public static string Decide(string mode, bool currentProcessElevated, bool adminInstallExists)
+        {
+            if (mode == SetupFlow.ModeUser)
+                return adminInstallExists ? PlanBlockedAdminExists : PlanRunInstall;
+            return currentProcessElevated ? PlanRunInstall : PlanRunasRestart;
+        }
+
+        public static string DecideAfterPrecheck(string mode, bool currentProcessElevated, int precheckRc)
+        {
+            if (precheckRc == DestValidator.Unsafe &&
+                mode != SetupFlow.ModeUser && !currentProcessElevated)
+                return PlanIndeterminateElevation;
+            return precheckRc == DestValidator.Valid ? PlanRunInstall : PlanInvalidDestination;
+        }
+    }
+
+    /// <summary>
+    /// Whether the current process already holds an Administrator token - the
+    /// "no second UAC" gate for the admin mode.
+    /// </summary>
+    public static class ElevationCheck
+    {
+        public static bool IsCurrentProcessElevated()
+        {
+            try
+            {
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// NetGuardSetup.exe entry point. --validate-dest is the headless entry
+    /// install.cmd calls; no arguments opens the wizard GUI; the
+    /// /install-admin "destination" form is the elevated continuation the
+    /// unelevated wizard starts exactly once through runas.
     /// </summary>
     public static class NetGuardSetup
     {
         public static int Main(string[] args)
         {
-            return RunValidateDestCli(args);
+            if (args != null && args.Length == 1 && args[0] == "--validate-dest")
+                return RunValidateDestCli(args);
+            return RunWizard(args);
         }
 
         /// <summary>
@@ -723,6 +1293,524 @@ namespace NetGuard.Setup
             else
                 Console.WriteLine("[!] setup destination cannot be safely validated: " + error);
             return rc;
+        }
+
+        /// <summary>
+        /// The wizard GUI entry. One wizard per session (single-instance
+        /// mutex, also covering the elevated continuation), native WinForms.
+        /// </summary>
+        public static int RunWizard(string[] args)
+        {
+            bool continuation = args != null && args.Length == 2
+                && args[0] == InstallLauncher.ContinueAdminArg;
+            if (!continuation && args != null && args.Length > 0)
+            {
+                Console.WriteLine(
+                    "NetGuardSetup usage: NetGuardSetup.exe [GUI] | " +
+                    InstallLauncher.ContinueAdminArg + " \"directory\" | --validate-dest");
+                return 2;
+            }
+
+            SingleInstanceGuard guard = new SingleInstanceGuard("Local\\NetGuardSetupWizardInstance");
+            if (!guard.TryAcquire())
+            {
+                MessageBox.Show("NetGuard 安装器已在运行。", "NetGuard 安装器",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                string destination = continuation ? args[1] : null;
+                using (WizardForm form = new WizardForm(destination, guard))
+                {
+                    Application.Run(form);
+                }
+                return 0;
+            }
+            finally
+            {
+                guard.Release();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The single-page wizard form. All install decisions run through the
+    /// pure helpers above (InstallPlan/SetupFlow/UserModePrecheck/
+    /// InstallLauncher/InstallLog); the form only wires controls, runs the
+    /// child on a background thread and marshals its sanitized output to the
+    /// UI. It contains no second copy of install, validation or rollback
+    /// logic, never kills the child and never rolls anything back.
+    /// </summary>
+    public sealed class WizardForm : Form
+    {
+        private readonly IAdminInstallStore adminInstallStore;
+        private readonly SingleInstanceGuard singleInstance;
+        private readonly bool adminContinuation;
+        private readonly string appDir;
+
+        private RadioButton rbAdmin;
+        private RadioButton rbUser;
+        private TextBox txtDest;
+        private Button btnBrowse;
+        private Button btnDefault;
+        private Label lblEvidence;
+        private TextBox txtLog;
+        private Button btnInstall;
+        private Button btnClose;
+        private Button btnOpenDir;
+        private Label lblStatus;
+
+        private Thread worker;
+        private bool installing;
+
+        public WizardForm(string continuationDestination, SingleInstanceGuard singleInstance)
+            : this(continuationDestination, singleInstance, null)
+        {
+        }
+
+        public WizardForm(string continuationDestination, SingleInstanceGuard singleInstance,
+            IAdminInstallStore adminInstallStore)
+        {
+            this.singleInstance = singleInstance;
+            this.adminInstallStore = adminInstallStore == null
+                ? new RegistryAdminInstallStore()
+                : adminInstallStore;
+            this.adminContinuation = continuationDestination != null;
+            this.appDir = Application.StartupPath;
+            BuildUi();
+            if (adminContinuation)
+            {
+                rbAdmin.Checked = true;
+                rbUser.Enabled = false;
+                txtDest.Text = continuationDestination;
+                UpdateEvidenceText();
+                // the elevated continuation starts the install right away
+                Shown += new EventHandler(delegate(object sender, EventArgs e) { StartInstall(); });
+            }
+            else
+            {
+                rbAdmin.Checked = true;
+                txtDest.Text = SetupFlow.DefaultDestination(SetupFlow.ModeAdmin);
+                UpdateEvidenceText();
+            }
+        }
+
+        private string CurrentMode
+        {
+            get { return rbAdmin.Checked ? SetupFlow.ModeAdmin : SetupFlow.ModeUser; }
+        }
+
+        // ---- UI construction (single page, native controls) ----
+
+        private void BuildUi()
+        {
+            Text = "NetGuard 水印客户端安装向导";
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            AutoScaleMode = AutoScaleMode.Font;
+            ClientSize = new Size(648, 534);
+
+            GroupBox grpMode = new GroupBox();
+            grpMode.Text = "安装模式";
+            grpMode.SetBounds(12, 10, 624, 74);
+            rbAdmin = new RadioButton();
+            rbAdmin.AutoSize = true;
+            rbAdmin.Location = new Point(14, 22);
+            rbAdmin.Text = "管理员安装(推荐): 注册系统服务, 对全部用户生效";
+            rbUser = new RadioButton();
+            rbUser.AutoSize = true;
+            rbUser.Location = new Point(14, 46);
+            rbUser.Text = "仅当前用户: 无需管理员权限, 当前用户登录时自动运行";
+            grpMode.Controls.Add(rbAdmin);
+            grpMode.Controls.Add(rbUser);
+            Controls.Add(grpMode);
+
+            Label lblDest = new Label();
+            lblDest.AutoSize = true;
+            lblDest.Location = new Point(12, 92);
+            lblDest.Text = "安装目录:";
+            txtDest = new TextBox();
+            txtDest.SetBounds(12, 110, 470, 21);
+            txtDest.ReadOnly = true;
+            btnBrowse = new Button();
+            btnBrowse.SetBounds(490, 108, 64, 25);
+            btnBrowse.Text = "浏览...";
+            btnDefault = new Button();
+            btnDefault.SetBounds(560, 108, 76, 25);
+            btnDefault.Text = "恢复默认";
+            Controls.Add(lblDest);
+            Controls.Add(txtDest);
+            Controls.Add(btnBrowse);
+            Controls.Add(btnDefault);
+
+            GroupBox grpEvidence = new GroupBox();
+            grpEvidence.Text = "证据位置(固定, 不随安装目录变化)";
+            grpEvidence.SetBounds(12, 142, 624, 64);
+            lblEvidence = new Label();
+            lblEvidence.Location = new Point(12, 20);
+            lblEvidence.Size = new Size(598, 36);
+            lblEvidence.Text = "";
+            grpEvidence.Controls.Add(lblEvidence);
+            Controls.Add(grpEvidence);
+
+            Label lblProgress = new Label();
+            lblProgress.AutoSize = true;
+            lblProgress.Location = new Point(12, 214);
+            lblProgress.Text = "进度日志(脱敏显示, 不含设备密钥与环境转储):";
+            txtLog = new TextBox();
+            txtLog.SetBounds(12, 232, 624, 224);
+            txtLog.Multiline = true;
+            txtLog.ReadOnly = true;
+            txtLog.ScrollBars = ScrollBars.Vertical;
+            txtLog.WordWrap = false;
+            Controls.Add(lblProgress);
+            Controls.Add(txtLog);
+
+            btnInstall = new Button();
+            btnInstall.SetBounds(12, 466, 108, 30);
+            btnInstall.Text = "安装";
+            btnClose = new Button();
+            btnClose.SetBounds(128, 466, 108, 30);
+            btnClose.Text = "取消";
+            btnOpenDir = new Button();
+            btnOpenDir.SetBounds(244, 466, 140, 30);
+            btnOpenDir.Text = "打开安装目录";
+            btnOpenDir.Enabled = false;
+            lblStatus = new Label();
+            lblStatus.AutoSize = true;
+            lblStatus.Location = new Point(12, 506);
+            lblStatus.Text = "";
+            Controls.Add(btnInstall);
+            Controls.Add(btnClose);
+            Controls.Add(btnOpenDir);
+            Controls.Add(lblStatus);
+
+            rbAdmin.CheckedChanged += new EventHandler(ModeChanged);
+            btnBrowse.Click += new EventHandler(BrowseClick);
+            btnDefault.Click += new EventHandler(RestoreDefaultClick);
+            btnInstall.Click += new EventHandler(InstallClick);
+            btnClose.Click += new EventHandler(CloseClick);
+            btnOpenDir.Click += new EventHandler(OpenDirClick);
+            FormClosing += new FormClosingEventHandler(WizardFormFormClosing);
+            AcceptButton = btnInstall;
+        }
+
+        // ---- control events ----
+
+        private void ModeChanged(object sender, EventArgs e)
+        {
+            if (installing || adminContinuation) return;
+            txtDest.Text = SetupFlow.DefaultDestination(CurrentMode);
+            UpdateEvidenceText();
+        }
+
+        private void UpdateEvidenceText()
+        {
+            lblEvidence.Text = SetupFlow.EvidenceExplanation(CurrentMode);
+        }
+
+        private void RestoreDefaultClick(object sender, EventArgs e)
+        {
+            txtDest.Text = SetupFlow.DefaultDestination(CurrentMode);
+        }
+
+        private void BrowseClick(object sender, EventArgs e)
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "选择 NetGuard 水印客户端安装目录";
+                dialog.ShowNewFolderButton = true;
+                string current = txtDest.Text.Trim();
+                if (current.Length >= 3)
+                {
+                    try { dialog.SelectedPath = current; }
+                    catch { }
+                }
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    txtDest.Text = dialog.SelectedPath;
+            }
+        }
+
+        private void InstallClick(object sender, EventArgs e)
+        {
+            StartInstall();
+        }
+
+        private void CloseClick(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private void OpenDirClick(object sender, EventArgs e)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + txtDest.Text.Trim() + "\""));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法打开安装目录: " + ex.GetType().Name, "NetGuard 安装器",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void WizardFormFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (!installing) return;
+            DialogResult result = MessageBox.Show(this,
+                "安装仍在后台进行。关闭窗口不会终止安装进程, 也不会触发回滚; 确定关闭?",
+                "NetGuard 安装器", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (result == DialogResult.No)
+            {
+                e.Cancel = true;
+                return;
+            }
+            // the child install.cmd keeps running on its own: the worker is a
+            // background thread, the wizard never kills the child and never
+            // rolls anything back a second time
+        }
+
+        // ---- install orchestration ----
+
+        private void StartInstall()
+        {
+            if (installing) return; // no repeated launch while an install runs
+            string destination = txtDest.Text.Trim();
+            string mode = adminContinuation ? SetupFlow.ModeAdmin : CurrentMode;
+            bool elevated = ElevationCheck.IsCurrentProcessElevated();
+
+            string error;
+            int rc = SetupFlow.PrecheckDestination(destination, out error);
+            string destPlan = InstallPlan.DecideAfterPrecheck(mode, elevated, rc);
+            if (destPlan == InstallPlan.PlanInvalidDestination)
+            {
+                AppendLogLine("[X] 安装目录未通过校验: " + error);
+                lblStatus.Text = "[X] 安装目录无效, 未开始安装。";
+                return;
+            }
+            if (destPlan == InstallPlan.PlanIndeterminateElevation)
+            {
+                // e.g. an existing hardened machine Vault is unreadable while
+                // unelevated: the elevated instance re-checks with full access
+                // and install.cmd validates again before installing anything
+                AppendLogLine("[i] 当前权限无法完成目录预检(如已加固的机器保管库), 将在提升后的安装器中重新校验。");
+            }
+
+            if (adminContinuation)
+            {
+                if (!ElevationCheck.IsCurrentProcessElevated())
+                {
+                    AppendLogLine("[X] 提升后的安装器实例未持有管理员权限, 拒绝执行安装。");
+                    lblStatus.Text = "[X] 权限不足, 未安装。";
+                    return;
+                }
+                RunInstallWorker(SetupFlow.ModeAdmin, destination);
+                return;
+            }
+
+            bool adminInstalled = UserModePrecheck.IsBlockedByAdminInstall(adminInstallStore);
+            string plan = InstallPlan.Decide(mode, elevated, adminInstalled);
+            if (plan == InstallPlan.PlanBlockedAdminExists)
+            {
+                AppendLogLine("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
+                AppendLogLine("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
+                lblStatus.Text = "[X] 已阻止: 本机已有管理员模式安装。";
+                return;
+            }
+            if (plan == InstallPlan.PlanRunasRestart)
+            {
+                RestartElevated(destination);
+                return;
+            }
+            RunInstallWorker(mode, destination);
+        }
+
+        private void RestartElevated(string destination)
+        {
+            AppendLogLine("[..] 管理员模式需要提权, 正在请求 UAC (仅提示一次)...");
+            // the elevated continuation must be able to take the single-instance mutex
+            if (singleInstance != null) singleInstance.Release();
+            try
+            {
+                ProcessStartInfo psi = InstallLauncher.BuildRunasRestart(Application.ExecutablePath, destination);
+                Process.Start(psi);
+            }
+            catch (Win32Exception ex)
+            {
+                if (UacResult.IsCancelled(ex.NativeErrorCode))
+                {
+                    AppendLogLine("[X] 已取消管理员提权, 本次未安装任何内容(不会改报用户模式成功)。");
+                    lblStatus.Text = "[X] 已取消提权。";
+                }
+                else
+                {
+                    AppendLogLine("[X] 提权失败 (错误 " + ex.NativeErrorCode + "), 本次未安装。");
+                    lblStatus.Text = "[X] 提权失败。";
+                }
+                if (singleInstance != null) singleInstance.TryAcquire();
+                return;
+            }
+            catch (Exception ex)
+            {
+                AppendLogLine("[X] 无法启动提升后的安装器: " + ex.GetType().Name);
+                lblStatus.Text = "[X] 提权失败。";
+                if (singleInstance != null) singleInstance.TryAcquire();
+                return;
+            }
+            AppendLogLine("[OK] 已启动提升后的安装器, 请在新窗口中继续查看进度。");
+            Close(); // the elevated instance carries the install from here
+        }
+
+        private void RunInstallWorker(string mode, string destination)
+        {
+            SetInstalling(true);
+            worker = new Thread(new ParameterizedThreadStart(InstallWorker));
+            worker.IsBackground = true;
+            worker.Start(new object[] { mode, destination });
+        }
+
+        private void InstallWorker(object state)
+        {
+            object[] pair = (object[])state;
+            string mode = (string)pair[0];
+            string destination = (string)pair[1];
+            List<string> runLines = new List<string>();
+            try
+            {
+                string installCmd = Path.Combine(appDir, "install.cmd");
+                if (!File.Exists(installCmd))
+                {
+                    PostLogLines(new string[] { "[X] 未找到安装脚本: " + installCmd });
+                    PostStatus("[X] 未找到 install.cmd, 未安装。");
+                    PostFinished(false, 2);
+                    return;
+                }
+                string logPath = Path.Combine(Path.GetTempPath(), "NetGuard_install.log");
+                InstallLogTail tail = InstallLogTail.Begin(logPath);
+                ProcessStartInfo psi = InstallLauncher.BuildInstallStart(mode, installCmd, destination);
+                PostStatus("[..] 安装进行中... (关闭窗口不会终止安装)");
+                using (Process child = Process.Start(psi))
+                {
+                    while (!child.HasExited)
+                    {
+                        DrainTail(tail, false, runLines);
+                        Thread.Sleep(300);
+                    }
+                    DrainTail(tail, true, runLines);
+                    int rc = child.ExitCode;
+                    if (InstallLog.ParseSuccess(rc, runLines.ToArray()))
+                    {
+                        PostStatus("[OK] 安装完成 (退出码 0, 本次日志含 [RESULT] SUCCESS rc=0)。");
+                        PostFinished(true, rc);
+                    }
+                    else if (rc == 0)
+                    {
+                        PostLogLines(new string[]
+                        {
+                            "[X] 退出码 0 但本次日志缺少 [RESULT] SUCCESS rc=0 (可能本机已存在管理员模式安装), 不计为成功。"
+                        });
+                        PostStatus("[X] 安装未执行成功。");
+                        PostFinished(false, rc);
+                    }
+                    else
+                    {
+                        PostLogLines(new string[]
+                        {
+                            "[X] 安装未完成, 退出码 " + rc + "。批处理已按自身策略处理回滚, 安装器不做二次回滚或删除目录。"
+                        });
+                        PostStatus("[X] 安装未完成, 退出码 " + rc + "。");
+                        PostFinished(false, rc);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PostLogLines(new string[] { "[X] 安装器内部错误: " + ex.GetType().Name });
+                PostStatus("[X] 安装器内部错误。");
+                PostFinished(false, -1);
+            }
+        }
+
+        private void DrainTail(InstallLogTail tail, bool final, List<string> runLines)
+        {
+            string[] lines = final ? tail.ReadFinalLines() : tail.ReadNewLines();
+            if (lines == null || lines.Length == 0) return;
+            for (int i = 0; i < lines.Length; i++) runLines.Add(lines[i]);
+            PostLogLines(InstallLog.SanitizeLines(lines)); // display copy is always the sanitized one
+        }
+
+        // ---- worker -> UI marshalling ----
+
+        private void PostLogLines(string[] sanitizedLines)
+        {
+            RunOnUi(delegate { AppendLogLines(sanitizedLines); });
+        }
+
+        private void PostStatus(string text)
+        {
+            string value = text;
+            RunOnUi(delegate { lblStatus.Text = value; });
+        }
+
+        private void PostFinished(bool success, int exitCode)
+        {
+            RunOnUi(delegate { InstallFinished(success); });
+        }
+
+        private void RunOnUi(MethodInvoker action)
+        {
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(action);
+            }
+            catch
+            {
+            }
+        }
+
+        // ---- UI state ----
+
+        private void InstallFinished(bool success)
+        {
+            installing = false;
+            rbAdmin.Enabled = true;
+            rbUser.Enabled = !adminContinuation;
+            btnBrowse.Enabled = true;
+            btnDefault.Enabled = true;
+            btnInstall.Enabled = true;
+            btnOpenDir.Enabled = success;
+        }
+
+        private void SetInstalling(bool value)
+        {
+            installing = value;
+            rbAdmin.Enabled = !value;
+            rbUser.Enabled = !value && !adminContinuation;
+            btnBrowse.Enabled = !value;
+            btnDefault.Enabled = !value;
+            btnInstall.Enabled = !value;
+            if (value) btnOpenDir.Enabled = false;
+        }
+
+        private void AppendLogLine(string line)
+        {
+            AppendLogLines(new string[] { line });
+        }
+
+        private void AppendLogLines(string[] lines)
+        {
+            for (int i = 0; i < lines.Length; i++)
+            {
+                txtLog.AppendText(lines[i]);
+                txtLog.AppendText("\r\n");
+            }
+            txtLog.SelectionStart = txtLog.Text.Length;
+            txtLog.ScrollToCaret();
         }
     }
 }
