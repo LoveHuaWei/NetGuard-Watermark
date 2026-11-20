@@ -68,7 +68,12 @@
 // single-page WinForms wizard and the one-shot elevation flow on top of this
 // shared core: the wizard prechecks through the same DestValidator, launches
 // the existing install.cmd (never a second install engine) and passes the
-// directory only through NG_INSTALL_DEST. Real UI/UAC/runas/XP/DPI runs are
+// directory only through NG_INSTALL_DEST. Task 3 fix 1 moves that entire
+// install orchestration into the non-UI InstallOrchestrator behind injectable
+// process/elevation/store/site/precheck/progress seams (same flow, same
+// messages) so the tests observe the real production call sequence, and
+// redacts any secret-marker log line with the fixed [REDACTED] marker as a
+// whole line - no prefix is preserved. Real UI/UAC/runas/XP/DPI runs are
 // not_run for this task.
 // ============================================================================
 
@@ -886,6 +891,11 @@ namespace NetGuard.Setup
     /// child exited 0 AND this run's log tail carries the exact
     /// "[RESULT] SUCCESS rc=0" line install.cmd writes on a completed silent
     /// install - the ALREADY_ADMIN path also exits 0 but never writes it.
+    /// Any line carrying a secret marker is replaced ENTIRELY by the fixed
+    /// "[REDACTED]" marker: no prefix is preserved, because the secret can
+    /// appear anywhere on the line (before the first "=", after normal keys,
+    /// with several "=" signs) and a prefix-preserving redaction would keep
+    /// displaying it.
     /// </summary>
     public static class InstallLog
     {
@@ -914,7 +924,7 @@ namespace NetGuard.Setup
             for (int i = 0; i < SecretKeywords.Length; i++)
             {
                 if (upper.IndexOf(SecretKeywords[i]) >= 0)
-                    return RedactValue(line);
+                    return "[REDACTED]"; // the whole line goes: no prefix is preserved
             }
             if (LooksLikeEnvironmentDump(line))
                 return "[REDACTED environment value]";
@@ -933,13 +943,6 @@ namespace NetGuard.Setup
                 if (line == SuccessLine) return true;
             }
             return false;
-        }
-
-        private static string RedactValue(string line)
-        {
-            int eq = line.IndexOf('=');
-            if (eq < 0) return "[REDACTED]";
-            return line.Substring(0, eq) + "=[REDACTED]";
         }
 
         /// <summary>
@@ -1038,8 +1041,11 @@ namespace NetGuard.Setup
     /// <summary>
     /// Single-instance guard behind the "no repeated launch" rule: one
     /// wizard per session, including the elevated continuation instance.
+    /// It implements <see cref="ISingleInstanceLock"/> so the install
+    /// orchestrator below can release it for the elevated continuation and
+    /// re-acquire it when UAC is cancelled - the behavior itself is unchanged.
     /// </summary>
-    public sealed class SingleInstanceGuard
+    public sealed class SingleInstanceGuard : ISingleInstanceLock
     {
         private readonly Mutex mutex;
         private bool held;
@@ -1336,20 +1342,384 @@ namespace NetGuard.Setup
         }
     }
 
+    // =====================================================================
+    // Task 3 fix 1: the non-UI install orchestrator. The wizard form's
+    // install flow (plan -> precheck -> single elevation -> child install
+    // -> tail-only log -> double-gated success) lives here, driven entirely
+    // through injectable seams (process launcher, elevation, HKLM store,
+    // single-instance lock, install site/log paths, destination precheck and
+    // a progress sink), so the tests observe the exact production call
+    // sequence with fakes and no UI is ever required. The orchestrator never
+    // kills the child and never deletes or rolls anything back: closing the
+    // wizard leaves the child running on its own.
+    // =====================================================================
+
+    /// <summary>Result of one install start attempt.</summary>
+    public enum StartResult
+    {
+        /// <summary>Nothing is running (invalid destination, block, missing elevation, cancelled/failed UAC).</summary>
+        NotStarted,
+        /// <summary>The install.cmd child is running on the background worker.</summary>
+        InstallRunning,
+        /// <summary>The elevated continuation was started; the caller closes.</summary>
+        ElevationRestarted
+    }
+
+    /// <summary>
+    /// The child install.cmd process handle. Kill exists on the interface
+    /// only so tests can prove the orchestrator NEVER calls it.
+    /// </summary>
+    public interface IChildProcessHandle : IDisposable
+    {
+        bool HasExited { get; }
+        int ExitCode { get; }
+        void Kill();
+    }
+
+    /// <summary>
+    /// Process creation seam: the install.cmd child and the runas self
+    /// restart both go through here.
+    /// </summary>
+    public interface IProcessLauncher
+    {
+        /// <summary>Starts the install.cmd child (cmd.exe /c ... install.cmd ...).</summary>
+        IChildProcessHandle StartInstallChild(ProcessStartInfo psi);
+
+        /// <summary>
+        /// Starts the runas self-restart. A cancelled UAC prompt surfaces as
+        /// Win32Exception 1223 exactly like Process.Start does.
+        /// </summary>
+        void StartElevatedRestart(ProcessStartInfo psi);
+    }
+
+    /// <summary>Whether the current process already holds an Administrator token.</summary>
+    public interface IElevationSource
+    {
+        bool IsElevated();
+    }
+
+    /// <summary>The single-instance mutex the wizard holds for its session.</summary>
+    public interface ISingleInstanceLock
+    {
+        bool TryAcquire();
+        void Release();
+    }
+
+    /// <summary>
+    /// Filesystem facts the orchestrator needs: where install.cmd lives,
+    /// whether it exists, and where the install log grows. Production reads
+    /// the real locations; tests inject isolated paths so no production log
+    /// is ever touched.
+    /// </summary>
+    public interface IInstallSite
+    {
+        string InstallCmdPath { get; }
+        bool InstallCmdExists();
+        string InstallLogPath { get; }
+    }
+
+    /// <summary>The shared-core destination precheck the wizard runs first.</summary>
+    public interface IDestinationPrecheck
+    {
+        int Check(string destination, out string error);
+    }
+
+    /// <summary>
+    /// Progress sink: the wizard's own messages, the sanitized child log
+    /// lines, status text and the final install result.
+    /// </summary>
+    public interface IInstallProgress
+    {
+        void Log(string line);
+        void Status(string text);
+        void Finished(bool success, int exitCode);
+    }
+
+    /// <summary>
+    /// The production install orchestration the wizard form drives. This is
+    /// the same flow the form ran inline before Task 3 fix 1, message for
+    /// message; it only moved behind injectable seams so the tests can
+    /// observe the real call sequence.
+    /// </summary>
+    public sealed class InstallOrchestrator
+    {
+        /// <summary>Production child-output poll interval in milliseconds.</summary>
+        public const int DefaultPollMilliseconds = 300;
+
+        private readonly IProcessLauncher launcher;
+        private readonly IElevationSource elevation;
+        private readonly IAdminInstallStore adminStore;
+        private readonly ISingleInstanceLock singleInstance;
+        private readonly IInstallSite site;
+        private readonly IInstallProgress progress;
+        private readonly IDestinationPrecheck precheck;
+        private readonly string selfExePath;
+        private readonly int pollMilliseconds;
+
+        public InstallOrchestrator(IProcessLauncher launcher, IElevationSource elevation,
+            IAdminInstallStore adminStore, ISingleInstanceLock singleInstance, IInstallSite site,
+            IInstallProgress progress, IDestinationPrecheck precheck, string selfExePath,
+            int pollMilliseconds)
+        {
+            if (launcher == null) throw new ArgumentException("launcher is required");
+            if (elevation == null) throw new ArgumentException("elevation is required");
+            if (adminStore == null) throw new ArgumentException("adminStore is required");
+            if (site == null) throw new ArgumentException("site is required");
+            if (progress == null) throw new ArgumentException("progress is required");
+            if (precheck == null) throw new ArgumentException("precheck is required");
+            if (selfExePath == null || selfExePath.Length == 0)
+                throw new ArgumentException("selfExePath is required");
+            this.launcher = launcher;
+            this.elevation = elevation;
+            this.adminStore = adminStore;
+            this.singleInstance = singleInstance;
+            this.site = site;
+            this.progress = progress;
+            this.precheck = precheck;
+            this.selfExePath = selfExePath;
+            this.pollMilliseconds = pollMilliseconds < 1 ? 1 : pollMilliseconds;
+        }
+
+        /// <summary>
+        /// One install start attempt: shared-core destination precheck, the
+        /// single elevation decision, the HKLM user-mode block and the child
+        /// install.cmd launch - the exact sequence the wizard form drives.
+        /// </summary>
+        public StartResult StartInstall(string mode, string destination, bool adminContinuation)
+        {
+            bool elevated = elevation.IsElevated();
+
+            string error;
+            int rc = precheck.Check(destination, out error);
+            string destPlan = InstallPlan.DecideAfterPrecheck(mode, elevated, rc);
+            if (destPlan == InstallPlan.PlanInvalidDestination)
+            {
+                progress.Log("[X] 安装目录未通过校验: " + error);
+                progress.Status("[X] 安装目录无效, 未开始安装。");
+                return StartResult.NotStarted;
+            }
+            if (destPlan == InstallPlan.PlanIndeterminateElevation)
+            {
+                // e.g. an existing hardened machine Vault is unreadable while
+                // unelevated: the elevated instance re-checks with full access
+                // and install.cmd validates again before installing anything
+                progress.Log("[i] 当前权限无法完成目录预检(如已加固的机器保管库), 将在提升后的安装器中重新校验。");
+            }
+
+            if (adminContinuation)
+            {
+                if (!elevated)
+                {
+                    progress.Log("[X] 提升后的安装器实例未持有管理员权限, 拒绝执行安装。");
+                    progress.Status("[X] 权限不足, 未安装。");
+                    return StartResult.NotStarted;
+                }
+                RunInstallWorker(SetupFlow.ModeAdmin, destination);
+                return StartResult.InstallRunning;
+            }
+
+            bool adminInstalled = UserModePrecheck.IsBlockedByAdminInstall(adminStore);
+            string plan = InstallPlan.Decide(mode, elevated, adminInstalled);
+            if (plan == InstallPlan.PlanBlockedAdminExists)
+            {
+                progress.Log("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
+                progress.Log("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
+                progress.Status("[X] 已阻止: 本机已有管理员模式安装。");
+                return StartResult.NotStarted;
+            }
+            if (plan == InstallPlan.PlanRunasRestart)
+                return RestartElevated(destination);
+            RunInstallWorker(mode, destination);
+            return StartResult.InstallRunning;
+        }
+
+        private StartResult RestartElevated(string destination)
+        {
+            progress.Log("[..] 管理员模式需要提权, 正在请求 UAC (仅提示一次)...");
+            // the elevated continuation must be able to take the single-instance mutex
+            if (singleInstance != null) singleInstance.Release();
+            try
+            {
+                ProcessStartInfo psi = InstallLauncher.BuildRunasRestart(selfExePath, destination);
+                launcher.StartElevatedRestart(psi);
+            }
+            catch (Win32Exception ex)
+            {
+                if (UacResult.IsCancelled(ex.NativeErrorCode))
+                {
+                    progress.Log("[X] 已取消管理员提权, 本次未安装任何内容(不会改报用户模式成功)。");
+                    progress.Status("[X] 已取消提权。");
+                }
+                else
+                {
+                    progress.Log("[X] 提权失败 (错误 " + ex.NativeErrorCode + "), 本次未安装。");
+                    progress.Status("[X] 提权失败。");
+                }
+                if (singleInstance != null) singleInstance.TryAcquire();
+                return StartResult.NotStarted;
+            }
+            catch (Exception ex)
+            {
+                progress.Log("[X] 无法启动提升后的安装器: " + ex.GetType().Name);
+                progress.Status("[X] 提权失败。");
+                if (singleInstance != null) singleInstance.TryAcquire();
+                return StartResult.NotStarted;
+            }
+            progress.Log("[OK] 已启动提升后的安装器, 请在新窗口中继续查看进度。");
+            return StartResult.ElevationRestarted; // the caller closes the wizard
+        }
+
+        private void RunInstallWorker(string mode, string destination)
+        {
+            Thread worker = new Thread(new ParameterizedThreadStart(InstallWorker));
+            worker.IsBackground = true;
+            worker.Start(new object[] { mode, destination });
+        }
+
+        private void InstallWorker(object state)
+        {
+            object[] pair = (object[])state;
+            string mode = (string)pair[0];
+            string destination = (string)pair[1];
+            List<string> runLines = new List<string>();
+            try
+            {
+                string installCmd = site.InstallCmdPath;
+                if (!site.InstallCmdExists())
+                {
+                    progress.Log("[X] 未找到安装脚本: " + installCmd);
+                    progress.Status("[X] 未找到 install.cmd, 未安装。");
+                    progress.Finished(false, 2);
+                    return;
+                }
+                InstallLogTail tail = InstallLogTail.Begin(site.InstallLogPath);
+                ProcessStartInfo psi = InstallLauncher.BuildInstallStart(mode, installCmd, destination);
+                progress.Status("[..] 安装进行中... (关闭窗口不会终止安装)");
+                using (IChildProcessHandle child = launcher.StartInstallChild(psi))
+                {
+                    while (!child.HasExited)
+                    {
+                        DrainTail(tail, false, runLines);
+                        Thread.Sleep(pollMilliseconds);
+                    }
+                    DrainTail(tail, true, runLines);
+                    int rc = child.ExitCode;
+                    if (InstallLog.ParseSuccess(rc, runLines.ToArray()))
+                    {
+                        progress.Status("[OK] 安装完成 (退出码 0, 本次日志含 [RESULT] SUCCESS rc=0)。");
+                        progress.Finished(true, rc);
+                    }
+                    else if (rc == 0)
+                    {
+                        progress.Log("[X] 退出码 0 但本次日志缺少 [RESULT] SUCCESS rc=0 (可能本机已存在管理员模式安装), 不计为成功。");
+                        progress.Status("[X] 安装未执行成功。");
+                        progress.Finished(false, rc);
+                    }
+                    else
+                    {
+                        progress.Log("[X] 安装未完成, 退出码 " + rc + "。批处理已按自身策略处理回滚, 安装器不做二次回滚或删除目录。");
+                        progress.Status("[X] 安装未完成, 退出码 " + rc + "。");
+                        progress.Finished(false, rc);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                progress.Log("[X] 安装器内部错误: " + ex.GetType().Name);
+                progress.Status("[X] 安装器内部错误。");
+                progress.Finished(false, -1);
+            }
+        }
+
+        private void DrainTail(InstallLogTail tail, bool final, List<string> runLines)
+        {
+            string[] lines = final ? tail.ReadFinalLines() : tail.ReadNewLines();
+            if (lines == null || lines.Length == 0) return;
+            for (int i = 0; i < lines.Length; i++) runLines.Add(lines[i]);
+            // the display copy is always the sanitized one
+            string[] sanitized = InstallLog.SanitizeLines(lines);
+            for (int i = 0; i < sanitized.Length; i++) progress.Log(sanitized[i]);
+        }
+    }
+
+    /// <summary>The production process launcher over System.Diagnostics.Process.</summary>
+    public sealed class RealProcessLauncher : IProcessLauncher
+    {
+        public IChildProcessHandle StartInstallChild(ProcessStartInfo psi)
+        {
+            return new RealChildProcess(Process.Start(psi));
+        }
+
+        public void StartElevatedRestart(ProcessStartInfo psi)
+        {
+            Process.Start(psi);
+        }
+
+        private sealed class RealChildProcess : IChildProcessHandle
+        {
+            private readonly Process process;
+            public RealChildProcess(Process process) { this.process = process; }
+            public bool HasExited { get { return process.HasExited; } }
+            public int ExitCode { get { return process.ExitCode; } }
+            // never called by the orchestrator; it exists so the interface can
+            // prove that
+            public void Kill() { process.Kill(); }
+            public void Dispose() { process.Dispose(); }
+        }
+    }
+
+    /// <summary>Production elevation source: the WindowsPrincipal check.</summary>
+    public sealed class WindowsElevationSource : IElevationSource
+    {
+        public bool IsElevated()
+        {
+            return ElevationCheck.IsCurrentProcessElevated();
+        }
+    }
+
+    /// <summary>
+    /// Production install site: install.cmd beside the wizard, install log
+    /// in %TEMP%.
+    /// </summary>
+    public sealed class DefaultInstallSite : IInstallSite
+    {
+        private readonly string installCmdPath;
+        private readonly string logPath;
+
+        public DefaultInstallSite(string applicationDirectory)
+        {
+            installCmdPath = Path.Combine(applicationDirectory, "install.cmd");
+            logPath = Path.Combine(Path.GetTempPath(), "NetGuard_install.log");
+        }
+
+        public string InstallCmdPath { get { return installCmdPath; } }
+        public bool InstallCmdExists() { return File.Exists(installCmdPath); }
+        public string InstallLogPath { get { return logPath; } }
+    }
+
+    /// <summary>
+    /// Production destination precheck: the shared DestValidator with the
+    /// evidence roots install.cmd recomputes (no second implementation).
+    /// </summary>
+    public sealed class SharedDestinationPrecheck : IDestinationPrecheck
+    {
+        public int Check(string destination, out string error)
+        {
+            return SetupFlow.PrecheckDestination(destination, out error);
+        }
+    }
+
     /// <summary>
     /// The single-page wizard form. All install decisions run through the
-    /// pure helpers above (InstallPlan/SetupFlow/UserModePrecheck/
-    /// InstallLauncher/InstallLog); the form only wires controls, runs the
-    /// child on a background thread and marshals its sanitized output to the
-    /// UI. It contains no second copy of install, validation or rollback
-    /// logic, never kills the child and never rolls anything back.
+    /// pure helpers and the install orchestrator above; the form only wires
+    /// controls and marshals the sanitized output to the UI. It contains no
+    /// second copy of install, validation or rollback logic, never kills the
+    /// child and never rolls anything back.
     /// </summary>
     public sealed class WizardForm : Form
     {
-        private readonly IAdminInstallStore adminInstallStore;
-        private readonly SingleInstanceGuard singleInstance;
+        private readonly InstallOrchestrator orchestrator;
         private readonly bool adminContinuation;
-        private readonly string appDir;
 
         private RadioButton rbAdmin;
         private RadioButton rbUser;
@@ -1363,7 +1733,6 @@ namespace NetGuard.Setup
         private Button btnOpenDir;
         private Label lblStatus;
 
-        private Thread worker;
         private bool installing;
 
         public WizardForm(string continuationDestination, SingleInstanceGuard singleInstance)
@@ -1374,12 +1743,20 @@ namespace NetGuard.Setup
         public WizardForm(string continuationDestination, SingleInstanceGuard singleInstance,
             IAdminInstallStore adminInstallStore)
         {
-            this.singleInstance = singleInstance;
-            this.adminInstallStore = adminInstallStore == null
-                ? new RegistryAdminInstallStore()
-                : adminInstallStore;
             this.adminContinuation = continuationDestination != null;
-            this.appDir = Application.StartupPath;
+            // the whole install orchestration runs in the injectable
+            // orchestrator (same flow and messages as before) so the tests
+            // can observe the production call sequence
+            this.orchestrator = new InstallOrchestrator(
+                new RealProcessLauncher(),
+                new WindowsElevationSource(),
+                adminInstallStore == null ? new RegistryAdminInstallStore() : adminInstallStore,
+                singleInstance,
+                new DefaultInstallSite(Application.StartupPath),
+                new WizardProgressSink(this),
+                new SharedDestinationPrecheck(),
+                Application.ExecutablePath,
+                InstallOrchestrator.DefaultPollMilliseconds);
             BuildUi();
             if (adminContinuation)
             {
@@ -1574,191 +1951,25 @@ namespace NetGuard.Setup
             // rolls anything back a second time
         }
 
-        // ---- install orchestration ----
+        // ---- install orchestration (delegated to InstallOrchestrator) ----
 
         private void StartInstall()
         {
             if (installing) return; // no repeated launch while an install runs
             string destination = txtDest.Text.Trim();
             string mode = adminContinuation ? SetupFlow.ModeAdmin : CurrentMode;
-            bool elevated = ElevationCheck.IsCurrentProcessElevated();
-
-            string error;
-            int rc = SetupFlow.PrecheckDestination(destination, out error);
-            string destPlan = InstallPlan.DecideAfterPrecheck(mode, elevated, rc);
-            if (destPlan == InstallPlan.PlanInvalidDestination)
-            {
-                AppendLogLine("[X] 安装目录未通过校验: " + error);
-                lblStatus.Text = "[X] 安装目录无效, 未开始安装。";
-                return;
-            }
-            if (destPlan == InstallPlan.PlanIndeterminateElevation)
-            {
-                // e.g. an existing hardened machine Vault is unreadable while
-                // unelevated: the elevated instance re-checks with full access
-                // and install.cmd validates again before installing anything
-                AppendLogLine("[i] 当前权限无法完成目录预检(如已加固的机器保管库), 将在提升后的安装器中重新校验。");
-            }
-
-            if (adminContinuation)
-            {
-                if (!ElevationCheck.IsCurrentProcessElevated())
-                {
-                    AppendLogLine("[X] 提升后的安装器实例未持有管理员权限, 拒绝执行安装。");
-                    lblStatus.Text = "[X] 权限不足, 未安装。";
-                    return;
-                }
-                RunInstallWorker(SetupFlow.ModeAdmin, destination);
-                return;
-            }
-
-            bool adminInstalled = UserModePrecheck.IsBlockedByAdminInstall(adminInstallStore);
-            string plan = InstallPlan.Decide(mode, elevated, adminInstalled);
-            if (plan == InstallPlan.PlanBlockedAdminExists)
-            {
-                AppendLogLine("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
-                AppendLogLine("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
-                lblStatus.Text = "[X] 已阻止: 本机已有管理员模式安装。";
-                return;
-            }
-            if (plan == InstallPlan.PlanRunasRestart)
-            {
-                RestartElevated(destination);
-                return;
-            }
-            RunInstallWorker(mode, destination);
+            StartResult result = orchestrator.StartInstall(mode, destination, adminContinuation);
+            if (result == StartResult.InstallRunning)
+                SetInstalling(true);
+            else if (result == StartResult.ElevationRestarted)
+                Close(); // the elevated instance carries the install from here
         }
 
-        private void RestartElevated(string destination)
-        {
-            AppendLogLine("[..] 管理员模式需要提权, 正在请求 UAC (仅提示一次)...");
-            // the elevated continuation must be able to take the single-instance mutex
-            if (singleInstance != null) singleInstance.Release();
-            try
-            {
-                ProcessStartInfo psi = InstallLauncher.BuildRunasRestart(Application.ExecutablePath, destination);
-                Process.Start(psi);
-            }
-            catch (Win32Exception ex)
-            {
-                if (UacResult.IsCancelled(ex.NativeErrorCode))
-                {
-                    AppendLogLine("[X] 已取消管理员提权, 本次未安装任何内容(不会改报用户模式成功)。");
-                    lblStatus.Text = "[X] 已取消提权。";
-                }
-                else
-                {
-                    AppendLogLine("[X] 提权失败 (错误 " + ex.NativeErrorCode + "), 本次未安装。");
-                    lblStatus.Text = "[X] 提权失败。";
-                }
-                if (singleInstance != null) singleInstance.TryAcquire();
-                return;
-            }
-            catch (Exception ex)
-            {
-                AppendLogLine("[X] 无法启动提升后的安装器: " + ex.GetType().Name);
-                lblStatus.Text = "[X] 提权失败。";
-                if (singleInstance != null) singleInstance.TryAcquire();
-                return;
-            }
-            AppendLogLine("[OK] 已启动提升后的安装器, 请在新窗口中继续查看进度。");
-            Close(); // the elevated instance carries the install from here
-        }
+        // ---- orchestrator -> UI marshalling ----
 
-        private void RunInstallWorker(string mode, string destination)
+        private void SetStatus(string text)
         {
-            SetInstalling(true);
-            worker = new Thread(new ParameterizedThreadStart(InstallWorker));
-            worker.IsBackground = true;
-            worker.Start(new object[] { mode, destination });
-        }
-
-        private void InstallWorker(object state)
-        {
-            object[] pair = (object[])state;
-            string mode = (string)pair[0];
-            string destination = (string)pair[1];
-            List<string> runLines = new List<string>();
-            try
-            {
-                string installCmd = Path.Combine(appDir, "install.cmd");
-                if (!File.Exists(installCmd))
-                {
-                    PostLogLines(new string[] { "[X] 未找到安装脚本: " + installCmd });
-                    PostStatus("[X] 未找到 install.cmd, 未安装。");
-                    PostFinished(false, 2);
-                    return;
-                }
-                string logPath = Path.Combine(Path.GetTempPath(), "NetGuard_install.log");
-                InstallLogTail tail = InstallLogTail.Begin(logPath);
-                ProcessStartInfo psi = InstallLauncher.BuildInstallStart(mode, installCmd, destination);
-                PostStatus("[..] 安装进行中... (关闭窗口不会终止安装)");
-                using (Process child = Process.Start(psi))
-                {
-                    while (!child.HasExited)
-                    {
-                        DrainTail(tail, false, runLines);
-                        Thread.Sleep(300);
-                    }
-                    DrainTail(tail, true, runLines);
-                    int rc = child.ExitCode;
-                    if (InstallLog.ParseSuccess(rc, runLines.ToArray()))
-                    {
-                        PostStatus("[OK] 安装完成 (退出码 0, 本次日志含 [RESULT] SUCCESS rc=0)。");
-                        PostFinished(true, rc);
-                    }
-                    else if (rc == 0)
-                    {
-                        PostLogLines(new string[]
-                        {
-                            "[X] 退出码 0 但本次日志缺少 [RESULT] SUCCESS rc=0 (可能本机已存在管理员模式安装), 不计为成功。"
-                        });
-                        PostStatus("[X] 安装未执行成功。");
-                        PostFinished(false, rc);
-                    }
-                    else
-                    {
-                        PostLogLines(new string[]
-                        {
-                            "[X] 安装未完成, 退出码 " + rc + "。批处理已按自身策略处理回滚, 安装器不做二次回滚或删除目录。"
-                        });
-                        PostStatus("[X] 安装未完成, 退出码 " + rc + "。");
-                        PostFinished(false, rc);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                PostLogLines(new string[] { "[X] 安装器内部错误: " + ex.GetType().Name });
-                PostStatus("[X] 安装器内部错误。");
-                PostFinished(false, -1);
-            }
-        }
-
-        private void DrainTail(InstallLogTail tail, bool final, List<string> runLines)
-        {
-            string[] lines = final ? tail.ReadFinalLines() : tail.ReadNewLines();
-            if (lines == null || lines.Length == 0) return;
-            for (int i = 0; i < lines.Length; i++) runLines.Add(lines[i]);
-            PostLogLines(InstallLog.SanitizeLines(lines)); // display copy is always the sanitized one
-        }
-
-        // ---- worker -> UI marshalling ----
-
-        private void PostLogLines(string[] sanitizedLines)
-        {
-            RunOnUi(delegate { AppendLogLines(sanitizedLines); });
-        }
-
-        private void PostStatus(string text)
-        {
-            string value = text;
-            RunOnUi(delegate { lblStatus.Text = value; });
-        }
-
-        private void PostFinished(bool success, int exitCode)
-        {
-            RunOnUi(delegate { InstallFinished(success); });
+            lblStatus.Text = text;
         }
 
         private void RunOnUi(MethodInvoker action)
@@ -1770,6 +1981,38 @@ namespace NetGuard.Setup
             }
             catch
             {
+            }
+        }
+
+        /// <summary>
+        /// The form's IInstallProgress sink: the wizard's own messages run
+        /// inline on the UI thread, worker-thread messages are marshalled
+        /// through the message loop.
+        /// </summary>
+        private sealed class WizardProgressSink : IInstallProgress
+        {
+            private readonly WizardForm form;
+
+            public WizardProgressSink(WizardForm form)
+            {
+                this.form = form;
+            }
+
+            public void Log(string line)
+            {
+                if (form.InvokeRequired) form.RunOnUi(delegate { form.AppendLogLine(line); });
+                else form.AppendLogLine(line);
+            }
+
+            public void Status(string text)
+            {
+                if (form.InvokeRequired) form.RunOnUi(delegate { form.SetStatus(text); });
+                else form.SetStatus(text);
+            }
+
+            public void Finished(bool success, int exitCode)
+            {
+                form.RunOnUi(delegate { form.InstallFinished(success); });
             }
         }
 

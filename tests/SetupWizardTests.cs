@@ -19,6 +19,24 @@
 // sanitization. The form itself is never instantiated: the real UI, UAC
 // prompt, runas elevation, XP/Win7 and high-DPI behavior is not_run.
 //
+// Task 3 fix 1 adds three evidence layers on top: the PRODUCTION
+// InstallOrchestrator (the exact object the wizard form delegates to) is
+// driven end to end with injected fakes so the real call sequence is
+// observed (one runas restart for unelevated admin, one /silent /elevated
+// child with NG_INSTALL_DEST injection for the elevated continuation and
+// for an already-elevated admin, zero processes plus no user-mode fallback
+// on UAC cancel 1223, the HKLM precheck before the one /silent /user child,
+// zero processes on a rejected destination 11, and never Kill or any
+// rollback/delete on the close path); the single-instance mutex is proven
+// by spawning this test exe as a REAL second process through the test-only
+// --mutex-probe mode (exclusion, release-then-acquire and abandoned-mutex
+// recovery - the cross-thread test stays as same-process reentrancy evidence
+// only); and any secret-marker log line is redacted as the whole fixed
+// [REDACTED] marker (no prefix preserved, the raw secret substring never
+// appears). Evidence-explanation expectations are computed independently
+// through Environment.GetFolderPath, never from the production
+// VaultPath/StagingPath helpers.
+//
 // The fixture NEVER runs install.cmd, NEVER touches the real machine Vault
 // (%ALLUSERSPROFILE%\NetGuard\Vault), the per-user Staging evidence tree,
 // System32, logs, services or the registry, and NEVER creates or executes a
@@ -45,6 +63,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -739,13 +758,15 @@ internal static class SetupWizardTests
     {
         private readonly string mode;
         private readonly int installed;
+        public int ModeQueries;
+        public int InstalledQueries;
         public FakeAdminStore(string mode, int installed)
         {
             this.mode = mode;
             this.installed = installed;
         }
-        public string GetInstallMode() { return mode; }
-        public int GetInstalled() { return installed; }
+        public string GetInstallMode() { ModeQueries++; return mode; }
+        public int GetInstalled() { InstalledQueries++; return installed; }
     }
 
     private static void Wizard_DefaultDestinationsMatchMode()
@@ -760,14 +781,26 @@ internal static class SetupWizardTests
 
     private static void Wizard_EvidenceExplanationShowsRealPaths()
     {
+        // the expected paths are built INDEPENDENTLY through
+        // Environment.GetFolderPath, never from the production
+        // VaultPath/StagingPath helpers, so a self-generated expectation
+        // cannot rubber-stamp itself
+        string expectedAdminVault = Path.Combine(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "NetGuard"), "Vault");
+        string expectedUserStaging = Path.Combine(Path.Combine(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "NetGuard"), "Evidence"), "Staging");
         string adminText = SetupFlow.EvidenceExplanation(SetupFlow.ModeAdmin);
-        Check(adminText != null && adminText.IndexOf(SetupFlow.VaultPath()) >= 0,
-            "admin evidence explanation shows the real machine Vault path");
+        Check(adminText != null && adminText.IndexOf(expectedAdminVault) >= 0,
+            "admin evidence explanation shows the machine Vault path computed independently, expected: " + expectedAdminVault);
         Check(adminText != null && adminText.IndexOf("SYSTEM") >= 0,
-            "admin evidence explanation names the SYSTEM+Administrators protection");
+            "admin evidence explanation names the SYSTEM protection");
+        Check(adminText != null && adminText.IndexOf("Administrators") >= 0,
+            "admin evidence explanation names the Administrators protection");
         string userText = SetupFlow.EvidenceExplanation(SetupFlow.ModeUser);
-        Check(userText != null && userText.IndexOf(SetupFlow.StagingPath()) >= 0,
-            "user evidence explanation shows the real per-user staging path");
+        Check(userText != null && userText.IndexOf(expectedUserStaging) >= 0,
+            "user evidence explanation shows the staging path computed independently, expected: " + expectedUserStaging);
         Check(userText != null && userText.IndexOf("当前用户") >= 0,
             "user evidence explanation names the current-user ownership");
     }
@@ -813,13 +846,14 @@ internal static class SetupWizardTests
     private static void Log_SanitizesSecretsAndEnvDumps()
     {
         string s = InstallLog.SanitizeLine("NG_WATCH_DEVICE_SECRET=0123456789abcdef");
-        Check(s == "NG_WATCH_DEVICE_SECRET=[REDACTED]", "the device secret value is redacted, got: " + s);
+        Check(s == "[REDACTED]", "a secret-marker line is replaced by the fixed marker, got: " + s);
+        Check(s.IndexOf("0123456789abcdef") < 0, "the raw device secret never appears in the display");
         s = InstallLog.SanitizeLine("WatchDeviceSecret=1122334455");
-        Check(s == "WatchDeviceSecret=[REDACTED]", "a registry secret value is redacted, got: " + s);
+        Check(s == "[REDACTED]" && s.IndexOf("1122334455") < 0, "a registry secret is never displayed");
         s = InstallLog.SanitizeLine("password=hunter2");
-        Check(s == "password=[REDACTED]", "a password value is redacted, got: " + s);
+        Check(s == "[REDACTED]" && s.IndexOf("hunter2") < 0, "a password is never displayed");
         s = InstallLog.SanitizeLine("device NG_WATCH_KEY_ID=k-9");
-        Check(s == "device NG_WATCH_KEY_ID=[REDACTED]", "watch credential material is redacted, got: " + s);
+        Check(s == "[REDACTED]" && s.IndexOf("k-9") < 0, "watch credential material is never displayed");
         s = InstallLog.SanitizeLine("Token: abc");
         Check(s == "[REDACTED]", "a secret line without '=' is fully redacted, got: " + s);
         s = InstallLog.SanitizeLine("PATH=C:\\Windows;C:\\Windows\\System32");
@@ -830,8 +864,32 @@ internal static class SetupWizardTests
         Check(s.Length == 2015 && s.EndsWith("[truncated]"),
             "an oversized log line is truncated for display");
         string[] batch = InstallLog.SanitizeLines(new string[] { "NG_WATCH_DEVICE_SECRET=aa", "plain line" });
-        Check(batch.Length == 2 && batch[0] == "NG_WATCH_DEVICE_SECRET=[REDACTED]" && batch[1] == "plain line",
+        Check(batch.Length == 2 && batch[0] == "[REDACTED]" && batch[1] == "plain line",
             "SanitizeLines redacts each line independently");
+    }
+
+    private static void Log_RedactsEntireLineOnSecretMarkers()
+    {
+        // the secret appears BEFORE the first equals sign: a prefix-preserving
+        // redaction would keep (and display) the value
+        string s = InstallLog.SanitizeLine("Token: hunter2 phase=complete");
+        Check(s == "[REDACTED]", "a secret line becomes the fixed marker only, got: " + s);
+        Check(s.IndexOf("hunter2") < 0, "the raw secret never appears in the displayed output");
+        // the secret appears after normal keys
+        s = InstallLog.SanitizeLine("phase=done TOKEN=abc123");
+        Check(s == "[REDACTED]" && s.IndexOf("abc123") < 0,
+            "a secret after normal keys redacts the whole line, got: " + s);
+        // multiple equals signs on the line
+        s = InstallLog.SanitizeLine("a=1 password=hunter2 b=2");
+        Check(s == "[REDACTED]" && s.IndexOf("hunter2") < 0,
+            "a secret line with multiple equals is fully redacted, got: " + s);
+        // markers match case-insensitively anywhere in the line
+        s = InstallLog.SanitizeLine("watch credential = sekrit");
+        Check(s == "[REDACTED]" && s.IndexOf("sekrit") < 0,
+            "marker matching is case-insensitive, got: " + s);
+        // discriminating accept: lines without a secret marker flow unchanged
+        Check(InstallLog.SanitizeLine("phase=pre mode=silent") == "phase=pre mode=silent",
+            "a line without secret markers is displayed unchanged");
     }
 
     private static void Log_KeepsNormalInstallLines()
@@ -926,14 +984,18 @@ internal static class SetupWizardTests
 
     private static void Mutex_SingleInstanceGuardRoundTrip()
     {
+        // SAME-PROCESS reentrancy evidence only: a second acquisition attempt
+        // from another THREAD of this process is rejected because the same
+        // thread would re-enter the same mutex recursively and hide the
+        // semantics. This is NOT cross-process evidence - the true
+        // second-instance behavior (a different PROCESS) is proven by
+        // Mutex_CrossProcessProbeExcludesSecondProcess through the
+        // --mutex-probe child process below.
         string name = "Local\\ng_setup_wiz_test_" + Guid.NewGuid().ToString("N");
         SingleInstanceGuard a = new SingleInstanceGuard(name);
         Check(a.TryAcquire(), "the first wizard instance acquires the single-instance mutex");
         Check(a.TryAcquire(), "an acquired guard stays acquired");
 
-        // a second wizard instance is a different PROCESS: its acquisition is
-        // attempted from a different thread, because the same thread would
-        // re-enter the same mutex recursively and hide the real semantics
         bool secondAccepted = true;
         Thread secondThread = new Thread(new ThreadStart(delegate
         {
@@ -942,7 +1004,7 @@ internal static class SetupWizardTests
         }));
         secondThread.Start();
         secondThread.Join();
-        Check(!secondAccepted, "a second wizard instance cannot start");
+        Check(!secondAccepted, "a second acquisition from another thread of this process is rejected");
         a.Release();
 
         bool thirdAccepted = false;
@@ -954,7 +1016,79 @@ internal static class SetupWizardTests
         }));
         thirdThread.Start();
         thirdThread.Join();
-        Check(thirdAccepted, "after the first instance exits, a new instance is accepted");
+        Check(thirdAccepted, "after the release, another thread acquires");
+    }
+
+    // ---- test-only mutex probe: a REAL second process ----
+
+    // Exit codes: 0 the guard was acquired (mode "try": then released;
+    // mode "hold": the process exits while still holding, so the OS marks
+    // the mutex abandoned), 3 the guard could NOT be acquired, 2 usage.
+    // This mode exists only in the test exe - production behavior is
+    // untouched and there is no production backdoor.
+    private static int RunMutexProbe(string[] args)
+    {
+        if (args == null || args.Length < 2 || args.Length > 3) return 2;
+        string mode = args.Length == 3 ? args[2] : "try";
+        if (mode != "try" && mode != "hold") return 2;
+        SingleInstanceGuard guard = new SingleInstanceGuard(args[1]);
+        if (!guard.TryAcquire()) return 3;
+        if (mode == "hold") return 0; // exit while holding: abandons the mutex
+        guard.Release();
+        return 0;
+    }
+
+    private static int RunProbeProcess(string name, string mode)
+    {
+        Assembly entry = Assembly.GetEntryAssembly();
+        if (entry == null || entry.Location == null || entry.Location.Length == 0)
+            throw new Exception("cannot locate the test exe for the probe run");
+        ProcessStartInfo psi = new ProcessStartInfo(entry.Location,
+            "--mutex-probe " + name + " " + mode);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (Process p = Process.Start(psi))
+        {
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+
+    private static void Mutex_CrossProcessProbeExcludesSecondProcess()
+    {
+        string name = "Local\\ng_setup_wiz_xproc_" + Guid.NewGuid().ToString("N");
+
+        // a real first instance in THIS process holds the mutex
+        SingleInstanceGuard first = new SingleInstanceGuard(name);
+        Check(first.TryAcquire(), "the first instance acquires the mutex in this process");
+
+        // true cross-process exclusion: the probe is a REAL second process
+        Expect(3, RunProbeProcess(name, "try"),
+            "a real second process cannot acquire the mutex while the first instance holds it");
+
+        // release then acquire: once the holder releases, a second process acquires
+        first.Release();
+        Expect(0, RunProbeProcess(name, "try"),
+            "after the holder releases, a second process acquires and releases the mutex");
+
+        // abandoned mutex: a process that exits while holding abandons it
+        Expect(0, RunProbeProcess(name, "hold"),
+            "the hold probe acquires the mutex and exits while holding it");
+        bool abandoned = false;
+        using (Mutex raw = new Mutex(false, name))
+        {
+            try { raw.WaitOne(TimeSpan.Zero, false); }
+            catch (AbandonedMutexException) { abandoned = true; }
+            Check(abandoned, "the hold probe's exit left the mutex really abandoned");
+            raw.ReleaseMutex(); // the abandoned wait completed and gave us ownership
+        }
+        // the production guard itself recovers an abandonment
+        Expect(0, RunProbeProcess(name, "hold"),
+            "another probe acquires and exits while holding it");
+        Check(first.TryAcquire(), "SingleInstanceGuard recovers the abandoned mutex after the previous holder died");
+        first.Release();
+        Expect(0, RunProbeProcess(name, "try"),
+            "a fresh process acquires the mutex after the abandonment was recovered");
     }
 
     private static void LogTail_ReadsOnlyAppendedLines()
@@ -1027,11 +1161,320 @@ internal static class SetupWizardTests
     }
 
     // =====================================================================
+    // Task 3 fix 1: production orchestration sequences. The tests drive the
+    // PRODUCTION InstallOrchestrator (the exact object the wizard form
+    // delegates to) with injected fakes - fake process launcher, fake
+    // elevation, fake HKLM store, fake single-instance lock, isolated
+    // install-site/log paths and a fake destination precheck - and observe
+    // the real call sequence. No UI, no elevation, no real install.cmd, no
+    // real HKLM NetGuard key and no production install log is ever touched.
+    // =====================================================================
+
+    private sealed class FakeChildHandle : IChildProcessHandle
+    {
+        private readonly object gate = new object();
+        private bool exited;
+        private int exitCode;
+        public bool KillCalled;
+
+        public void SignalExit(int code)
+        {
+            lock (gate) { exitCode = code; exited = true; }
+        }
+
+        public bool HasExited { get { lock (gate) { return exited; } } }
+        public int ExitCode { get { lock (gate) { return exitCode; } } }
+        public void Kill() { lock (gate) { KillCalled = true; } }
+        public void Dispose() { }
+    }
+
+    private sealed class FakeProcessLauncher : IProcessLauncher
+    {
+        private readonly object gate = new object();
+        public readonly List<string> Calls = new List<string>();
+        public readonly List<ProcessStartInfo> InstallStarts = new List<ProcessStartInfo>();
+        public readonly List<ProcessStartInfo> RunasStarts = new List<ProcessStartInfo>();
+        public readonly ManualResetEvent ChildStarted = new ManualResetEvent(false);
+        public FakeChildHandle NextChild;
+        public Win32Exception RunasError;
+        public Exception RunasFailure;
+
+        public IChildProcessHandle StartInstallChild(ProcessStartInfo psi)
+        {
+            FakeChildHandle child = NextChild;
+            if (child == null)
+                throw new Exception("test bug: no fake child configured for the install start");
+            lock (gate)
+            {
+                InstallStarts.Add(psi);
+                Calls.Add("install " + psi.FileName + " " + psi.Arguments);
+                ChildStarted.Set();
+            }
+            return child;
+        }
+
+        public void StartElevatedRestart(ProcessStartInfo psi)
+        {
+            lock (gate)
+            {
+                RunasStarts.Add(psi);
+                Calls.Add("runas " + psi.FileName + " " + psi.Arguments);
+                Win32Exception cancel = RunasError;
+                if (cancel != null) throw cancel;
+                Exception failure = RunasFailure;
+                if (failure != null) throw failure;
+            }
+        }
+    }
+
+    private sealed class FakeElevation : IElevationSource
+    {
+        public bool Value;
+        public int Queries;
+        public bool IsElevated() { Queries++; return Value; }
+    }
+
+    private sealed class FakeSingleInstanceLock : ISingleInstanceLock
+    {
+        public int Releases;
+        public int Acquires;
+        public bool TryAcquire() { Acquires++; return true; }
+        public void Release() { Releases++; }
+    }
+
+    private sealed class FakeInstallSite : IInstallSite
+    {
+        public string CmdPath = "C:\\fake site\\install.cmd";
+        public bool CmdExists = true;
+        public string LogFile;
+        public string InstallCmdPath { get { return CmdPath; } }
+        public bool InstallCmdExists() { return CmdExists; }
+        public string InstallLogPath { get { return LogFile; } }
+    }
+
+    private sealed class FakePrecheck : IDestinationPrecheck
+    {
+        public int Result = DestValidator.Valid;
+        public string ErrorText = "fake precheck error";
+        public int Queries;
+        public int Check(string destination, out string error)
+        {
+            Queries++;
+            error = ErrorText;
+            return Result;
+        }
+    }
+
+    private sealed class RecordingProgress : IInstallProgress
+    {
+        private readonly object gate = new object();
+        public readonly List<string> Logs = new List<string>();
+        public readonly List<string> Statuses = new List<string>();
+        public readonly ManualResetEvent FinishedSignal = new ManualResetEvent(false);
+        public bool FinishedCalled;
+        public bool FinishedSuccess;
+        public int FinishedCode;
+
+        public void Log(string line) { lock (gate) { Logs.Add(line); } }
+        public void Status(string text) { lock (gate) { Statuses.Add(text); } }
+        public void Finished(bool success, int exitCode)
+        {
+            lock (gate)
+            {
+                FinishedCalled = true;
+                FinishedSuccess = success;
+                FinishedCode = exitCode;
+            }
+            FinishedSignal.Set();
+        }
+    }
+
+    private sealed class SequenceFixture
+    {
+        public readonly FakeProcessLauncher Launcher = new FakeProcessLauncher();
+        public readonly FakeElevation Elevation = new FakeElevation();
+        public readonly FakeAdminStore Store = new FakeAdminStore(null, -1);
+        public readonly FakeSingleInstanceLock Lock = new FakeSingleInstanceLock();
+        public readonly FakeInstallSite Site = new FakeInstallSite();
+        public readonly RecordingProgress Progress = new RecordingProgress();
+        public readonly FakePrecheck Precheck = new FakePrecheck();
+        public readonly FakeChildHandle Child = new FakeChildHandle();
+        public InstallOrchestrator Orchestrator;
+
+        public static SequenceFixture Create(string rootName)
+        {
+            // the install log is an ISOLATED temp file, never the production
+            // %TEMP%\NetGuard_install.log
+            SequenceFixture f = new SequenceFixture();
+            f.Site.LogFile = Path.Combine(NewTempRoot(rootName), "NetGuard_install.log");
+            f.Launcher.NextChild = f.Child;
+            f.Orchestrator = new InstallOrchestrator(f.Launcher, f.Elevation, f.Store, f.Lock,
+                f.Site, f.Progress, f.Precheck, "C:\\fake\\NetGuardSetup.exe", 5);
+            return f;
+        }
+
+        /// <summary>
+        /// Completes one install run: waits for the real child start, appends
+        /// this run's log tail, then lets the child exit. The append always
+        /// happens AFTER InstallLogTail.Begin captured the file length (the
+        /// child-start event fires later), so the lines are this run's.
+        /// </summary>
+        public void CompleteRun(string logTail, int exitCode)
+        {
+            if (!Launcher.ChildStarted.WaitOne(5000))
+                throw new Exception("the install child was never started");
+            File.AppendAllText(Site.LogFile, logTail);
+            Child.SignalExit(exitCode);
+        }
+    }
+
+    private static void Sequence_UnelevatedAdminRestartsOnceViaRunas()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqrunas");
+        f.Elevation.Value = false;
+        string dest = "D:\\Install Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, false);
+        Check(r == StartResult.ElevationRestarted, "unelevated admin mode restarts itself elevated");
+        Check(f.Launcher.RunasStarts.Count == 1, "runas restart is requested exactly once");
+        Check(f.Launcher.InstallStarts.Count == 0, "the unelevated instance never starts install.cmd");
+        Check(f.Launcher.Calls.Count == 1, "no other process is started");
+        Check(f.Launcher.RunasStarts[0].Verb == "runas", "the restart carries the runas verb");
+        Check(f.Launcher.RunasStarts[0].Arguments.IndexOf(dest) >= 0,
+            "the restart carries the already-validated destination");
+        Check(f.Launcher.RunasStarts[0].Arguments.IndexOf(InstallLauncher.ContinueAdminArg) == 0,
+            "the restart uses the /install-admin continuation argument");
+        Check(f.Lock.Releases == 1, "the single-instance lock is released for the elevated continuation");
+        Check(f.Lock.Acquires == 0, "a successful restart does not re-acquire the lock");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported by the unelevated instance");
+    }
+
+    private static void Sequence_ElevatedContinuationRunsOneSilentElevatedInstall()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqcont");
+        f.Elevation.Value = true;
+        string dest = "D:\\Cont Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, true);
+        Check(r == StartResult.InstallRunning, "the elevated continuation runs the install directly");
+        f.CompleteRun("phase=install\r\n[RESULT] SUCCESS rc=0\r\n", 0);
+        Check(f.Progress.FinishedSignal.WaitOne(5000), "the install completed");
+        Check(f.Progress.FinishedSuccess, "the double gate reports success");
+        Check(f.Launcher.RunasStarts.Count == 0, "the elevated continuation never asks for runas again");
+        Check(f.Launcher.InstallStarts.Count == 1, "the continuation starts exactly one install.cmd");
+        Check(f.Launcher.Calls.Count == 1, "no other process is started");
+        ProcessStartInfo psi = f.Launcher.InstallStarts[0];
+        Check(psi.Arguments.IndexOf("/silent /elevated") >= 0,
+            "the continuation runs /silent /elevated, got: " + psi.Arguments);
+        Check(psi.EnvironmentVariables["NG_INSTALL_DEST"] == dest,
+            "the destination is injected through NG_INSTALL_DEST");
+    }
+
+    private static void Sequence_AlreadyElevatedAdminRunsInstallDirectly()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqdir");
+        f.Elevation.Value = true;
+        string dest = "D:\\Direct Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, false);
+        Check(r == StartResult.InstallRunning, "an already elevated admin runs the install directly");
+        Check(f.Launcher.RunasStarts.Count == 0, "an already elevated admin never requests runas");
+        f.CompleteRun("[RESULT] SUCCESS rc=0\r\n", 0);
+        Check(f.Progress.FinishedSignal.WaitOne(5000), "the install completed");
+        Check(f.Progress.FinishedSuccess, "success is the double-gated result");
+        Check(f.Launcher.InstallStarts.Count == 1, "install.cmd starts exactly once");
+        Check(f.Launcher.Calls.Count == 1, "no other process is started");
+        Check(f.Launcher.InstallStarts[0].Arguments.IndexOf("/silent /elevated") >= 0,
+            "the admin install runs /silent /elevated");
+    }
+
+    private static void Sequence_UacCancelStartsNothingAndNeverFallsBack()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqcancel");
+        f.Elevation.Value = false;
+        f.Launcher.RunasError = new Win32Exception(1223); // UAC cancel
+        string dest = "D:\\Cancel Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, false);
+        Check(r == StartResult.NotStarted, "a cancelled UAC leaves nothing running");
+        Check(f.Launcher.RunasStarts.Count == 1, "the UAC prompt was requested exactly once");
+        Check(f.Launcher.InstallStarts.Count == 0, "a cancelled UAC starts zero install processes");
+        Check(f.Launcher.Calls.Count == 1, "no fallback process of any kind is started");
+        for (int i = 0; i < f.Launcher.InstallStarts.Count; i++)
+            Check(f.Launcher.InstallStarts[i].Arguments.IndexOf("/user") < 0,
+                "the cancelled run never falls back to user mode");
+        Check(f.Lock.Releases == 1, "the lock was released for the elevation attempt");
+        Check(f.Lock.Acquires == 1, "the cancelled instance re-acquires the single-instance lock");
+        Check(f.Progress.Statuses.Count > 0, "the cancellation is reported to the user");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported after a cancel");
+    }
+
+    private static void Sequence_UserModePrechecksHklmBeforeSilentUserInstall()
+    {
+        SequenceFixture f = SequenceFixture.Create("sequser");
+        f.Elevation.Value = false;
+        string dest = "D:\\User Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, dest, false);
+        Check(r == StartResult.InstallRunning, "user mode runs the install without elevation");
+        Check(f.Store.ModeQueries == 1, "the HKLM InstallMode precheck runs first");
+        Check(f.Store.InstalledQueries == 1, "the HKLM Installed precheck runs first");
+        Check(f.Launcher.RunasStarts.Count == 0, "user mode never elevates");
+        f.CompleteRun("[RESULT] SUCCESS rc=0\r\n", 0);
+        Check(f.Progress.FinishedSignal.WaitOne(5000), "the install completed");
+        Check(f.Progress.FinishedSuccess, "success is the double-gated result");
+        Check(f.Launcher.InstallStarts.Count == 1, "exactly one /silent /user install starts");
+        Check(f.Launcher.Calls.Count == 1, "no other process is started");
+        Check(f.Launcher.InstallStarts[0].Arguments.IndexOf("/silent /user") >= 0,
+            "user mode runs install.cmd /silent /user, got: " + f.Launcher.InstallStarts[0].Arguments);
+        Check(f.Launcher.InstallStarts[0].EnvironmentVariables["NG_INSTALL_DEST"] == dest,
+            "user mode passes the destination through NG_INSTALL_DEST");
+    }
+
+    private static void Sequence_RejectedPrecheckStartsZeroProcesses()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqrej");
+        f.Elevation.Value = false;
+        f.Precheck.Result = DestValidator.Rejected;
+        f.Precheck.ErrorText = "destination: shell/PowerShell metacharacters are rejected";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, "D:\\Bad^Dest", false);
+        Check(r == StartResult.NotStarted, "a rejected destination is a hard stop");
+        Check(f.Launcher.Calls.Count == 0, "a rejected precheck starts zero processes of any kind");
+        Check(f.Launcher.RunasStarts.Count == 0, "not even the runas restart happens");
+        Check(f.Launcher.InstallStarts.Count == 0, "no install child starts");
+        Check(f.Store.ModeQueries == 0, "the HKLM precheck is never reached after a rejection");
+        Check(f.Progress.Statuses.Count > 0, "the rejection is reported");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported");
+    }
+
+    private static void Sequence_ClosingNeverKillsOrRollsBack()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqclose");
+        f.Elevation.Value = false;
+        string dest = "D:\\Close Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, dest, false);
+        Check(r == StartResult.InstallRunning, "the install is running");
+        Check(f.Launcher.ChildStarted.WaitOne(5000), "the install child is running");
+        // the wizard is closed mid-run: production does nothing to the child
+        // (the worker is a background thread), so dwell through poll cycles
+        // while "closed" and prove the child is left entirely alone
+        Thread.Sleep(30);
+        Check(f.Child.KillCalled == false, "the closed wizard never kills the child");
+        // the child finishes on its own afterwards and its outcome is reported
+        File.AppendAllText(f.Site.LogFile, "[RESULT] SUCCESS rc=0\r\n");
+        f.Child.SignalExit(0);
+        Check(f.Progress.FinishedSignal.WaitOne(5000), "the child's own outcome is reported after the close");
+        Check(f.Progress.FinishedSuccess, "the child completed successfully on its own");
+        Check(f.Child.KillCalled == false, "the child was never killed");
+        Check(f.Launcher.Calls.Count == 1,
+            "no rollback/delete process is ever started in addition to the install");
+    }
+
+    // =====================================================================
     // runner
     // =====================================================================
 
     private static int Main(string[] args)
     {
+        // test-only mutex probe mode: a REAL second process for the
+        // cross-process single-instance evidence (production is untouched)
+        if (args != null && args.Length >= 2 && args[0] == "--mutex-probe")
+            return RunMutexProbe(args);
         if (args != null && args.Length > 0)
             return NetGuardSetup.RunValidateDestCli(args); // child CLI mode for RunCli()
 
@@ -1082,6 +1525,7 @@ internal static class SetupWizardTests
             "Wizard_UserPrecheckBlocksExistingAdminInstall",
             "Log_SanitizesSecretsAndEnvDumps",
             "Log_KeepsNormalInstallLines",
+            "Log_RedactsEntireLineOnSecretMarkers",
             "Log_SuccessNeedsExitCodeAndResultLine",
             "Launch_AdminBuildsElevatedSilentStart",
             "Launch_UserBuildsUserSilentStart",
@@ -1089,10 +1533,18 @@ internal static class SetupWizardTests
             "Launch_RunasRestartQuotesDestination",
             "Uac_ClassifiesCancelError",
             "Mutex_SingleInstanceGuardRoundTrip",
+            "Mutex_CrossProcessProbeExcludesSecondProcess",
             "LogTail_ReadsOnlyAppendedLines",
             "Plan_DecidesElevationAndBlocking",
             "Plan_GatesDestinationAfterPrecheck",
-            "Elevate_ReportsCurrentProcessState"
+            "Elevate_ReportsCurrentProcessState",
+            "Sequence_UnelevatedAdminRestartsOnceViaRunas",
+            "Sequence_ElevatedContinuationRunsOneSilentElevatedInstall",
+            "Sequence_AlreadyElevatedAdminRunsInstallDirectly",
+            "Sequence_UacCancelStartsNothingAndNeverFallsBack",
+            "Sequence_UserModePrechecksHklmBeforeSilentUserInstall",
+            "Sequence_RejectedPrecheckStartsZeroProcesses",
+            "Sequence_ClosingNeverKillsOrRollsBack"
         };
         Action[] bodies = new Action[]
         {
@@ -1141,6 +1593,7 @@ internal static class SetupWizardTests
             new Action(Wizard_UserPrecheckBlocksExistingAdminInstall),
             new Action(Log_SanitizesSecretsAndEnvDumps),
             new Action(Log_KeepsNormalInstallLines),
+            new Action(Log_RedactsEntireLineOnSecretMarkers),
             new Action(Log_SuccessNeedsExitCodeAndResultLine),
             new Action(Launch_AdminBuildsElevatedSilentStart),
             new Action(Launch_UserBuildsUserSilentStart),
@@ -1148,10 +1601,18 @@ internal static class SetupWizardTests
             new Action(Launch_RunasRestartQuotesDestination),
             new Action(Uac_ClassifiesCancelError),
             new Action(Mutex_SingleInstanceGuardRoundTrip),
+            new Action(Mutex_CrossProcessProbeExcludesSecondProcess),
             new Action(LogTail_ReadsOnlyAppendedLines),
             new Action(Plan_DecidesElevationAndBlocking),
             new Action(Plan_GatesDestinationAfterPrecheck),
-            new Action(Elevate_ReportsCurrentProcessState)
+            new Action(Elevate_ReportsCurrentProcessState),
+            new Action(Sequence_UnelevatedAdminRestartsOnceViaRunas),
+            new Action(Sequence_ElevatedContinuationRunsOneSilentElevatedInstall),
+            new Action(Sequence_AlreadyElevatedAdminRunsInstallDirectly),
+            new Action(Sequence_UacCancelStartsNothingAndNeverFallsBack),
+            new Action(Sequence_UserModePrechecksHklmBeforeSilentUserInstall),
+            new Action(Sequence_RejectedPrecheckStartsZeroProcesses),
+            new Action(Sequence_ClosingNeverKillsOrRollsBack)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 
