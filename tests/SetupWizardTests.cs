@@ -68,8 +68,8 @@
 // the caret limitation of a direct /dest, the missing-exe rejection and the
 // not_run boundary, and must drop the stale "v3.0 no setup" claims while
 // keeping the install.cmd /silent and UNC instructions. build_all.bat is
-// ANSI/GBK and is read with the system default ANSI codepage (every asserted
-// line is pure ASCII so it round-trips under any codepage); the manual is
+// ANSI/GBK and is read explicitly as GBK so its Chinese artifact-count
+// comment is checked without machine-codepage dependence; the manual is
 // UTF-8. These are text contracts on the checked-in sources only - no
 // build, install, real UI or UAC runs here.
 //
@@ -1504,13 +1504,12 @@ internal static class SetupWizardTests
         return Path.Combine(dir, name);
     }
 
-    // build_all.bat is ANSI/GBK: read it with the system default ANSI
-    // codepage exactly as the machine sees the file. Every line the
-    // contract below asserts on is pure ASCII, so it round-trips under any
-    // ANSI codepage.
+    // build_all.bat is ANSI/GBK: decode it explicitly so the Chinese
+    // artifact-count comment is tested without depending on the machine
+    // codepage. The file remains byte-preserving GBK with LF-only endings.
     private static string ReadBuildScript()
     {
-        return File.ReadAllText(RepoPath("build_all.bat"), Encoding.Default);
+        return File.ReadAllText(RepoPath("build_all.bat"), Encoding.GetEncoding(936));
     }
 
     // 使用手册.md is UTF-8 without BOM.
@@ -1530,7 +1529,7 @@ internal static class SetupWizardTests
         return haystack.IndexOf(needle, StringComparison.Ordinal) >= 0;
     }
 
-    private static string ReadmeSection(string readme, string startHeading, string endHeading)
+    private static string DocumentSection(string readme, string startHeading, string endHeading)
     {
         int start = readme.IndexOf(startHeading, StringComparison.Ordinal);
         Check(start >= 0, "README section heading must exist: " + startHeading);
@@ -1654,6 +1653,49 @@ internal static class SetupWizardTests
             "before the server hash");
     }
 
+    private static void Build_ArtifactCommentCountsFourClientExes()
+    {
+        string build = ReadBuildScript();
+        Check(HasText(build, "::   4 个客户端 exe 必须大于 4KB"),
+            "the Step 6 FIX BLD-05 comment must count all four client executables");
+        Check(!HasText(build, "::   3 个客户端 exe"),
+            "the stale three-client-exe artifact comment must be gone");
+    }
+
+    private static void Manual_DocumentsCurrentVersion()
+    {
+        string manual = ReadManual();
+        Check(HasText(manual, "> 版本 v3.3 ｜"),
+            "the manual header must identify the current v3.3 visual-installer delivery");
+        Check(!HasText(manual, "> 版本 v3.0 ｜"),
+            "the stale v3.0 manual header must be gone");
+    }
+
+    private static void Manual_OverviewCountsResidentExesAndSetupWizard()
+    {
+        string manual = ReadManual();
+        string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
+        Check(HasText(overview, "3 个常驻 exe + `NetGuardSetup.exe` 安装向导"),
+            "the component overview must distinguish three resident exes from the setup wizard");
+        Check(!HasText(overview, "`release/client/` 3 个 exe"),
+            "the overview must no longer describe the whole client delivery as only three exes");
+    }
+
+    private static void Manual_InstallLocationScopesCommandLineDefault()
+    {
+        string manual = ReadManual();
+        string installLocation = DocumentSection(manual,
+            "## 十五、安装位置与截图目录", "## 十六、可视化安装器与单文件安装包历史");
+        Check(HasText(installLocation, "只有 `install.cmd` 未显式指定目的地时"),
+            "manual section 15 must limit D-drive probing to install.cmd without an explicit destination");
+        Check(HasText(installLocation, "GUI 默认目录见 8.1.1") &&
+            HasText(installLocation, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`") &&
+            HasText(installLocation, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
+            "manual section 15 must cross-reference the actual GUI defaults in section 8.1.1");
+        Check(!HasText(installLocation, "管理员模式程序目录仍默认 D 盘优先"),
+            "manual section 15 must not present D-drive priority as an unqualified current default");
+    }
+
     private static void Manual_DocumentsVisualSetupWizard()
     {
         string manual = ReadManual();
@@ -1723,13 +1765,13 @@ internal static class SetupWizardTests
     private static void Readme_DocumentsDeliveryAndManifest()
     {
         string readme = ReadReadme();
-        string quickStart = ReadmeSection(readme,
+        string quickStart = DocumentSection(readme,
             "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
         Check(HasText(quickStart, "NetGuardSetup.exe"),
             "README quick start must list NetGuardSetup.exe in the client delivery");
         Check(HasText(quickStart, "双击 `NetGuardSetup.exe`") && HasText(quickStart, "推荐"),
             "README quick start must recommend double-clicking the visual setup wizard");
-        string clientInventory = ReadmeSection(readme,
+        string clientInventory = DocumentSection(readme,
             "### 客户端 (release/client/)", "### 服务端 (release/server/)");
         Check(HasText(clientInventory, "4 个 exe + 4 个 config"),
             "README client inventory must state 4 exe + 4 config");
@@ -1764,6 +1806,35 @@ internal static class SetupWizardTests
             "the stale 3 exe + 3 config delivery count must be gone");
         Check(!HasText(readme, "v3.0 已移除 build_setup.bat/Setup.exe。"),
             "the stale v3.0-removed note must be updated for the v3.3 wizard");
+    }
+
+    private static void Readme_QuickStartDocumentsDualExitCodes()
+    {
+        string readme = ReadReadme();
+        string quickStart = DocumentSection(readme,
+            "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
+        Check(HasText(quickStart,
+            "`11`=文件部署失败或安装目录被拒（双义见《使用手册》8.1.1）"),
+            "README quick start must preserve both the historical and validation meanings of exit 11");
+        Check(HasText(quickStart,
+            "`12`=服务注册失败或目的地无法安全校验（双义见《使用手册》8.1.1）"),
+            "README quick start must preserve both the historical and validation meanings of exit 12");
+        Check(!HasText(quickStart, "`11`=文件部署失败 `12`=服务注册失败"),
+            "README quick start must not reduce exit codes 11 and 12 to their historical meanings");
+    }
+
+    private static void Readme_InstallLocationScopesCommandLineDefault()
+    {
+        string readme = ReadReadme();
+        string installLocation = DocumentSection(readme, "### 15.1 安装位置", "### 15.2 数据目录");
+        Check(HasText(installLocation, "只有 `install.cmd` 未显式指定目的地时"),
+            "README section 15.1 must limit D-drive probing to install.cmd without an explicit destination");
+        Check(HasText(installLocation, "《使用手册》8.1.1") &&
+            HasText(installLocation, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`") &&
+            HasText(installLocation, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
+            "README section 15.1 must cross-reference the actual GUI defaults in manual section 8.1.1");
+        Check(!HasText(installLocation, "- 管理员模式默认优先安装到 `D:\\NetGuardWatermark`"),
+            "README section 15.1 must not present D-drive priority as an unqualified admin default");
     }
 
     // =====================================================================
@@ -1850,10 +1921,16 @@ internal static class SetupWizardTests
             "Build_SetupCompilePositionAndNumbering",
             "Build_SetupConfigAndArtifactChecks",
             "Build_SetupManifestHashesVisualSetup",
+            "Build_ArtifactCommentCountsFourClientExes",
+            "Manual_DocumentsCurrentVersion",
+            "Manual_OverviewCountsResidentExesAndSetupWizard",
+            "Manual_InstallLocationScopesCommandLineDefault",
             "Manual_DocumentsVisualSetupWizard",
             "Manual_DocumentsExitCodeAndLimits",
             "Manual_RemovesStaleNoSetupClaims",
-            "Readme_DocumentsDeliveryAndManifest"
+            "Readme_DocumentsDeliveryAndManifest",
+            "Readme_QuickStartDocumentsDualExitCodes",
+            "Readme_InstallLocationScopesCommandLineDefault"
         };
         Action[] bodies = new Action[]
         {
@@ -1926,10 +2003,16 @@ internal static class SetupWizardTests
             new Action(Build_SetupCompilePositionAndNumbering),
             new Action(Build_SetupConfigAndArtifactChecks),
             new Action(Build_SetupManifestHashesVisualSetup),
+            new Action(Build_ArtifactCommentCountsFourClientExes),
+            new Action(Manual_DocumentsCurrentVersion),
+            new Action(Manual_OverviewCountsResidentExesAndSetupWizard),
+            new Action(Manual_InstallLocationScopesCommandLineDefault),
             new Action(Manual_DocumentsVisualSetupWizard),
             new Action(Manual_DocumentsExitCodeAndLimits),
             new Action(Manual_RemovesStaleNoSetupClaims),
-            new Action(Readme_DocumentsDeliveryAndManifest)
+            new Action(Readme_DocumentsDeliveryAndManifest),
+            new Action(Readme_QuickStartDocumentsDualExitCodes),
+            new Action(Readme_InstallLocationScopesCommandLineDefault)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 

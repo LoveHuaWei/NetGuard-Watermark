@@ -118,7 +118,7 @@ install.cmd /silent
 - **零提示、零停顿**，全程输出写日志 `%TEMP%\NetGuard_install.log`。
 - **可从网络共享 UNC 直接运行**（脚本用 pushd 处理，不需要先映射盘符）。
 - 以 **管理员或 SYSTEM** 运行（推送工具通常就是 SYSTEM）；非管理员会直接返回退出码 10，不会弹 UAC。
-- 退出码：`0`=成功 `10`=非管理员 `11`=文件部署失败 `12`=服务注册失败。
+- 退出码：`0`=成功 `10`=非管理员 `11`=文件部署失败或安装目录被拒（双义见《使用手册》8.1.1） `12`=服务注册失败或目的地无法安全校验（双义见《使用手册》8.1.1）。
 - **后台检测规则（SCCM 用）**：注册表 `HKLM\SOFTWARE\NetGuard` 下 `Installed=1`、`Version`、`InstallPath`、`ServiceName`。
 
 **静默卸载**（后台批量移除，需提供卸载密码）：
@@ -431,8 +431,9 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 > **v3.1 现行**：截图暂存在**当前用户** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，机器保管库固定在 `%ALLUSERSPROFILE%\NetGuard\Vault`，不再使用 `<安装目录>\data\screens` 与 `<安装目录>\data\Vault`（历史段保留在下，仅作背景）。
 
 ### 15.1 安装位置
-- 管理员模式默认优先安装到 `D:\NetGuardWatermark`（D 不可写时依次尝试 E:/F:/G:/H:/I:/J:，都不可写才回退 `%ALLUSERSPROFILE%\NetGuardWatermark`）。
-- 用户模式默认 `%LOCALAPPDATA%\NetGuardWatermark`，**不再探测数据盘**。
+- 只有 `install.cmd` 未显式指定目的地时，管理员模式才默认优先安装到 `D:\NetGuardWatermark`（D 不可写时依次尝试 E:/F:/G:/H:/I:/J:，都不可写才回退 `%ALLUSERSPROFILE%\NetGuardWatermark`）；GUI 显式传入 `NG_INSTALL_DEST` 后不会执行 D 盘探测。
+- `install.cmd` 用户模式默认 `%LOCALAPPDATA%\NetGuardWatermark`，**不再探测数据盘**。
+- `NetGuardSetup.exe` 的 GUI 默认目录见《使用手册》8.1.1：管理员默认 `%ALLUSERSPROFILE%\NetGuardWatermark`，用户默认 `%LOCALAPPDATA%\NetGuardWatermark`。
 - 可用参数指定：`install.cmd /dest:D:\NetGuardWatermark`（必须是盘符绝对路径）。
 - 安装目录主 ACL 为"用户只读"，普通用户不能替换 exe；`audit` 仍允许当前用户写入；管理员安装会在服务启动前创建并加固机器保管库（断继承，仅 SYSTEM+Administrators 完全控制），且不预写任何用户暂存目录（暂存由 Guard 运行时创建）。
 
