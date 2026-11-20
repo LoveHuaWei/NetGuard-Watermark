@@ -107,8 +107,9 @@ unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本�
 
 **方式 A：交互安装（单机 / 小批量）**
 1. 将 `release/client/` 整个文件夹分发到员工机。
-2. 员工双击 **`install.cmd`** → UAC 点"是" → 完成。
-3. 屏幕立即显示水印；重启后自动生效。
+2. 推荐**双击 `NetGuardSetup.exe`**，在向导中选择安装模式与安装目录；管理员模式确认一次 UAC 提权。
+3. 也可**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
+4. 屏幕立即显示水印；重启后自动生效。
 
 **方式 B：后台静默推送（SCCM / 域启动脚本 / 管理软件，推荐大规模）**
 ```
@@ -352,6 +353,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ## 十、文件清单
 
 ### 客户端 (release/client/)
+客户端交付包含 **4 个 exe + 4 个 config**，以及下表脚本与版本文件：
 | 文件 | 说明 |
 |------|------|
 | WatermarkOverlay.exe | 全屏透明水印窗口 |
@@ -360,6 +362,8 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 | WatermarkGuard.exe.config | 运行时配置 |
 | WatermarkService.exe | SYSTEM 服务（开机自启 + 巡检拉活） |
 | WatermarkService.exe.config | 运行时配置 |
+| NetGuardSetup.exe | 可视化安装向导；同时作为 install.cmd /dest 的共享目录校验器 |
+| NetGuardSetup.exe.config | 运行时配置（.NET 2.0/4.0 双声明） |
 | _version.cmd | 构建期生成的版本号（NG_VERSION）与卸载密码哈希（NG_UNINSTALL_HASH），install/uninstall 运行时读取 |
 | install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动） |
 | uninstall.cmd | 管理员卸载（需输入卸载密码） |

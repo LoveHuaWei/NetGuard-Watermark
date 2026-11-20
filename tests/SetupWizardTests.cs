@@ -1530,6 +1530,15 @@ internal static class SetupWizardTests
         return haystack.IndexOf(needle, StringComparison.Ordinal) >= 0;
     }
 
+    private static string ReadmeSection(string readme, string startHeading, string endHeading)
+    {
+        int start = readme.IndexOf(startHeading, StringComparison.Ordinal);
+        Check(start >= 0, "README section heading must exist: " + startHeading);
+        int end = readme.IndexOf(endHeading, start + startHeading.Length, StringComparison.Ordinal);
+        Check(end > start, "README section must end at: " + endHeading);
+        return readme.Substring(start, end - start);
+    }
+
     private static void Build_SetupCompileLineContract()
     {
         string build = ReadBuildScript();
@@ -1699,6 +1708,20 @@ internal static class SetupWizardTests
     private static void Readme_DocumentsDeliveryAndManifest()
     {
         string readme = ReadReadme();
+        string quickStart = ReadmeSection(readme,
+            "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
+        Check(HasText(quickStart, "NetGuardSetup.exe"),
+            "README quick start must list NetGuardSetup.exe in the client delivery");
+        Check(HasText(quickStart, "双击 `NetGuardSetup.exe`") && HasText(quickStart, "推荐"),
+            "README quick start must recommend double-clicking the visual setup wizard");
+        string clientInventory = ReadmeSection(readme,
+            "### 客户端 (release/client/)", "### 服务端 (release/server/)");
+        Check(HasText(clientInventory, "4 个 exe + 4 个 config"),
+            "README client inventory must state 4 exe + 4 config");
+        Check(HasText(clientInventory, "NetGuardSetup.exe"),
+            "README client inventory must list NetGuardSetup.exe");
+        Check(HasText(clientInventory, "NetGuardSetup.exe.config"),
+            "README client inventory must list NetGuardSetup.exe.config");
         Check(HasText(readme, "4 个 exe + 4 个 config"),
             "README delivery section must state release/client contains 4 exe + 4 config " +
             "including NetGuardSetup.exe");
