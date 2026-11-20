@@ -73,6 +73,15 @@
 // UTF-8. These are text contracts on the checked-in sources only - no
 // build, install, real UI or UAC runs here.
 //
+// Task 4 fix 1 manifest contract: Step 7 must also hash the visual installer
+// (the :NG_SHA256 call for release\client\NetGuardSetup.exe captured in
+// NG_SHA_SETUP, the missing-hash abort guard, its VERSION.txt manifest line,
+// and the final echo counting 7 SHA256 entries), and README.md's delivery
+// section must state 4 exe + 4 config, the double-click NetGuardSetup.exe
+// wizard, that NetGuardSetup.exe must NOT be deleted because /dest installs
+// depend on it (exit 11), and that VERSION.txt now carries 7 SHA256 entries
+// shipping must verify. README.md is UTF-8 and is read as UTF-8.
+//
 // Compiled by tests/run_setup_tests.cmd with the real product source
 // (SetupWizard.cs) into one .NET 3.5 / C# 3 test exe - no Task/async/await,
 // no LINQ, no post-3.5 APIs. The test exe re-invokes ITSELF with
@@ -1510,6 +1519,12 @@ internal static class SetupWizardTests
         return File.ReadAllText(RepoPath("使用手册.md"), Encoding.UTF8);
     }
 
+    // README.md is UTF-8 without BOM.
+    private static string ReadReadme()
+    {
+        return File.ReadAllText(RepoPath("README.md"), Encoding.UTF8);
+    }
+
     private static bool HasText(string haystack, string needle)
     {
         return haystack.IndexOf(needle, StringComparison.Ordinal) >= 0;
@@ -1605,6 +1620,31 @@ internal static class SetupWizardTests
             "(install.cmd requires it beside the scripts)");
     }
 
+    private static void Build_SetupManifestHashesVisualSetup()
+    {
+        string build = ReadBuildScript();
+        Check(HasText(build, "call :NG_SHA256 \"release\\client\\NetGuardSetup.exe\""),
+            "Step 7 must hash release\\client\\NetGuardSetup.exe for the VERSION.txt manifest");
+        Check(HasText(build, "set \"NG_SHA_SETUP=!NG_HASH!\""),
+            "the NetGuardSetup.exe hash must be captured in NG_SHA_SETUP");
+        Check(HasText(build,
+            "if not defined NG_SHA_SETUP set \"NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]\""),
+            "a missing NetGuardSetup.exe hash must abort the manifest like every other artifact");
+        Check(HasText(build,
+            ">> \"release\\VERSION.txt\" echo !NG_SHA_SETUP!  release\\client\\NetGuardSetup.exe"),
+            "VERSION.txt must list the NetGuardSetup.exe SHA256 manifest line");
+        Check(HasText(build, ", 7 SHA256 entries]"),
+            "the final manifest echo must count 7 SHA256 entries");
+        Check(!HasText(build, ", 6 SHA256 entries]"),
+            "the stale 6 SHA256 entry count must be gone");
+        int svc = build.IndexOf("call :NG_SHA256 \"release\\client\\!NG_SERVICE!\"", StringComparison.Ordinal);
+        int setup = build.IndexOf("call :NG_SHA256 \"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
+        int server = build.IndexOf("call :NG_SHA256 \"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
+        Check(svc >= 0 && setup >= 0 && server >= 0 && svc < setup && setup < server,
+            "the NetGuardSetup.exe hash call must sit after the client service hash and " +
+            "before the server hash");
+    }
+
     private static void Manual_DocumentsVisualSetupWizard()
     {
         string manual = ReadManual();
@@ -1654,6 +1694,38 @@ internal static class SetupWizardTests
             "the stale section title must be updated for the new visual installer");
         Check(HasText(manual, "install.cmd /silent"), "the silent install instructions must stay");
         Check(HasText(manual, "UNC"), "the UNC run instructions must stay");
+    }
+
+    private static void Readme_DocumentsDeliveryAndManifest()
+    {
+        string readme = ReadReadme();
+        Check(HasText(readme, "4 个 exe + 4 个 config"),
+            "README delivery section must state release/client contains 4 exe + 4 config " +
+            "including NetGuardSetup.exe");
+        Check(HasText(readme, "NetGuardSetup.exe"),
+            "README must document the NetGuardSetup.exe visual installer");
+        Check(HasText(readme, "可视化安装向导"),
+            "README must document the visual setup wizard");
+        Check(HasText(readme, "双击 `NetGuardSetup.exe`"),
+            "README must recommend double-clicking NetGuardSetup.exe as the interactive path");
+        Check(HasText(readme, "右键"),
+            "README must keep the right-click admin install.cmd script path");
+        Check(HasText(readme, "install.cmd /silent"),
+            "README must keep the silent install path");
+        Check(HasText(readme, "不要删除 `NetGuardSetup.exe`"),
+            "README must say NetGuardSetup.exe must not be deleted (shared destination validator)");
+        Check(HasText(readme, "/dest"),
+            "README must tie /dest installs to NetGuardSetup.exe");
+        Check(HasText(readme, "退出码 `11`"),
+            "README must state deleting NetGuardSetup.exe disables /dest installs (exit 11)");
+        Check(HasText(readme, "7 个 SHA256"),
+            "README must state VERSION.txt now carries 7 SHA256 entries");
+        Check(HasText(readme, "尤其是 `NetGuardSetup.exe`"),
+            "README must tell shipping to verify the NetGuardSetup.exe hash");
+        Check(!HasText(readme, "3 个 exe + 3 个 config"),
+            "the stale 3 exe + 3 config delivery count must be gone");
+        Check(!HasText(readme, "v3.0 已移除 build_setup.bat/Setup.exe。"),
+            "the stale v3.0-removed note must be updated for the v3.3 wizard");
     }
 
     // =====================================================================
@@ -1739,9 +1811,11 @@ internal static class SetupWizardTests
             "Build_SetupCompileLineContract",
             "Build_SetupCompilePositionAndNumbering",
             "Build_SetupConfigAndArtifactChecks",
+            "Build_SetupManifestHashesVisualSetup",
             "Manual_DocumentsVisualSetupWizard",
             "Manual_DocumentsExitCodeAndLimits",
-            "Manual_RemovesStaleNoSetupClaims"
+            "Manual_RemovesStaleNoSetupClaims",
+            "Readme_DocumentsDeliveryAndManifest"
         };
         Action[] bodies = new Action[]
         {
@@ -1813,9 +1887,11 @@ internal static class SetupWizardTests
             new Action(Build_SetupCompileLineContract),
             new Action(Build_SetupCompilePositionAndNumbering),
             new Action(Build_SetupConfigAndArtifactChecks),
+            new Action(Build_SetupManifestHashesVisualSetup),
             new Action(Manual_DocumentsVisualSetupWizard),
             new Action(Manual_DocumentsExitCodeAndLimits),
-            new Action(Manual_RemovesStaleNoSetupClaims)
+            new Action(Manual_RemovesStaleNoSetupClaims),
+            new Action(Readme_DocumentsDeliveryAndManifest)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 

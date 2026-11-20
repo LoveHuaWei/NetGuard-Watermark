@@ -317,7 +317,7 @@ echo del /f /q "release\server\*.bak" >nul 2>&1
 echo.
 :: ── 3. 编译 5 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
-::   误读, 水印里的中文文本会整体乱码。四条编译命令全部带上。
+::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
 echo [*] [1/5] Compiling WatermarkOverlay.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
@@ -551,7 +551,7 @@ if "!NG_VFAIL!"=="1" (
 echo.
 
 :: ------------------------------------------------------------------
-:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 4 个 SHA256]
+:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 7 个 SHA256]
 ::   SHA256 优先 certutil [Win7+], 失败回退 PowerShell Get-FileHash; 都失败则报错退出.
 ::   清单为纯 ASCII, 无 BOM, 明确写出 DO NOT SHIP if any hash missing.
 :: ------------------------------------------------------------------
@@ -574,6 +574,8 @@ call :NG_SHA256 "release\client\!NG_GUARD!"
 set "NG_SHA_GRD=!NG_HASH!"
 call :NG_SHA256 "release\client\!NG_SERVICE!"
 set "NG_SHA_SVC=!NG_HASH!"
+call :NG_SHA256 "release\client\NetGuardSetup.exe"
+set "NG_SHA_SETUP=!NG_HASH!"
 call :NG_SHA256 "release\server\WatermarkServer.exe"
 set "NG_SHA_SRV=!NG_HASH!"
 call :NG_SHA256 "release\server\start_server.sh"
@@ -584,6 +586,7 @@ set "NG_SHA_MISS="
 if not defined NG_SHA_OVL set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_OVERLAY!]"
 if not defined NG_SHA_GRD set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_GUARD!]"
 if not defined NG_SHA_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_SERVICE!]"
+if not defined NG_SHA_SETUP set "NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]"
 if not defined NG_SHA_SRV set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkServer.exe]"
 if not defined NG_SHA_LINUX_SH set "NG_SHA_MISS=!NG_SHA_MISS! [start_server.sh]"
 if not defined NG_SHA_LINUX_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [netguard-server.service]"
@@ -611,6 +614,7 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo !NG_SHA_OVL!  release\client\!NG_OVERLAY!
 >> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\!NG_GUARD!
 >> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\!NG_SERVICE!
+>> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
 >> "release\VERSION.txt" echo !NG_SHA_LINUX_SH!  release\server\start_server.sh
 >> "release\VERSION.txt" echo !NG_SHA_LINUX_SVC!  release\server\netguard-server.service
@@ -624,7 +628,7 @@ if not exist "release\VERSION.txt" (
     pause
     exit /b 1
 )
-echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 6 SHA256 entries]
+echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 7 SHA256 entries]
 echo.
 echo ======================================================================
 echo [OK] All components compiled successfully!

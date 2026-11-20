@@ -458,15 +458,17 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **分发方式（v3.0 现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本）。单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`）已随 v3.0 移除。
-  - 交互安装：把整个文件夹拷到终端后，**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
+- **分发方式（v3.3 现行）**：直接分发 `release/client/` 文件夹（4 个 exe + 4 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本，其中含可视化安装器 `NetGuardSetup.exe`）。v3.0 移除的是 v2.28 旧单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`），该单文件打包方式不再恢复；v3.3 恢复的是 `NetGuardSetup.exe` 可视化安装向导，交付仍是整文件夹分发，不回到单文件。
+  - 交互安装（v3.3 推荐）：把整个文件夹拷到终端后，员工**双击 `NetGuardSetup.exe`**，在向导里选择安装模式与安装目录，确认一次 UAC 提权即完成。
+  - 脚本安装：仍是**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
   - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
+  - **不要删除 `NetGuardSetup.exe`**：它是共享目录校验器，`install.cmd /dest:` 自定义目录安装依赖它；删掉它后所有 `/dest` 安装一律拒绝（退出码 `11`），默认目录安装不受影响。
   - 安装完成后不需要任何常驻快捷方式/托盘程序：水印由 SYSTEM 服务按登录会话拉起，用户只需使用电脑。
   - 修复/升级：用新包的 `install.cmd` 在终端重新安装即可原地升级，保留 `<安装目录>\data` 截图证据。
   - 卸载仍需进入安装目录运行 `uninstall.cmd`（需卸载密码）。
 - **服务端日志**：每天一个 `logs\server_yyyyMMdd.log`，不再按单日 200MB 滚动，保留 90 天；启动时只清理 90 天前日志。控制台「运行日志」页签支持级别/类别/日期/关键字 + **重点操作** 筛选（`scope=ops`）。
 - **审计历史查询**：`GET /api/audit/events` 在带 `date`/`device`/`type`/`q`/`offset` 时从审计 `watermark_audit_yyyyMMdd.jsonl` 服务端过滤+分页（`stats.total/returned/hasMore`），不再受 20k 内存环限制；控制台审计页增加“历史日期、终端名、上一页/下一页”。截图存证查询用 `GET /api/shots?date=...&device=...&q=...&offset=...`（只返回 shot_archived 元数据，图像仍在终端保管库，按 shotId 取证）。
-- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。（交付方案自 v2.29 起为直接分发 `release/client/` 文件夹；v3.0 已移除 build_setup.bat/Setup.exe。）
+- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 现包含 **7 个 SHA256** 条目（3 个客户端 exe + `NetGuardSetup.exe` + 3 个服务端文件），交付前必须逐条核对哈希，**尤其是 `NetGuardSetup.exe`**，缺任何一条哈希即不得交付。（交付方案自 v2.29 起为直接分发 `release/client/` 文件夹；v3.0 移除的旧单文件打包 build_setup.bat/Setup.exe 不再恢复，v3.3 以 `NetGuardSetup.exe` 可视化安装向导取代。）
 
 ## 十七、v2.29：银河麒麟 V10 服务端、日志/数据独立目录、截图存储 ACL 自愈
 
