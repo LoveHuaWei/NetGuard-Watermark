@@ -315,10 +315,10 @@ if "!NG_ADMINS_BEFORE!"=="1" if not exist "release\server\admins.json" (
 echo del /f /q "release\server\*.bak" >nul 2>&1
      - [OK] test data cleaned, login data preserved
 echo.
-:: ── 3. 编译 4 个组件 ──
+:: ── 3. 编译 5 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。四条编译命令全部带上。
-echo [*] [1/4] Compiling WatermarkOverlay.exe...
+echo [*] [1/5] Compiling WatermarkOverlay.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -341,7 +341,7 @@ if !errorlevel! neq 0 (
 >> "release\client\!NG_OVERLAY!.config" echo ^</configuration^>
 echo      - [OK] release\client\WatermarkOverlay.exe
 
-echo [*] [2/4] Compiling WatermarkGuard.exe...
+echo [*] [2/5] Compiling WatermarkGuard.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_GUARD!" WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -362,7 +362,7 @@ if !errorlevel! neq 0 (
 >> "release\client\!NG_GUARD!.config" echo ^</configuration^>
 echo      - [OK] release\client\WatermarkGuard.exe
 
-echo [*] [3/4] Compiling WatermarkService.exe...
+echo [*] [3/5] Compiling WatermarkService.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -383,7 +383,34 @@ if !errorlevel! neq 0 (
 >> "release\client\!NG_SERVICE!.config" echo ^</configuration^>
 echo      - [OK] release\client\WatermarkService.exe
 
-echo [*] [4/4] Compiling WatermarkServer.exe...
+echo [*] [4/5] Compiling NetGuardSetup.exe...
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu /main:NetGuard.Setup.NetGuardSetup /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"release\client\NetGuardSetup.exe" SetupWizard.cs
+if !errorlevel! neq 0 (
+    color 0C
+    echo [ERROR] NetGuardSetup.exe compilation failed!
+    echo.
+    pause
+    exit /b 1
+)
+rem v3.3 visual setup wizard: AnyCPU is required - on x64 the elevated
+rem process must read the native HKLM view and launch System32 cmd.exe
+rem exactly like the interactive install.cmd; an x86 build would split
+rem InstallMode across Wow6432Node and allow a user-mode overlay on an
+rem admin install. install.cmd calls it with --validate-dest and requires
+rem it beside the scripts; deleting it disables every /dest install.
+> "release\client\NetGuardSetup.exe.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>> "release\client\NetGuardSetup.exe.config" echo ^<configuration^>
+>> "release\client\NetGuardSetup.exe.config" echo   ^<startup^>
+>> "release\client\NetGuardSetup.exe.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
+>> "release\client\NetGuardSetup.exe.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
+>> "release\client\NetGuardSetup.exe.config" echo   ^</startup^>
+>> "release\client\NetGuardSetup.exe.config" echo   ^<runtime^>
+>> "release\client\NetGuardSetup.exe.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
+>> "release\client\NetGuardSetup.exe.config" echo   ^</runtime^>
+>> "release\client\NetGuardSetup.exe.config" echo ^</configuration^>
+echo      - [OK] release\client\NetGuardSetup.exe
+
+echo [*] [5/5] Compiling WatermarkServer.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:anycpu /r:System.dll /r:System.Core.dll /out:"release\server\WatermarkServer.exe" WatermarkServer.cs WatchV1Protocol.cs WatermarkServer.WatchV1Store.cs WatermarkServer.PolicyV1.cs WatermarkServer.WatchV1Registry.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -487,7 +514,7 @@ echo ======================================================================
 echo  [Step 6] Verify compiled artifacts
 echo ======================================================================
 set "NG_VFAIL=0"
-for %%F in ("release\client\!NG_OVERLAY!" "release\client\!NG_GUARD!" "release\client\!NG_SERVICE!") do (
+for %%F in ("release\client\!NG_OVERLAY!" "release\client\!NG_GUARD!" "release\client\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
     set "NG_SZ=%%~zF"
     if "!NG_SZ!"=="" set "NG_SZ=0"
     if !NG_SZ! LEQ 4096 (
@@ -604,8 +631,8 @@ echo [OK] All components compiled successfully!
 echo.
 echo WHAT TO DO NEXT:
 echo   1. Give employees the WHOLE release\client folder:
-echo        install.cmd + uninstall.cmd + diagnose.cmd + export_shots.cmd + 3 exe + 3 config
-echo      They double-click install.cmd, click "Yes" once, done.
+echo        install.cmd + uninstall.cmd + diagnose.cmd + export_shots.cmd + NetGuardSetup.exe + 3 exe + 4 config
+echo      They double-click NetGuardSetup.exe (visual setup) or install.cmd, click "Yes" once, done.
 echo   2. Start policy server : Run as Admin release\server\start_server.cmd
 echo      Ubuntu 22.04 : use release\server\start_server.sh and netguard-server.service
 echo   3. Web console         : http://127.0.0.1:8888 (admin login required)

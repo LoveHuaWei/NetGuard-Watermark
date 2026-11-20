@@ -55,6 +55,24 @@
 // never probe a real directory. Real XP/Win7, UAC and full install/migration
 // behavior is not_run - this bundle covers the shared core only.
 //
+// Task 4 build/docs contract: build_all.bat must compile the visual setup
+// wizard NetGuardSetup.exe into release\client with /platform:anycpu (on x64
+// the elevated process must read the native HKLM view and launch System32
+// cmd.exe exactly like the interactive install.cmd; an x86 build would split
+// InstallMode across Wow6432Node), /main:NetGuard.Setup.NetGuardSetup,
+// /target:winexe and the dual-runtime same-name .config, and the artifact
+// verification must include it because install.cmd requires it beside the
+// scripts. The manual must document the visual installer, directory
+// selection, unchanged evidence paths, single UAC, existing-admin block,
+// shared validation, metacharacter limits, the dual exit-code 11/12 meanings,
+// the caret limitation of a direct /dest, the missing-exe rejection and the
+// not_run boundary, and must drop the stale "v3.0 no setup" claims while
+// keeping the install.cmd /silent and UNC instructions. build_all.bat is
+// ANSI/GBK and is read with the system default ANSI codepage (every asserted
+// line is pure ASCII so it round-trips under any codepage); the manual is
+// UTF-8. These are text contracts on the checked-in sources only - no
+// build, install, real UI or UAC runs here.
+//
 // Compiled by tests/run_setup_tests.cmd with the real product source
 // (SetupWizard.cs) into one .NET 3.5 / C# 3 test exe - no Task/async/await,
 // no LINQ, no post-3.5 APIs. The test exe re-invokes ITSELF with
@@ -1466,6 +1484,179 @@ internal static class SetupWizardTests
     }
 
     // =====================================================================
+    // Task 4 build/docs contract helpers and tests
+    // =====================================================================
+
+    // The test exe lives at <repo>\tests\bin, so the repo root is ..\...
+    private static string RepoPath(string name)
+    {
+        string dir = Path.GetFullPath(Path.Combine(
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."), ".."));
+        return Path.Combine(dir, name);
+    }
+
+    // build_all.bat is ANSI/GBK: read it with the system default ANSI
+    // codepage exactly as the machine sees the file. Every line the
+    // contract below asserts on is pure ASCII, so it round-trips under any
+    // ANSI codepage.
+    private static string ReadBuildScript()
+    {
+        return File.ReadAllText(RepoPath("build_all.bat"), Encoding.Default);
+    }
+
+    // 使用手册.md is UTF-8 without BOM.
+    private static string ReadManual()
+    {
+        return File.ReadAllText(RepoPath("使用手册.md"), Encoding.UTF8);
+    }
+
+    private static bool HasText(string haystack, string needle)
+    {
+        return haystack.IndexOf(needle, StringComparison.Ordinal) >= 0;
+    }
+
+    private static void Build_SetupCompileLineContract()
+    {
+        string build = ReadBuildScript();
+        string[] lines = build.Split('\n');
+        List<string> setupLines = new List<string>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string t = lines[i].Trim();
+            if (HasText(t, "/out:") && HasText(t, "NetGuardSetup.exe"))
+                setupLines.Add(t);
+        }
+        Check(setupLines.Count == 1,
+            "build_all.bat must contain exactly one NetGuardSetup.exe compile line, found " +
+            setupLines.Count);
+        string line = setupLines[0];
+        Check(HasText(line, "/platform:anycpu"),
+            "NetGuardSetup.exe must compile /platform:anycpu so the x64 process reads the native " +
+            "HKLM view and runs System32 cmd.exe, got: " + line);
+        Check(!HasText(line, "/platform:x86"),
+            "NetGuardSetup.exe must NOT be x86 (a Wow6432Node HKLM view would split InstallMode " +
+            "and allow a user-mode overlay on an admin install), got: " + line);
+        Check(HasText(line, "/main:NetGuard.Setup.NetGuardSetup"),
+            "NetGuardSetup.exe entry point must be /main:NetGuard.Setup.NetGuardSetup, got: " + line);
+        Check(HasText(line, "/target:winexe"),
+            "NetGuardSetup.exe must use the GUI subsystem /target:winexe, got: " + line);
+        Check(!HasText(line, "/target:exe"),
+            "NetGuardSetup.exe must not use the console subsystem, got: " + line);
+        Check(HasText(line, "release\\client\\NetGuardSetup.exe"),
+            "NetGuardSetup.exe must output into release\\client beside install.cmd, got: " + line);
+        Check(HasText(line, "SetupWizard.cs"),
+            "NetGuardSetup.exe must compile the product source SetupWizard.cs, got: " + line);
+    }
+
+    private static void Build_SetupCompilePositionAndNumbering()
+    {
+        string build = ReadBuildScript();
+        int service = build.IndexOf("/out:\"release\\client\\!NG_SERVICE!\"", StringComparison.Ordinal);
+        int setup = build.IndexOf("/out:\"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
+        int server = build.IndexOf("/out:\"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
+        Check(service >= 0, "build_all.bat must still compile WatermarkService.exe into release\\client");
+        Check(setup >= 0, "build_all.bat must compile NetGuardSetup.exe");
+        Check(server >= 0, "build_all.bat must still compile WatermarkServer.exe");
+        Check(service < setup && setup < server,
+            "NetGuardSetup.exe must compile after WatermarkService and before WatermarkServer");
+        Check(HasText(build, "[1/5] Compiling WatermarkOverlay.exe"),
+            "the overlay compile step must be renumbered to [1/5]");
+        Check(HasText(build, "[2/5] Compiling WatermarkGuard.exe"),
+            "the guard compile step must be renumbered to [2/5]");
+        Check(HasText(build, "[3/5] Compiling WatermarkService.exe"),
+            "the service compile step must be renumbered to [3/5]");
+        Check(HasText(build, "[4/5] Compiling NetGuardSetup.exe"),
+            "the NetGuardSetup.exe compile step must be labeled [4/5]");
+        Check(HasText(build, "[5/5] Compiling WatermarkServer.exe"),
+            "the server compile step must be renumbered to [5/5]");
+        Check(!HasText(build, "[4/4] Compiling WatermarkServer.exe"),
+            "the stale [4/4] server label must be gone");
+    }
+
+    private static void Build_SetupConfigAndArtifactChecks()
+    {
+        string build = ReadBuildScript();
+        string[] lines = build.Split('\n');
+        int configLines = 0, clr2 = 0, clr4 = 0, legacy = 0;
+        bool artifactVerified = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (HasText(line, "NetGuardSetup.exe.config"))
+            {
+                configLines++;
+                if (HasText(line, "supportedRuntime version=\"v2.0.50727\"")) clr2++;
+                if (HasText(line, "supportedRuntime version=\"v4.0\"")) clr4++;
+                if (HasText(line, "legacyUnhandledExceptionPolicy")) legacy++;
+            }
+            if (HasText(line, "for %%F") && HasText(line, "NG_SERVICE!") &&
+                HasText(line, "NetGuardSetup.exe"))
+                artifactVerified = true;
+        }
+        Check(configLines >= 10,
+            "build_all.bat must write the dual-runtime release\\client\\NetGuardSetup.exe.config " +
+            "beside the exe, found " + configLines + " lines");
+        Check(clr2 == 1 && clr4 == 1,
+            "NetGuardSetup.exe.config must prefer CLR 2.0.50727 and fall back to v4.0");
+        Check(legacy == 1,
+            "NetGuardSetup.exe.config must set legacyUnhandledExceptionPolicy like the other client exes");
+        Check(artifactVerified,
+            "the artifact verification for-loop must include release\\client\\NetGuardSetup.exe " +
+            "(install.cmd requires it beside the scripts)");
+    }
+
+    private static void Manual_DocumentsVisualSetupWizard()
+    {
+        string manual = ReadManual();
+        Check(HasText(manual, "NetGuardSetup.exe"), "manual must document NetGuardSetup.exe");
+        Check(HasText(manual, "可视化安装向导"), "manual must document the visual setup wizard");
+        Check(HasText(manual, "目录选择"), "manual must document directory selection in the wizard");
+        Check(HasText(manual, "证据路径不变"), "manual must state the evidence paths stay unchanged");
+        Check(HasText(manual, "单次 UAC"), "manual must document the single UAC elevation");
+        Check(HasText(manual, "已有管理员安装"),
+            "manual must document the existing-admin-install block in the wizard");
+        Check(HasText(manual, "共享校验"),
+            "manual must document the shared validation core used by GUI and install.cmd");
+        Check(HasText(manual, "元字符"), "manual must document the metacharacter rejection");
+        Check(HasText(manual, "install.cmd"), "manual must keep the install.cmd instructions");
+        Check(HasText(manual, "/dest"), "manual must keep the /dest documentation");
+        Check(HasText(manual, "not_run"), "manual must state the not_run boundary");
+        Check(HasText(manual, "真实 UI"), "manual must mark the real UI as not_run");
+        Check(HasText(manual, "DPI"), "manual must mark high DPI as not_run");
+    }
+
+    private static void Manual_DocumentsExitCodeAndLimits()
+    {
+        string manual = ReadManual();
+        Check(HasText(manual, "退出码 `11`（双义）"),
+            "manual must document the dual meaning of exit code 11 (invalid destination or " +
+            "missing NetGuardSetup.exe)");
+        Check(HasText(manual, "退出码 `12`（双义）"),
+            "manual must document the dual meaning of exit code 12 (cannot safely validate or " +
+            "service registration failure)");
+        Check(HasText(manual, "外层 cmd"),
+            "manual must document that outer cmd can strip ^ from a direct /dest before the " +
+            "script sees it");
+        Check(HasText(manual, "缺失导致无法校验"),
+            "manual must document that a missing NetGuardSetup.exe fails destination validation");
+        Check(HasText(manual, "缺失则 `/dest` 拒绝"),
+            "manual must document that /dest is rejected when NetGuardSetup.exe is missing");
+    }
+
+    private static void Manual_RemovesStaleNoSetupClaims()
+    {
+        string manual = ReadManual();
+        Check(!HasText(manual, "v3.0 起不再提供 NetGuard-Setup.exe"),
+            "the stale claim that v3.0 provides no setup exe must be gone");
+        Check(!HasText(manual, "v3.0 起无 Setup.exe"),
+            "the stale 'no Setup.exe single-file package' claim must be gone");
+        Check(!HasText(manual, "单文件安装包（v3.0 起已移除）"),
+            "the stale section title must be updated for the new visual installer");
+        Check(HasText(manual, "install.cmd /silent"), "the silent install instructions must stay");
+        Check(HasText(manual, "UNC"), "the UNC run instructions must stay");
+    }
+
+    // =====================================================================
     // runner
     // =====================================================================
 
@@ -1544,7 +1735,13 @@ internal static class SetupWizardTests
             "Sequence_UacCancelStartsNothingAndNeverFallsBack",
             "Sequence_UserModePrechecksHklmBeforeSilentUserInstall",
             "Sequence_RejectedPrecheckStartsZeroProcesses",
-            "Sequence_ClosingNeverKillsOrRollsBack"
+            "Sequence_ClosingNeverKillsOrRollsBack",
+            "Build_SetupCompileLineContract",
+            "Build_SetupCompilePositionAndNumbering",
+            "Build_SetupConfigAndArtifactChecks",
+            "Manual_DocumentsVisualSetupWizard",
+            "Manual_DocumentsExitCodeAndLimits",
+            "Manual_RemovesStaleNoSetupClaims"
         };
         Action[] bodies = new Action[]
         {
@@ -1612,7 +1809,13 @@ internal static class SetupWizardTests
             new Action(Sequence_UacCancelStartsNothingAndNeverFallsBack),
             new Action(Sequence_UserModePrechecksHklmBeforeSilentUserInstall),
             new Action(Sequence_RejectedPrecheckStartsZeroProcesses),
-            new Action(Sequence_ClosingNeverKillsOrRollsBack)
+            new Action(Sequence_ClosingNeverKillsOrRollsBack),
+            new Action(Build_SetupCompileLineContract),
+            new Action(Build_SetupCompilePositionAndNumbering),
+            new Action(Build_SetupConfigAndArtifactChecks),
+            new Action(Manual_DocumentsVisualSetupWizard),
+            new Action(Manual_DocumentsExitCodeAndLimits),
+            new Action(Manual_RemovesStaleNoSetupClaims)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 
