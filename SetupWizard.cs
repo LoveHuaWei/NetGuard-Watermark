@@ -62,7 +62,12 @@
 // overwritten unconditionally from %ALLUSERSPROFILE%/%LOCALAPPDATA%
 // immediately before --validate-dest runs (never "if not defined" - a stale
 // value from an earlier run must never survive), and exit code 12 aborts the
-// install without any default-directory fallback.
+// install without any default-directory fallback. Final review fix (v3.3.1):
+// an UNELEVATED interactive admin run DEFERS the 12 through NGD_PENDING12 to
+// the normal self-elevation and re-validates there (the hardened machine Vault
+// is unreadable while unelevated on a machine with an existing admin
+// install); elevated/SYSTEM contexts and user mode still abort 12 immediately
+// - this closes a fail-closed hole, it never skips the validation.
 //
 // .NET 3.5 / C# 3 only: no async/await, no Task, no LINQ. Task 3 adds the
 // single-page WinForms wizard and the one-shot elevation flow on top of this
@@ -125,6 +130,10 @@ namespace NetGuard.Setup
         public const int Unsafe = 12;
 
         private const string LocalVolumePrefix = "\\Device\\HarddiskVolume";
+
+        // QueryDosDevice buffer size (TCHARs). The size parameter is the
+        // overflow fail-close test seam; production always passes this value.
+        private const int DriveBufferChars = 4096;
 
         // Conservative product restriction documented in the spec: these
         // cmd/PowerShell metacharacters never appear in an accepted
@@ -206,11 +215,11 @@ namespace NetGuard.Setup
             List<string> destinationVolumes;
             List<string> vaultVolumes;
             List<string> stagingVolumes;
-            rc = CheckDrive(fullDestination, "destination", out destinationVolumes, out error);
+            rc = CheckDrive(fullDestination, "destination", DriveBufferChars, out destinationVolumes, out error);
             if (rc != 0) return rc;
-            rc = CheckDrive(fullVault, "vault", out vaultVolumes, out error);
+            rc = CheckDrive(fullVault, "vault", DriveBufferChars, out vaultVolumes, out error);
             if (rc != 0) return rc;
-            rc = CheckDrive(fullStaging, "staging", out stagingVolumes, out error);
+            rc = CheckDrive(fullStaging, "staging", DriveBufferChars, out stagingVolumes, out error);
             if (rc != 0) return rc;
 
             // component walk: reparse points on every existing component of
@@ -418,19 +427,25 @@ namespace NetGuard.Setup
         /// as the path's VOLUME IDENTITY for the overlap comparison (a local
         /// volume maps its letter to the volume root only; a device target
         /// with anything but digits after the prefix - a subdirectory device
-        /// target - is not accepted at all).
+        /// target - is not accepted at all). A return value that does not fit
+        /// the buffer can never be trusted as a complete target list (the cut
+        /// list could hide a second volume identity from the overlap
+        /// comparison), so it fails closed as Unsafe instead of being
+        /// truncated. The buffer-size parameter is the overflow fail-close
+        /// seam; production callers always pass DriveBufferChars.
         /// </summary>
-        private static int CheckDrive(string fullPath, string label, out List<string> volumeTargets, out string error)
+        internal static int CheckDrive(string fullPath, string label, int bufferChars,
+            out List<string> volumeTargets, out string error)
         {
             error = null;
             volumeTargets = new List<string>();
-            const int BufferChars = 4096;
-            IntPtr buffer = Marshal.AllocHGlobal(BufferChars * 2);
+            if (bufferChars < 1) bufferChars = 1;
+            IntPtr buffer = Marshal.AllocHGlobal(bufferChars * 2);
             string targets;
             uint n;
             try
             {
-                n = UnsafeNative.QueryDosDeviceW(fullPath.Substring(0, 2), buffer, BufferChars);
+                n = UnsafeNative.QueryDosDeviceW(fullPath.Substring(0, 2), buffer, bufferChars);
                 if (n == 0)
                 {
                     int err = Marshal.GetLastWin32Error();
@@ -442,7 +457,15 @@ namespace NetGuard.Setup
                     error = label + ": cannot verify the drive (QueryDosDevice failed with error " + err + ")";
                     return Unsafe;
                 }
-                if (n > BufferChars) n = (uint)BufferChars;
+                if (n > (uint)bufferChars)
+                {
+                    // v3.3.1 final review fix: never truncate - an incomplete
+                    // target list could hide a volume identity from the overlap
+                    // comparison
+                    error = label + ": cannot verify the drive (QueryDosDevice returned " + n +
+                        " of " + bufferChars + " chars - the target list would be truncated)";
+                    return Unsafe;
+                }
                 targets = Marshal.PtrToStringUni(buffer, (int)n);
             }
             finally
@@ -1481,13 +1504,30 @@ namespace NetGuard.Setup
         }
 
         /// <summary>
-        /// One install start attempt: shared-core destination precheck, the
-        /// single elevation decision, the HKLM user-mode block and the child
+        /// One install start attempt: the HKLM user-mode block, the shared-core
+        /// destination precheck, the single elevation decision and the child
         /// install.cmd launch - the exact sequence the wizard form drives.
+        /// Final review fix (v3.3.1): in USER mode the HKLM existing-admin
+        /// block is consulted BEFORE the destination precheck and stops the run
+        /// there, so a machine with an existing admin install shows the block
+        /// message and starts zero processes even when the hardened machine
+        /// Vault also makes the destination undecidable (rc 12) while
+        /// unelevated. Admin mode never consults the store for the destination
+        /// decision (its Decide branches ignore the result), so a rejected
+        /// admin destination never queries HKLM.
         /// </summary>
         public StartResult StartInstall(string mode, string destination, bool adminContinuation)
         {
             bool elevated = elevation.IsElevated();
+
+            if (mode == SetupFlow.ModeUser
+                && UserModePrecheck.IsBlockedByAdminInstall(adminStore))
+            {
+                progress.Log("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
+                progress.Log("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
+                progress.Status("[X] 已阻止: 本机已有管理员模式安装。");
+                return StartResult.NotStarted;
+            }
 
             string error;
             int rc = precheck.Check(destination, out error);
@@ -1518,15 +1558,9 @@ namespace NetGuard.Setup
                 return StartResult.InstallRunning;
             }
 
-            bool adminInstalled = UserModePrecheck.IsBlockedByAdminInstall(adminStore);
-            string plan = InstallPlan.Decide(mode, elevated, adminInstalled);
-            if (plan == InstallPlan.PlanBlockedAdminExists)
-            {
-                progress.Log("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
-                progress.Log("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
-                progress.Status("[X] 已阻止: 本机已有管理员模式安装。");
-                return StartResult.NotStarted;
-            }
+            // the user-mode block already stopped above, so Decide only picks
+            // the elevation path here
+            string plan = InstallPlan.Decide(mode, elevated, false);
             if (plan == InstallPlan.PlanRunasRestart)
                 return RestartElevated(destination);
             RunInstallWorker(mode, destination);

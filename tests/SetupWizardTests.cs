@@ -751,6 +751,48 @@ internal static class SetupWizardTests
             "second colon in the destination cannot be normalized safely");
     }
 
+    /// <summary>
+    /// Final review fix (v3.3.1): a QueryDosDevice return that does not fit the
+    /// buffer must FAIL CLOSED (12) - a truncated target list could hide a
+    /// second volume identity from the overlap comparison and let a same-volume
+    /// alias slip through. Behavioral part: the real P/Invoke runs through the
+    /// internal buffer-size seam with a buffer smaller than any real device
+    /// target list (2 chars against the real SystemDrive targets), which must
+    /// surface as 12 on every Windows variant (n == 0 with
+    /// ERROR_INSUFFICIENT_BUFFER, or n above the buffer). Static part: the
+    /// product source neither truncates the return to the buffer size nor
+    /// trusts a partial target list.
+    /// </summary>
+    private static void Dest_QueryDosDeviceOverflowFailsClosed()
+    {
+        // behavioral: the real kernel call, deliberately undersized buffer
+        string systemDrive = Environment.GetEnvironmentVariable("SystemDrive");
+        if (systemDrive == null || systemDrive.Length < 2) systemDrive = "C:";
+        string overflowError;
+        List<string> overflowVolumes;
+        int overflowRc = DestValidator.CheckDrive(systemDrive + "\\dest", "destination", 2,
+            out overflowVolumes, out overflowError);
+        Check(overflowRc == DestValidator.Unsafe,
+            "a QueryDosDevice buffer smaller than the device target list must fail closed as 12, got " +
+            overflowRc + " (" + overflowError + ")");
+        Check(overflowVolumes.Count == 0,
+            "a failed drive check must not return volume identities");
+
+        // static: no truncation of an oversized return, the overflow branch
+        // fails closed instead
+        string source = File.ReadAllText(RepoPath("SetupWizard.cs"), Encoding.UTF8);
+        Check(source.IndexOf("n = (uint)BufferChars", StringComparison.Ordinal) < 0,
+            "CheckDrive still truncates a QueryDosDevice return that exceeds the buffer - it must fail closed");
+        int overflowAt = source.IndexOf("n > (uint)bufferChars", StringComparison.Ordinal);
+        Check(overflowAt >= 0, "the QueryDosDevice overflow check is missing from CheckDrive");
+        int truncErrAt = source.IndexOf("the target list would be truncated", StringComparison.Ordinal);
+        Check(truncErrAt > overflowAt,
+            "the QueryDosDevice overflow comparison does not name the truncated target list");
+        int truncReturnAt = source.IndexOf("return Unsafe;", truncErrAt, StringComparison.Ordinal);
+        Check(truncReturnAt > truncErrAt && truncReturnAt - truncErrAt < 60,
+            "the QueryDosDevice overflow does not fail closed with Unsafe (12) right after its error message");
+    }
+
     // =====================================================================
     // production CLI entry end to end
     // =====================================================================
@@ -783,11 +825,16 @@ internal static class SetupWizardTests
 
     private sealed class FakeAdminStore : IAdminInstallStore
     {
-        private readonly string mode;
-        private readonly int installed;
+        private string mode;
+        private int installed;
         public int ModeQueries;
         public int InstalledQueries;
         public FakeAdminStore(string mode, int installed)
+        {
+            this.mode = mode;
+            this.installed = installed;
+        }
+        public void Configure(string mode, int installed)
         {
             this.mode = mode;
             this.installed = installed;
@@ -1493,6 +1540,92 @@ internal static class SetupWizardTests
     }
 
     // =====================================================================
+    // Final review fix (v3.3.1): the deferred rc 12 sequences. On a machine with
+    // an existing admin install the hardened machine Vault (SYSTEM+Administrators
+    // only) is unreadable while unelevated, so the shared precheck returns 12.
+    // The orchestrator routes that 12 by context: user mode consults the HKLM
+    // existing-admin block BEFORE the destination precheck (the block message and
+    // zero processes win even over a deferred 12), an unelevated admin mode
+    // defers to the ONE runas restart carrying the destination (the elevated
+    // instance re-checks through the same orchestrator and install.cmd
+    // re-validates), and the elevated continuation re-runs the precheck and
+    // starts ZERO processes on a 12 there. All observed with the same fakes.
+    // =====================================================================
+
+    private static void Sequence_UserModeAdminBlockWinsOverDeferredPrecheck()
+    {
+        SequenceFixture f = SequenceFixture.Create("sequserblk");
+        f.Elevation.Value = false;
+        f.Store.Configure("admin", -1);
+        f.Precheck.Result = DestValidator.Unsafe;
+        f.Precheck.ErrorText = "vault: cannot read the path attributes (error 5)";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, "D:\\User Dest\\NetGuard", false);
+        Check(r == StartResult.NotStarted, "a blocked user mode starts nothing");
+        Check(f.Launcher.Calls.Count == 0, "the blocked user mode starts zero processes of any kind");
+        Check(f.Launcher.RunasStarts.Count == 0, "the blocked user mode never elevates");
+        Check(f.Launcher.InstallStarts.Count == 0, "the blocked user mode starts no install child");
+        Check(f.Store.ModeQueries == 1,
+            "the HKLM admin-install block is consulted FIRST in user mode");
+        Check(f.Precheck.Queries == 0,
+            "the destination precheck must not run once the admin-install block stopped the run - the block wins even over a deferred 12");
+        bool hasBlockMessage = false;
+        for (int i = 0; i < f.Progress.Logs.Count; i++)
+            if (f.Progress.Logs[i].IndexOf("已存在管理员模式安装") >= 0) hasBlockMessage = true;
+        Check(hasBlockMessage,
+            "the existing admin-install block message is shown, not a destination-validation message");
+        Check(f.Progress.Statuses.Count > 0, "the block is reported in the status line");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported");
+    }
+
+    private static void Sequence_UnelevatedAdminDeferred12RestartsOnce()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqadm12");
+        f.Elevation.Value = false;
+        f.Precheck.Result = DestValidator.Unsafe;
+        f.Precheck.ErrorText = "vault: cannot read the path attributes (error 5)";
+        string dest = "D:\\Upgrade Dest\\NetGuard";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, false);
+        Check(r == StartResult.ElevationRestarted,
+            "a deferred 12 in unelevated admin mode continues into the single runas restart");
+        Check(f.Launcher.RunasStarts.Count == 1, "the runas restart is requested exactly once");
+        Check(f.Launcher.InstallStarts.Count == 0,
+            "the unelevated instance never starts install.cmd while the destination is undecided");
+        Check(f.Launcher.Calls.Count == 1, "no other process is started");
+        Check(f.Launcher.RunasStarts[0].Verb == "runas", "the restart carries the runas verb");
+        Check(f.Launcher.RunasStarts[0].Arguments.IndexOf(dest) >= 0,
+            "the restart carries the destination so the elevated instance re-validates it");
+        Check(f.Launcher.RunasStarts[0].Arguments.IndexOf(InstallLauncher.ContinueAdminArg) == 0,
+            "the restart uses the /install-admin continuation argument");
+        bool hasDeferredNote = false;
+        for (int i = 0; i < f.Progress.Logs.Count; i++)
+            if (f.Progress.Logs[i].IndexOf("重新校验") >= 0) hasDeferredNote = true;
+        Check(hasDeferredNote,
+            "the deferral to the elevated re-validation is reported to the user");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported by the unelevated instance");
+    }
+
+    private static void Sequence_ElevatedContinuation12StartsNothing()
+    {
+        SequenceFixture f = SequenceFixture.Create("seqcont12");
+        f.Elevation.Value = true;
+        f.Precheck.Result = DestValidator.Unsafe;
+        f.Precheck.ErrorText = "vault: cannot read the path attributes (error 5)";
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, "D:\\Cont Dest\\NetGuard", true);
+        Check(r == StartResult.NotStarted, "a 12 in the elevated continuation is a hard stop");
+        Check(f.Precheck.Queries == 1, "the elevated continuation re-runs the destination precheck");
+        Check(f.Launcher.Calls.Count == 0,
+            "the elevated continuation with a deferred 12 starts zero processes");
+        Check(f.Launcher.RunasStarts.Count == 0, "no second UAC is requested");
+        Check(f.Launcher.InstallStarts.Count == 0, "install.cmd is never started");
+        bool hasFailureMessage = false;
+        for (int i = 0; i < f.Progress.Logs.Count; i++)
+            if (f.Progress.Logs[i].IndexOf("安装目录未通过校验") >= 0) hasFailureMessage = true;
+        Check(hasFailureMessage, "the failure is reported to the user");
+        Check(f.Progress.Statuses.Count > 0, "the failure is reported in the status line");
+        Check(f.Progress.FinishedCalled == false, "no install result is reported");
+    }
+
+    // =====================================================================
     // Task 4 build/docs contract helpers and tests
     // =====================================================================
 
@@ -1838,6 +1971,45 @@ internal static class SetupWizardTests
     }
 
     // =====================================================================
+    // Final review fix (v3.3.1): the deferred rc 12 documentation contracts
+    // =====================================================================
+
+    private static void Manual_DocumentsDeferredTwelveBehavior()
+    {
+        string manual = ReadManual();
+        Check(HasText(manual, "提升后的实例重新校验目的地"),
+            "manual must document that an unelevated /dest on a machine with an existing admin install is re-validated by the elevated instance");
+        Check(HasText(manual, "仍为 12 则中止（退出码 12）"),
+            "manual must document that a 12 AFTER elevation aborts - it is never silently accepted or defaulted");
+        Check(HasText(manual, "静默非用户模式保持既有退出码 10"),
+            "manual must document that the unelevated silent non-user run keeps exit 10 (needs admin) - a deferred 12 does not mask it");
+        Check(HasText(manual, "ALREADY_ADMIN 退出码 0"),
+            "manual must document that user mode with an existing admin install keeps the historical ALREADY_ADMIN exit 0");
+        Check(HasText(manual, "恰一次 runas 重启并携带目的地"),
+            "manual must document the GUI unelevated-admin precheck 12: exactly one runas restart carrying the destination");
+        Check(HasText(manual, "phase=dest-deferred"),
+            "manual must document the non-secret phase=dest-deferred log line recorded for a deferred rc 12");
+        Check(HasText(manual, "真实 UAC 提权与完整安装实测仍为 not_run")
+            || HasText(manual, "真实 runas/UAC"),
+            "manual must keep the not_run boundary for real UAC elevation and full installs");
+    }
+
+    private static void Readme_DocumentsDeferredTwelveBehavior()
+    {
+        string readme = ReadReadme();
+        string quickStart = DocumentSection(readme,
+            "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
+        Check(HasText(quickStart, "提升后重新校验目的地"),
+            "README quick start must document that an unelevated /dest is re-validated after elevation on machines with an existing admin install");
+        Check(HasText(quickStart, "仍为 `12` 则中止"),
+            "README quick start must document that a 12 after elevation aborts");
+        Check(HasText(quickStart, "静默未提权仍返回 `10`"),
+            "README quick start must document that the unelevated silent run keeps exit 10");
+        Check(HasText(quickStart, "ALREADY_ADMIN"),
+            "README quick start must document the user-mode ALREADY_ADMIN exit 0 on machines with an existing admin install");
+    }
+
+    // =====================================================================
     // runner
     // =====================================================================
 
@@ -1890,6 +2062,7 @@ internal static class SetupWizardTests
             "Dest_RejectsFileComponentOnDestination",
             "Dest_WildcardFailsClosed",
             "Dest_MidColonFailsClosed",
+            "Dest_QueryDosDeviceOverflowFailsClosed",
             "Cli_ValidatesThroughEnvironmentVariables",
             "Wizard_DefaultDestinationsMatchMode",
             "Wizard_EvidenceExplanationShowsRealPaths",
@@ -1917,6 +2090,9 @@ internal static class SetupWizardTests
             "Sequence_UserModePrechecksHklmBeforeSilentUserInstall",
             "Sequence_RejectedPrecheckStartsZeroProcesses",
             "Sequence_ClosingNeverKillsOrRollsBack",
+            "Sequence_UserModeAdminBlockWinsOverDeferredPrecheck",
+            "Sequence_UnelevatedAdminDeferred12RestartsOnce",
+            "Sequence_ElevatedContinuation12StartsNothing",
             "Build_SetupCompileLineContract",
             "Build_SetupCompilePositionAndNumbering",
             "Build_SetupConfigAndArtifactChecks",
@@ -1930,7 +2106,9 @@ internal static class SetupWizardTests
             "Manual_RemovesStaleNoSetupClaims",
             "Readme_DocumentsDeliveryAndManifest",
             "Readme_QuickStartDocumentsDualExitCodes",
-            "Readme_InstallLocationScopesCommandLineDefault"
+            "Readme_InstallLocationScopesCommandLineDefault",
+            "Manual_DocumentsDeferredTwelveBehavior",
+            "Readme_DocumentsDeferredTwelveBehavior"
         };
         Action[] bodies = new Action[]
         {
@@ -1972,6 +2150,7 @@ internal static class SetupWizardTests
             new Action(Dest_RejectsFileComponentOnDestination),
             new Action(Dest_WildcardFailsClosed),
             new Action(Dest_MidColonFailsClosed),
+            new Action(Dest_QueryDosDeviceOverflowFailsClosed),
             new Action(Cli_ValidatesThroughEnvironmentVariables),
             new Action(Wizard_DefaultDestinationsMatchMode),
             new Action(Wizard_EvidenceExplanationShowsRealPaths),
@@ -1999,6 +2178,9 @@ internal static class SetupWizardTests
             new Action(Sequence_UserModePrechecksHklmBeforeSilentUserInstall),
             new Action(Sequence_RejectedPrecheckStartsZeroProcesses),
             new Action(Sequence_ClosingNeverKillsOrRollsBack),
+            new Action(Sequence_UserModeAdminBlockWinsOverDeferredPrecheck),
+            new Action(Sequence_UnelevatedAdminDeferred12RestartsOnce),
+            new Action(Sequence_ElevatedContinuation12StartsNothing),
             new Action(Build_SetupCompileLineContract),
             new Action(Build_SetupCompilePositionAndNumbering),
             new Action(Build_SetupConfigAndArtifactChecks),
@@ -2012,7 +2194,9 @@ internal static class SetupWizardTests
             new Action(Manual_RemovesStaleNoSetupClaims),
             new Action(Readme_DocumentsDeliveryAndManifest),
             new Action(Readme_QuickStartDocumentsDualExitCodes),
-            new Action(Readme_InstallLocationScopesCommandLineDefault)
+            new Action(Readme_InstallLocationScopesCommandLineDefault),
+            new Action(Manual_DocumentsDeferredTwelveBehavior),
+            new Action(Readme_DocumentsDeferredTwelveBehavior)
         };
         Check(names.Length == bodies.Length, "test registration arrays differ in length");
 

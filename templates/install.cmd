@@ -51,7 +51,11 @@ rem line and before the admin detection. A missing NetGuardSetup.exe rejects
 rem the install. The validator exit codes route fail-closed: 0 accepted,
 rem 11 rejected with the historical exit 11, and anything else - the
 rem documented 12 "cannot safely validate" or an abnormal process exit -
-rem ABORTS with exit 12 and NEVER falls back to the default-directory flow.
+rem is DEFERRED to the admin decision below through NGD_PENDING12=1
+rem (v3.3.1: an unelevated run cannot read the hardened machine Vault on
+rem a machine with an existing admin install): an admin/SYSTEM context,
+rem user mode and the elevated re-validation all still ABORT with exit 12
+rem and NEVER fall back to the default-directory flow.
 rem The old v3.2 batch text engine (metacharacter scans, traversal/8.3
 rem alias compares, dir /al reparse walks, subst.exe lookups) is REMOVED:
 rem there is no second engine beside the shared core.
@@ -75,6 +79,9 @@ set "NGD_HAVDEST=0"
 set "NGD_FROMENV=0"
 set "NGD_PA="
 set "NGD_RA="
+rem v3.3.1 (final review fix): the rc 12 deferral flag starts CLEAR so a
+rem value inherited from an outer process can never fake a deferral.
+set "NGD_PENDING12="
 :NGD_ARGWALK
 set "NGD_PA=%~1"
 if not defined NGD_PA goto :NGD_WALKDONE
@@ -121,14 +128,31 @@ start "" /wait "%~dp0NetGuardSetup.exe" --validate-dest >nul 2>&1
 set "NGD_RC=!ERRORLEVEL!"
 if "!NGD_RC!"=="0" goto :NGD_DESTDONE
 if "!NGD_RC!"=="11" goto :NGD_REJECT
-echo [X] setup destination cannot be safely validated - the install is aborted, no default directory is used
-exit /b 12
+rem v3.3.1 (final review fix): rc 12 is NO LONGER an unconditional immediate
+rem abort. On a machine with an existing admin install the hardened Vault
+rem (SYSTEM+Administrators only) is unreadable for an unelevated process, so
+rem the shared validator cannot decide yet. The decision is DEFERRED to the
+rem admin detection below through NGD_PENDING12=1: an admin or SYSTEM
+rem context aborts with exit 12 at ADMIN_OK, user mode aborts 12 before the
+rem install body, and the interactive self-elevation re-validates - a 12
+rem after elevation still aborts. The default-directory flow is NEVER used
+rem for a deferred destination.
+set "NGD_PENDING12=1"
+goto :NGD_DESTDONE
 :NGD_NOEXE
 echo [X] NetGuardSetup.exe was not found next to install.cmd - the setup destination cannot be validated
 exit /b 11
 :NGD_REJECT
 echo [X] invalid setup destination - use a local drive absolute directory; UNC, relative, root, device, newline, quotes and cmd/PowerShell metacharacters are rejected
 exit /b 11
+:NGD_ABORT12
+rem v3.3.1 (final review fix): the terminal rc 12 abort - static message,
+rem exit 12, never a default directory. Reached from ADMIN_OK (elevated or
+rem SYSTEM context) and the user-mode gate; both sit after the pushd, so the
+rem pushed directory is restored here.
+echo [X] setup destination cannot be safely validated - the install is aborted, no default directory is used
+popd
+exit /b 12
 :NGD_DESTDONE
 set "NGD_RC="
 set "NGD_HAVDEST="
@@ -166,7 +190,15 @@ set "LOG=%TEMP%\NetGuard_install.log"
 rem v3.2.1: log the validated, normalized destination (non-secret
 rem observability, same phase channel as phase=pre) so a silent run's log
 rem proves the exact accepted directory.
-if defined DEST >> "%LOG%" echo phase=dest value="!DEST!"
+if defined DEST if not "!NGD_PENDING12!"=="1" >> "%LOG%" echo phase=dest value="!DEST!"
+rem v3.3.1 (final review fix): a DEFERRED rc 12 (an unelevated run that
+rem cannot read the hardened Vault yet) logs the non-secret deferred
+rem destination with its reason after phase=pre instead of the accepted
+rem phase=dest line - the elevated instance re-validates and logs
+rem phase=dest on success or aborts 12. The value carries no environment
+rem dump and no secret: it has already passed the textual metacharacter
+rem filter of the shared core.
+if defined DEST if "!NGD_PENDING12!"=="1" >> "%LOG%" echo phase=dest-deferred value="!DEST!" reason=12
 
 :: -- 管理员检查 --
 :: v3.0 管理员判定改为"多信号", 任一成立即认定已具备管理员权限。
@@ -230,6 +262,11 @@ for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Installed 2^>
 if /i "!IMODE!"=="admin" goto :ALREADY_ADMIN
 echo !IINST! | findstr /i "0x1" >nul 2>&1
 if not errorlevel 1 goto :ALREADY_ADMIN
+rem v3.3.1 (final review fix): the HKLM InstallMode/Installed checks above keep
+rem their historical ALREADY_ADMIN exit 0; with no existing admin install a
+rem deferred rc 12 destination aborts 12 BEFORE the user-mode install body
+rem - never a default directory.
+if "!NGD_PENDING12!"=="1" goto :NGD_ABORT12
 goto :USER_BODY_CONT
 :ALREADY_ADMIN
 echo.
@@ -241,6 +278,11 @@ exit /b 0
 :USER_BODY_CONT
 
 :ADMIN_OK
+rem v3.3.1 (final review fix): an admin/SYSTEM context cannot defer the rc 12
+rem decision any further - the shared validator still failed with full
+rem privileges, so the install aborts with exit 12 and never falls back
+rem to a default directory.
+if "!NGD_PENDING12!"=="1" goto :NGD_ABORT12
 rem Task 14: standalone provisioning/downgrade modes - admin was verified above.
 if "!PROVISION_WATCH!"=="1" goto :WATCH_PROVISION
 if "!DOWNGRADE_WATCH!"=="1" goto :WATCH_DOWNGRADE

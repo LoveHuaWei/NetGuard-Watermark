@@ -315,6 +315,11 @@ internal static class WatchV1GuardTests
             Install_EnvDestinationPreservesEnvDestThroughElevation));
         tests.Add(new TestEntry("Install_EnvDestinationLogsPhaseDestAfterValidation", "Install",
             Install_EnvDestinationLogsPhaseDestAfterValidation));
+        // Visual installer final review fix (v3.3.1): the deferred rc 12 routing -
+        // NGD_PENDING12, the ALREADY_ADMIN-first user-mode gate, the unchanged
+        // silent exit 10 and the unchanged self-elevation destination handoff.
+        tests.Add(new TestEntry("Install_Rc12DeferredToAdminDecision", "Install",
+            Install_Rc12DeferredToAdminDecision));
         return tests;
     }
 
@@ -4552,14 +4557,18 @@ internal static class WatchV1GuardTests
     }
 
     /// <summary>
-    /// Visual installer Task 2: the shared validator's exit codes route fail-closed
-    /// INSIDE install.cmd: 0 continues, 11 rejects with the historical exit 11, and
-    /// everything else - the documented 12 "cannot safely validate" or an abnormal
-    /// process exit (a crash or a failure to start the CLR) - ABORTS with exit 12
-    /// and NEVER falls back to the default-directory flow (spec section 5). The
-    /// abort branch is terminal: a static message, then exit 12, with no goto and
-    /// no fall-through, and it sits before any default-directory logic (PickDrive,
-    /// the %ALLUSERSPROFILE% default, the user body) is reachable.
+    /// Visual installer Task 2 + final review fix (v3.3.1): the shared validator's
+    /// exit codes route fail-closed INSIDE install.cmd: 0 continues, 11 rejects
+    /// IMMEDIATELY with the historical exit 11, and anything else - the documented
+    /// 12 "cannot safely validate" or an abnormal process exit - is DEFERRED through
+    /// NGD_PENDING12=1 to the admin decision (an unelevated run cannot read the
+    /// hardened machine Vault on a machine with an existing admin install; the
+    /// interactive self-elevation re-validates there). Every context still aborts
+    /// with exit 12: ADMIN_OK (already elevated/SYSTEM) and the user-mode gate before
+    /// the install body. The abort branch is terminal: a static message, then
+    /// exit 12, with no goto after it, and the 12-abort NEVER falls back to the
+    /// default-directory flow (PickDrive, the %ALLUSERSPROFILE% default, the user
+    /// body) in any context.
     /// </summary>
     private static void Install_SharedValidatorExitCodesRouteFailClosed()
     {
@@ -4571,36 +4580,73 @@ internal static class WatchV1GuardTests
         int rcSetAt = channel.IndexOf("set \"NGD_RC=!ERRORLEVEL!\"", StringComparison.Ordinal);
         Expect(rcSetAt >= 0 && rcSetAt > callAt,
             "the shared validator's exit code is not captured immediately after the call");
-        // rc 0 continues; rc 11 rejects; anything else (12, an abnormal crash)
-        // falls through to the terminal abort branch - fail closed.
+        // rc 0 continues; rc 11 rejects immediately with the historical exit 11.
         int rc0At = channel.IndexOf("if \"!NGD_RC!\"==\"0\" goto :NGD_DESTDONE", StringComparison.Ordinal);
         int rc11At = channel.IndexOf("if \"!NGD_RC!\"==\"11\" goto :NGD_REJECT", StringComparison.Ordinal);
-        int abortEchoAt = channel.IndexOf("echo [X] setup destination cannot be safely validated", StringComparison.Ordinal);
         Expect(rc0At >= 0,
             "the shared validator's rc 0 does not continue the install");
         Expect(rc11At > rc0At,
             "the shared validator's rc 11 does not route to the historical rejection (exit 11)");
-        Expect(abortEchoAt > rc11At,
-            "an exit code other than 0 and 11 (the documented 12 or an abnormal process exit) does not fall through to the abort branch");
-        // The abort branch is terminal: static message then exit 12, no goto in
-        // between, and the reject label only after it.
-        int abortExitAt = channel.IndexOf("exit /b 12", abortEchoAt, StringComparison.Ordinal);
-        Expect(abortExitAt > abortEchoAt,
-            "the abort branch does not exit 12 after its static message");
-        string between = channel.Substring(abortEchoAt, abortExitAt - abortEchoAt);
-        Expect(between.IndexOf("goto", StringComparison.OrdinalIgnoreCase) < 0,
-            "the abort branch jumps somewhere instead of aborting - exit 12 must never fall back to the default-directory flow");
+        // rc 12 (or an abnormal process exit) is DEFERRED: the flag is set and the
+        // channel CONTINUES to the admin decision - nothing between the rc checks
+        // and the continue goto exits.
+        int pendAt = channel.IndexOf("set \"NGD_PENDING12=1\"", StringComparison.Ordinal);
+        Expect(pendAt > rc11At,
+            "an exit code other than 0 and 11 (the documented 12 or an abnormal process exit) does not set the NGD_PENDING12 deferral flag");
+        string deferBlock = StripComments(channel.Substring(rc11At, pendAt - rc11At));
+        Expect(deferBlock.IndexOf("exit", StringComparison.OrdinalIgnoreCase) < 0,
+            "the deferred rc 12 still exits inside the channel - it must reach the admin decision");
+        string[] pendLines = channel.Substring(pendAt).Split('\n');
+        string nextCode = null;
+        for (int i = 1; i < pendLines.Length; i++)
+        {
+            string t = pendLines[i].Trim('\r').Trim();
+            if (t.Length == 0) continue;
+            if (t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
+            nextCode = t;
+            break;
+        }
+        Expect(nextCode != null && string.Compare(nextCode, "goto :NGD_DESTDONE", StringComparison.OrdinalIgnoreCase) == 0,
+            "the deferred rc 12 does not continue into the admin decision, next code line: " + nextCode);
+        // The deferral flag starts CLEAR so a value inherited from an outer
+        // process can never fake a deferral.
+        Expect(channel.IndexOf("set \"NGD_PENDING12=\"", StringComparison.Ordinal) >= 0,
+            "the NGD_PENDING12 deferral flag is not reset at channel start - an inherited value could fake a deferral");
+
+        // The terminal abort branch: static message, exit 12, no goto after it.
+        int abortAt = channel.IndexOf("\r\n:NGD_ABORT12\r\n", StringComparison.Ordinal);
+        Expect(abortAt >= 0,
+            "the rc 12 abort has no dedicated terminal branch");
+        int abortEchoAt = channel.IndexOf("echo [X] setup destination cannot be safely validated", abortAt, StringComparison.Ordinal);
+        int abortExitAt = channel.IndexOf("exit /b 12", abortAt, StringComparison.Ordinal);
+        Expect(abortEchoAt >= 0 && abortExitAt > abortEchoAt,
+            "the abort branch does not reject with a static message and exit 12");
+        string abortBetween = channel.Substring(abortEchoAt, abortExitAt - abortEchoAt);
+        Expect(abortBetween.IndexOf("goto", StringComparison.OrdinalIgnoreCase) < 0,
+            "the abort branch jumps somewhere instead of aborting - exit 12 must never fall back");
+        // rc 11 keeps its own immediate historical rejection branch.
         int rejectAt = channel.IndexOf("\r\n:NGD_REJECT\r\n", StringComparison.Ordinal);
-        Expect(rejectAt > abortExitAt,
-            "the reject label runs before the abort exit - the abort branch must be terminal");
-        // The 12-abort NEVER falls back to the default-directory flow: the exit
-        // happens before PickDrive, the %ALLUSERSPROFILE% default and the user
+        int rejectExitAt = channel.IndexOf("exit /b 11", rejectAt, StringComparison.Ordinal);
+        Expect(rejectAt >= 0 && rejectExitAt > rejectAt,
+            "the rc 11 rejection lost its own static exit branch");
+
+        // ADMIN_OK (already admin/SYSTEM): a pending 12 aborts there - an
+        // elevated context cannot defer any further.
+        string adminGate = ScriptSection(install, "\r\n:ADMIN_OK\r\n",
+            "\r\nif \"!PROVISION_WATCH!\"==\"1\" goto :WATCH_PROVISION\r\n");
+        int adminPendAt = adminGate.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12", StringComparison.Ordinal);
+        Expect(adminPendAt >= 0,
+            "the ADMIN_OK admin/SYSTEM context does not abort with exit 12 while the validation is still pending");
+
+        // The 12-abort NEVER falls back to the default-directory flow: the abort
+        // exit sits before PickDrive, the %ALLUSERSPROFILE% default and the user
         // body are reachable.
-        int callFileAt = install.IndexOf("\"%~dp0NetGuardSetup.exe\" --validate-dest", StringComparison.Ordinal);
-        int abortExitFileAt = install.IndexOf("exit /b 12", callFileAt, StringComparison.Ordinal);
+        int abortExitFileAt = install.IndexOf("exit /b 12", abortAt, StringComparison.Ordinal);
         int pickAt = install.IndexOf("call :PickDrive admin", StringComparison.Ordinal);
         int defAt = install.IndexOf("set \"DEST=%ALLUSERSPROFILE%\\NetGuardWatermark\"", StringComparison.Ordinal);
         int userBodyAt = install.IndexOf(":USER_BODY", StringComparison.Ordinal);
+        Expect(pickAt >= 0 && defAt >= 0 && userBodyAt >= 0 && abortExitFileAt >= 0,
+            "install.cmd lost a default-flow landmark (PickDrive / ALLUSERSPROFILE default / user body / abort exit)");
         Expect(pickAt > abortExitFileAt && defAt > abortExitFileAt && userBodyAt > abortExitFileAt,
             "the exit-12 abort is not positioned before the default-directory flow (PickDrive / %ALLUSERSPROFILE% default / user body) - a 12 must never fall back to a default directory");
         Console.WriteLine("PASS Install_SharedValidatorExitCodesRouteFailClosed");
@@ -4666,7 +4712,7 @@ internal static class WatchV1GuardTests
             "the admin default directory disappeared with the engine");
         Expect(install.IndexOf("set \"MACHVAULT=%ALLUSERSPROFILE%\\NetGuard\\Vault\"", StringComparison.Ordinal) >= 0,
             "the machine vault path disappeared with the engine");
-        Expect(install.IndexOf("if defined DEST >> \"%LOG%\" echo phase=dest value=\"!DEST!\"", StringComparison.Ordinal) >= 0,
+        Expect(install.IndexOf("if defined DEST if not \"!NGD_PENDING12!\"==\"1\" >> \"%LOG%\" echo phase=dest value=\"!DEST!\"", StringComparison.Ordinal) >= 0,
             "the phase=dest log entry disappeared with the engine");
         Expect(install.IndexOf("if defined DEST if \"!NGD_FROMENV!\"==\"1\" set \"NGD_ELEVARGS=/elevated %* \"/dest:!DEST!\"\"", StringComparison.Ordinal) >= 0,
             "the elevation whole-argument destination handoff disappeared with the engine");
@@ -4819,14 +4865,17 @@ internal static class WatchV1GuardTests
     /// expansion only), so a silent run's log proves the exact accepted directory
     /// instead of having to treat a non-admin exit 10 as sufficient evidence.
     /// Task 2: the validation anchor is the shared NetGuardSetup.exe --validate-dest
-    /// call.
+    /// call. Final review fix (v3.3.1): a DEFERRED rc 12 run instead leaves the
+    /// non-secret phase=dest-deferred line with reason=12 - the phase=dest line is
+    /// logged only after an ACCEPTED validation, both between phase=pre and the
+    /// admin detection, both with delayed expansion only.
     /// </summary>
     private static void Install_EnvDestinationLogsPhaseDestAfterValidation()
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
-        string line = "if defined DEST >> \"%LOG%\" echo phase=dest value=\"!DEST!\"";
-        int at = install.IndexOf(line, StringComparison.Ordinal);
-        Expect(at >= 0, "install.cmd does not log the validated destination as a phase=dest log entry");
+        string destLine = "if defined DEST if not \"!NGD_PENDING12!\"==\"1\" >> \"%LOG%\" echo phase=dest value=\"!DEST!\"";
+        int at = install.IndexOf(destLine, StringComparison.Ordinal);
+        Expect(at >= 0, "install.cmd does not log an accepted destination as the phase=dest log entry");
         int validateAt = install.IndexOf("\"%~dp0NetGuardSetup.exe\" --validate-dest", StringComparison.Ordinal);
         int preAt = install.IndexOf("echo phase=pre src=", StringComparison.Ordinal);
         int adminAt = install.IndexOf("net session >nul 2>&1", StringComparison.Ordinal);
@@ -4834,7 +4883,73 @@ internal static class WatchV1GuardTests
             "the phase=dest log entry is not positioned after validation and before the admin check");
         Expect(install.IndexOf("phase=dest value=\"%DEST%\"", StringComparison.Ordinal) < 0,
             "the phase=dest log entry percent-expands the destination instead of using delayed expansion");
+        // v3.3.1: a deferred rc 12 logs the NON-SECRET deferred line with its
+        // reason in the same phase channel, after phase=pre and before the admin
+        // detection - an unelevated run that cannot read the hardened Vault no
+        // longer vanishes before the elevation without any log evidence.
+        string deferLine = "if defined DEST if \"!NGD_PENDING12!\"==\"1\" >> \"%LOG%\" echo phase=dest-deferred value=\"!DEST!\" reason=12";
+        int deferAt = install.IndexOf(deferLine, StringComparison.Ordinal);
+        Expect(deferAt >= 0,
+            "a deferred rc 12 run does not log the non-secret phase=dest-deferred line with reason=12");
+        Expect(deferAt > preAt && deferAt < adminAt,
+            "the phase=dest-deferred log entry is not positioned after phase=pre and before the admin check");
+        Expect(install.IndexOf("phase=dest-deferred value=\"%DEST%\"", StringComparison.Ordinal) < 0,
+            "the phase=dest-deferred log entry percent-expands the destination instead of using delayed expansion");
         Console.WriteLine("PASS Install_EnvDestinationLogsPhaseDestAfterValidation");
+    }
+
+    /// <summary>
+    /// Visual installer final review fix (v3.3.1): the DEFERRED rc 12 routing inside
+    /// install.cmd. The user-mode gate sits AFTER the HKLM InstallMode/Installed
+    /// ALREADY_ADMIN checks (an existing admin install keeps its historical exit 0)
+    /// and BEFORE the install body is reachable. The unelevated silent non-user
+    /// branch keeps its historical exit 10 - a deferred 12 never masks "needs
+    /// admin". The interactive unelevated self-elevation is unchanged: the
+    /// environment-only destination is still appended as a whole-argument quoted
+    /// /dest and the elevation is never gated on the deferral flag, so the
+    /// destination is re-validated by the elevated instance.
+    /// </summary>
+    private static void Install_Rc12DeferredToAdminDecision()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+
+        // User mode: ALREADY_ADMIN first (historical exit 0), THEN the pending-12
+        // abort, then the body becomes reachable.
+        string userGate = ScriptSection(install, "\r\n:USER_MODE\r\n", "\r\n:USER_BODY_CONT\r\n");
+        int imodeAt = userGate.IndexOf("if /i \"!IMODE!\"==\"admin\" goto :ALREADY_ADMIN", StringComparison.Ordinal);
+        int installedAt = userGate.IndexOf("if not errorlevel 1 goto :ALREADY_ADMIN", StringComparison.Ordinal);
+        int userPendAt = userGate.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12", StringComparison.Ordinal);
+        Expect(imodeAt >= 0 && installedAt > imodeAt,
+            "the user-mode HKLM InstallMode/Installed ALREADY_ADMIN checks disappeared");
+        Expect(userPendAt > installedAt,
+            "the user-mode pending-12 abort is not placed AFTER the ALREADY_ADMIN checks - an existing admin install must keep its historical exit 0");
+        Expect(userGate.IndexOf("exit /b 0", StringComparison.Ordinal) >= 0,
+            "the ALREADY_ADMIN branch lost its historical exit 0");
+        int userBodyAt = install.IndexOf(":USER_BODY", StringComparison.Ordinal);
+        int userPendFileAt = install.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12",
+            install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        Expect(userBodyAt > 0 && userPendFileAt >= 0 && userPendFileAt < userBodyAt,
+            "the user-mode install body is reachable without crossing the pending-12 abort gate");
+
+        // The unelevated silent non-user branch keeps its historical exit 10: the
+        // admin-detection failure path exits 10 BEFORE the user-mode flow, so a
+        // deferred 12 never masks "needs admin".
+        int silentAt = install.IndexOf("silent install needs admin/SYSTEM", StringComparison.Ordinal);
+        int exit10At = install.IndexOf("exit /b 10", silentAt, StringComparison.Ordinal);
+        int userModeAt = install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal);
+        Expect(silentAt >= 0 && exit10At > silentAt && exit10At < userModeAt,
+            "the silent non-user exit 10 is not kept before the user-mode flow - a deferred 12 must not mask it");
+
+        // The interactive unelevated self-elevation is unchanged: the
+        // environment-only destination is still appended as a WHOLE-ARGUMENT
+        // quoted /dest (an explicit /dest stays in %*) and the elevation block
+        // is never gated on the deferral flag - the elevated instance re-validates.
+        string elev = ScriptSection(install, "\r\n>> \"%LOG%\" echo phase=elevate src=\"%~f0\"", "\r\nif not errorlevel 1 ( popd & exit /b 0 )");
+        Expect(elev.IndexOf("if defined DEST if \"!NGD_FROMENV!\"==\"1\" set \"NGD_ELEVARGS=/elevated %* \"/dest:!DEST!\"\"", StringComparison.Ordinal) >= 0,
+            "the interactive self-elevation no longer appends the environment-only destination in the whole-argument quoted form");
+        Expect(elev.IndexOf("NGD_PENDING12", StringComparison.Ordinal) < 0,
+            "the self-elevation is gated on the deferral flag - the deferred 12 must reach the normal self-elevation and be re-validated elevated");
+        Console.WriteLine("PASS Install_Rc12DeferredToAdminDecision");
     }
 
     /// <summary>
