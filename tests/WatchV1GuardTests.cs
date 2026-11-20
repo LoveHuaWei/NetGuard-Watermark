@@ -320,6 +320,14 @@ internal static class WatchV1GuardTests
         // silent exit 10 and the unchanged self-elevation destination handoff.
         tests.Add(new TestEntry("Install_Rc12DeferredToAdminDecision", "Install",
             Install_Rc12DeferredToAdminDecision));
+        // Follow-up review fix (v3.3.1): /user is an exact whole-argument match
+        // inside the shift /1 walk (the raw %* substring scan misrouted a
+        // destination like /dest:D:/Users/NetGuard into user mode), and the
+        // :NGD_DESTDONE cleanup never clears the deferred rc 12 flag.
+        tests.Add(new TestEntry("Install_UserFlagIsExactWholeArgumentMatch", "Install",
+            Install_UserFlagIsExactWholeArgumentMatch));
+        tests.Add(new TestEntry("Install_Rc12DeferralFlagSurvivesDestDoneCleanup", "Install",
+            Install_Rc12DeferralFlagSurvivesDestDoneCleanup));
         return tests;
     }
 
@@ -4950,6 +4958,188 @@ internal static class WatchV1GuardTests
         Expect(elev.IndexOf("NGD_PENDING12", StringComparison.Ordinal) < 0,
             "the self-elevation is gated on the deferral flag - the deferred 12 must reach the normal self-elevation and be re-validated elevated");
         Console.WriteLine("PASS Install_Rc12DeferredToAdminDecision");
+    }
+
+    /// <summary>
+    /// Visual installer follow-up review fix (v3.3.1): the /user flag is detected by
+    /// an EXACT whole-argument case-insensitive match inside the shift /1 argument
+    /// walk, never again by a raw %* substring scan - the review shape
+    /// /dest:D:/Users/NetGuard carries "/user" as a substring and was misrouted
+    /// into user mode (the shared validation accepts mixed separators, so the
+    /// destination argument itself is a reachable trigger). A quoted "/user"
+    /// argument is staged unquoted by %~1 and still matches; the /silent,
+    /// /elevated, /provision-watch and /downgrade-watch raw scans are untouched.
+    /// </summary>
+    private static void Install_UserFlagIsExactWholeArgumentMatch()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+
+        // The raw %* substring scan for /user is gone in EVERY form: no code
+        // line feeds a /user needle to findstr (comment lines may mention it).
+        string[] allLines = install.Split('\n');
+        for (int i = 0; i < allLines.Length; i++)
+        {
+            string t = allLines[i].Trim('\r').Trim();
+            if (t.Length == 0) continue;
+            if (t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
+            if (t.StartsWith("::")) continue;
+            if (t.IndexOf("findstr", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            Expect(t.IndexOf("/user", StringComparison.Ordinal) < 0,
+                "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
+                + " still scans a /user needle through findstr - a destination like /dest:D:/Users/NetGuard carries the substring and is misrouted into user mode");
+        }
+        // The other four mode flags keep their historical raw scans.
+        string[] keptScans = new string[] { "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
+        for (int i = 0; i < keptScans.Length; i++)
+            Expect(install.IndexOf("echo %* | findstr /i /c:\"" + keptScans[i] + "\" >nul 2>&1", StringComparison.Ordinal) >= 0,
+                "the " + keptScans[i] + " raw %* scan disappeared - only the /user detection moves into the argument walk");
+
+        // The flag starts clear before the walk runs.
+        int initAt = install.IndexOf("set \"USERMODE=0\"", StringComparison.Ordinal);
+        int walkLabelAt = install.IndexOf("\r\n:NGD_ARGWALK\r\n", StringComparison.Ordinal);
+        Expect(initAt >= 0 && walkLabelAt > initAt,
+            "the USERMODE flag is not initialized to 0 before the argument walk");
+
+        // The ONLY argument-driven detection is the exact whole-argument match:
+        // the staged %~1 copy (outer quotes stripped) compared with NO substring
+        // operator, placed between the staging and the shift so ANY argument
+        // position is matched.
+        string walk = ScriptSection(install, "\r\n:NGD_ARGWALK\r\n", "\r\n:NGD_WALKDONE\r\n");
+        string rule = "if /i \"!NGD_PA!\"==\"/user\" set \"USERMODE=1\"";
+        int ruleAt = walk.IndexOf(rule, StringComparison.Ordinal);
+        Expect(ruleAt >= 0,
+            "the /user flag is not set by an exact whole-argument match inside the shift /1 argument walk");
+        int stageAt = walk.IndexOf("set \"NGD_PA=%~1\"", StringComparison.Ordinal);
+        int shiftAt = walk.IndexOf("\r\nshift /1\r\n", StringComparison.Ordinal);
+        Expect(stageAt >= 0 && shiftAt > stageAt && ruleAt > stageAt && ruleAt < shiftAt,
+            "the exact /user match is not positioned between the %~1 staging and the shift /1 - an argument at any position must be matched");
+        // The comparison is against the WHOLE staged argument, not a :~ slice.
+        int refAt = walk.IndexOf("if /i \"!NGD_PA!\"==\"", StringComparison.Ordinal);
+        Expect(refAt == ruleAt,
+            "the /user match does not compare the whole staged argument !NGD_PA! - a substring slice would re-create the substring bug");
+
+        // The pinned rule evaluated over the argument shapes the review called
+        // out: the destination carrying "/user" as a SUBSTRING and every other
+        // mode flag never match; the standalone flag matches in any case,
+        // quoted or not (%~1 strips only the outer quotes, exactly like the
+        // walk stages the argument).
+        string[] nonUserShapes = new string[]
+        {
+            "/dest:D:/Users/NetGuard",
+            "/silent",
+            "/elevated",
+            "/provision-watch",
+            "/downgrade-watch"
+        };
+        for (int i = 0; i < nonUserShapes.Length; i++)
+            Expect(!StagedArgEqualsUserFlag(nonUserShapes[i]),
+                "the exact whole-argument /user match fires for " + nonUserShapes[i] + " - the substring misroute is back");
+        Expect(StagedArgEqualsUserFlag("/user") && StagedArgEqualsUserFlag("/USER")
+            && StagedArgEqualsUserFlag("\"/user\""),
+            "a standalone /user argument (any case, quoted or unquoted) no longer sets user mode");
+
+        // The ONLY places USERMODE becomes 1: the exact match inside the walk
+        // and the :USER_MODE fallback block (reached by goto when the flag is
+        // already set or the elevation failed) - no argument text can reach
+        // user mode any other way.
+        int userModeAt = install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal);
+        int alreadyAdminAt = install.IndexOf("\r\n:ALREADY_ADMIN\r\n", StringComparison.Ordinal);
+        Expect(userModeAt >= 0 && alreadyAdminAt > userModeAt,
+            "the :USER_MODE fallback block is missing");
+        string rulePrefix = "if /i \"!NGD_PA!\"==\"/user\" ";
+        int find = 0;
+        int setters = 0;
+        while (true)
+        {
+            find = install.IndexOf("set \"USERMODE=1\"", find, StringComparison.Ordinal);
+            if (find < 0) break;
+            setters++;
+            bool ruleSetter = find >= rulePrefix.Length
+                && install.Substring(find - rulePrefix.Length, rulePrefix.Length) == rulePrefix;
+            bool fallbackSetter = find > userModeAt && find < alreadyAdminAt;
+            Expect(ruleSetter || fallbackSetter,
+                "USERMODE=1 is set outside the exact walk match and the :USER_MODE fallback block - an argument substring could reach user mode again");
+            find++;
+        }
+        Expect(setters == 2,
+            "install.cmd must carry exactly two USERMODE=1 setters (the exact walk match and the :USER_MODE fallback), found "
+            + setters.ToString(CultureInfo.InvariantCulture));
+        Console.WriteLine("PASS Install_UserFlagIsExactWholeArgumentMatch");
+    }
+
+    /// <summary>
+    /// The /user walk-match semantics for one raw command-line argument (see
+    /// Install_UserFlagIsExactWholeArgumentMatch): %~1 strips exactly one pair of
+    /// surrounding quotes, then the WHOLE value is compared case-insensitively to
+    /// the /user literal.
+    /// </summary>
+    private static bool StagedArgEqualsUserFlag(string rawArg)
+    {
+        string staged = rawArg;
+        if (staged.Length >= 2 && staged[0] == '"' && staged[staged.Length - 1] == '"')
+            staged = staged.Substring(1, staged.Length - 2);
+        return string.Compare(staged, "/user", StringComparison.OrdinalIgnoreCase) == 0;
+    }
+
+    /// <summary>
+    /// Visual installer final review fix (v3.3.1) follow-up: NGD_PENDING12 is set
+    /// before the goto into :NGD_DESTDONE and read by BOTH abort gates (the
+    /// user-mode gate and ADMIN_OK) only AFTER that block - the cleanup block is
+    /// the only code every deferred run crosses in between. It must clear ONLY
+    /// NGD_RC and NGD_HAVDEST: clearing NGD_PENDING12 there would drop a deferred
+    /// rc 12 straight into the install body, clearing DEST would lose the
+    /// destination for the phase=dest logging, the PickDrive default and the
+    /// elevation handoff, clearing NGD_FROMENV would lose the environment-only
+    /// handoff.
+    /// </summary>
+    private static void Install_Rc12DeferralFlagSurvivesDestDoneCleanup()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+
+        // The cleanup block: the :NGD_DESTDONE label through the original
+        // script's next :: comment line, comments stripped.
+        string done = ScriptSection(install, "\r\n:NGD_DESTDONE\r\n", "\r\n:: ");
+        string doneCode = StripComments(done);
+
+        // The block clears EXACTLY NGD_RC and NGD_HAVDEST: every `set "X="`
+        // clear is enumerated, so ANY added or removed clear fails the pin.
+        string[] doneLines = doneCode.Split('\n');
+        List<string> cleared = new List<string>();
+        for (int i = 0; i < doneLines.Length; i++)
+        {
+            string line = doneLines[i].Trim('\r').Trim();
+            if (!line.StartsWith("set \"", StringComparison.OrdinalIgnoreCase)) continue;
+            int eq = line.IndexOf('=', 5);
+            if (eq < 0) continue;
+            if (line.Length == eq + 2 && line[eq + 1] == '"') cleared.Add(line.Substring(5, eq - 5));
+        }
+        Expect(cleared.Count == 2
+            && cleared.IndexOf("NGD_RC") >= 0 && cleared.IndexOf("NGD_HAVDEST") >= 0,
+            "the :NGD_DESTDONE cleanup block must clear exactly NGD_RC and NGD_HAVDEST, it clears: "
+            + string.Join(",", cleared.ToArray()));
+        Expect(doneCode.IndexOf("set \"NGD_PENDING12=\"", StringComparison.Ordinal) < 0,
+            "the :NGD_DESTDONE cleanup clears NGD_PENDING12 - a deferred rc 12 falls straight into the install body because both abort gates read the flag after this block");
+        Expect(doneCode.IndexOf("set \"DEST=\"", StringComparison.Ordinal) < 0,
+            "the :NGD_DESTDONE cleanup clears DEST - the destination is lost before the gates, the phase=dest logging and the elevation handoff");
+        Expect(doneCode.IndexOf("set \"NGD_FROMENV=\"", StringComparison.Ordinal) < 0,
+            "the :NGD_DESTDONE cleanup clears NGD_FROMENV - the environment-only destination loses its elevation handoff");
+
+        // The flag is set BEFORE the block and both gates read it AFTER the
+        // block - the deferral must survive the cleanup on its way to the gates.
+        int doneAt = install.IndexOf("\r\n:NGD_DESTDONE\r\n", StringComparison.Ordinal);
+        int pendSetAt = install.IndexOf("set \"NGD_PENDING12=1\"", StringComparison.Ordinal);
+        Expect(pendSetAt >= 0 && pendSetAt < doneAt,
+            "the deferred rc 12 flag is not set before :NGD_DESTDONE");
+        string gate = "if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12";
+        int gate1 = install.IndexOf(gate, StringComparison.Ordinal);
+        int gate2 = install.IndexOf(gate, gate1 + 1, StringComparison.Ordinal);
+        int gate3 = gate2 >= 0 ? install.IndexOf(gate, gate2 + 1, StringComparison.Ordinal) : -1;
+        Expect(gate1 >= 0 && gate2 >= 0 && gate3 < 0,
+            "install.cmd must carry exactly two pending-12 abort gates (the user-mode gate and ADMIN_OK), found "
+            + (gate1 < 0 ? 0 : (gate2 < 0 ? 1 : 2)).ToString(CultureInfo.InvariantCulture) + "+");
+        Expect(gate1 > doneAt && gate2 > doneAt,
+            "a pending-12 abort gate reads the flag before :NGD_DESTDONE - the deferral must survive the cleanup block to reach both gates");
+        Console.WriteLine("PASS Install_Rc12DeferralFlagSurvivesDestDoneCleanup");
     }
 
     /// <summary>

@@ -23,9 +23,14 @@ set "SILENT=0"
 echo %* | findstr /i /c:"/silent" >nul 2>&1
 if not errorlevel 1 set "SILENT=1"
 set "ELEVATED=0"
+rem v3.3.1 (follow-up review fix): /user is NOT detected by a raw %* substring
+rem scan here - a destination like /dest:D:/Users/NetGuard carries "/user" as a
+rem substring and was misrouted into user mode (the shared validation now
+rem accepts mixed separators, so the shape is reachable). The flag is set only
+rem by an EXACT whole-argument case-insensitive match inside the shift /1
+rem argument walk below (a quoted "/user" argument is staged unquoted by
+rem %~1 there, consistent with the walk semantics).
 set "USERMODE=0"
-echo %* | findstr /i /c:"/user" >nul 2>&1
-if not errorlevel 1 set "USERMODE=1"
 echo %* | findstr /i /c:"/elevated" >nul 2>&1
 if not errorlevel 1 set "ELEVATED=1"
 rem Task 14: standalone Watch v1 provisioning / downgrade modes (admin only).
@@ -89,6 +94,11 @@ setlocal disabledelayedexpansion
 set "NGD_RA=%~1"
 if not "%NGD_PA%"=="%NGD_RA%" goto :NGD_WREJECT
 endlocal
+rem v3.3.1 (follow-up review fix): /user is an EXACT whole-argument match
+rem here, never a raw %* substring - /dest:D:/Users/NetGuard must not set
+rem user mode. %~1 above already stripped any outer quotes, so a quoted
+rem "/user" argument matches too, consistent with the walk semantics.
+if /i "!NGD_PA!"=="/user" set "USERMODE=1"
 if /i not "!NGD_PA:~0,6!"=="/dest:" goto :NGD_WALKNEXT
 set "DEST=!NGD_PA:~6!"
 set "NGD_HAVDEST=1"
