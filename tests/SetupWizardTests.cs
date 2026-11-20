@@ -1660,6 +1660,16 @@ internal static class SetupWizardTests
         Check(HasText(manual, "NetGuardSetup.exe"), "manual must document NetGuardSetup.exe");
         Check(HasText(manual, "可视化安装向导"), "manual must document the visual setup wizard");
         Check(HasText(manual, "目录选择"), "manual must document directory selection in the wizard");
+        Check(HasText(manual, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`"),
+            "manual must document the actual GUI admin default destination");
+        Check(HasText(manual, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
+            "manual must document the actual GUI user default destination");
+        Check(HasText(manual, "只有 `install.cmd` 未显式指定目的地时才按 D 盘优先探测") &&
+            HasText(manual, "GUI 显式传入 `NG_INSTALL_DEST` 后不会执行 D 盘探测"),
+            "manual must limit D-drive probing to install.cmd without an explicit destination");
+        Check(!HasText(manual, "默认管理员模式D盘优先") &&
+            !HasText(manual, "默认管理员模式 D 盘优先"),
+            "manual must not describe D-drive priority as the GUI admin default");
         Check(HasText(manual, "证据路径不变"), "manual must state the evidence paths stay unchanged");
         Check(HasText(manual, "单次 UAC"), "manual must document the single UAC elevation");
         Check(HasText(manual, "已有管理员安装"),
@@ -1671,6 +1681,11 @@ internal static class SetupWizardTests
         Check(HasText(manual, "/dest"), "manual must keep the /dest documentation");
         Check(HasText(manual, "not_run"), "manual must state the not_run boundary");
         Check(HasText(manual, "真实 UI"), "manual must mark the real UI as not_run");
+        Check(HasText(manual, "真实 runas/UAC"),
+            "manual must mark real runas/UAC elevation as not_run");
+        Check(HasText(manual, "真实安装/升级/迁移/回滚"),
+            "manual must mark real install/upgrade/migration/rollback as not_run");
+        Check(HasText(manual, "XP/Win7"), "manual must mark XP/Win7 as not_run");
         Check(HasText(manual, "DPI"), "manual must mark high DPI as not_run");
     }
 
