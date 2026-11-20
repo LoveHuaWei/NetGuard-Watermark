@@ -15,6 +15,11 @@
 // %SystemRoot%\system32\cmd.exe path) and SUBST drive letters (DefineDosDevice)
 // live in isolated %TEMP% roots and are removed again; every mapping is
 // reserved from a currently-free drive letter and released in a finally block.
+// The same-volume alias fixture maps a SECOND free drive letter with
+// DefineDosDeviceW directly to the raw \Device\HarddiskVolumeN target of the
+// %TEMP% volume (not a \??\ SUBST alias) and removes the definition again in
+// its finally block; the global runner finally re-checks every reserved
+// letter, so no drive mapping can leak out of a run.
 // Pure-text rejection cases (relative/UNC/device/root/newline/metacharacter/
 // traversal/dot-space/8.3) are rejected before any filesystem access, so they
 // never probe a real directory. Real XP/Win7, UAC and full install/migration
@@ -46,6 +51,7 @@ internal static class SetupWizardTests
     private static extern bool DefineDosDeviceW(int dwFlags, string lpDeviceName, string lpTargetPath);
 
     private const int DddRemoveDefinition = 2;
+    private const int DddRawTargetPath = 1; // DDD_RAW_TARGET_PATH: map the letter directly to an NT device object
 
     private static readonly List<string> TempRoots = new List<string>();
     private static readonly List<char> ReservedDrives = new List<char>();
@@ -147,6 +153,32 @@ internal static class SetupWizardTests
             }
             if (DriveInUse(c)) leftoverDrives++;
         }
+    }
+
+    // ---- same-volume alias fixture: raw \Device\HarddiskVolumeN target ----
+    // Returns the temp volume's harddisk device target (first QueryDosDevice
+    // target of the drive), or null when the temp drive is not a local
+    // harddisk volume (the sub-check is then skipped with a NOTE).
+    private static string FindHarddiskVolumeTarget(string driveWithColon)
+    {
+        StringBuilder sb = new StringBuilder(2048);
+        uint n = QueryDosDeviceW(driveWithColon, sb, 2048);
+        if (n == 0) return null;
+        string target = sb.ToString(); // first NUL-separated target of the drive
+        const string HarddiskPrefix = "\\Device\\HarddiskVolume";
+        if (!target.StartsWith(HarddiskPrefix)) return null;
+        string digits = target.Substring(HarddiskPrefix.Length);
+        if (digits.Length == 0) return null;
+        for (int i = 0; i < digits.Length; i++)
+            if (digits[i] < '0' || digits[i] > '9') return null;
+        return target;
+    }
+
+    private static char FindFreeDriveLetter()
+    {
+        for (char c = 'D'; c <= 'Z'; c++)
+            if (!DriveInUse(c)) return c;
+        throw new Exception("no free drive letter available for the volume-alias fixture");
     }
 
     // ---- production CLI entry, end to end, through a child of this test exe ----
@@ -365,6 +397,44 @@ internal static class SetupWizardTests
             Console.WriteLine("NOTE 8.3 short names are disabled on this volume (on-disk alias sub-check skipped)");
     }
 
+    private static void Dest_RejectsReservedDosDeviceNames()
+    {
+        string vault = EvidenceVault("evres");
+        string stag = EvidenceStaging("seres");
+        string[] reserved = new string[]
+        {
+            "NUL", "CON", "PRN", "AUX",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+        for (int i = 0; i < reserved.Length; i++)
+        {
+            // pure-text rejections: no filesystem access happens for these
+            Expect(DestValidator.Rejected, ValidateDest("C:\\Dest\\" + reserved[i], vault, stag),
+                "reserved device name " + reserved[i] + " as a path component");
+            Expect(DestValidator.Rejected, ValidateDest("C:\\Dest\\" + reserved[i].ToLowerInvariant() + ".log", vault, stag),
+                "reserved device name " + reserved[i] + " with an extension, lowercase");
+        }
+        Expect(DestValidator.Rejected, ValidateDest("C:\\Dest\\CoN", vault, stag), "mixed-case reserved name");
+        string root = NewTempRoot("res");
+        // the parent exists here, proving the rejection happens textually
+        // before any GetFileAttributesW probe of a device path
+        Expect(DestValidator.Rejected, ValidateDest(Path.Combine(root, "CON"), vault, stag),
+            "reserved name directly under an existing root");
+        // discriminating accepts: only the exact base name is reserved
+        Expect(DestValidator.Valid, ValidateDest(Path.Combine(root, "console"), vault, stag),
+            "console is not a reserved name");
+        Expect(DestValidator.Valid, ValidateDest(Path.Combine(root, "COM10"), vault, stag),
+            "COM10 is not a reserved name");
+        Expect(DestValidator.Valid, ValidateDest(Path.Combine(root, "contemporary.txt"), vault, stag),
+            "a prefix match is not reserved");
+        Expect(DestValidator.Valid, ValidateDest(Path.Combine(root, "NULifier"), vault, stag),
+            "a NUL prefix is not reserved");
+        // evidence roots are covered by the same rule
+        Expect(DestValidator.Rejected, ValidateDest(Path.Combine(root, "NetGuard"), vault, "C:\\S\\COM1"),
+            "reserved device name in the staging root");
+    }
+
     // =====================================================================
     // filesystem-backed rejects: junctions, SUBST, overlap, evidence roots
     // =====================================================================
@@ -446,6 +516,59 @@ internal static class SetupWizardTests
             vault, drive + ":\\Staging"), "SUBST staging drive is rejected");
     }
 
+    private static void Dest_RejectsSameVolumeSecondLetterOverlap()
+    {
+        // volume identity: a second drive letter mapped with DefineDosDeviceW
+        // DIRECTLY to the raw \Device\HarddiskVolumeN target of the temp
+        // volume (not a \??\ SUBST alias) must not be able to hide the
+        // destination inside the real Vault/Staging just because the drive
+        // LETTER text differs from the evidence roots' letter
+        string tempRoot = NewTempRoot("volalias");
+        string volumeTarget = FindHarddiskVolumeTarget(tempRoot.Substring(0, 2));
+        if (volumeTarget == null)
+        {
+            Console.WriteLine("NOTE the temp drive is not a \\Device\\HarddiskVolumeN volume (same-volume alias sub-check skipped)");
+            return;
+        }
+        char letter = FindFreeDriveLetter();
+        // DDD_RAW_TARGET_PATH maps the letter DIRECTLY to the NT device object
+        // (flags 0 would wrap the target into a \??\ SUBST alias instead)
+        if (!DefineDosDeviceW(DddRawTargetPath, letter + ":", volumeTarget))
+            throw new Exception("DefineDosDevice failed for the volume alias " + letter +
+                ": err=" + Marshal.GetLastWin32Error() + " target=" + volumeTarget);
+        ReservedDrives.Add(letter); // the global finally releases it if this test fails early
+        try
+        {
+            string vault = Path.Combine(Path.Combine(tempRoot, "V"), "Vault");
+            string stag = EvidenceStaging("sevolalias");
+            // the same physical directories spelled through the second letter
+            string vaultViaAlias = letter + ":" + vault.Substring(2);
+            string stagViaAlias = letter + ":" + stag.Substring(2);
+            Expect(DestValidator.Rejected, ValidateDest(vaultViaAlias, vault, stag),
+                "second letter equal to the vault is rejected by volume identity");
+            Expect(DestValidator.Rejected, ValidateDest(Path.Combine(vaultViaAlias, "Sub"), vault, stag),
+                "second letter inside the vault is rejected by volume identity");
+            Expect(DestValidator.Rejected, ValidateDest(vaultViaAlias.Substring(0, vaultViaAlias.LastIndexOf('\\')), vault, stag),
+                "second letter above the vault is rejected by volume identity");
+            Expect(DestValidator.Rejected, ValidateDest(stagViaAlias, vault, stag),
+                "second letter equal to the staging root is rejected by volume identity");
+            // discriminating: a second-letter destination that does NOT overlap
+            // the evidence roots on the same volume is still accepted
+            string destViaAlias = letter + ":" + Path.Combine(tempRoot, "NetGuardDest").Substring(2);
+            Expect(DestValidator.Valid, ValidateDest(destViaAlias, vault, stag),
+                "second letter with no overlap is still accepted");
+        }
+        finally
+        {
+            int guard = 0;
+            while (DriveInUse(letter) && guard < 8)
+            {
+                if (!DefineDosDeviceW(DddRemoveDefinition, letter + ":", null)) break;
+                guard++;
+            }
+        }
+    }
+
     private static void Dest_RejectsDestinationEqualVault()
     {
         string root = NewTempRoot("ovl1");
@@ -511,8 +634,30 @@ internal static class SetupWizardTests
         Expect(DestValidator.Rejected, ValidateDest(dest, "\\\\srv\\v", stag), "UNC vault is rejected");
         Expect(DestValidator.Rejected, ValidateDest(dest, "", stag), "empty vault is rejected");
         Expect(DestValidator.Rejected, ValidateDest(dest, "relpath", stag), "relative vault is rejected");
-        Expect(DestValidator.Rejected, ValidateDest(dest, vault, "C:\\S!"), "metacharacter staging is rejected");
+        Expect(DestValidator.Rejected, ValidateDest(dest, vault, "C:\\S\\..\\T"), "traversal staging is rejected");
         Expect(DestValidator.Rejected, ValidateDest(dest, vault, "C:\\Stag."), "trailing-dot staging is rejected");
+    }
+
+    private static void Dest_AcceptsProfileCharactersInEvidenceRoots()
+    {
+        // Vault/Staging are system-derived values that are passed through
+        // environment variables and never spliced into a command line, so
+        // legitimate Windows profile-name characters (apostrophe, backtick)
+        // must NOT be rejected on evidence roots - only the user-chosen
+        // destination keeps the metacharacter restriction
+        string root = NewTempRoot("evprof");
+        string vault = Path.Combine(root, "O'Brien Vault");
+        string stag = Path.Combine(root, "Stag`Evidence");
+        Directory.CreateDirectory(vault);
+        Directory.CreateDirectory(stag);
+        string dest = Path.Combine(Path.Combine(root, "Install"), "NetGuard");
+        Expect(DestValidator.Valid, ValidateDest(dest, vault, stag),
+            "apostrophe and backtick in the evidence roots are accepted");
+        // discriminating: the same characters stay rejected in the destination
+        Expect(DestValidator.Rejected, ValidateDest(Path.Combine(root, "O'Brien"), vault, stag),
+            "apostrophe in the destination is still rejected");
+        Expect(DestValidator.Rejected, ValidateDest(Path.Combine(root, "Stag`dir"), vault, stag),
+            "backtick in the destination is still rejected");
     }
 
     private static void Dest_RejectsFileComponentOnDestination()
@@ -600,11 +745,13 @@ internal static class SetupWizardTests
             "Dest_RejectsDotComponents",
             "Dest_RejectsDoubledSeparators",
             "Dest_Rejects83ShortNameAliases",
+            "Dest_RejectsReservedDosDeviceNames",
             "Dest_RejectsJunctionOnDestinationPath",
             "Dest_RejectsJunctionOnEvidenceRoots",
             "Dest_RejectsSubstDestinationDrive",
             "Dest_RejectsSubstVaultDrive",
             "Dest_RejectsSubstStagingDrive",
+            "Dest_RejectsSameVolumeSecondLetterOverlap",
             "Dest_RejectsDestinationEqualVault",
             "Dest_RejectsDestinationInsideVault",
             "Dest_RejectsDestinationAboveVault",
@@ -612,6 +759,7 @@ internal static class SetupWizardTests
             "Dest_RejectsDestinationInsideStaging",
             "Dest_RejectsDestinationAboveStaging",
             "Dest_RejectsInvalidEvidenceRoots",
+            "Dest_AcceptsProfileCharactersInEvidenceRoots",
             "Dest_RejectsFileComponentOnDestination",
             "Dest_WildcardFailsClosed",
             "Dest_MidColonFailsClosed",
@@ -639,11 +787,13 @@ internal static class SetupWizardTests
             new Action(Dest_RejectsDotComponents),
             new Action(Dest_RejectsDoubledSeparators),
             new Action(Dest_Rejects83ShortNameAliases),
+            new Action(Dest_RejectsReservedDosDeviceNames),
             new Action(Dest_RejectsJunctionOnDestinationPath),
             new Action(Dest_RejectsJunctionOnEvidenceRoots),
             new Action(Dest_RejectsSubstDestinationDrive),
             new Action(Dest_RejectsSubstVaultDrive),
             new Action(Dest_RejectsSubstStagingDrive),
+            new Action(Dest_RejectsSameVolumeSecondLetterOverlap),
             new Action(Dest_RejectsDestinationEqualVault),
             new Action(Dest_RejectsDestinationInsideVault),
             new Action(Dest_RejectsDestinationAboveVault),
@@ -651,6 +801,7 @@ internal static class SetupWizardTests
             new Action(Dest_RejectsDestinationInsideStaging),
             new Action(Dest_RejectsDestinationAboveStaging),
             new Action(Dest_RejectsInvalidEvidenceRoots),
+            new Action(Dest_AcceptsProfileCharactersInEvidenceRoots),
             new Action(Dest_RejectsFileComponentOnDestination),
             new Action(Dest_WildcardFailsClosed),
             new Action(Dest_MidColonFailsClosed),

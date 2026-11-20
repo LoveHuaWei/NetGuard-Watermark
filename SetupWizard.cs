@@ -16,19 +16,39 @@
 //
 // Exit codes: 0 = valid, 11 = rejected, 12 = cannot safely validate.
 //
-// Validation rules (spec section 2, all fail-closed):
+// Validation rules (spec section 2 and section 5, all fail-closed):
 //   - only local drive-letter absolute directories; relative, UNC, root,
 //     device, empty, whitespace and newline inputs are rejected;
 //   - spaces, parentheses and non-ASCII (Chinese) names are preserved and
 //     accepted; the documented conservative metacharacters
-//     " ' ` & < > | % ! ^  are rejected;
+//     " ' ` & < > | % ! ^  are rejected for the USER-CHOSEN DESTINATION.
+//     Vault/Staging are system-derived values passed through environment
+//     variables and never spliced into a command line, so the evidence
+//     roots keep the control-character, shape, reparse, SUBST, drive and
+//     overlap checks but accept normal profile-name characters
+//     (apostrophe, backtick, etc.);
 //   - ".." traversal, "." components, component-final "." or " ", doubled
 //     separators and 8.3 short-name alias input (~ followed by a digit) are
 //     rejected textually so a normalized alias cannot slip through;
+//   - reserved DOS device names (NUL, CON, PRN, AUX, COM1-9, LPT1-9,
+//     including the reserved-name-with-extension forms Win32 requires) are
+//     rejected as path components of all three inputs, textually before any
+//     filesystem access - the validator never depends on GetFileAttributesW
+//     or GetFullPath behavior for device paths;
 //   - Path.GetFullPath canonicalizes, GetLongPathName expands the resolvable
 //     existing prefix (short names are an alias oracle only, never the
 //     install directory), and the destination is compared with both evidence
 //     roots for equality, containment and ancestry;
+//   - the overlap comparison is by VOLUME IDENTITY, not drive-letter text:
+//     the QueryDosDevice \Device\HarddiskVolumeN targets are retained for
+//     each of the three paths, and when the destination shares a volume
+//     with Vault/Staging the paths BELOW the drive letter are compared, so a
+//     second drive letter mapped directly to the same volume (raw
+//     DefineDosDevice device target) cannot hide an equal/inside/above
+//     overlap. SUBST/mapped (\??\) letters are still rejected first;
+//     network-mapped evidence roots and non-harddisk destination volumes
+//     are deliberately unsupported in this delivery (rejected, never
+//     silently accepted);
 //   - every existing component of the destination and of both evidence roots
 //     is checked for FileAttributes.ReparsePoint (junction, symlink, cloud
 //     placeholder); a nonexistent tail falls back to the nearest existing
@@ -38,12 +58,19 @@
 //     findstr executable and no PATH dependency;
 //   - any normalization or read failure fails closed (12), never accepted.
 //
+// install.cmd contract (Task 2, spec section 5): NG_VAULT and NG_STAG must be
+// overwritten unconditionally from %ALLUSERSPROFILE%/%LOCALAPPDATA%
+// immediately before --validate-dest runs (never "if not defined" - a stale
+// value from an earlier run must never survive), and exit code 12 aborts the
+// install without any default-directory fallback.
+//
 // .NET 3.5 / C# 3 only: no async/await, no Task, no LINQ. The GUI itself is
 // implemented by a later task; this file provides the shared core and the
 // --validate-dest entry.
 // ============================================================================
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -130,12 +157,18 @@ namespace NetGuard.Setup
             }
 
             // textual shape rules first - they reject before any filesystem
-            // access, so a forged value never reaches a probe
-            int rc = CheckText(destination, "destination", out error);
+            // access, so a forged value never reaches a probe. The shell
+            // metacharacter restriction applies to the user-chosen
+            // destination only: Vault/Staging are system-derived values that
+            // are passed through environment variables and never spliced
+            // into a command line, so evidence roots keep the
+            // control-character and shape rules but accept normal
+            // profile-name characters (apostrophe, backtick, etc.)
+            int rc = CheckText(destination, "destination", true, out error);
             if (rc != 0) return rc;
-            rc = CheckText(vault, "vault", out error);
+            rc = CheckText(vault, "vault", false, out error);
             if (rc != 0) return rc;
-            rc = CheckText(staging, "staging", out error);
+            rc = CheckText(staging, "staging", false, out error);
             if (rc != 0) return rc;
 
             // canonicalization - Path.GetFullPath strips trailing dots and
@@ -152,12 +185,17 @@ namespace NetGuard.Setup
             if (rc != 0) return rc;
 
             // drive check: local volume only, no SUBST/mapped alias, for all
-            // three paths (spec: destination, Vault and Staging drives)
-            rc = CheckDrive(fullDestination, "destination", out error);
+            // three paths (spec: destination, Vault and Staging drives). The
+            // resolved \Device\HarddiskVolumeN targets are retained as the
+            // VOLUME IDENTITY of each path for the overlap comparison below.
+            List<string> destinationVolumes;
+            List<string> vaultVolumes;
+            List<string> stagingVolumes;
+            rc = CheckDrive(fullDestination, "destination", out destinationVolumes, out error);
             if (rc != 0) return rc;
-            rc = CheckDrive(fullVault, "vault", out error);
+            rc = CheckDrive(fullVault, "vault", out vaultVolumes, out error);
             if (rc != 0) return rc;
-            rc = CheckDrive(fullStaging, "staging", out error);
+            rc = CheckDrive(fullStaging, "staging", out stagingVolumes, out error);
             if (rc != 0) return rc;
 
             // component walk: reparse points on every existing component of
@@ -175,10 +213,12 @@ namespace NetGuard.Setup
             if (rc != 0) return rc;
 
             // the install destination must not be at, inside or above either
-            // evidence root
-            rc = CheckOverlap(normDestination, normVault, "destination", "vault", out error);
+            // evidence root - compared by volume identity, not drive letters
+            rc = CheckOverlap(normDestination, destinationVolumes, normVault, vaultVolumes,
+                "destination", "vault", out error);
             if (rc != 0) return rc;
-            rc = CheckOverlap(normDestination, normStaging, "destination", "staging", out error);
+            rc = CheckOverlap(normDestination, destinationVolumes, normStaging, stagingVolumes,
+                "destination", "staging", out error);
             if (rc != 0) return rc;
 
             return Valid;
@@ -187,9 +227,14 @@ namespace NetGuard.Setup
         /// <summary>
         /// Textual shape rules, applied before any filesystem access. Only a
         /// "X:\component" local absolute directory passes; every rejection
-        /// here is deterministic and needs no probing.
+        /// here is deterministic and needs no probing. Reserved DOS device
+        /// names are rejected as components. The metacharacter restriction
+        /// applies only when <paramref name="rejectMetacharacters"/> is true
+        /// (the user-chosen destination); system-derived evidence roots accept
+        /// normal profile-name characters because they never enter a command
+        /// line.
         /// </summary>
-        private static int CheckText(string value, string label, out string error)
+        private static int CheckText(string value, string label, bool rejectMetacharacters, out string error)
         {
             error = null;
             if (value.Length < 3)
@@ -222,12 +267,15 @@ namespace NetGuard.Setup
                     error = label + ": control characters and newlines are rejected";
                     return Rejected;
                 }
-                for (int m = 0; m < MetaChars.Length; m++)
+                if (rejectMetacharacters)
                 {
-                    if (c == MetaChars[m])
+                    for (int m = 0; m < MetaChars.Length; m++)
                     {
-                        error = label + ": shell/PowerShell metacharacters are rejected";
-                        return Rejected;
+                        if (c == MetaChars[m])
+                        {
+                            error = label + ": shell/PowerShell metacharacters are rejected";
+                            return Rejected;
+                        }
                     }
                 }
                 if (c == '~' && i + 1 < value.Length && value[i + 1] >= '0' && value[i + 1] <= '9')
@@ -275,10 +323,54 @@ namespace NetGuard.Setup
                         error = label + ": '..' traversal components are rejected";
                         return Rejected;
                     }
+                    if (IsReservedDosName(value.Substring(start, len)))
+                    {
+                        error = label + ": reserved DOS device names (NUL/CON/PRN/AUX/COM1-9/LPT1-9) are rejected as path components";
+                        return Rejected;
+                    }
                     start = i + 1;
                 }
             }
             return Valid;
+        }
+
+        /// <summary>
+        /// Win32 reserves NUL, CON, PRN, AUX, COM1-9 and LPT1-9 as device
+        /// names even with an extension ("CON.txt" is the console). The base
+        /// name before the first dot is matched case-insensitively; trailing
+        /// dots/spaces inside the base are trimmed the way Win32 strips them
+        /// before matching (covers forms like "CON .txt"). This is decided
+        /// textually so the validator never depends on filesystem behavior
+        /// for device paths.
+        /// </summary>
+        private static bool IsReservedDosName(string component)
+        {
+            if (component == null || component.Length == 0) return false;
+            int dot = component.IndexOf('.');
+            string basename = dot < 0 ? component : component.Substring(0, dot);
+            int end = basename.Length;
+            while (end > 0 && (basename[end - 1] == '.' || basename[end - 1] == ' ')) end--;
+            if (end == 0) return false;
+            if (end != basename.Length) basename = basename.Substring(0, end);
+            if (basename.Length == 3)
+            {
+                if (string.Compare(basename, "CON", StringComparison.OrdinalIgnoreCase) == 0) return true;
+                if (string.Compare(basename, "NUL", StringComparison.OrdinalIgnoreCase) == 0) return true;
+                if (string.Compare(basename, "PRN", StringComparison.OrdinalIgnoreCase) == 0) return true;
+                if (string.Compare(basename, "AUX", StringComparison.OrdinalIgnoreCase) == 0) return true;
+                return false;
+            }
+            if (basename.Length == 4)
+            {
+                char c0 = char.ToUpperInvariant(basename[0]);
+                char c1 = char.ToUpperInvariant(basename[1]);
+                char c2 = char.ToUpperInvariant(basename[2]);
+                char d = basename[3];
+                bool digit = d >= '1' && d <= '9';
+                if (c0 == 'C' && c1 == 'O' && c2 == 'M' && digit) return true;
+                if (c0 == 'L' && c1 == 'P' && c2 == 'T' && digit) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -306,11 +398,17 @@ namespace NetGuard.Setup
         /// QueryDosDevice drive check for one path: the drive letter must map
         /// to a local harddisk volume. SUBST/mapped letters ("\??\..." targets)
         /// and network/optical redirectors are rejected; a tool failure fails
-        /// closed. No subst/fsutil/findstr executable, no PATH dependency.
+        /// closed. No subst/fsutil/findstr executable, no PATH dependency. The
+        /// resolved "\Device\HarddiskVolume&lt;digits&gt;" targets are returned
+        /// as the path's VOLUME IDENTITY for the overlap comparison (a local
+        /// volume maps its letter to the volume root only; a device target
+        /// with anything but digits after the prefix - a subdirectory device
+        /// target - is not accepted at all).
         /// </summary>
-        private static int CheckDrive(string fullPath, string label, out string error)
+        private static int CheckDrive(string fullPath, string label, out List<string> volumeTargets, out string error)
         {
             error = null;
+            volumeTargets = new List<string>();
             const int BufferChars = 4096;
             IntPtr buffer = Marshal.AllocHGlobal(BufferChars * 2);
             string targets;
@@ -345,7 +443,11 @@ namespace NetGuard.Setup
                 string entry = entries[i];
                 if (entry == null || entry.Length == 0) continue;
                 if (entry.StartsWith("\\??\\")) substOrMapped = true;
-                if (IsLocalHarddiskVolume(entry)) localVolume = true;
+                if (IsLocalHarddiskVolume(entry))
+                {
+                    localVolume = true;
+                    volumeTargets.Add(entry);
+                }
             }
             if (substOrMapped)
             {
@@ -487,28 +589,85 @@ namespace NetGuard.Setup
         }
 
         /// <summary>
-        /// The destination must not equal, be inside, or contain either
-        /// evidence root (case-insensitive, on normalized long paths).
+        /// The destination must not equal, be inside, or contain the evidence
+        /// root. The comparison is by VOLUME IDENTITY, not drive-letter text:
+        /// each path's QueryDosDevice volume targets were retained by
+        /// CheckDrive, and when the destination and the evidence root live on
+        /// the same \Device\HarddiskVolumeN the paths BELOW the drive letter
+        /// are compared (case-insensitively), so a second drive letter mapped
+        /// directly to the same volume cannot hide an overlap that a plain
+        /// drive-letter text comparison would miss. Volume identities that do
+        /// not intersect can never contain one another.
         /// </summary>
-        private static int CheckOverlap(string destination, string evidence, string destLabel, string evidenceLabel, out string error)
+        private static int CheckOverlap(string destination, List<string> destinationVolumes,
+            string evidence, List<string> evidenceVolumes, string destLabel, string evidenceLabel, out string error)
         {
             error = null;
-            if (string.Compare(destination, evidence, StringComparison.OrdinalIgnoreCase) == 0)
+            if (!VolumesIntersect(destinationVolumes, evidenceVolumes)) return Valid;
+
+            string destTail = TailAfterDrive(destination);
+            string evidenceTail = TailAfterDrive(evidence);
+            // drive roots cannot reach here (CheckText rejects them); the
+            // empty-tail branches are defensive and reject rather than accept
+            if (destTail.Length == 0 && evidenceTail.Length == 0)
             {
                 error = destLabel + " is the same directory as the " + evidenceLabel + " evidence root";
                 return Rejected;
             }
-            if (StartsWithSegment(destination, evidence))
+            if (destTail.Length == 0)
+            {
+                error = destLabel + " is above the " + evidenceLabel + " evidence root and would contain it";
+                return Rejected;
+            }
+            if (evidenceTail.Length == 0)
             {
                 error = destLabel + " is inside the " + evidenceLabel + " evidence root";
                 return Rejected;
             }
-            if (StartsWithSegment(evidence, destination))
+            if (string.Compare(destTail, evidenceTail, StringComparison.OrdinalIgnoreCase) == 0)
+            {
+                error = destLabel + " is the same directory as the " + evidenceLabel + " evidence root";
+                return Rejected;
+            }
+            if (StartsWithSegment(destTail, evidenceTail))
+            {
+                error = destLabel + " is inside the " + evidenceLabel + " evidence root";
+                return Rejected;
+            }
+            if (StartsWithSegment(evidenceTail, destTail))
             {
                 error = destLabel + " is above the " + evidenceLabel + " evidence root and would contain it";
                 return Rejected;
             }
             return Valid;
+        }
+
+        /// <summary>
+        /// True when the two volume-identity target sets share at least one
+        /// \Device\HarddiskVolumeN entry.
+        /// </summary>
+        private static bool VolumesIntersect(List<string> a, List<string> b)
+        {
+            for (int i = 0; i < a.Count; i++)
+            {
+                for (int j = 0; j < b.Count; j++)
+                {
+                    if (string.Compare(a[i], b[j], StringComparison.OrdinalIgnoreCase) == 0) return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The part of a normalized drive-absolute path below the drive
+        /// prefix "X:\" ("" for a drive root). Because a checked local volume
+        /// maps its letter to the volume root, equal tails on the same volume
+        /// are the same physical directory.
+        /// </summary>
+        private static string TailAfterDrive(string normalizedPath)
+        {
+            if (normalizedPath == null || normalizedPath.Length <= 3) return "";
+            return normalizedPath.Substring(3);
         }
 
         /// <summary>

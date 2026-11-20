@@ -35,3 +35,13 @@
 - 测试只创建独立临时目录、链接和映射并清理，不访问真实 Vault、日志、服务或注册表。
 - install.cmd 静态契约确认校验在日志/管理员检测前调用，随后才运行隔离接收端测试。
 - GUI 与批处理必须调用同一核心，禁止再维护第二套字符串比较实现。
+
+## 5. 第一轮修复补充（2026-11-20）
+
+评审发现同卷第二盘符绕过、合法用户名被拒、保留 DOS 设备名缺失与 Task 2 出处不明四项问题，本轮在共享核心内修复：
+
+- 卷身份比较：`CheckDrive` 为三个路径各保留 QueryDosDevice 解析出的 `\Device\HarddiskVolumeN` 目标集合；`CheckOverlap` 先判集合是否相交，相交时按盘符之后的路径（大小写不敏感）比较相等/包含/祖先。第二个盘符经 `DefineDosDevice`（`DDD_RAW_TARGET_PATH`）直接映射到同一卷时不再因盘符文本不同而放过真实 Vault/Staging 位置。`\??\` SUBST 拒绝保持在前；设备目标后缀必须全为数字（子目录设备目标仍拒绝）；不同卷不可能互相包含。测试用 `DefineDosDeviceW` 把空闲盘符映射到 `%TEMP%` 卷的裸设备目标实测同卷别名等值/内含/祖先与不重叠接受共 5 例，finally 中移除定义。
+- 证据根元字符：shell/PowerShell 元字符扫描仅用于用户选择的目的地；NG_VAULT/NG_STAG 为系统派生值、经环境变量传入且从不拼入命令行，只保留控制字符、路径形状、reparse、SUBST、盘符与重叠检查，撇号/反引号等正常用户名字符被接受。目的地通道的元字符拒绝不变。
+- 保留 DOS 设备名：组件基名（首个点之前，忽略大小写，含扩展名形式与基名尾部点/空格）为 NUL/CON/PRN/AUX/COM1-9/LPT1-9 时文本拒绝，适用于三个输入，且发生在任何文件系统访问之前；不依赖 `GetFileAttributesW` 或 `GetFullPath` 对设备路径的任何行为（`Path.GetFullPath("C:\Dest\NUL")` 在 .NET 3.5 会归一化为 `\\.\NUL`，该行为不可作为拒绝依据）。
+- 明确不支持：网络映射证据根与非硬盘卷目的地在本交付刻意不支持，直接拒绝（11），不静默接受；`COM10`、`console` 等前缀相似名不受影响。
+- Task 2 契约（出处必须显式）：install.cmd 必须在调用 `--validate-dest` 之前立即用 `%ALLUSERSPROFILE%\NetGuard\Vault`、`%LOCALAPPDATA%\NetGuard\Evidence\Staging` 无条件覆盖设置 `NG_VAULT`/`NG_STAG`（禁止 `if not defined` 缓存早前运行的旧值）；退出码 12 必须中止安装，不得回退默认目录流程。该批处理改动本轮不实现，仅锁定契约。
