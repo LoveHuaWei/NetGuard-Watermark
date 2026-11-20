@@ -172,8 +172,11 @@ rem WHOLE-ARGUMENT quoted /dest argument ("/dest:...") so the elevated
 rem receiver's %%~1 strips only the OUTER quotes and the argument walker
 rem gets the exact unquoted destination (the accepted position-11 quoted
 rem form). The earlier /dest:"value" shape kept the quotes after %%~1, split
-rem the argument at the first space and the metacharacter scan rejected it -
-rem the elevated instance NEVER received the destination. An explicit /dest
+rem the argument at the first space and aborted the batch with a cmd
+rem PARSER ERROR rc=255 ("was unexpected at this time") - never a clean
+rem validation exit 11, and the elevated instance NEVER received the
+rem destination (both outcomes fail closed; the parser abort was measured
+rem at runtime, fix round 3 report correction). An explicit /dest
 rem stays in %%* and is never duplicated. The metacharacter validation above
 rem makes this handoff safe: the accepted destination carries no quote,
 rem apostrophe, backtick, &, %%, ! or ^ that could break the PowerShell
@@ -1056,38 +1059,59 @@ call :NGD_PFX
 if "!NGD_SW_R!"=="1" set "NGD_EV=1"
 if "!NGD_EV!"=="1" goto :NGD_VREJECT
 set "DEST=!NGD_DLONG!"
-rem (fix round 2) reparse-point and SUBST alias rejection: lexical
-rem canonicalization cannot see a junction or symlink ON the accepted path,
-rem and a SUBST drive letter is an alias for another path, so the FILE SYSTEM
-rem itself is asked after the alias checks above and before the value is
-rem accepted. Every component of the destination up to (excluding) the drive
-rem root is probed with `fsutil reparsepoint query`; a component that does
-rem not exist fails the probe exactly like a normal directory, so a missing
-rem tail simply falls back to the nearest existing ancestor. A reparse point
-rem ANYWHERE on the accepted path means the install would land in a DIFFERENT
-rem directory tree (possibly the Vault/Staging), so it is rejected. The
-rem destination drive is also looked up in the `subst` listing - a SUBST
-rem drive letter is an alias fsutil alone does not reveal. The value reaches
-rem fsutil ONLY delayed-quoted and only AFTER the full metacharacter scan
-rem accepted it, so it cannot break out of the quotes; the subst probe
-rem percent-expands ONLY a derived two-character drive prefix (validated
-rem drive letter + colon - never the raw value), so no character in the
-rem destination can splice a second command through either probe.
+rem (fix round 3) reparse-point and SUBST alias rejection, fail-closed:
+rem lexical canonicalization cannot see a junction or symlink ON the accepted
+rem path, and a SUBST drive letter is an alias for another path, so the FILE
+rem SYSTEM is asked after the alias checks above and before the value is
+rem accepted - and the SAME walk now also covers the machine Vault and the
+rem per-user Staging roots, so a forged ALLUSERSPROFILE/LOCALAPPDATA alias
+rem cannot point the evidence roots at the real Vault/Staging either. The
+rem reparse probe is a cmd BUILTIN - `dir /al /b` on the PARENT plus an exact
+rem component-name compare - so it cannot fail open because an external tool
+rem or a subcommand is missing (the fix round 2 `fsutil reparsepoint query`
+rem probe had exactly that hole on XP). Every EXISTING component of the
+rem destination and of both evidence roots is checked up to the drive root; a
+rem nonexistent tail falls back to the nearest existing ancestor. A parent
+rem listing that itself fails REJECTS - an empty or error result is never
+rem read as proof of safety: the parent is proven enumerable first (`dir
+rem /b /a` returns 0 even for an empty directory, so a nonzero rc means a
+rem missing or unlistable parent, and an existing component proves its
+rem parent nonempty). Because the evidence-root values come from the
+rem environment, they pass the same metacharacter and shape restrictions
+rem the destination passed BEFORE any probe: the dir probes put the value on
+rem a for /f child command line, where an unvalidated quote can splice a
+rem second command (runtime-proven); the value reaches a command line only
+rem delayed-quoted after that scan. The destination drive AND both
+rem evidence-root drives are looked up in the `subst` listing through the
+rem ABSOLUTE %SystemRoot%\system32\subst.exe path: a missing subst.exe, a
+rem nonzero enumeration rc or a SUBST-mapped drive letter on any of the
+rem three paths rejects - a normal empty mapping list is allowed.
 set "NGD_RP=!DEST!"
-:NGD_RPWALK
-fsutil reparsepoint query "!NGD_RP!" >nul 2>&1
-if not errorlevel 1 goto :NGD_VREJECT
-:NGD_RPSTRIP
-if "!NGD_RP:~-2!"==":\" goto :NGD_RPSUBST
-if "!NGD_RP:~-1!"=="\" goto :NGD_RPCUT
-set "NGD_RP=!NGD_RP:~0,-1!"
-goto :NGD_RPSTRIP
-:NGD_RPCUT
-set "NGD_RP=!NGD_RP:~0,-1!"
-goto :NGD_RPWALK
-:NGD_RPSUBST
+call :NGD_RPWALK
+if "!NGD_RPHIT!"=="1" goto :NGD_VREJECT
+set "NGD_EVVAL=!NGD_VLONG!"
+call :NGD_EVSCAN
+if "!NGD_EVOK!"=="0" goto :NGD_VREJECT
+set "NGD_RP=!NGD_EVVAL!"
+call :NGD_RPWALK
+if "!NGD_RPHIT!"=="1" goto :NGD_VREJECT
+set "NGD_EVVAL=!NGD_SLONG!"
+call :NGD_EVSCAN
+if "!NGD_EVOK!"=="0" goto :NGD_VREJECT
+set "NGD_RP=!NGD_EVVAL!"
+call :NGD_RPWALK
+if "!NGD_RPHIT!"=="1" goto :NGD_VREJECT
+if not exist "%SystemRoot%\system32\subst.exe" goto :NGD_VREJECT
+%SystemRoot%\system32\subst.exe >nul 2>&1
+if errorlevel 1 goto :NGD_VREJECT
 set "NGD_RPDRV=!DEST:~0,2!"
-subst | findstr /l /i /b /c:"%NGD_RPDRV%" >nul 2>&1
+%SystemRoot%\system32\subst.exe | findstr /l /i /b /c:"%NGD_RPDRV%" >nul 2>&1
+if not errorlevel 1 goto :NGD_VREJECT
+set "NGD_RPDRV=!NGD_VLONG:~0,2!"
+%SystemRoot%\system32\subst.exe | findstr /l /i /b /c:"%NGD_RPDRV%" >nul 2>&1
+if not errorlevel 1 goto :NGD_VREJECT
+set "NGD_RPDRV=!NGD_SLONG:~0,2!"
+%SystemRoot%\system32\subst.exe | findstr /l /i /b /c:"%NGD_RPDRV%" >nul 2>&1
 if not errorlevel 1 goto :NGD_VREJECT
 set "NGD_RC=0"
 :NGD_VCLEAN
@@ -1111,6 +1135,16 @@ set "NGD_PREV="
 set "NGD_TAIL="
 set "NGD_RP="
 set "NGD_RPDRV="
+set "NGD_CMP="
+set "NGD_NAME="
+set "NGD_LINE="
+set "NGD_RPHIT="
+set "NGD_EVVAL="
+set "NGD_EVOK="
+set "NGD_EVDRV="
+set "NGD_EVNL="
+set "NGD_EVS="
+set "NGD_EVC="
 set "NGD_EV="
 set "NGD_VAULT="
 set "NGD_STAG="
@@ -1147,4 +1181,85 @@ if /i "!NGD_SW_H!"=="!NGD_SW_B!" set "NGD_SW_R=1"
 set "NGD_SW_S="
 set "NGD_SW_N="
 set "NGD_SW_H="
+goto :eof
+rem NGD_RPWALK: walks every EXISTING component of NGD_RP (a validated,
+rem backslash-stripped, drive-absolute path) up to and excluding the drive
+rem root and sets NGD_RPHIT=1 when any component is a reparse point or a
+rem parent listing cannot be verified. dir is a cmd builtin, so the probe
+rem cannot fail open because a tool is missing; every command line uses the
+rem delayed value only, and the caller guarantees the value passed the full
+rem metacharacter scan (a for /f child re-parses its command line, where an
+rem unvalidated quote could splice a second command).
+:NGD_RPWALK
+set "NGD_RPHIT=0"
+:NGD_RPW
+if "!NGD_RP:~-2!"==":\" goto :eof
+set "NGD_CMP=!NGD_RP!"
+:NGD_RPPAR
+if "!NGD_CMP:~-1!"=="\" goto :NGD_RPEXIST
+set "NGD_CMP=!NGD_CMP:~0,-1!"
+goto :NGD_RPPAR
+:NGD_RPEXIST
+if not exist "!NGD_RP!\" goto :NGD_RPNEXT
+set "NGD_NAME=!NGD_RP!"
+:NGD_RPNAM
+if "!NGD_NAME!"=="!NGD_NAME:\=!" goto :NGD_RPLIST
+set "NGD_NAME=!NGD_NAME:~1!"
+goto :NGD_RPNAM
+:NGD_RPLIST
+dir /b /a "!NGD_CMP!" >nul 2>&1
+if errorlevel 1 goto :NGD_RPHIT
+dir /al /b "!NGD_CMP!" >nul 2>&1
+if errorlevel 1 goto :NGD_RPNEXT
+for /f "eol=? delims=" %%L in ('dir /al /b "!NGD_CMP!" 2^>nul') do (
+    set "NGD_LINE=%%L"
+    if /i "!NGD_LINE!"=="!NGD_NAME!" goto :NGD_RPHIT
+)
+:NGD_RPNEXT
+if "!NGD_CMP:~-2!"==":\" goto :eof
+set "NGD_RP=!NGD_CMP:~0,-1!"
+goto :NGD_RPW
+:NGD_RPHIT
+set "NGD_RPHIT=1"
+goto :eof
+rem NGD_EVSCAN: NGD_EVVAL must pass the same metacharacter and shape
+rem restrictions the destination passed (drive-absolute directory, no cmd/
+rem PowerShell metacharacter, no newline) before any evidence-root probe puts
+rem the value on a for /f child command line. Trailing backslashes are
+rem stripped from NGD_EVVAL itself; sets NGD_EVOK=1 for a clean value and
+rem leaves it 0 otherwise (the caller then rejects the install).
+:NGD_EVSCAN
+set "NGD_EVOK=0"
+if not defined NGD_EVVAL goto :eof
+:NGD_EVSSTRIP
+if not "!NGD_EVVAL:~-1!"=="\" goto :NGD_EVSSTRIPPED
+set "NGD_EVVAL=!NGD_EVVAL:~0,-1!"
+goto :NGD_EVSSTRIP
+:NGD_EVSSTRIPPED
+if not "!NGD_EVVAL:~1,2!"==":\" goto :eof
+if "!NGD_EVVAL:~3,1!"=="" goto :eof
+set "NGD_EVDRV=0"
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if /i "!NGD_EVVAL:~0,1!"=="%%L" set "NGD_EVDRV=1"
+if "!NGD_EVDRV!"=="0" goto :eof
+set "NGD_EVNL=0"
+set NGD_EVVAL | findstr /v /b /l /c:"NGD_EVVAL=" >nul && set "NGD_EVNL=1"
+if "!NGD_EVNL!"=="1" goto :eof
+set "NGD_EVS=0"
+:NGD_EVSCHAR
+set "NGD_EVC=!NGD_EVVAL:~%NGD_EVS%,1!"
+if not defined NGD_EVC goto :NGD_EVSDONE
+if "!NGD_EVC!"=="!NGD_BANG!" goto :eof
+if "!NGD_EVC!"=="!NGD_CARET!" goto :eof
+if "!NGD_EVC!"=="!NGD_QUOTE!" goto :eof
+if "!NGD_EVC!"=="!NGD_APOS!" goto :eof
+if "!NGD_EVC!"=="!NGD_BTICK!" goto :eof
+if "!NGD_EVC!"=="!NGD_AMP!" goto :eof
+if "!NGD_EVC!"=="!NGD_LT!" goto :eof
+if "!NGD_EVC!"=="!NGD_GT!" goto :eof
+if "!NGD_EVC!"=="!NGD_PIPE!" goto :eof
+if "!NGD_EVC!"=="!NGD_PCT!" goto :eof
+set /a "NGD_EVS+=1"
+goto :NGD_EVSCHAR
+:NGD_EVSDONE
+set "NGD_EVOK=1"
 goto :eof

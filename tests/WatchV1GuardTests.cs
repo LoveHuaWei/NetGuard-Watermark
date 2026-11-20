@@ -308,6 +308,10 @@ internal static class WatchV1GuardTests
             Install_EnvDestinationLogsPhaseDestAfterValidation));
         tests.Add(new TestEntry("Install_EnvDestinationRejectsReparseAndSubstAliases", "Install",
             Install_EnvDestinationRejectsReparseAndSubstAliases));
+        tests.Add(new TestEntry("Install_EnvDestinationAliasProbesFailClosedOnToolFailure", "Install",
+            Install_EnvDestinationAliasProbesFailClosedOnToolFailure));
+        tests.Add(new TestEntry("Install_EnvDestinationEvidenceRootsValidatedBeforeProbing", "Install",
+            Install_EnvDestinationEvidenceRootsValidatedBeforeProbing));
         return tests;
     }
 
@@ -4767,71 +4771,173 @@ internal static class WatchV1GuardTests
     }
 
     /// <summary>
-    /// Visual installer Task 1 fix 2: lexical canonicalization cannot see a junction or
-    /// symlink ON the accepted path, and a SUBST drive letter is an alias for another
-    /// path - so after canonicalization and BEFORE the value is accepted the validator
-    /// asks the file system itself. Every component of the destination up to (excluding)
-    /// the drive root is probed with `fsutil reparsepoint query`; a reparse point
-    /// anywhere on the accepted path means the install would land in a different
-    /// directory tree (possibly the Vault/Staging), so it is rejected. A component that
-    /// does not exist fails the probe exactly like a normal directory, so a missing tail
-    /// falls back to the nearest existing ancestor. The destination drive is also looked
-    /// up in the `subst` listing and a SUBST-mapped drive is rejected (fsutil alone does
-    /// not reveal a SUBST drive letter). The value reaches fsutil only delayed-quoted
-    /// and only AFTER the full metacharacter scan accepted it; the subst probe
-    /// percent-expands only a derived two-character drive prefix (validated drive letter
-    /// plus colon), never the raw value, so no character can splice a second command.
+    /// Visual installer Task 1 fix 3: lexical canonicalization cannot see a junction
+    /// or symlink ON the accepted path, and a SUBST drive letter is an alias for
+    /// another path - so after canonicalization and BEFORE the value is accepted the
+    /// validator asks the file system itself, with cmd BUILTINS only: every EXISTING
+    /// component of the destination, of the machine Vault and of the per-user
+    /// Staging root is checked up to the drive root by listing the PARENT with
+    /// `dir /al /b` (reparse children only) and comparing exact component names - a
+    /// dir builtin cannot fail open the way `fsutil reparsepoint query` can when the
+    /// tool or the subcommand is missing (the fix round 2 hole on XP). A nonexistent
+    /// tail falls back to the nearest existing ancestor. The destination drive AND
+    /// both evidence-root drives are looked up in the `subst` listing through the
+    /// ABSOLUTE %SystemRoot%\system32\subst.exe path; a missing subst.exe, a
+    /// nonzero enumeration rc or a SUBST-mapped drive letter on any of the three
+    /// paths rejects, while a normal empty mapping list is allowed.
     /// </summary>
     private static void Install_EnvDestinationRejectsReparseAndSubstAliases()
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
         string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
 
-        // The reparse walk runs INSIDE the validation, after the long-form
-        // canonicalization and before the accept flag is set - so a rejection exits
-        // 11 before any log line or directory is created.
+        // The walks and the subst checks run INSIDE the validation, after the
+        // long-form canonicalization and before the accept flag is set - so a
+        // rejection exits 11 before any log line or directory is created.
         int canonAt = sub.IndexOf("set \"DEST=!NGD_DLONG!\"", StringComparison.Ordinal);
         int acceptAt = sub.IndexOf("set \"NGD_RC=0\"", StringComparison.Ordinal);
-        int walkAt = sub.IndexOf(":NGD_RPWALK", StringComparison.Ordinal);
+        int walkAt = sub.IndexOf("call :NGD_RPWALK", StringComparison.Ordinal);
+        int substAt = sub.IndexOf("%SystemRoot%\\system32\\subst.exe >nul 2>&1", StringComparison.Ordinal);
         Expect(canonAt >= 0 && acceptAt > canonAt,
             "the validation lost its long-form canonicalization / accept sequence");
-        Expect(walkAt > canonAt && walkAt < acceptAt,
-            "the reparse-point walk is not inside the validation between canonicalization and acceptance - a junction/SUBST alias could then reach the log or the install body");
+        Expect(walkAt > canonAt && walkAt < acceptAt && substAt > walkAt && substAt < acceptAt,
+            "the reparse/subst checks are not inside the validation between canonicalization and acceptance - a junction/SUBST alias could then reach the log or the install body");
 
-        // Every walked component is probed; a reparse hit (fsutil errorlevel 0) rejects.
-        Expect(sub.IndexOf("set \"NGD_RP=!DEST!\"", StringComparison.Ordinal) >= 0,
-            "the reparse-point walk does not start from the canonicalized destination");
-        Expect(sub.IndexOf("fsutil reparsepoint query \"!NGD_RP!\" >nul 2>&1", StringComparison.Ordinal) >= 0,
-            "the validation does not probe the walked component with fsutil reparsepoint query (delayed-quoted)");
-        Expect(sub.IndexOf("if not errorlevel 1 goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
-            "an fsutil reparse-point hit does not reject the destination");
+        // The SAME walk covers the destination, the machine Vault and the per-user
+        // Staging root: a forged ALLUSERSPROFILE/LOCALAPPDATA alias cannot point the
+        // evidence roots at the real Vault/Staging while the destination checks pass.
+        Expect(sub.IndexOf("set \"NGD_RP=!DEST!\"\r\ncall :NGD_RPWALK", StringComparison.Ordinal) >= 0,
+            "the destination is not walked for reparse components");
+        Expect(sub.IndexOf("set \"NGD_EVVAL=!NGD_VLONG!\"\r\ncall :NGD_EVSCAN", StringComparison.Ordinal) >= 0,
+            "the machine Vault root is not scanned before its reparse walk - a forged ALLUSERSPROFILE alias could point the evidence root at the real Vault");
+        Expect(sub.IndexOf("set \"NGD_EVVAL=!NGD_SLONG!\"\r\ncall :NGD_EVSCAN", StringComparison.Ordinal) >= 0,
+            "the per-user Staging root is not scanned before its reparse walk - a forged LOCALAPPDATA alias could point the evidence root at the real Staging");
+        Expect(sub.IndexOf("set \"NGD_RP=!NGD_EVVAL!\"\r\ncall :NGD_RPWALK", StringComparison.Ordinal) >= 0,
+            "the evidence-root walks do not use the scanned copy of the value");
 
-        // The ancestor walk: strip characters to the last backslash, drop it, re-probe;
-        // stop at the drive root (the root itself is never queried, a bare root is not
-        // a reparse point).
-        Expect(sub.IndexOf("if \"!NGD_RP:~-2!\"==\":\\\" goto :NGD_RPSUBST", StringComparison.Ordinal) >= 0,
-            "the ancestor walk does not stop at the drive root");
-        Expect(sub.IndexOf("if \"!NGD_RP:~-1!\"==\"\\\" goto :NGD_RPCUT", StringComparison.Ordinal) >= 0,
-            "the ancestor walk does not cut the component at the last backslash");
-        Expect(sub.IndexOf("set \"NGD_RP=!NGD_RP:~0,-1!\"", StringComparison.Ordinal) >= 0,
-            "the ancestor walk does not strip the walked component");
-
-        // SUBST: the destination drive is looked up in the subst listing. The probe
-        // uses percent expansion ONLY of the derived two-character drive prefix; the
-        // raw value never percent-expands onto a command line.
-        Expect(sub.IndexOf("set \"NGD_RPDRV=!DEST:~0,2!\"", StringComparison.Ordinal) >= 0,
-            "the validation does not derive the destination drive prefix for the subst lookup");
-        Expect(sub.IndexOf("subst | findstr /l /i /b /c:\"%NGD_RPDRV%\" >nul 2>&1", StringComparison.Ordinal) >= 0,
-            "the validation does not look the destination drive up in the subst listing");
+        // SUBST: the destination drive AND both evidence-root drives are looked up
+        // in the subst listing through the ABSOLUTE System32 path. A missing
+        // subst.exe and a nonzero enumeration rc reject (tool failure is never read
+        // as an empty mapping list); an empty mapping list simply matches nothing.
+        Expect(sub.IndexOf("if not exist \"%SystemRoot%\\system32\\subst.exe\" goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "a missing %SystemRoot%\\system32\\subst.exe does not reject the install - fail-open on a missing tool");
+        Expect(sub.IndexOf("%SystemRoot%\\system32\\subst.exe >nul 2>&1\r\nif errorlevel 1 goto :NGD_VREJECT", StringComparison.Ordinal) >= 0,
+            "a nonzero subst enumeration rc does not reject the install - tool failure would be read as an empty mapping list");
+        string[] driveSources = new string[] { "!DEST:~0,2!", "!NGD_VLONG:~0,2!", "!NGD_SLONG:~0,2!" };
+        for (int i = 0; i < driveSources.Length; i++)
+            Expect(sub.IndexOf("set \"NGD_RPDRV=" + driveSources[i] + "\"", StringComparison.Ordinal) >= 0,
+                "the subst listing lookup lost the drive prefix derived from " + driveSources[i]);
+        Expect(sub.IndexOf("%SystemRoot%\\system32\\subst.exe | findstr /l /i /b /c:\"%NGD_RPDRV%\" >nul 2>&1", StringComparison.Ordinal) >= 0,
+            "the drive prefixes are not looked up in the subst listing through the absolute System32 path");
+        // The probe percent-expands ONLY the derived two-character drive prefix
+        // (validated drive letter + colon) - never the raw value.
         Expect(sub.IndexOf("%DEST%", StringComparison.Ordinal) < 0,
             "the reparse/subst checks percent-expand the raw %DEST% value inside a command line - command injection surface");
 
-        // The scratch variables are cleaned on both exits.
-        string clean = ScriptSection(install, "\r\n:NGD_VCLEAN\r\n", "\r\n:NGD_VREJECT\r\n");
-        Expect(clean.IndexOf("set \"NGD_RP=\"", StringComparison.Ordinal) >= 0
-            && clean.IndexOf("set \"NGD_RPDRV=\"", StringComparison.Ordinal) >= 0,
-            "the reparse/subst walk scratch variables are not cleared in the cleanup path");
+        // The fsutil reparsepoint dependency is GONE (only a historical comment may
+        // mention it), and subst is never invoked through PATH lookup.
+        string stripped = StripComments(install);
+        Expect(stripped.IndexOf("fsutil reparsepoint", StringComparison.OrdinalIgnoreCase) < 0,
+            "install.cmd still executes an fsutil reparsepoint probe - it fails open when the tool or subcommand is missing (XP)");
+        Expect(install.IndexOf("\r\nsubst |", StringComparison.Ordinal) < 0,
+            "install.cmd invokes subst through PATH lookup instead of the absolute System32 path");
         Console.WriteLine("PASS Install_EnvDestinationRejectsReparseAndSubstAliases");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1 fix 3: the alias probes must FAIL CLOSED on tool or
+    /// enumeration failure, never read an empty or error result as proof of safety.
+    /// The dir-based component walk proves every parent LISTABLE before trusting an
+    /// empty reparse listing (`dir /b /a` returns 0 even for an empty directory, so a
+    /// nonzero rc means a missing or unlistable parent - rejection, and an existing
+    /// component proves its parent nonempty); a component that does not exist is
+    /// skipped to the nearest existing ancestor, and the for /f name capture compares
+    /// exact component names (eol=? keeps a leading-semicolon name comparable) so
+    /// an unrelated reparse child does not reject the install.
+    /// </summary>
+    private static void Install_EnvDestinationAliasProbesFailClosedOnToolFailure()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string walk = StripComments(ScriptSection(install, "\r\n:NGD_RPWALK\r\n", "\r\n:NGD_EVSCAN\r\n"));
+
+        // Enumerability proof: the parent of an existing component is nonempty, so a
+        // nonzero `dir /b /a` rc means the listing FAILED - rejection, not acceptance.
+        Expect(walk.IndexOf("dir /b /a \"!NGD_CMP!\" >nul 2>&1", StringComparison.Ordinal) >= 0
+            && walk.IndexOf("if errorlevel 1 goto :NGD_RPHIT", StringComparison.Ordinal) >= 0,
+            "the parent is not proven listable before the reparse listing is trusted - an enumeration failure would be read as an empty (safe) listing");
+        // An empty reparse listing (`dir /al /b` rc 1, given the listable parent) is
+        // safe and continues; a listed name is compared EXACTLY against the walked
+        // component so an unrelated reparse child does not reject the install.
+        Expect(walk.IndexOf("dir /al /b \"!NGD_CMP!\" >nul 2>&1\r\nif errorlevel 1 goto :NGD_RPNEXT", StringComparison.Ordinal) >= 0,
+            "an empty parent reparse listing does not continue to the next component");
+        Expect(walk.IndexOf("for /f \"eol=? delims=\" %%L in ('dir /al /b \"!NGD_CMP!\" 2^>nul') do (", StringComparison.Ordinal) >= 0,
+            "the reparse names are not captured from the parent listing (eol=? keeps a leading-semicolon name comparable)");
+        Expect(walk.IndexOf("set \"NGD_LINE=%%L\"", StringComparison.Ordinal) >= 0
+            && walk.IndexOf("if /i \"!NGD_LINE!\"==\"!NGD_NAME!\" goto :NGD_RPHIT", StringComparison.Ordinal) >= 0,
+            "a reparse hit does not reject the walked component through a delayed exact-name compare");
+        // A component that does not exist cannot be a reparse point: the walk skips
+        // it and falls back to the nearest existing ancestor up to the drive root.
+        Expect(walk.IndexOf("if not exist \"!NGD_RP!\\\" goto :NGD_RPNEXT", StringComparison.Ordinal) >= 0,
+            "a nonexistent component is not skipped to its nearest existing ancestor");
+        Expect(walk.IndexOf("if \"!NGD_CMP:~-2!\"==\":\\\" goto :eof", StringComparison.Ordinal) >= 0,
+            "the ancestor walk does not stop at the drive root");
+        // The walked value reaches every command line ONLY delayed-quoted (a for /f
+        // child re-parses its command line - an unvalidated quote could splice a
+        // second command, so no percent expansion of the walked path appears).
+        Expect(walk.IndexOf("%NGD_", StringComparison.Ordinal) < 0,
+            "the walk percent-expands a walked path value onto a command line - command injection surface in the for /f child");
+        Console.WriteLine("PASS Install_EnvDestinationAliasProbesFailClosedOnToolFailure");
+    }
+
+    /// <summary>
+    /// Visual installer Task 1 fix 3: the Vault/Staging values come from the
+    /// environment, and the dir probes put the value on a for /f child command line
+    /// (the child re-parses it - an unvalidated quote can splice a second command,
+    /// runtime-proven). Both evidence roots therefore pass the SAME metacharacter and
+    /// shape restrictions the destination passed, through :NGD_EVSCAN, BEFORE any
+    /// probe - and the walk uses the scanned copy, never the raw environment value.
+    /// A failed scan leaves NGD_EVOK=0 and the caller rejects the install.
+    /// </summary>
+    private static void Install_EnvDestinationEvidenceRootsValidatedBeforeProbing()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string evscan = StripComments(ScriptSection(install, "\r\n:NGD_EVSCAN\r\n", "\r\n:NGD_EVSCAN_END\r\n"));
+        string sub = ScriptSection(install, "\r\n:NGD_VALIDATE\r\n", "\r\n:NGD_VREJECT\r\n");
+
+        // Shape: trailing backslashes are stripped, then the value must be a
+        // drive-letter-absolute directory path (never a bare root) - the same shape
+        // the destination passed. Anything else leaves NGD_EVOK=0 (reject).
+        Expect(evscan.IndexOf("set \"NGD_EVOK=0\"", StringComparison.Ordinal) >= 0,
+            "the evidence-root scan does not start from the reject state");
+        Expect(evscan.IndexOf("if not \"!NGD_EVVAL:~1,2!\"==\":\\\" goto :eof", StringComparison.Ordinal) >= 0
+            && evscan.IndexOf("if \"!NGD_EVVAL:~3,1!\"==\"\" goto :eof", StringComparison.Ordinal) >= 0,
+            "an evidence-root value that is not a drive-absolute directory is not rejected before probing");
+        // Newline: the value is piped as raw `set` output data (the :NGD_SCAN idiom).
+        Expect(evscan.IndexOf("set NGD_EVVAL | findstr /v /b /l /c:\"NGD_EVVAL=\" >nul && set \"NGD_EVNL=1\"", StringComparison.Ordinal) >= 0
+            && evscan.IndexOf("if \"!NGD_EVNL!\"==\"1\" goto :eof", StringComparison.Ordinal) >= 0,
+            "an evidence-root value with an embedded newline is not rejected before probing");
+        // The full metacharacter set: every rejected character leaves NGD_EVOK=0.
+        string[] evMetachars = new string[] { "NGD_BANG", "NGD_CARET", "NGD_QUOTE", "NGD_APOS", "NGD_BTICK", "NGD_AMP", "NGD_LT", "NGD_GT", "NGD_PIPE", "NGD_PCT" };
+        for (int i = 0; i < evMetachars.Length; i++)
+            Expect(evscan.IndexOf("if \"!NGD_EVC!\"==\"!" + evMetachars[i] + "!\" goto :eof", StringComparison.Ordinal) >= 0,
+                "the evidence-root scan lost the rejection of a cmd/PowerShell metacharacter (" + evMetachars[i] + ")");
+        Expect(evscan.IndexOf("set \"NGD_EVOK=1\"", StringComparison.Ordinal) >= 0,
+            "a clean evidence-root value does not set the accept state");
+        // Order: each evidence root is scanned BEFORE its walk, and the walk input is
+        // the scanned copy (NGD_EVVAL), never the raw environment value.
+        int vaultScanAt = sub.IndexOf("set \"NGD_EVVAL=!NGD_VLONG!\"", StringComparison.Ordinal);
+        int vaultWalkAt = sub.IndexOf("set \"NGD_RP=!NGD_EVVAL!\"", StringComparison.Ordinal);
+        int stagScanAt = sub.IndexOf("set \"NGD_EVVAL=!NGD_SLONG!\"", StringComparison.Ordinal);
+        int stagWalkAt = sub.IndexOf("set \"NGD_RP=!NGD_EVVAL!\"", vaultWalkAt + 1, StringComparison.Ordinal);
+        Expect(vaultScanAt >= 0 && vaultWalkAt > vaultScanAt && stagScanAt > vaultWalkAt && stagWalkAt > stagScanAt,
+            "the evidence roots are not each scanned before their reparse walk");
+        // The new scratch variables are cleared on both exits.
+        string clean = ScriptSection(install, "\r\n:NGD_VCLEAN\r\n", "\r\n:NGD_VREJECT\r\n");
+        string[] cleanVars = new string[] { "NGD_CMP", "NGD_NAME", "NGD_LINE", "NGD_RPHIT", "NGD_EVVAL", "NGD_EVOK", "NGD_EVDRV", "NGD_EVNL", "NGD_EVS", "NGD_EVC" };
+        for (int i = 0; i < cleanVars.Length; i++)
+            Expect(clean.IndexOf("set \"" + cleanVars[i] + "=\"", StringComparison.Ordinal) >= 0,
+                "the " + cleanVars[i] + " scratch variable is not cleared in the cleanup path");
+        Console.WriteLine("PASS Install_EnvDestinationEvidenceRootsValidatedBeforeProbing");
     }
 
     private static int Main(string[] args)
