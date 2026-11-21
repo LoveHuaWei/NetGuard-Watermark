@@ -1795,6 +1795,29 @@ internal static class SetupWizardTests
             "the stale three-client-exe artifact comment must be gone");
     }
 
+    // The wizard entry point must be [STAThread]: FolderBrowserDialog (the
+    // Browse button) on an MTA UI thread creates its #32770 dialog window
+    // but never shows it, freezing the wizard (the Win11 repro). Source
+    // contract: [STAThread] sits on the line directly above
+    // NetGuardSetup.Main with only whitespace between.
+    private static void Startup_WizardMainIsStaThread()
+    {
+        string source = File.ReadAllText(RepoPath("SetupWizard.cs"), Encoding.UTF8);
+        int cls = source.IndexOf("public static class NetGuardSetup", StringComparison.Ordinal);
+        Check(cls >= 0, "SetupWizard.cs must contain the NetGuardSetup class");
+        int main = source.IndexOf("public static int Main(string[] args)", cls, StringComparison.Ordinal);
+        Check(main >= 0,
+            "the NetGuardSetup class must contain the wizard entry point Main(string[] args)");
+        int mainLine = source.LastIndexOf('\n', main) + 1;
+        string head = source.Substring(cls, mainLine - cls);
+        string trimmed = head.TrimEnd();
+        Check(trimmed.EndsWith("[STAThread]", StringComparison.Ordinal),
+            "NetGuardSetup.Main must be marked [STAThread] on the line directly above it - " +
+            "FolderBrowserDialog deadlocks the wizard UI on an MTA thread");
+        Check(head.Substring(trimmed.Length).IndexOf('\n') >= 0,
+            "[STAThread] must sit on its own line directly above Main, not beside it");
+    }
+
     private static void Manual_DocumentsCurrentVersion()
     {
         string manual = ReadManual();
@@ -2098,6 +2121,7 @@ internal static class SetupWizardTests
             "Build_SetupConfigAndArtifactChecks",
             "Build_SetupManifestHashesVisualSetup",
             "Build_ArtifactCommentCountsFourClientExes",
+            "Startup_WizardMainIsStaThread",
             "Manual_DocumentsCurrentVersion",
             "Manual_OverviewCountsResidentExesAndSetupWizard",
             "Manual_InstallLocationScopesCommandLineDefault",
@@ -2186,6 +2210,7 @@ internal static class SetupWizardTests
             new Action(Build_SetupConfigAndArtifactChecks),
             new Action(Build_SetupManifestHashesVisualSetup),
             new Action(Build_ArtifactCommentCountsFourClientExes),
+            new Action(Startup_WizardMainIsStaThread),
             new Action(Manual_DocumentsCurrentVersion),
             new Action(Manual_OverviewCountsResidentExesAndSetupWizard),
             new Action(Manual_InstallLocationScopesCommandLineDefault),

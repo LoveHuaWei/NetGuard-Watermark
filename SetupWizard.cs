@@ -1288,6 +1288,7 @@ namespace NetGuard.Setup
     /// </summary>
     public static class NetGuardSetup
     {
+        [STAThread]
         public static int Main(string[] args)
         {
             if (args != null && args.Length == 1 && args[0] == "--validate-dest")
