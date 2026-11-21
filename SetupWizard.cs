@@ -1797,6 +1797,8 @@ namespace NetGuard.Setup
         private Label lblStatus;
 
         private bool installing;
+        private System.Windows.Forms.Timer successCloseTimer;
+        private int successCloseSeconds;
 
         public WizardForm(string continuationDestination, SingleInstanceGuard singleInstance)
             : this(continuationDestination, singleInstance, null)
@@ -2006,6 +2008,7 @@ namespace NetGuard.Setup
 
         private void WizardFormFormClosing(object sender, FormClosingEventArgs e)
         {
+            StopSuccessCloseTimer();
             if (!installing) return;
             DialogResult result = MessageBox.Show(this,
                 "安装仍在后台进行。关闭窗口不会终止安装进程, 也不会触发回滚; 确定关闭?",
@@ -2094,8 +2097,40 @@ namespace NetGuard.Setup
             rbUser.Enabled = !adminContinuation;
             btnBrowse.Enabled = true;
             btnDefault.Enabled = true;
-            btnInstall.Enabled = true;
+            btnInstall.Enabled = !success;
             btnOpenDir.Enabled = success;
+            if (success) StartSuccessCloseCountdown();
+        }
+
+        private void StartSuccessCloseCountdown()
+        {
+            if (successCloseTimer != null) return;
+            btnInstall.Enabled = false;
+            successCloseSeconds = 5;
+            SetStatus("安装完成,{n} 秒后自动关闭".Replace("{n}", successCloseSeconds.ToString()));
+            successCloseTimer = new System.Windows.Forms.Timer();
+            successCloseTimer.Interval = 1000;
+            successCloseTimer.Tick += new EventHandler(SuccessCloseTimerTick);
+            successCloseTimer.Start();
+        }
+
+        private void SuccessCloseTimerTick(object sender, EventArgs e)
+        {
+            successCloseSeconds--;
+            SetStatus("安装完成,{n} 秒后自动关闭".Replace("{n}", successCloseSeconds.ToString()));
+            if (successCloseSeconds <= 0)
+            {
+                StopSuccessCloseTimer();
+                Close(); // auto-close only after the real successful install
+            }
+        }
+
+        private void StopSuccessCloseTimer()
+        {
+            if (successCloseTimer == null) return;
+            successCloseTimer.Stop();
+            successCloseTimer.Dispose();
+            successCloseTimer = null;
         }
 
         private void SetInstalling(bool value)

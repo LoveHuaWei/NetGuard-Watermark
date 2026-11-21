@@ -2013,6 +2013,31 @@ internal static class SetupWizardTests
             "null/empty/blank selections pass through unchanged");
     }
 
+    private static void Wizard_AutoClosesAfterSuccess()
+    {
+        string source = File.ReadAllText(RepoPath("SetupWizard.cs"), Encoding.UTF8);
+        Check(HasText(source, "private System.Windows.Forms.Timer successCloseTimer;"),
+            "the wizard must own a UI-thread success countdown timer");
+        Check(HasText(source, "private int successCloseSeconds;"),
+            "the wizard must keep the success countdown state");
+        Check(HasText(source, "btnInstall.Enabled = false;"),
+            "a real success must disable the install button against a second install");
+        Check(HasText(source, "successCloseSeconds = 5;"),
+            "the success countdown must start at five seconds");
+        Check(HasText(source, "successCloseTimer.Interval = 1000;"),
+            "the success countdown must tick once per second");
+        Check(HasText(source, "\"安装完成,{n} 秒后自动关闭\".Replace(\"{n}\", successCloseSeconds.ToString())"),
+            "each success countdown tick must update the exact status text");
+        Check(HasText(source, "if (successCloseSeconds <= 0)"),
+            "the countdown must have a zero-second terminal branch");
+        Check(HasText(source, "Close(); // auto-close only after the real successful install"),
+            "the zero-second branch must close the wizard");
+        Check(HasText(source, "StopSuccessCloseTimer();"),
+            "form closing must stop the success timer");
+        Check(HasText(source, "if (success) StartSuccessCloseCountdown();"),
+            "only the successful InstallFinished branch may start the countdown");
+    }
+
     // The wizard's browse handler routes the folder selection through the append
     // logic so the destination textbox shows the real install directory.
     private static void Wizard_BrowseAppendsDefaultFolder()
@@ -2563,6 +2588,7 @@ internal static class SetupWizardTests
             "Install_SuccessLineWrittenInsideBody",
             "SetupFlow_AppendDefaultFolderTest",
             "Wizard_BrowseAppendsDefaultFolder",
+            "Wizard_AutoClosesAfterSuccess",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2668,6 +2694,7 @@ internal static class SetupWizardTests
             new Action(Install_SuccessLineWrittenInsideBody),
             new Action(SetupFlow_AppendDefaultFolderTest),
             new Action(Wizard_BrowseAppendsDefaultFolder),
+            new Action(Wizard_AutoClosesAfterSuccess),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),
