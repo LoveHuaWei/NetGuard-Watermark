@@ -426,8 +426,7 @@ exit /b 11
 :VAULT_AFTER_CREATE
 :: v3.0 加固: 主目录收紧为"用户只读", 防止普通用户替换 exe 借 SYSTEM 服务提权。
 :: 子目录已各自显式授权, 不受影响。XP 无 icacls 时用 cacls 回退; 失败仅告警不阻断。
-icacls "%DEST%" /inheritance:r >nul 2>&1
-icacls "%DEST%" /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX >nul 2>&1
+icacls "%DEST%" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX >nul 2>&1
 if errorlevel 1 (
     echo [WARN] 安装目录 ACL 收紧失败（XP 常见: 无 icacls）, 尝试 cacls 回退...
     cacls "%DEST%" /t /e /g System:F Administrators:F >nul 2>&1

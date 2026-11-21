@@ -1931,6 +1931,25 @@ internal static class SetupWizardTests
             "install.cmd must still resolve the NetGuardSetup.exe validator at its own root");
     }
 
+    // The destination ACL tighten must be ONE atomic icacls call. A split
+    // /inheritance:r followed by a separate /grant leaves a freshly created
+    // directory stripped of every ACE between the two calls; when the second
+    // call then fails the directory stays locked and the [2/7] deploy copy is
+    // denied with rc 11 while the error message blames the SOURCE directory
+    // (field report 2026-11-21: elevated silent install to a fresh directory;
+    // installs into a pre-existing directory never hit it because explicit
+    // ACEs survive /inheritance:r). The same script already uses the atomic
+    // form for the backup folder and the machine Vault.
+    private static void Install_DestTightenIsSingleAtomicIcaclsCall()
+    {
+        string install = ReadInstallTemplate();
+        Check(HasText(install,
+            "icacls \"%DEST%\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX >nul 2>&1"),
+            "the destination tighten must strip inheritance and grant in ONE icacls call");
+        Check(!HasText(install, "icacls \"%DEST%\" /inheritance:r >nul"),
+            "no standalone /inheritance:r line may remain: it locks a fresh directory before the grant runs");
+    }
+
     // README documents the root + bin\ client layout.
     private static void Readme_DocumentsBinLayout()
     {
@@ -2467,6 +2486,7 @@ internal static class SetupWizardTests
             "Startup_WizardMainIsStaThread",
             "Build_ClientRuntimeFilesLiveInBin",
             "Install_SourcesRuntimeFilesFromBin",
+            "Install_DestTightenIsSingleAtomicIcaclsCall",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2567,6 +2587,7 @@ internal static class SetupWizardTests
             new Action(Startup_WizardMainIsStaThread),
             new Action(Build_ClientRuntimeFilesLiveInBin),
             new Action(Install_SourcesRuntimeFilesFromBin),
+            new Action(Install_DestTightenIsSingleAtomicIcaclsCall),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),
