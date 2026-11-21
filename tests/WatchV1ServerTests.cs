@@ -43,6 +43,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration", "WatchV1Publisher", Publisher_LegacyHeartbeatCannotRebindOrAdvanceGeneration));
         tests.Add(new EvidenceServerTests.TestEntry("Publisher_PreFeatureDurableStateUpgradesExactlyOnce", "WatchV1Publisher", Publisher_PreFeatureDurableStateUpgradesExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted", "WatchV1Snapshot", PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted));
+        tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_ServerEndpointPropagatesAndNormalizes", "WatchV1Snapshot", PolicyV1_ServerEndpointPropagatesAndNormalizes));
         tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes", "WatchV1Publisher", PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce", "WatchV1Registry", Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_StaleRequestAndForeignOwnerCannotReplace", "WatchV1Registry", Registry_StaleRequestAndForeignOwnerCannotReplace));
@@ -966,6 +967,7 @@ internal static class WatchV1ServerTests
         expected.Fields["adaptiveScope"] = "local";
         expected.Fields["adaptivePerf"] = "smart";
         expected.Fields["adaptiveIntervalMs"] = 6000L;
+        expected.Fields["serverEndpoint"] = null;
         expected.Fields["badgeHoverAction"] = "hide";
         expected.Fields["badgeText"] = null;
         expected.Fields["badgeColorRgb"] = null;
@@ -1003,7 +1005,7 @@ internal static class WatchV1ServerTests
         expected.Fields["badgeHideOnHover"] = true;
         expected.Fields["badgePerMonitor"] = true;
         AssertBytes(WatchV1Canonical.PolicyBytes(expected), canonical, "NGPOL1 model bytes");
-        Expect(snapshot.Model.Fields.Count == 46, "model field count is " + snapshot.Model.Fields.Count);
+        Expect(snapshot.Model.Fields.Count == 47, "model field count is " + snapshot.Model.Fields.Count);
         Expect(ContainsBytes(canonical, Bytes("key=11:lineSpacing\ntype=1:s\nvalue=4:1.45\n")),
             "lineSpacing is not carried as the canonical decimal string");
         Expect(!ContainsBytes(canonical, Bytes("updatedAt")), "updatedAt leaked into the NGPOL1 model");
@@ -1033,6 +1035,7 @@ internal static class WatchV1ServerTests
         Expect(ContainsBytes(kvBytes, Bytes("adaptive_scope=local")), "KV is missing the canonical adaptive_scope default");
         Expect(ContainsBytes(kvBytes, Bytes("adaptive_perf=smart")), "KV is missing the canonical adaptive_perf default");
         Expect(ContainsBytes(kvBytes, Bytes("adaptive_interval_ms=6000")), "KV is missing the canonical adaptive_interval_ms default");
+        Expect(ContainsBytes(kvBytes, Bytes("server_endpoint=")), "KV is missing the empty server_endpoint default");
         Expect(ContainsBytes(kvBytes, Bytes("watermark_enabled=1")), "KV is missing watermark_enabled");
         Expect(ContainsBytes(kvBytes, Bytes("badge_hover_action=hide")), "KV is missing badge_hover_action");
         Expect(ContainsBytes(kvBytes, Bytes("policy_rev=9")), "KV is missing the legacy policy_rev");
@@ -1868,6 +1871,7 @@ internal static class WatchV1ServerTests
         fields.Add("adaptiveScope");
         fields.Add("adaptivePerf");
         fields.Add("adaptiveIntervalMs");
+        fields.Add("serverEndpoint");
         return fields;
     }
 
@@ -1876,6 +1880,7 @@ internal static class WatchV1ServerTests
     {
         HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
         fields.Add("adaptiveIntervalMs");
+        fields.Add("serverEndpoint");
         return fields;
     }
 
@@ -1901,13 +1906,13 @@ internal static class WatchV1ServerTests
 
     private static string StripAdaptiveMembers(string flat)
     {
-        return StripFlatMembers(flat, new string[] { "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs" });
+        return StripFlatMembers(flat, new string[] { "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs", "serverEndpoint" });
     }
 
     // The previous-version shape: scope/perf stay, only the interval member goes.
     private static string StripAdaptiveIntervalMember(string flat)
     {
-        return StripFlatMembers(flat, new string[] { "adaptiveIntervalMs" });
+        return StripFlatMembers(flat, new string[] { "adaptiveIntervalMs", "serverEndpoint" });
     }
 
     // Task 5 (Minor 复审): 手写 BASE (13c920d) canonical oracle —— 升级夹具存的旧 hash
@@ -2310,6 +2315,76 @@ internal static class WatchV1ServerTests
         EvidenceServerTests.Pass("Publisher_PreFeatureDurableStateUpgradesExactlyOnce");
     }
 
+    // serverEndpoint is the fleet migration address. Empty means no change; a strict host:port
+    // value flows through global/effective/targeted flats and both legacy and Watch v1 KV.
+    private static void PolicyV1_ServerEndpointPropagatesAndNormalizes()
+    {
+        string flatDefault = NetGuard.Server.Program.BuildEffectiveFlat("{}", "{}");
+        Expect(FlatStringValue(flatDefault, "serverEndpoint") == "",
+            "the default effective flat does not carry an empty serverEndpoint");
+        string kvDefault = NetGuard.Server.Program.BuildPolicyKvText(flatDefault);
+        Expect(kvDefault.IndexOf("server_endpoint=", StringComparison.Ordinal) >= 0 &&
+            kvDefault.IndexOf("server_endpoint=", StringComparison.Ordinal) ==
+            kvDefault.LastIndexOf("server_endpoint=", StringComparison.Ordinal),
+            "the default KV does not carry exactly one empty server_endpoint line");
+
+        string globalDefault = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) }, new object[] { "{}", "{}" });
+        string globalNew = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) },
+            new object[] { "{\"serverEndpoint\":\"172.16.91.33:8888\"}", globalDefault });
+        Expect(FlatStringValue(globalNew, "serverEndpoint") == "172.16.91.33:8888",
+            "a valid IPv4 serverEndpoint did not reach the global flat");
+        string kvNew = NetGuard.Server.Program.BuildPolicyKvText(globalNew);
+        Expect(kvNew.IndexOf("server_endpoint=172.16.91.33:8888", StringComparison.Ordinal) >= 0,
+            "a valid serverEndpoint did not reach the legacy KV");
+        string effectiveNew = NetGuard.Server.Program.BuildEffectiveFlat(
+            "{\"serverEndpoint\":\"server.example.com:65535\"}", globalNew);
+        Expect(FlatStringValue(effectiveNew, "serverEndpoint") == "server.example.com:65535",
+            "a valid hostname serverEndpoint did not reach the effective flat");
+        string targeted = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"serverEndpoint\":\"server.example.com:65535\"}", globalDefault, "{}" });
+        Expect(targeted == "{\"serverEndpoint\":\"server.example.com:65535\"}",
+            "the targeted serverEndpoint override is not sparse and exact: " + targeted);
+        string targetedEmpty = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"serverEndpoint\":\"\"}", globalNew, "{}" });
+        Expect(targetedEmpty == "{\"serverEndpoint\":\"\"}",
+            "an explicit empty targeted serverEndpoint did not reset the inherited address");
+
+        WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
+        EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 41, effectiveNew, 7, LegacyFnvOf(effectiveNew), identity);
+        Expect((string)snapshot.Model.Fields["serverEndpoint"] == "server.example.com:65535",
+            "the strict Watch v1 model lost serverEndpoint");
+        Expect(snapshot.Kv.IndexOf("server_endpoint=server.example.com:65535", StringComparison.Ordinal) >= 0,
+            "the Watch v1 verified KV did not carry serverEndpoint");
+
+        string[] invalid = new string[] {
+            "http://172.16.91.33:8888", "172.16.91.33:8888/path", " 172.16.91.33:8888",
+            "172.16.91.33:8888 ", "172.16.91.33", "172.16.91.33:0", "172.16.91.33:65536",
+            "172.16.91.33:-1", "172.16.91.33:+8", "[::1]:8888", "host_name:8888", ":8888"
+        };
+        for (int i = 0; i < invalid.Length; i++)
+        {
+            string raw = "{\"serverEndpoint\":" + JsonQuoteForTest(invalid[i]) + "}";
+            string normalized = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+                new Type[] { typeof(string), typeof(string) }, new object[] { raw, globalNew });
+            Expect(FlatStringValue(normalized, "serverEndpoint") == "",
+                "an invalid serverEndpoint was not normalized to empty: " + invalid[i]);
+            string effective = NetGuard.Server.Program.BuildEffectiveFlat(raw, globalNew);
+            Expect(FlatStringValue(effective, "serverEndpoint") == "172.16.91.33:8888",
+                "an invalid effective override replaced the valid base: " + invalid[i]);
+        }
+        EvidenceServerTests.Pass("PolicyV1_ServerEndpointPropagatesAndNormalizes");
+    }
+
+    private static string JsonQuoteForTest(string value)
+    {
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
     // Office-first watermark Task 1: adaptiveIntervalMs (default 6000, range 2000-60000) is a
     // canonical top-level policy field with the same per-layer rules as watermarkRefreshMs.
     // 5000 propagates consistently through the flat, the KV, the effective inheritance and
@@ -2423,7 +2498,7 @@ internal static class WatchV1ServerTests
         Expect(snapshot6000.Model.Fields["adaptiveIntervalMs"] is long &&
                (long)snapshot6000.Model.Fields["adaptiveIntervalMs"] == 6000L,
             "the projector model does not carry adaptiveIntervalMs as Int64");
-        Expect(snapshot6000.Model.Fields.Count == 45,
+        Expect(snapshot6000.Model.Fields.Count == 46,
             "the projector model field count is " + snapshot6000.Model.Fields.Count);
         string flat5000eff = NetGuard.Server.Program.BuildEffectiveFlat("{\"adaptiveIntervalMs\":5000}", flatDefault);
         EffectivePolicyV1Snapshot snapshot5000 = EffectivePolicyV1Projector.Project(
@@ -5038,6 +5113,33 @@ internal static class WatchV1ServerTests
     /// An integer flat field value. Unlike WatchJsonNumber this tolerates the space after
     /// the colon the BuildFlatConfigFromPolicy pretty flat uses ("adaptiveIntervalMs": 6000).
     /// </summary>
+    private static string FlatStringValue(string flat, string key)
+    {
+        int index = flat.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
+        if (index < 0) throw new Exception("missing flat string field: " + key);
+        index += key.Length + 3;
+        while (index < flat.Length && (flat[index] == ' ' || flat[index] == '\t')) index++;
+        if (index >= flat.Length || flat[index] != '"') throw new Exception("flat field is not a string: " + key);
+        index++;
+        StringBuilder value = new StringBuilder();
+        while (index < flat.Length)
+        {
+            char c = flat[index++];
+            if (c == '"') return value.ToString();
+            if (c == '\\' && index < flat.Length)
+            {
+                char escaped = flat[index++];
+                if (escaped == '"' || escaped == '\\' || escaped == '/') value.Append(escaped);
+                else if (escaped == 'n') value.Append('\n');
+                else if (escaped == 'r') value.Append('\r');
+                else if (escaped == 't') value.Append('\t');
+                else throw new Exception("unsupported flat string escape: " + escaped);
+            }
+            else value.Append(c);
+        }
+        throw new Exception("unterminated flat string field: " + key);
+    }
+
     private static long FlatIntValue(string flat, string key)
     {
         int index = flat.IndexOf("\"" + key + "\":", StringComparison.Ordinal);
@@ -6108,6 +6210,7 @@ internal static class WatchV1ServerTests
             "  \"adaptiveScope\": \"local\",\n" +
             "  \"adaptivePerf\": \"smart\",\n" +
             "  \"adaptiveIntervalMs\": 6000,\n" +
+            "  \"serverEndpoint\": \"\",\n" +
             "  \"spacingY\": 240,\n" +
             "  \"angle\": -22,\n" +
             "  \"antiCapture\": false,\n" +
@@ -6175,6 +6278,8 @@ internal static class WatchV1ServerTests
                 "the normalized global flat lost the canonical adaptive defaults");
             Expect(defs.GlobalFlat.IndexOf("\"adaptiveIntervalMs\":6000", StringComparison.Ordinal) >= 0,
                 "the normalized global flat lost the canonical 6000 ms smart interval");
+            Expect(defs.GlobalFlat.IndexOf("\"serverEndpoint\":\"\"", StringComparison.Ordinal) >= 0,
+                "the normalized global flat lost the empty server endpoint default");
             WatchV1Publisher first = new WatchV1Publisher(policyRoot, null);
             Expect(!first.HasPersistedState, "a fresh root must not carry persisted watch state");
             WatchV1PublishResult migrated = first.MigrateFromLegacy(defs, new WatchV1DeviceIdentity[0], 0, 0);

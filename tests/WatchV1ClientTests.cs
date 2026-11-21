@@ -3,11 +3,15 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Drawing;
+using System.Drawing.Imaging;
 using NetGuard.Service;
+using NetGuard.Watermark;
 
 internal static class WatchV1ClientTests
 {
@@ -87,6 +91,11 @@ internal static class WatchV1ClientTests
         // Task 14 (Watch v1): provisioning, mixed-version rollout and operations views.
         tests.Add(new TestEntry("Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy", "Rollout", Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy));
         tests.Add(new TestEntry("Provisioning_CredentialsStayInHardenedSubkeyNotRootKey", "Rollout", Provisioning_CredentialsStayInHardenedSubkeyNotRootKey));
+        tests.Add(new TestEntry("Endpoint_StrictValidationAndSafeBaseline", "ServerEndpoint", Endpoint_StrictValidationAndSafeBaseline));
+        tests.Add(new TestEntry("Endpoint_ApplySwitchPersistsAndEmptyDoesNotSwitch", "ServerEndpoint", Endpoint_ApplySwitchPersistsAndEmptyDoesNotSwitch));
+        tests.Add(new TestEntry("Endpoint_StartupOverrideAndInvalidFileFallsBack", "ServerEndpoint", Endpoint_StartupOverrideAndInvalidFileFallsBack));
+        tests.Add(new TestEntry("Endpoint_HeartbeatFailureRevertsAndResetsBackoff", "ServerEndpoint", Endpoint_HeartbeatFailureRevertsAndResetsBackoff));
+        tests.Add(new TestEntry("Endpoint_WatchPolicyDeliveryMigratesService", "ServerEndpoint", Endpoint_WatchPolicyDeliveryMigratesService));
         return tests;
     }
 
@@ -1964,6 +1973,17 @@ internal static class WatchV1ClientTests
         string hash = ModelHashFor(policyId);
         string flat = BuildFlatJson(policyId, rev, hash);
         string kv = BuildKvText(policyId, rev, hash);
+        byte[] body = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash, kv, flat, "10.1.2.3");
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
+    private static ScriptedWebResponse Signed200WithEndpoint(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev, string endpoint)
+    {
+        string hash = ModelHashFor(policyId);
+        string flat = BuildFlatJson(policyId, rev, hash);
+        string kv = BuildKvText(policyId, rev, hash) + "server_endpoint=" + endpoint + "\r\n";
         byte[] body = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash, kv, flat, "10.1.2.3");
         return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
             body, "application/json; charset=utf-8", false);
@@ -5201,6 +5221,241 @@ internal static class WatchV1ClientTests
             "the unsigned failures lowered the trusted rev/high-water");
         established.Supervisor.Stop();
         Console.WriteLine("PASS Rollout_Unsigned404OnlyFallsBackDuringInitialAllowLegacy");
+    }
+
+    private sealed class EndpointNullSurfaceFactory : IFrameSurfaceFactory
+    {
+        public Bitmap Create(int width, int height, PixelFormat format) { return new Bitmap(1, 1, format); }
+    }
+
+    private sealed class EndpointNullPresenter : ILayeredFramePresenter
+    {
+        public bool Present(Bitmap frame, Rectangle virtualBounds, out int win32Error)
+        {
+            win32Error = 0;
+            return true;
+        }
+    }
+
+    private static WatermarkForm NewEndpointForm()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 800));
+        TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { key }), 1L);
+        return WatermarkForm.CreateRenderingTestInstance(topology,
+            new EndpointNullSurfaceFactory(), new EndpointNullPresenter());
+    }
+
+    private static object EndpointField(object target, string name)
+    {
+        Type type = target as Type;
+        object instance = type == null ? target : null;
+        if (type == null) type = target.GetType();
+        FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Static |
+            BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null) throw new MissingFieldException(type.FullName + "." + name);
+        return field.GetValue(instance);
+    }
+
+    private static void SetEndpointField(object target, string name, object value)
+    {
+        Type type = target as Type;
+        object instance = type == null ? target : null;
+        if (type == null) type = target.GetType();
+        FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Static |
+            BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null) throw new MissingFieldException(type.FullName + "." + name);
+        field.SetValue(instance, value);
+    }
+
+    private static void EndpointInvoke(object target, string name, params object[] args)
+    {
+        MethodInfo method = target.GetType().GetMethod(name, BindingFlags.Instance |
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (method == null) throw new MissingMethodException(target.GetType().FullName + "." + name);
+        method.Invoke(target, args);
+    }
+
+    private static string EndpointTempDir(string name)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ng-endpoint-" + name + "-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void Endpoint_StrictValidationAndSafeBaseline()
+    {
+        Expect(WatchV1SafeBaseline.KvText.IndexOf("server_endpoint=\n", StringComparison.Ordinal) >= 0,
+            "the SafeBaseline lacks the empty server_endpoint reset");
+        Type helper = Type.GetType("ServerEndpointOverride");
+        Expect(helper != null, "the shared ServerEndpointOverride helper is missing");
+        MethodInfo parse = helper.GetMethod("TryParse", BindingFlags.Public | BindingFlags.Static);
+        string[] valid = new string[] { "172.16.91.33:1", "server.example.com:65535", "a-b.c:8888" };
+        for (int i = 0; i < valid.Length; i++)
+        {
+            object[] args = new object[] { valid[i], null, 0 };
+            Expect((bool)parse.Invoke(null, args) && (string)args[1] == valid[i].Substring(0, valid[i].LastIndexOf(':')),
+                "a valid endpoint was rejected: " + valid[i]);
+            Expect((int)args[2] == int.Parse(valid[i].Substring(valid[i].LastIndexOf(':') + 1), CultureInfo.InvariantCulture),
+                "a valid endpoint port was not parsed: " + valid[i]);
+        }
+        string[] invalid = new string[] { "", null, "http://host:8888", "host:8888/path", " host:8888",
+            "host:8888 ", "host", "host:0", "host:65536", "host:-1", "host:+8", "[::1]:8888",
+            "host_name:8888", ":8888", "host:port", "host:8888:1" };
+        for (int i = 0; i < invalid.Length; i++)
+        {
+            object[] args = new object[] { invalid[i], null, 0 };
+            Expect(!(bool)parse.Invoke(null, args), "an invalid endpoint was accepted: " + invalid[i]);
+        }
+        Console.WriteLine("PASS Endpoint_StrictValidationAndSafeBaseline");
+    }
+
+    private static void Endpoint_ApplySwitchPersistsAndEmptyDoesNotSwitch()
+    {
+        string dir = EndpointTempDir("apply");
+        WatermarkForm form = NewEndpointForm();
+        try
+        {
+            string path = Path.Combine(Path.Combine(dir, "nested"), "server_endpoint.txt");
+            SetEndpointField(form, "ServerEndpointFilePathOverride", path);
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=172.16.91.33:9999" } });
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33" &&
+                (int)EndpointField(form, "_serverPort") == 9999,
+                "KV apply did not switch the current endpoint");
+            Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.33:9999",
+                "KV apply did not persist the ASCII endpoint override");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] { new string[] { "server_endpoint=" } });
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33" &&
+                (int)EndpointField(form, "_serverPort") == 9999,
+                "an empty KV value changed the current endpoint");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=http://bad:1" } });
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33",
+                "an invalid KV value changed the current endpoint");
+            EndpointInvoke(form, "ParseServerConfigResponse", new object[] {
+                "{\"serverEndpoint\":\"server.example.com:8888\"}" });
+            Expect((string)EndpointField(form, "_serverIp") == "server.example.com" &&
+                (int)EndpointField(form, "_serverPort") == 8888,
+                "JSON apply did not switch the current endpoint");
+            Expect(File.ReadAllText(path, Encoding.ASCII) == "server.example.com:8888",
+                "JSON apply did not persist the endpoint override");
+            EndpointInvoke(form, "ParseServerConfigResponse", new object[] { "{\"serverEndpoint\":\"\"}" });
+            Expect((string)EndpointField(form, "_serverIp") == "server.example.com",
+                "an empty JSON value changed the current endpoint");
+        }
+        finally
+        {
+            form.Dispose();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_ApplySwitchPersistsAndEmptyDoesNotSwitch");
+    }
+
+    private static void Endpoint_StartupOverrideAndInvalidFileFallsBack()
+    {
+        string dir = EndpointTempDir("startup");
+        WatermarkForm form = NewEndpointForm();
+        try
+        {
+            string path = Path.Combine(dir, "server_endpoint.txt");
+            SetEndpointField(form, "ServerEndpointFilePathOverride", path);
+            File.WriteAllText(path, "172.16.91.33:9999", Encoding.ASCII);
+            EndpointInvoke(form, "ApplyBakedConfig");
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33" &&
+                (int)EndpointField(form, "_serverPort") == 9999,
+                "a valid startup override did not win over the baked endpoint");
+            Expect((bool)EndpointField(form, "_serverEndpointOverrideActive"),
+                "the startup endpoint was not marked as override-active");
+            File.WriteAllText(path, "http://invalid:9999", Encoding.ASCII);
+            EndpointInvoke(form, "ApplyBakedConfig");
+            Expect((string)EndpointField(form, "_serverIp") == BakedConfig.ServerIp &&
+                (int)EndpointField(form, "_serverPort") == BakedConfig.ServerPort,
+                "an invalid startup override did not fall back to the baked endpoint");
+            Expect(!(bool)EndpointField(form, "_serverEndpointOverrideActive"),
+                "an invalid startup override remained marked active");
+        }
+        finally
+        {
+            form.Dispose();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_StartupOverrideAndInvalidFileFallsBack");
+    }
+
+    private static void Endpoint_HeartbeatFailureRevertsAndResetsBackoff()
+    {
+        string dir = EndpointTempDir("failure");
+        WatermarkForm form = NewEndpointForm();
+        try
+        {
+            string path = Path.Combine(dir, "server_endpoint.txt");
+            SetEndpointField(form, "ServerEndpointFilePathOverride", path);
+            EndpointInvoke(form, "ApplyBakedConfig");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=172.16.91.33:9999" } });
+            SetEndpointField(form, "_hbBackoffSec", 20);
+            SetEndpointField(form, "_hbNextTry", DateTime.MinValue);
+            form.HeartbeatPostOverride = delegate(string json) { return null; };
+            Expect(!form.RunHeartbeatRound(), "a failed override heartbeat unexpectedly succeeded");
+            Expect((string)EndpointField(form, "_serverIp") == BakedConfig.ServerIp &&
+                (int)EndpointField(form, "_serverPort") == BakedConfig.ServerPort,
+                "an override heartbeat failure did not revert to the baked endpoint");
+            Expect(!File.Exists(path), "an override heartbeat failure did not clear the override file");
+            Expect((int)EndpointField(form, "_hbBackoffSec") == 0 &&
+                (DateTime)EndpointField(form, "_hbNextTry") == DateTime.MinValue,
+                "an override heartbeat failure did not reset the heartbeat backoff");
+            Expect(!(bool)EndpointField(form, "_serverEndpointOverrideActive"),
+                "the reverted baked endpoint remained override-active");
+
+            form.HeartbeatPostOverride = delegate(string json) { return null; };
+            Expect(!form.RunHeartbeatRound(), "a failed baked heartbeat unexpectedly succeeded");
+            Expect((int)EndpointField(form, "_hbBackoffSec") == 5,
+                "a baked heartbeat failure lost the normal five-second backoff");
+            Expect((DateTime)EndpointField(form, "_hbNextTry") > DateTime.Now,
+                "a baked heartbeat failure did not arm the normal retry time");
+        }
+        finally
+        {
+            form.Dispose();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_HeartbeatFailureRevertsAndResetsBackoff");
+    }
+
+    private static void Endpoint_WatchPolicyDeliveryMigratesService()
+    {
+        string dir = EndpointTempDir("watch-service");
+        string path = Path.Combine(dir, "server_endpoint.txt");
+        SupervisorFixture fx = NewSupervisorFixture();
+        try
+        {
+            ServiceServerEndpoint.ResetForTests(path);
+            fx.Supervisor.UrlBaseOverride = new Func<string>(ServiceServerEndpoint.CurrentUrlBase);
+            SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+            fx.Supervisor.Start();
+            fx.Wire.Requests[0].Complete(Signed200WithEndpoint(AttemptOf(fx, 0), CallOf(fx, 0),
+                TransportWallBase, "pol-endpoint-01", 41, "172.16.91.33:9999"));
+            Expect(fx.Wire.Requests.Count == 2, "the Watch policy 200 did not begin the next round");
+            Expect(CallOf(fx, 1).UrlBase == "http://172.16.91.33:9999",
+                "the verified Watch policy did not migrate the Service policy URL: " + CallOf(fx, 1).UrlBase);
+            Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.33:9999",
+                "the Watch Service migration did not persist its ProgramData override");
+
+            fx.Wire.Requests[1].Fail(new WebException("new server unavailable"));
+            FireScheduler(fx);
+            Expect(fx.Wire.Requests.Count == 3, "the failed Watch endpoint did not schedule an immediate baked retry");
+            Expect(CallOf(fx, 2).UrlBase == "http://" + BakedConfig.ServerIp + ":" + BakedConfig.ServerPort,
+                "the failed Watch endpoint did not revert to the baked URL");
+            Expect(!File.Exists(path), "the failed Watch endpoint did not clear its override file");
+            fx.Supervisor.Stop();
+        }
+        finally
+        {
+            try { fx.Supervisor.Stop(); } catch { }
+            ServiceServerEndpoint.DisableForTests();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_WatchPolicyDeliveryMigratesService");
     }
 
     /// <summary>

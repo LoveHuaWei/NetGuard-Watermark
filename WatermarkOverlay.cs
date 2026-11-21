@@ -1888,6 +1888,10 @@ namespace NetGuard.Watermark
 
         private string _serverIp = "127.0.0.1";
         private int _serverPort = 8888;
+        private string _bakedServerIp = "127.0.0.1";
+        private int _bakedServerPort = 8888;
+        private bool _serverEndpointOverrideActive = false;
+        internal string ServerEndpointFilePathOverride = null;
         private string _watermarkTemplate = "{username} | {dept} | {ip} | {time}";
         // v3.0.8: 时间格式 (策略键 time_format / JSON timeFormat, 默认到分钟); 非法/空格式回退秒级默认
         private string _timeFormat = "yyyy-MM-dd HH:mm";
@@ -2024,6 +2028,7 @@ namespace NetGuard.Watermark
         // 测试注入缝 (生产永远为 null: 走真实 HttpWebRequest 与安装目录)。
         internal Func<string, string> HeartbeatPostOverride = null;   // json → 响应文本; null=失败
         internal Func<string, bool> AuditPostOverride = null;        // json 数组 → 2xx?
+        internal Func<string> HklmPolicyTextOverride = null;          // 测试隔离真实 HKLM；生产为 null
         internal string AuditDirOverride = null;                      // 审计目录覆盖
 
         // ── v3.5 Task 13 (Watch v1): 本地签名缓存消费状态 (spec 8.3/8.4/9.1/10.2) ──
@@ -2238,7 +2243,10 @@ namespace NetGuard.Watermark
         {
             if (frameFactory == null) throw new ArgumentNullException("frameFactory");
             if (presenter == null) throw new ArgumentNullException("presenter");
-            return new WatermarkForm(topology, frameFactory, presenter);
+            return new WatermarkForm(topology, frameFactory, presenter)
+            {
+                HklmPolicyTextOverride = delegate { return ""; }
+            };
         }
 
         // 办公优先 Task 3: 生产构造与真实窗体回归共用的采样绑定 —— 同步注入 worker 并把
@@ -2927,7 +2935,7 @@ namespace NetGuard.Watermark
         {
             try
             {
-                string text = ReadHklmPolicyText();
+                string text = HklmPolicyTextOverride == null ? ReadHklmPolicyText() : HklmPolicyTextOverride();
                 if (string.IsNullOrEmpty(text) || text == _lastHklmPolicyText) return;
                 _lastHklmPolicyText = text;
                 if (!IsPolicyTextTrusted(text)) return;
@@ -3195,7 +3203,8 @@ namespace NetGuard.Watermark
                     string key = trimmed.Substring(0, eq).Trim().ToLower();
                     string val = trimmed.Substring(eq + 1).Trim();
                     ApplySmartWatermarkKvField(key, val, smart);
-                    if (key == "opacity") { int v; if (int.TryParse(val, out v) && v >= 1 && v <= 255) _opacity = v; }
+                    if (key == "server_endpoint") ApplyServerEndpointPolicy(val);
+                    else if (key == "opacity") { int v; if (int.TryParse(val, out v) && v >= 1 && v <= 255) _opacity = v; }
                     else if (key == "font_size") { int v; if (int.TryParse(val, out v) && v >= 8 && v <= 60) _fontSize = v; }
                     else if (key == "is_bold") _isBold = (val == "1" || val.ToLower() == "true");
                     else if (key == "template") { if (val.Length > 0) _watermarkTemplate = val; }
@@ -3303,12 +3312,56 @@ namespace NetGuard.Watermark
         /// <summary>
         /// v2.14 应用构建期固化的连接参数 (ConfigBaked.cs 编译进本 exe)。
         /// </summary>
+        private string ServerEndpointFilePath()
+        {
+            if (!string.IsNullOrEmpty(ServerEndpointFilePathOverride)) return ServerEndpointFilePathOverride;
+            return Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NetGuard"), "server_endpoint.txt");
+        }
+
+        private void ApplyServerEndpointPolicy(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return; // empty/unset means keep the current endpoint
+            string host;
+            int port;
+            if (!ServerEndpointOverride.TryParse(value, out host, out port)) return;
+            if (_serverIp == host && _serverPort == port) return;
+            _serverIp = host;
+            _serverPort = port;
+            _serverEndpointOverrideActive = true;
+            ServerEndpointOverride.SaveOverride(ServerEndpointFilePath(), host, port);
+        }
+
+        private bool RevertServerEndpointToBaked()
+        {
+            if (!_serverEndpointOverrideActive) return false;
+            _serverIp = _bakedServerIp;
+            _serverPort = _bakedServerPort;
+            _serverEndpointOverrideActive = false;
+            ServerEndpointOverride.ClearOverride(ServerEndpointFilePath());
+            return true;
+        }
+
         private void ApplyBakedConfig()
         {
             try
             {
-                if (!string.IsNullOrEmpty(BakedConfig.ServerIp)) _serverIp = BakedConfig.ServerIp;
-                if (BakedConfig.ServerPort > 0 && BakedConfig.ServerPort < 65536) _serverPort = BakedConfig.ServerPort;
+                _bakedServerIp = "127.0.0.1";
+                _bakedServerPort = 8888;
+                if (!string.IsNullOrEmpty(BakedConfig.ServerIp)) _bakedServerIp = BakedConfig.ServerIp;
+                if (BakedConfig.ServerPort > 0 && BakedConfig.ServerPort < 65536) _bakedServerPort = BakedConfig.ServerPort;
+                _serverIp = _bakedServerIp;
+                _serverPort = _bakedServerPort;
+                _serverEndpointOverrideActive = false;
+                string overrideValue = ServerEndpointOverride.LoadOverride(ServerEndpointFilePath());
+                string host;
+                int port;
+                if (ServerEndpointOverride.TryParse(overrideValue, out host, out port))
+                {
+                    _serverIp = host;
+                    _serverPort = port;
+                    _serverEndpointOverrideActive = true;
+                }
             }
             catch { }
         }
@@ -3509,6 +3562,12 @@ namespace NetGuard.Watermark
                 }
                 if (respText == null)
                 {
+                    if (RevertServerEndpointToBaked())
+                    {
+                        _hbBackoffSec = 0;
+                        _hbNextTry = DateTime.MinValue;
+                        return false;
+                    }
                     _hbBackoffSec = Math.Min(300, (_hbBackoffSec <= 0 ? 5 : _hbBackoffSec * 2));
                     _hbNextTry = DateTime.Now.AddSeconds(_hbBackoffSec);
                     return false;
@@ -3582,6 +3641,8 @@ namespace NetGuard.Watermark
                 smart.AdaptivePerf = _adaptivePerf;
                 smart.AdaptiveIntervalMs = _adaptiveSmartIntervalMs;
                 ApplySmartWatermarkJsonFields(json, smart);
+                if (MiniJson.HasJsonField(json, "serverEndpoint"))
+                    ApplyServerEndpointPolicy(MiniJson.ExtractJsonString(json, "serverEndpoint"));
                 if (smart.WatermarkRefreshMs != _watermarkRefreshMs)
                 {
                     _watermarkRefreshMs = smart.WatermarkRefreshMs;

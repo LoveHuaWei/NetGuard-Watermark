@@ -2061,6 +2061,64 @@ function Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled() {
         "flipping the select did not change the preview effective flat");
 }
 
+function Console_ServerEndpointRoundTripsAndNormalizes() {
+    var c = createConsole();
+    var input = c.elements.f_serverEndpoint;
+    assert.ok(input && input.tagName === "INPUT", "the console has no #f_serverEndpoint input");
+    assert.strictEqual(input.value, "", "the server endpoint default is not the empty no-change value");
+
+    c.api.fillFormFromFlat(flatFixture({ serverEndpoint: "172.16.91.33:8888" }));
+    assert.strictEqual(input.value, "172.16.91.33:8888", "a valid flat serverEndpoint did not hydrate");
+    var built = c.api.buildPolicyObject();
+    assert.strictEqual(built.serverEndpoint, "172.16.91.33:8888", "buildPolicyObject lost serverEndpoint");
+    assert.ok(!Object.prototype.hasOwnProperty.call(built.visibleWatermark, "serverEndpoint"),
+        "serverEndpoint was nested into visibleWatermark");
+    var previewFlat = c.api.buildDualPreviewEffectiveFlat();
+    assert.strictEqual(previewFlat.serverEndpoint, "172.16.91.33:8888",
+        "the dual preview flat lost serverEndpoint");
+
+    c.context.savePolicyOnly();
+    var savePost = c.server.lastPolicyPost();
+    assert.ok(savePost, "the server endpoint save did not POST");
+    assert.strictEqual(savePost.serverEndpoint, "172.16.91.33:8888", "the save body lost serverEndpoint");
+
+    c.server.effective = {
+        source: "targeted", policyName: "Migration", policyId: built.id, scope: "device", rev: 8, hash: "abc",
+        flat: flatFixture({ serverEndpoint: "172.16.91.33:8888" })
+    };
+    c.context.previewEffective();
+    var effectiveHtml = c.elements.effResult.innerHTML;
+    assert.ok(effectiveHtml.indexOf("服务器地址") >= 0, "the effective preview omitted the server endpoint row");
+    assert.ok(effectiveHtml.indexOf("172.16.91.33:8888") >= 0, "the effective preview omitted the raw server endpoint");
+
+    c.server.effective.flat = flatFixture({ serverEndpoint: "" });
+    c.context.previewEffective();
+    assert.ok(c.elements.effResult.innerHTML.indexOf("未迁移/默认") >= 0,
+        "an empty effective server endpoint did not display the no-migration default");
+
+    c.api.fillFormFromFlat(flatFixture({ serverEndpoint: "server.example.com:1" }));
+    assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "server.example.com:1",
+        "a hostname and the minimum port did not round-trip");
+    c.elements.f_serverEndpoint.value = "server.example.com:65535";
+    assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "server.example.com:65535",
+        "the maximum port did not round-trip");
+    c.elements.f_serverEndpoint.value = "";
+    assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "", "an empty endpoint did not stay empty");
+
+    var invalid = ["http://172.16.91.33:8888", "172.16.91.33:8888/path", " 172.16.91.33:8888",
+        "172.16.91.33:8888 ", "172.16.91.33", "172.16.91.33:0", "172.16.91.33:65536",
+        "172.16.91.33:-1", "172.16.91.33:+8", "[::1]:8888", "host_name:8888", "host:port", ":8888"];
+    for (var i = 0; i < invalid.length; i++) {
+        c.elements.f_serverEndpoint.value = invalid[i];
+        assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "",
+            "an invalid server endpoint was not normalized to empty: " + invalid[i]);
+        assert.strictEqual(c.elements.f_serverEndpoint.value, "",
+            "save-time normalization did not write back the empty value: " + invalid[i]);
+    }
+    c.api.fillFormFromFlat(flatFixture({ serverEndpoint: "https://bad:8888" }));
+    assert.strictEqual(c.elements.f_serverEndpoint.value, "", "an invalid flat endpoint hydrated into the editor");
+}
+
 function Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges() {
     var c = createConsole();
     assert.ok(typeof c.api.refreshWatchStatus === "function",
@@ -3806,7 +3864,7 @@ function Policy_UnifiedActionsDoNotLeakDirtyFields() {
     dirtyTileFields(c, "UNIFIED");
     var fullPolicyKeys = [
         "id", "name", "dept", "enabled", "visibleWatermark", "watermarkEnabled", "screenshotPolicy",
-        "adaptiveColor", "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs", "source", "updatedAt", "shot_vault",
+        "adaptiveColor", "adaptiveScope", "adaptivePerf", "adaptiveIntervalMs", "serverEndpoint", "source", "updatedAt", "shot_vault",
         "shot_vault_max_mb", "shot_vault_days", "forensic_fetch", "shot_auto_sync", "badgeEnabled",
         "badgeHoverAction", "badgePerMonitor", "badgeText", "badgeFontSize", "badgeColorRgb",
         "badgeTextAlpha", "badgeBgColorRgb", "badgeBgAlpha", "badgePosX", "badgePosY"
@@ -5068,6 +5126,7 @@ var TESTS = [
     { name: "ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment", run: ConsoleDualPreview_LegacyPlaceholderDoesNotEscapeRawDepartment },
     { name: "ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode", run: ConsoleDualPreview_ModernPlaceholderEscapesDepartmentBeforeEntityDecode },
     { name: "Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled", run: Console_AdaptiveScopePerfControlsRoundTripAndStayDecoupled },
+    { name: "Console_ServerEndpointRoundTripsAndNormalizes", run: Console_ServerEndpointRoundTripsAndNormalizes },
     { name: "Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges", run: Console_DisplaysEffectiveTupleWithoutDispatchingPolicyChanges }
 ];
 

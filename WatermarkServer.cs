@@ -401,6 +401,7 @@ namespace NetGuard.Server
                 "  \"adaptiveScope\": \"local\",\n" +
                 "  \"adaptivePerf\": \"smart\",\n" +
                 "  \"adaptiveIntervalMs\": 6000,\n" +
+                "  \"serverEndpoint\": \"\",\n" +
                 "  \"spacingY\": 240,\n" +
                 "  \"angle\": -22,\n" +
                 "  \"antiCapture\": false,\n" +
@@ -4106,6 +4107,8 @@ namespace NetGuard.Server
                 // 绝不整行缺失让终端保留旧间隔 (与 adaptive_scope/perf 同理由)。
                 sb.AppendLine("adaptive_interval_ms=" + CanonicalPolicyInt(json, "adaptiveIntervalMs", 6000, 2000, 60000)
                     .ToString(System.Globalization.CultureInfo.InvariantCulture));
+                // 空值=不迁移，必须下行；非法地址规范化为空，绝不进入终端 URL 插值。
+                sb.AppendLine("server_endpoint=" + CanonicalServerEndpoint(json));
                 string adapt = ExtractJsonVal(json, "adaptiveColor");
                 if (adapt.Length > 0) sb.AppendLine("adaptive_color=" + ((adapt == "1" || adapt.ToLower() == "true") ? "1" : "0"));
                 string wm = ExtractJsonVal(json, "watermarkEnabled");
@@ -5401,6 +5404,41 @@ namespace NetGuard.Server
             return true;
         }
 
+        private static bool TryCanonicalServerEndpoint(string source, out string normalized)
+        {
+            normalized = "";
+            int start = FindJsonValueStart(source, "serverEndpoint");
+            if (start < 0 || start >= source.Length || source[start] != '"') return false;
+            string raw = ExtractJsonString(source, "serverEndpoint");
+            if (raw.Length == 0) return true;
+            int colon = raw.IndexOf(':');
+            if (colon <= 0 || colon != raw.LastIndexOf(':') || colon == raw.Length - 1) return false;
+            string host = raw.Substring(0, colon);
+            string portText = raw.Substring(colon + 1);
+            for (int i = 0; i < host.Length; i++)
+            {
+                char c = host[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
+            }
+            for (int i = 0; i < portText.Length; i++)
+                if (portText[i] < '0' || portText[i] > '9') return false;
+            int port;
+            if (!int.TryParse(portText, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out port) || port < 1 || port > 65535) return false;
+            normalized = host + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        private static string CanonicalServerEndpoint(string source)
+        {
+            string normalized;
+            if (TryCanonicalServerEndpoint(source, out normalized)) return normalized;
+            if (HasJsonField(source, "serverEndpoint"))
+                NgWarn("POLICY", "serverEndpoint 非法，已规范化为空(不迁移)", new string[] { "field=serverEndpoint" });
+            return "";
+        }
+
         private static string CanonicalOutlineColor(string source)
         {
             string normalized;
@@ -5650,6 +5688,8 @@ namespace NetGuard.Server
             int adaptiveIntervalMs = CanonicalPolicyInt(
                 PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "adaptiveIntervalMs"),
                 "adaptiveIntervalMs", 6000, 2000, 60000);
+            string serverEndpoint = CanonicalServerEndpoint(
+                PolicyFieldSource(policyJson, visibleWatermark, currentFlat, "serverEndpoint"));
 
             // 5) 截图管控策略 (四级): block=完全禁止 / audit=允许+水印+审计上报 / watermark=允许+强制水印 / allow=完全放开
             //    兼容旧 antiCapture 布尔与 antiScreenshot 子对象
@@ -5811,6 +5851,7 @@ namespace NetGuard.Server
             sbFlat.Append("  \"adaptiveScope\": ").Append(JsonQuote(adaptiveScope)).Append(",\n");
             sbFlat.Append("  \"adaptivePerf\": ").Append(JsonQuote(adaptivePerf)).Append(",\n");
             sbFlat.Append("  \"adaptiveIntervalMs\": ").Append(adaptiveIntervalMs).Append(",\n");
+            sbFlat.Append("  \"serverEndpoint\": ").Append(JsonQuote(serverEndpoint)).Append(",\n");
             sbFlat.Append("  \"spacingY\": ").Append(spacingY).Append(",\n");
             sbFlat.Append("  \"angle\": ").Append(angle).Append(",\n");
             sbFlat.Append("  \"antiCapture\": ").Append(screenshotPolicy == "block" ? "true" : "false").Append(",\n");
@@ -5857,7 +5898,7 @@ namespace NetGuard.Server
         //   同一份 flat 字段表, 不复制不漂移; 除可见性外声明保持不变。
         internal static readonly string[] FlatStringFields = new string[] {
             "template", "dept", "timeFormat", "fontFamily", "colorRgb", "screenshotPolicy",
-            "wmOutlineColorRgb", "adaptiveScope", "adaptivePerf", "badgeHoverAction", "badgeText",
+            "wmOutlineColorRgb", "adaptiveScope", "adaptivePerf", "serverEndpoint", "badgeHoverAction", "badgeText",
             "badgeColorRgb", "badgeBgColorRgb",
             "shot_vault", "forensic_fetch", "shot_auto_sync"
         };
@@ -5882,6 +5923,7 @@ namespace NetGuard.Server
                 case "adaptiveScope": return "local";          // Task 4: 新运行时默认局部 4x3 网格
                 case "adaptivePerf": return "smart";           // Task 4: 新运行时默认智能档
                 case "adaptiveIntervalMs": return "6000";     // 办公优先 Task 1: smart 默认 6 秒采样
+                case "serverEndpoint": return "";             // 默认不迁移，保持当前服务器
                 case "opacity": return "31";                 // 0.12 * 255，同 BuildFlatConfigFromPolicy
                 case "fontSize": return "16";
                 case "lineSpacing": return "1.45";
@@ -5947,6 +5989,11 @@ namespace NetGuard.Server
                 {
                     if (!TryCanonicalFontFamily(overrideJson, out value) &&
                         !TryCanonicalFontFamily(baseFlat, out value)) value = "Microsoft YaHei";
+                }
+                else if (key == "serverEndpoint")
+                {
+                    if (!TryCanonicalServerEndpoint(overrideJson, out value) &&
+                        !TryCanonicalServerEndpoint(baseFlat, out value)) value = "";
                 }
                 else if (IsAdaptiveEnumKey(key))
                 {
@@ -6045,7 +6092,7 @@ namespace NetGuard.Server
                 key == "wmOutlineWidth" || key == "wmOutlineColorRgb" ||
                 key == "wmOutlineAlpha" || key == "fontFamily" ||
                 key == "adaptiveScope" || key == "adaptivePerf" ||   // Task 4: 枚举字段走定向三态投影
-                key == "adaptiveIntervalMs";                        // 办公优先 Task 1: 定向稀疏继承同 refresh
+                key == "adaptiveIntervalMs" || key == "serverEndpoint"; // 间隔与迁移地址同走稀疏三态
         }
 
         /// <summary>计算 fullFlat 相对 baseFlat 的差异字段; 相同字段不落库, 让它继承全局。</summary>
@@ -6184,6 +6231,17 @@ namespace NetGuard.Server
             sb.Append(JsonQuote(value));
         }
 
+        private static void AppendTargetedServerEndpoint(StringBuilder sb, ref bool first,
+            string source, string previousOverride)
+        {
+            if (source == null) return;
+            string value;
+            if (!TryCanonicalServerEndpoint(source, out value) &&
+                !TryCanonicalServerEndpoint(previousOverride, out value)) return;
+            AppendTargetedFieldName(sb, ref first, "serverEndpoint");
+            sb.Append(JsonQuote(value)); // present-empty explicitly resets to no migration
+        }
+
         private static string BuildTargetedOverrideFromPolicy(string policyJson,
             string currentFlat, string previousOverride)
         {
@@ -6217,6 +6275,8 @@ namespace NetGuard.Server
             //  非数字只保留上一有效覆盖, 没有则继承)。
             AppendTargetedInt(sb, ref first, "adaptiveIntervalMs",
                 TargetedPolicyFieldSource(policyJson, visibleWatermark, "adaptiveIntervalMs"), previousOverride, 2000, 60000);
+            AppendTargetedServerEndpoint(sb, ref first,
+                TargetedPolicyFieldSource(policyJson, visibleWatermark, "serverEndpoint"), previousOverride);
             sb.Append("}");
             return sb.ToString();
         }

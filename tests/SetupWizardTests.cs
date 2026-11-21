@@ -2038,6 +2038,23 @@ internal static class SetupWizardTests
             "only the successful InstallFinished branch may start the countdown");
     }
 
+    private static void Policy_ServerEndpointSourceContracts()
+    {
+        string console = File.ReadAllText(RepoPath("console\\index.html"), Encoding.UTF8);
+        Check(HasText(console, "id=\"f_serverEndpoint\""), "the console must contain the server endpoint input");
+        Check(HasText(console, "serverEndpoint: readServerEndpointControl()"),
+            "the save policy object must read the server endpoint control");
+        Check(HasText(console, "serverEndpoint: readServerEndpointForPreview()"),
+            "the dual preview must carry the server endpoint");
+        Check(HasText(console, "setServerEndpointControl(flat.serverEndpoint);"),
+            "flat hydration must populate the server endpoint control");
+        string cache = File.ReadAllText(RepoPath("WatermarkClient.PolicyCacheV1.cs"), Encoding.UTF8);
+        Check(HasText(cache, "\"server_endpoint=\\n\" +"),
+            "the Watch SafeBaseline must reset server_endpoint to the empty no-change value");
+        Check(HasText(cache, "public static class ServerEndpointOverride"),
+            "the shared strict server endpoint override helper must exist");
+    }
+
     // The wizard's browse handler routes the folder selection through the append
     // logic so the destination textbox shows the real install directory.
     private static void Wizard_BrowseAppendsDefaultFolder()
@@ -2589,6 +2606,7 @@ internal static class SetupWizardTests
             "SetupFlow_AppendDefaultFolderTest",
             "Wizard_BrowseAppendsDefaultFolder",
             "Wizard_AutoClosesAfterSuccess",
+            "Policy_ServerEndpointSourceContracts",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2695,6 +2713,7 @@ internal static class SetupWizardTests
             new Action(SetupFlow_AppendDefaultFolderTest),
             new Action(Wizard_BrowseAppendsDefaultFolder),
             new Action(Wizard_AutoClosesAfterSuccess),
+            new Action(Policy_ServerEndpointSourceContracts),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),

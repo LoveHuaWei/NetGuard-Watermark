@@ -229,6 +229,8 @@ public static class WatchV1SafeBaseline
         // 办公优先水印 Task 1: 上一用户的 smart 采样间隔同样必须被固定基线重置为默认
         // 6000ms —— 增量行解析器缺键即保留旧值, 这里显式重置; 旧二进制忽略该新键。
         "adaptive_interval_ms=6000\n" +
+        // 空值=不迁移：身份基线绝不把上一用户/上一服务器的迁移地址清成意外跳转。
+        "server_endpoint=\n" +
         "adaptive_color=1\n" +
         "watermark_refresh_ms=1000\n" +
         "wm_outline=0\n" +
@@ -253,6 +255,73 @@ public static class WatchV1SafeBaseline
         "policy_id=" + PolicyId + "\n" +
         "policy_rev=0\n" +
         "policy_hash=\n";
+}
+
+/// <summary>
+/// Strict host:port parsing and best-effort persistence for policy-driven server migration.
+/// The validated parts are the ONLY values callers may interpolate into transport URLs.
+/// </summary>
+public static class ServerEndpointOverride
+{
+    public static bool TryParse(string value, out string host, out int port)
+    {
+        host = "";
+        port = 0;
+        if (string.IsNullOrEmpty(value)) return false;
+        int colon = value.IndexOf(':');
+        if (colon <= 0 || colon != value.LastIndexOf(':') || colon == value.Length - 1) return false;
+        string candidateHost = value.Substring(0, colon);
+        string portText = value.Substring(colon + 1);
+        for (int i = 0; i < candidateHost.Length; i++)
+        {
+            char c = candidateHost[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
+        }
+        for (int i = 0; i < portText.Length; i++)
+            if (portText[i] < '0' || portText[i] > '9') return false;
+        int candidatePort;
+        if (!int.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out candidatePort) ||
+            candidatePort < 1 || candidatePort > 65535) return false;
+        host = candidateHost;
+        port = candidatePort;
+        return true;
+    }
+
+    public static string LoadOverride(string filePath)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+            string raw = File.ReadAllText(filePath, Encoding.ASCII);
+            string host;
+            int port;
+            if (!TryParse(raw, out host, out port)) return null;
+            return host + ":" + port.ToString(CultureInfo.InvariantCulture);
+        }
+        catch { return null; }
+    }
+
+    public static void SaveOverride(string filePath, string host, int port)
+    {
+        try
+        {
+            string value = (host == null ? "" : host) + ":" + port.ToString(CultureInfo.InvariantCulture);
+            string validHost;
+            int validPort;
+            if (!TryParse(value, out validHost, out validPort)) return;
+            string parent = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
+            File.WriteAllText(filePath, validHost + ":" + validPort.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);
+        }
+        catch { }
+    }
+
+    public static void ClearOverride(string filePath)
+    {
+        try { if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath)) File.Delete(filePath); }
+        catch { }
+    }
 }
 
 /// <summary>

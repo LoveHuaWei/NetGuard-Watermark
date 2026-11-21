@@ -295,14 +295,19 @@ namespace NetGuard.Service
                 if ((DateTime.Now - _lastPolicyPull).TotalSeconds < 30) return;
                 _lastPolicyPull = DateTime.Now;
 
-                string url = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort + "/api/policy?deviceId=" + Uri.EscapeDataString(Environment.MachineName);
+                string url = ServiceServerEndpoint.CurrentUrlBase() + "/api/policy?deviceId=" + Uri.EscapeDataString(Environment.MachineName);
                 // FIX C4: 追加活动控制台会话用户名, 降低 HKLM 缓存与心跳/Guard 有效策略的口径不一致
                 string activeUser = ActiveConsoleUserName();
                 if (activeUser.Length > 0) url += "&username=" + Uri.EscapeDataString(activeUser);
                 string kv = HttpGetString(url, 5000);
-                if (string.IsNullOrEmpty(kv) || kv.IndexOf("=", StringComparison.Ordinal) < 0) return; // 未拉到: 保留 HKLM 现有副本
+                if (string.IsNullOrEmpty(kv) || kv.IndexOf("=", StringComparison.Ordinal) < 0)
+                {
+                    ServiceServerEndpoint.TransportFailed();
+                    return; // 未拉到: 保留 HKLM 现有副本；迁移地址失败则先回退固化地址
+                }
 
                 kv = kv.TrimEnd() + Environment.NewLine;
+                ServiceServerEndpoint.ApplyPolicyKv(kv);
                 ParseVaultPolicy(kv); // v2.19: 从服务端策略里取保管库配额
                 string signed = kv + "#hmac=" + HmacHexSv(kv);
                 // v3.0.2 修复(P0): 去重依据改为注册表现值。旧实现比较内存 _lastPulledKv,
@@ -317,7 +322,7 @@ namespace NetGuard.Service
                     k.SetValue("PolicyCache", signed);
                 }
             }
-            catch { }
+            catch { ServiceServerEndpoint.TransportFailed(); }
         }
 
         /// <summary>
@@ -2717,14 +2722,8 @@ namespace NetGuard.Service
                 if (credential != null) deviceId = credential.DeviceId;
             }
             catch (Exception) { }
-            string ip = "127.0.0.1";
-            try
-            {
-                if (!string.IsNullOrEmpty(BakedConfig.ServerIp)) ip = BakedConfig.ServerIp.Trim();
-            }
-            catch (Exception) { }
             WatchV1SupervisorConfig config = new WatchV1SupervisorConfig();
-            config.UrlBase = "http://" + ip + ":" + BakedConfig.ServerPort;
+            config.UrlBase = ServiceServerEndpoint.CurrentUrlBase();
             config.WatchTimeoutMs = 28000;   // spec 6.1: the watch long-poll timeout, default 28000
             config.AllowLegacyInitial = false;   // Task 13/14 own the allowLegacy migration decision
             config.ExplicitLegacy = false;      // Task 13's bundle gate owns the explicit legacy mode
@@ -2756,6 +2755,7 @@ namespace NetGuard.Service
                 new WatchV1SystemRandomSource(),
                 new WatchV1TimerSchedulerFactory(),
                 log);
+            supervisor.UrlBaseOverride = new Func<string>(ServiceServerEndpoint.CurrentUrlBase);
 
             // the reporter shares the SAME factory/identity and its OWN scheduler;
             // attached BEFORE Start so the Task 13 gate wires supervisor + reporter
@@ -2770,6 +2770,7 @@ namespace NetGuard.Service
                 new WatchV1SystemRandomSource(),
                 new WatchV1TimerSchedulerFactory(),
                 log);
+            reporter.UrlBaseOverride = new Func<string>(ServiceServerEndpoint.CurrentUrlBase);
             supervisor.AttachHeartbeatReporter(reporter);
 
             return new WatchV1ServiceBundle(process, factory, supervisor, reporter);

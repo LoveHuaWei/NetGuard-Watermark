@@ -73,6 +73,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -709,6 +710,133 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
         IWatchV1Transport Create(WatchV1Credential credential);
     }
 
+    /// <summary>
+    /// The Service transport endpoint. A verified policy may move it to host:port and persist
+    /// that choice under ProgramData; a failed round on the migrated endpoint restores baked.
+    /// Manually constructed test supervisors leave this disabled until they opt in explicitly.
+    /// </summary>
+    internal static class ServiceServerEndpoint
+    {
+        private static readonly object Sync = new object();
+        private static bool _enabled;
+        private static bool _initialized;
+        private static string _bakedHost;
+        private static int _bakedPort;
+        private static string _currentHost;
+        private static int _currentPort;
+        private static bool _overrideActive;
+        internal static string OverrideFilePathOverride;
+
+        private static string OverrideFilePath()
+        {
+            if (!string.IsNullOrEmpty(OverrideFilePathOverride)) return OverrideFilePathOverride;
+            return Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "NetGuard"), "server_endpoint.txt");
+        }
+
+        private static void EnsureInitializedLocked()
+        {
+            if (_initialized) return;
+            string host = "127.0.0.1";
+            int port = 8888;
+            string candidate = "127.0.0.1:8888";
+            try { candidate = (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort; }
+            catch { }
+            if (!ServerEndpointOverride.TryParse(candidate, out host, out port))
+            {
+                host = "127.0.0.1";
+                port = 8888;
+            }
+            _bakedHost = host;
+            _bakedPort = port;
+            _currentHost = host;
+            _currentPort = port;
+            _overrideActive = false;
+            string value = ServerEndpointOverride.LoadOverride(OverrideFilePath());
+            if (ServerEndpointOverride.TryParse(value, out host, out port))
+            {
+                _currentHost = host;
+                _currentPort = port;
+                _overrideActive = true;
+            }
+            _initialized = true;
+        }
+
+        internal static string CurrentUrlBase()
+        {
+            lock (Sync)
+            {
+                _enabled = true;
+                EnsureInitializedLocked();
+                return "http://" + _currentHost + ":" + _currentPort.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        internal static bool ApplyPolicyKv(string kv)
+        {
+            if (!_enabled || string.IsNullOrEmpty(kv)) return false;
+            string[] lines = kv.Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].TrimEnd('\r');
+                if (!line.StartsWith("server_endpoint=", StringComparison.Ordinal)) continue;
+                string value = line.Substring("server_endpoint=".Length);
+                if (value.Length == 0) continue;
+                string host;
+                int port;
+                if (!ServerEndpointOverride.TryParse(value, out host, out port)) continue;
+                lock (Sync)
+                {
+                    EnsureInitializedLocked();
+                    if (_currentHost == host && _currentPort == port) return false;
+                    _currentHost = host;
+                    _currentPort = port;
+                    _overrideActive = true;
+                    ServerEndpointOverride.SaveOverride(OverrideFilePath(), host, port);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool TransportFailed()
+        {
+            if (!_enabled) return false;
+            lock (Sync)
+            {
+                EnsureInitializedLocked();
+                if (!_overrideActive) return false;
+                _currentHost = _bakedHost;
+                _currentPort = _bakedPort;
+                _overrideActive = false;
+                ServerEndpointOverride.ClearOverride(OverrideFilePath());
+                return true;
+            }
+        }
+
+        internal static void ResetForTests(string filePath)
+        {
+            lock (Sync)
+            {
+                OverrideFilePathOverride = filePath;
+                _enabled = true;
+                _initialized = false;
+                _overrideActive = false;
+            }
+        }
+
+        internal static void DisableForTests()
+        {
+            lock (Sync)
+            {
+                OverrideFilePathOverride = null;
+                _enabled = false;
+                _initialized = false;
+                _overrideActive = false;
+            }
+        }
+    }
+
     /// <summary>The supervisor configuration (C# 3 object-initializer friendly).</summary>
     public sealed class WatchV1SupervisorConfig
     {
@@ -869,6 +997,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
         }
 
         private readonly WatchV1SupervisorConfig _config;
+        internal Func<string> UrlBaseOverride = null;
         private readonly CountingIdentitySource _sourceProbe;
         private readonly WatchV1IdentityTracker _tracker;
         private readonly IWatchV1CredentialProvider _credentials;
@@ -1446,7 +1575,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
         {
             WatchV1TransportCall call = new WatchV1TransportCall();
             call.Method = "GET";
-            call.UrlBase = _config.UrlBase;
+            call.UrlBase = UrlBaseOverride == null ? _config.UrlBase : UrlBaseOverride();
             call.DeviceId = _fence.DeviceId;
             call.Hostname = _fence.Hostname;
             call.Username = _fence.Username;
@@ -2057,6 +2186,8 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                     _log.Alarm("watch ready cache write rejected by the anti-rollback fence");
                     return false;
                 }
+                if (ServiceServerEndpoint.ApplyPolicyKv(response.Kv))
+                    _config.UrlBase = ServiceServerEndpoint.CurrentUrlBase();
                 return true;   // Written, or Unchanged for a true duplicate (same tuple+identity)
             }
             catch (Exception ex)
@@ -2075,6 +2206,15 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
 
         private void RecordFailure(InFlightOp op, int failureClass, string reason, long delayOverride)
         {
+            if (failureClass == FailureNetwork && ServiceServerEndpoint.TransportFailed())
+            {
+                _consecFailures = 0;
+                _consecInvalid = 0;
+                _config.UrlBase = ServiceServerEndpoint.CurrentUrlBase();
+                ScheduleNextOperation(1);
+                _log.Info("watch migrated endpoint failed; reverted to baked for an immediate retry");
+                return;
+            }
             _consecFailures++;
             if (failureClass == FailureInvalid) _consecInvalid++;
             if (op != null && op.OpKind == OpWatchProbe) ResetProbeAfterFailure();
@@ -2091,6 +2231,15 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
         /// <summary>A failure with no completed operation (a synchronous Begin failure).</summary>
         private void RecordLocalFailure(string reason)
         {
+            if (ServiceServerEndpoint.TransportFailed())
+            {
+                _consecFailures = 0;
+                _consecInvalid = 0;
+                _config.UrlBase = ServiceServerEndpoint.CurrentUrlBase();
+                ScheduleNextOperation(1);
+                _log.Info("watch migrated endpoint begin failed; reverted to baked for an immediate retry");
+                return;
+            }
             _consecFailures++;
             if (!_degraded
                 && (_consecFailures >= FallbackFailureThreshold || _consecInvalid >= FallbackInvalidThreshold))
@@ -2495,6 +2644,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
 
         private readonly WatchV1Supervisor _supervisor;
         private readonly string _urlBase;
+        internal Func<string> UrlBaseOverride = null;
         private readonly IWatchV1TransportFactory _transportFactory;
         private readonly IWatchV1CredentialProvider _credentials;
         private readonly WatchV1CacheReader _cacheReader;
@@ -2746,7 +2896,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             WatchV1TransportCall call = new WatchV1TransportCall();
             call.Method = "POST";
             call.Path = HeartbeatPath;
-            call.UrlBase = _urlBase;
+            call.UrlBase = UrlBaseOverride == null ? _urlBase : UrlBaseOverride();
             call.DeviceId = fence.DeviceId;
             call.Hostname = fence.Hostname;
             call.Username = fence.Username;
@@ -3050,6 +3200,17 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
 
         private void ScheduleFailureBackoff(long fixedDelayMs)
         {
+            if (ServiceServerEndpoint.TransportFailed())
+            {
+                lock (_gate)
+                {
+                    if (_stopped || !_started) return;
+                    _consecFailures = 0;
+                    _scheduler.Arm(1);
+                }
+                _log.Info("watch heartbeat migrated endpoint failed; reverted to baked for an immediate retry");
+                return;
+            }
             lock (_gate)
             {
                 if (_stopped || !_started) return;

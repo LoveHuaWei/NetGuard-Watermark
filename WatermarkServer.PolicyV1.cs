@@ -1167,10 +1167,10 @@ public sealed class WatchV1Publisher
     // the projector, and there are exactly TWO known legacy shapes - each exempted ONLY
     // for the fields its raw durable GlobalFlat lacks:
     //   1. The OLDER state: GlobalFlat strictly lacks adaptiveScope/adaptivePerf/
-    //      adaptiveIntervalMs -> exempt all three.
+    //      adaptiveIntervalMs/serverEndpoint -> exempt all four.
     //   2. The PREVIOUS-version state (办公优先 Task 1): GlobalFlat carries scope/perf and
-    //      strictly lacks adaptiveIntervalMs -> exempt the interval ONLY. A blanket
-    //      three-field skip would drop scope/perf from the canonical model and could never
+    //      strictly lacks adaptiveIntervalMs/serverEndpoint -> exempt those two ONLY. A blanket
+    //      four-field skip would drop scope/perf from the canonical model and could never
     //      verify the previous-version old hash.
     // Any other missing/unknown/corrupt field rethrows the strict failure (fail closed) -
     // ordinary corruption and half upgrades are never migratable. No default is injected
@@ -1184,6 +1184,7 @@ public sealed class WatchV1Publisher
         fields.Add("adaptiveScope");
         fields.Add("adaptivePerf");
         fields.Add("adaptiveIntervalMs");
+        fields.Add("serverEndpoint");
         return fields;
     }
 
@@ -1191,6 +1192,7 @@ public sealed class WatchV1Publisher
     {
         HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
         fields.Add("adaptiveIntervalMs");
+        fields.Add("serverEndpoint");
         return fields;
     }
 

@@ -763,6 +763,11 @@ table.data tr:hover td { background: #f8fbff; }
           <div class="hint" style="margin:4px 0 0;">仅 smart 档生效；fast/eco 时输入禁用并保留此值，切回 smart 自动恢复。范围 2000~60000ms，步进 1000。</div>
         </div>
         <div class="form-item">
+          <label>服务器地址</label>
+          <input type="text" id="f_serverEndpoint" value="" placeholder="留空=不迁移；例如 172.16.91.33:8888" title="服务器迁移地址，仅 host:port；空值保持当前服务器" onchange="normalizeServerEndpointControl()">
+          <div class="hint" style="margin:4px 0 0;">用于服务器 IP 无缝迁移：客户端下一轮策略同步后自动切换并保存；仅接受 host:port，留空不改变当前地址，新地址不可达时自动回退。</div>
+        </div>
+        <div class="form-item">
           <label>平铺水印</label>
           <select id="f_watermark_enabled" onchange="onStyleChange()">
             <option value="1">◉ 开启平铺水印</option>
@@ -2489,6 +2494,39 @@ table.data tr:hover td { background: #f8fbff; }
     // 预览只读取候选值；输入中的部分数字不得被钳写或更新 last-valid。
     return normalizeSmartInteger(el.value, smartIntegerPrevious(el, defaultValue, min, max), min, max);
   }
+  function canonicalServerEndpointValue(value) {
+    if (typeof value !== "string") return null;
+    if (value === "") return "";
+    var match = /^([A-Za-z0-9.-]+):([0-9]+)$/.exec(value);
+    if (!match) return null;
+    var port = Number(match[2]);
+    if (!isFinite(port) || Math.floor(port) !== port || port < 1 || port > 65535) return null;
+    return match[1] + ":" + String(port);
+  }
+  function setServerEndpointControl(value) {
+    var el = $("f_serverEndpoint");
+    if (!el) return;
+    var normalized = canonicalServerEndpointValue(value);
+    el.value = normalized === null ? "" : normalized;
+  }
+  function readServerEndpointControl() {
+    var el = $("f_serverEndpoint");
+    if (!el) return "";
+    var normalized = canonicalServerEndpointValue(el.value);
+    if (normalized === null) normalized = "";
+    el.value = normalized;
+    return normalized;
+  }
+  function readServerEndpointForPreview() {
+    var el = $("f_serverEndpoint");
+    if (!el) return "";
+    var normalized = canonicalServerEndpointValue(el.value);
+    return normalized === null ? "" : normalized;
+  }
+  window.normalizeServerEndpointControl = function () {
+    readServerEndpointControl();
+    onStyleChange();
+  };
   function normalizeOutlineColorInput(value) {
     if (value === undefined || value === null) throw new Error("RGB color must be a text value");
     var text = String(value).replace(/\s/g, "");
@@ -2640,6 +2678,7 @@ table.data tr:hover td { background: #f8fbff; }
     $("f_adaptivePerf").value = (flat.adaptivePerf === "fast" || flat.adaptivePerf === "eco") ? flat.adaptivePerf : "smart";
     // 办公优先 Task 1: smart 采样间隔白名单回填 —— 越界/非数字/缺键一律回默认 6000。
     setAdaptiveIntervalControl(flat.adaptiveIntervalMs);
+    setServerEndpointControl(flat.serverEndpoint);
     $("f_watermark_enabled").value = (flat.watermarkEnabled === false) ? "0" : "1";
     // v2.9 右上角标语回显 (独立模块)
     $("b_on").value = (flat.badgeEnabled === false) ? "0" : "1";
@@ -4295,6 +4334,7 @@ table.data tr:hover td { background: #f8fbff; }
       adaptivePerf: $("f_adaptivePerf").value,
       // 办公优先 Task 1: smart 采样间隔随预览 flat 下发 (同样不是样式键, 不影响签名)。
       adaptiveIntervalMs: readSmartIntegerForPreview("f_adaptiveIntervalMs", 6000, 2000, 60000),
+      serverEndpoint: readServerEndpointForPreview(),
       watermarkEnabled: vw.enabled,
       templateIsHtml: templateEditorSupported
     };
@@ -4808,6 +4848,7 @@ table.data tr:hover td { background: #f8fbff; }
       adaptivePerf: $("f_adaptivePerf").value,
       // 办公优先 Task 1: smart 采样间隔同样是顶层字段 (fast/eco 保留最后 smart 配置)。
       adaptiveIntervalMs: readSmartIntegerControl("f_adaptiveIntervalMs", 6000, 2000, 60000),
+      serverEndpoint: readServerEndpointControl(),
       source: "web-console-v27",
       updatedAt: formatNow()
     };
@@ -5806,6 +5847,7 @@ table.data tr:hover td { background: #f8fbff; }
         ["背景自适应", f.adaptiveColor ? "开" : "关"],
         ["自适应作用域", f.adaptiveScope === "global" ? "全局 (每屏一桶)" : "局部 (4x3 网格)"],
         ["采样性能档位", f.adaptivePerf === "fast" ? "快速 (2000ms)" : (f.adaptivePerf === "eco" ? "节能 (10000ms)" : "智能 (" + (f.adaptiveIntervalMs === undefined ? 6000 : f.adaptiveIntervalMs) + "ms)")],
+        ["服务器地址", f.serverEndpoint ? f.serverEndpoint : "未迁移/默认"],
         ["内容刷新间隔", (f.watermarkRefreshMs === undefined ? 1000 : f.watermarkRefreshMs) + " ms"],
         ["截图管控", f.screenshotPolicy || "-"],
         ["右上角标语", (f.badgeEnabled ? "开" : "关") + " · " + (f.badgeText || "")],
