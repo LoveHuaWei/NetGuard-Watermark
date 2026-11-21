@@ -1659,7 +1659,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             {
                 // a synchronous Begin failure (argument validation, wire creation):
                 // shared backoff, never a crash and never a concurrent Begin
-                RecordLocalFailure("begin-failed:" + ex.GetType().Name);
+                RecordLocalFailure("begin-failed:" + ex.GetType().Name, ex is WebException);
                 return;
             }
             _inFlight = new InFlightOp(attempt, call, opKind, _fence.Clone());
@@ -1721,7 +1721,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 case WatchV1CompletionKind.Aborted:
                     // an explicit abort of the TRACKED attempt can only be ours (the
                     // pending flow untracks before aborting; Stop handled above)
-                    RecordFailure(op, FailureNetwork, "aborted");
+                    RecordFailure(op, FailureAuth, "aborted");
                     return;
                 case WatchV1CompletionKind.NetworkFailure:
                     RecordFailure(op, FailureNetwork, "network");
@@ -1743,7 +1743,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             WatchV1ValidatedResponse response = completion.Response;
             if (response == null)
             {
-                RecordFailure(op, FailureNetwork, "valid-null");
+                RecordFailure(op, FailureAuth, "valid-null");
                 return;
             }
             // any signed, schema-valid response proves the server speaks v1: from
@@ -2001,7 +2001,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             {
                 // maintenance/unavailable: enter the fallback and keep the trusted policy
                 EnterFallback();
-                RecordFailure(op, FailureNetwork, code);
+                RecordFailure(op, FailureAuth, code);
                 return;
             }
             if (string.Equals(code, "bad_request", StringComparison.Ordinal)
@@ -2019,7 +2019,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             if (string.Equals(code, "route_unavailable", StringComparison.Ordinal))
             {
                 // a SIGNED 404 is a v1 server that cannot route: bounded failure, never Legacy
-                RecordFailure(op, FailureNetwork, code);
+                RecordFailure(op, FailureAuth, code);
                 return;
             }
             RecordFailure(op, FailureAuth, "signed-" + response.Status);
@@ -2035,7 +2035,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 // an unsigned unknown-key 401: still a credential failure - bounded
                 // retry and a request for secure reprovisioning (spec 6.4)
                 OnCredentialFailure("unknown_key_unsigned");
-                RecordFailure(op, FailureNetwork, "unsigned-401");
+                RecordFailure(op, FailureAuth, "unsigned-401");
                 return;
             }
             if (completion.Status == 404 && !_v1TrustEstablished && _config.AllowLegacyInitial)
@@ -2045,7 +2045,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 EnterLegacy();
                 return;
             }
-            RecordFailure(op, FailureNetwork, "unsigned-" + completion.Status);
+            RecordFailure(op, FailureAuth, "unsigned-" + completion.Status);
         }
 
         private void OnCredentialFailure(string reason)
@@ -2231,7 +2231,12 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
         /// <summary>A failure with no completed operation (a synchronous Begin failure).</summary>
         private void RecordLocalFailure(string reason)
         {
-            if (ServiceServerEndpoint.TransportFailed())
+            RecordLocalFailure(reason, false);
+        }
+
+        private void RecordLocalFailure(string reason, bool genuineTransportFailure)
+        {
+            if (genuineTransportFailure && ServiceServerEndpoint.TransportFailed())
             {
                 _consecFailures = 0;
                 _consecInvalid = 0;
@@ -2876,7 +2881,8 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 // A synchronous Begin failure (argument validation): the bounded failure path.
                 lock (_gate) { _beatInFlight = false; }
                 _log.Info("watch heartbeat begin failed: " + ex.GetType().Name);
-                ScheduleFailureBackoff(-1);
+                if (ex is WebException) ScheduleTransportFailureBackoff(-1);
+                else ScheduleFailureBackoff(-1);
             }
         }
 
@@ -2984,7 +2990,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             {
                 case WatchV1CompletionKind.Timeout:
                 case WatchV1CompletionKind.NetworkFailure:
-                    ScheduleFailureBackoff(-1);
+                    ScheduleTransportFailureBackoff(-1);
                     return;
                 case WatchV1CompletionKind.Aborted:
                     // Only our own Stop (handled above) or a defensive abort: stay bounded.
@@ -3200,6 +3206,19 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
 
         private void ScheduleFailureBackoff(long fixedDelayMs)
         {
+            lock (_gate)
+            {
+                if (_stopped || !_started) return;
+                _consecFailures++;
+                long delay = fixedDelayMs >= 0 ? fixedDelayMs : BackoffDelay(_consecFailures);
+                _scheduler.Arm(delay);
+            }
+        }
+
+        // ONLY a genuine timeout/connection-level failure may clear a migration. Protocol,
+        // signature, credential, stale-completion and defensive-abort paths stay on the endpoint.
+        private void ScheduleTransportFailureBackoff(long fixedDelayMs)
+        {
             if (ServiceServerEndpoint.TransportFailed())
             {
                 lock (_gate)
@@ -3208,16 +3227,10 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                     _consecFailures = 0;
                     _scheduler.Arm(1);
                 }
-                _log.Info("watch heartbeat migrated endpoint failed; reverted to baked for an immediate retry");
+                _log.Info("watch heartbeat transport failed; reverted to baked for an immediate retry");
                 return;
             }
-            lock (_gate)
-            {
-                if (_stopped || !_started) return;
-                _consecFailures++;
-                long delay = fixedDelayMs >= 0 ? fixedDelayMs : BackoffDelay(_consecFailures);
-                _scheduler.Arm(delay);
-            }
+            ScheduleFailureBackoff(fixedDelayMs);
         }
 
         private long BackoffDelay(int step)

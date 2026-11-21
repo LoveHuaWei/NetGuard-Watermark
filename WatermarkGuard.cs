@@ -69,6 +69,13 @@ namespace NetGuard.Guard
         //        HKLM 仅作为服务端不可达时的兜底, 避免机器级默认策略覆盖用户定向策略。
         private static DateTime _lastHttpPolicyAt = DateTime.MinValue;
         private static string _appDir = "";
+        private static string _serverIp = "127.0.0.1";
+        private static int _serverPort = 8888;
+        private static string _bakedServerIp = "127.0.0.1";
+        private static int _bakedServerPort = 8888;
+        private static bool _serverEndpointOverrideActive = false;
+        internal static string ServerEndpointFilePathOverride = null;
+        internal static Func<string, string> HttpPolicyGetOverride = null;
 
         // ── v3.5 Task 13 (Watch v1): 本地签名缓存消费状态 ──
         // full-bundle 门控 (spec 10.2), 默认 Legacy: 只有本地存在【验签通过的 v1 wire】
@@ -268,6 +275,7 @@ namespace NetGuard.Guard
 
         static void Main(string[] args)
         {
+            ApplyBakedConfig(); // baked first; a validated persisted migration wins on startup
             // v2.16: /readpwd 掩码读密码辅助模式 (uninstall.cmd 调用):
             // 输入回显为星号, 仅向 stdout 输出 MD5(密码+CRLF) —— 与 certutil/build 全链格式一致
             try
@@ -1033,11 +1041,9 @@ namespace NetGuard.Guard
             // 超时是兜底), 只输出 FAIL 便于排查。
             try
             {
-                string sip = "127.0.0.1"; try { sip = BakedConfig.ServerIp; } catch { }
-                int sport = 8888; try { sport = BakedConfig.ServerPort; } catch { }
                 string hname = ""; try { hname = Environment.MachineName; } catch { }
                 string uname = ""; try { uname = Environment.UserName; } catch { }
-                string url = "http://" + sip + ":" + sport + "/api/clients/offline";
+                string url = CurrentServerUrlBase() + "/api/clients/offline";
                 string body = "{\"hostname\":\"" + hname + "\",\"username\":\"" + uname + "\"}";
                 System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
                 req.Method = "POST";
@@ -1051,6 +1057,12 @@ namespace NetGuard.Guard
                 using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse()) { }
                 Console.WriteLine("NOTIFIED");
                 Environment.Exit(0);
+            }
+            catch (System.Net.WebException wex)
+            {
+                if (wex.Response == null) RevertServerEndpointToBaked();
+                Console.WriteLine("FAIL");
+                Environment.Exit(1);
             }
             catch
             {
@@ -1252,6 +1264,10 @@ namespace NetGuard.Guard
                         // 旧版本兼容: anti_capture=1 等价于 block
                         _screenshotPolicy = (val == "1" || val.ToLower() == "true") ? "block" : "audit";
                     }
+                    else if (key == "server_endpoint")
+                    {
+                        ApplyServerEndpointPolicy(val);
+                    }
                     else if (key == "policy_rev")
                     {
                         int rev;
@@ -1303,36 +1319,107 @@ namespace NetGuard.Guard
         /// v3.5 Task 13 (spec 10.2): Watch 模式下本通道整条退役 (HttpPolicyLoopShouldRun
         /// == false), 只有 Legacy 模式保留旧行为; 线程由 StartHttpPolicyLoop 统一启动。
         /// </summary>
+        private static string ServerEndpointFilePath()
+        {
+            if (!string.IsNullOrEmpty(ServerEndpointFilePathOverride)) return ServerEndpointFilePathOverride;
+            return Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NetGuard"), "server_endpoint.txt");
+        }
+
+        private static string CurrentServerUrlBase()
+        {
+            return "http://" + _serverIp + ":" + _serverPort.ToString();
+        }
+
+        private static void ApplyServerEndpointPolicy(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            string host;
+            int port;
+            if (!ServerEndpointOverride.TryParse(value, out host, out port)) return;
+            if (_serverIp == host && _serverPort == port) return;
+            _serverIp = host;
+            _serverPort = port;
+            _serverEndpointOverrideActive = true;
+            ServerEndpointOverride.SaveOverride(ServerEndpointFilePath(), host, port);
+        }
+
+        private static bool RevertServerEndpointToBaked()
+        {
+            if (!_serverEndpointOverrideActive) return false;
+            _serverIp = _bakedServerIp;
+            _serverPort = _bakedServerPort;
+            _serverEndpointOverrideActive = false;
+            ServerEndpointOverride.ClearOverride(ServerEndpointFilePath());
+            return true;
+        }
+
+        private static void ApplyBakedConfig()
+        {
+            string host = "127.0.0.1";
+            int port = 8888;
+            string candidate = "127.0.0.1:8888";
+            try { candidate = (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort; }
+            catch { }
+            if (!ServerEndpointOverride.TryParse(candidate, out host, out port))
+            {
+                host = "127.0.0.1";
+                port = 8888;
+            }
+            _bakedServerIp = host;
+            _bakedServerPort = port;
+            _serverIp = host;
+            _serverPort = port;
+            _serverEndpointOverrideActive = false;
+            string persisted = ServerEndpointOverride.LoadOverride(ServerEndpointFilePath());
+            if (ServerEndpointOverride.TryParse(persisted, out host, out port))
+            {
+                _serverIp = host;
+                _serverPort = port;
+                _serverEndpointOverrideActive = true;
+            }
+        }
+
+        private static string GetPolicyText(string url)
+        {
+            System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = 5000;
+            req.ReadWriteTimeout = 5000;
+            req.KeepAlive = false;
+            req.Proxy = null;
+            using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
+        internal static bool RunHttpPolicyRound()
+        {
+            try
+            {
+                string url = CurrentServerUrlBase() + "/api/policy?deviceId=" +
+                    Uri.EscapeDataString(Environment.MachineName) +
+                    "&username=" + Uri.EscapeDataString(Environment.UserName);
+                if (!string.IsNullOrEmpty(HttpPolicyUrlOverride)) url = HttpPolicyUrlOverride;
+                string kv = HttpPolicyGetOverride == null ? GetPolicyText(url) : HttpPolicyGetOverride(url);
+                if (string.IsNullOrEmpty(kv) || kv.IndexOf("=") < 0) return false;
+                ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
+                _lastHttpPolicyAt = DateTime.Now;
+                return true;
+            }
+            catch (System.Net.WebException wex)
+            {
+                if (wex.Response == null) RevertServerEndpointToBaked();
+                return false;
+            }
+            catch { return false; }
+        }
+
         private static void HttpPolicyLoop()
         {
             while (!_httpPolicyLoopStop)
             {
-                try
-                {
-                    string sip = "127.0.0.1"; try { sip = BakedConfig.ServerIp; } catch { }
-                    int sport = 8888; try { if (BakedConfig.ServerPort > 0 && BakedConfig.ServerPort < 65536) sport = BakedConfig.ServerPort; } catch { }
-                    string url = "http://" + sip + ":" + sport + "/api/policy?deviceId=" +
-                                 Uri.EscapeDataString(Environment.MachineName) +
-                                 "&username=" + Uri.EscapeDataString(Environment.UserName);
-                    if (!string.IsNullOrEmpty(HttpPolicyUrlOverride)) url = HttpPolicyUrlOverride;   // 测试缝
-                    System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
-                    req.Method = "GET";
-                    req.Timeout = 5000;
-                    req.ReadWriteTimeout = 5000;
-                    req.KeepAlive = false;
-                    req.Proxy = null; // v3.0.2: 内网直连, 不走 WPAD/IE 代理
-                    using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
-                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    {
-                        string kv = sr.ReadToEnd();
-                        if (!string.IsNullOrEmpty(kv) && kv.IndexOf("=") >= 0)
-                        {
-                            ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
-                            _lastHttpPolicyAt = DateTime.Now;
-                        }
-                    }
-                }
-                catch { }
+                RunHttpPolicyRound();
                 try { Thread.Sleep(10000); } catch { Thread.Sleep(10000); }
             }
         }
@@ -2607,11 +2694,7 @@ namespace NetGuard.Guard
             error = "";
             try
             {
-                string sip = "127.0.0.1";
-                int sport = 8888;
-                try { sip = BakedConfig.ServerIp; } catch { }
-                try { if (BakedConfig.ServerPort > 0 && BakedConfig.ServerPort < 65536) sport = BakedConfig.ServerPort; } catch { }
-                string url = "http://" + sip + ":" + sport.ToString() + ClientErrorReportPath;
+                string url = CurrentServerUrlBase() + ClientErrorReportPath;
                 System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
                 req.Method = "POST";
                 req.Proxy = null;                       // 纯内网离线: 禁用系统代理/自动发现, 防额外阻塞
@@ -2634,6 +2717,7 @@ namespace NetGuard.Guard
             }
             catch (System.Net.WebException wex)
             {
+                if (wex.Response == null) RevertServerEndpointToBaked();
                 try
                 {
                     if (wex.Response != null)

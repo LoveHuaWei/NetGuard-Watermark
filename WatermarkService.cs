@@ -194,6 +194,7 @@ namespace NetGuard.Service
         }
 
         private DateTime _lastPolicyPull = DateTime.MinValue;
+        internal Func<string, string> PolicyGetOverride = null;
 
         // ── v3.5 Task 13 (spec 10.2): the Service-side full-bundle Watch gate ──
         // One-way latch: once the bundle gate passes, the supervisor owns the
@@ -299,12 +300,9 @@ namespace NetGuard.Service
                 // FIX C4: 追加活动控制台会话用户名, 降低 HKLM 缓存与心跳/Guard 有效策略的口径不一致
                 string activeUser = ActiveConsoleUserName();
                 if (activeUser.Length > 0) url += "&username=" + Uri.EscapeDataString(activeUser);
-                string kv = HttpGetString(url, 5000);
+                string kv = PolicyGetOverride == null ? HttpGetString(url, 5000) : PolicyGetOverride(url);
                 if (string.IsNullOrEmpty(kv) || kv.IndexOf("=", StringComparison.Ordinal) < 0)
-                {
-                    ServiceServerEndpoint.TransportFailed();
-                    return; // 未拉到: 保留 HKLM 现有副本；迁移地址失败则先回退固化地址
-                }
+                    return; // 未拉到/非策略响应: 保留 HKLM 与当前迁移地址
 
                 kv = kv.TrimEnd() + Environment.NewLine;
                 ServiceServerEndpoint.ApplyPolicyKv(kv);
@@ -322,7 +320,12 @@ namespace NetGuard.Service
                     k.SetValue("PolicyCache", signed);
                 }
             }
-            catch { ServiceServerEndpoint.TransportFailed(); }
+            catch (System.Net.WebException wex)
+            {
+                if (wex.Response == null && ServiceServerEndpoint.TransportFailed())
+                    _lastPolicyPull = DateTime.MinValue; // 下一轮立即回连烘焙旧服务器
+            }
+            catch { } // 本地注册表/IO/解析异常不是传输失败，绝不清除有效迁移
         }
 
         /// <summary>
@@ -365,25 +368,21 @@ namespace NetGuard.Service
         }
 
         /// <summary>
-        /// v2.16 轻量 HTTP GET (仅策略拉取用), 超时短, 任何失败返回空串。
+        /// v2.16 轻量 HTTP GET。WebException 由调用方按真实传输失败分类；非 OK 返回空串。
         /// </summary>
         private static string HttpGetString(string url, int timeoutMs)
         {
-            try
+            System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.KeepAlive = false;
+            using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
             {
-                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
-                req.Method = "GET";
-                req.Timeout = timeoutMs;
-                req.ReadWriteTimeout = timeoutMs;
-                req.KeepAlive = false;
-                using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
-                {
-                    if (resp.StatusCode != System.Net.HttpStatusCode.OK) return "";
-                    using (System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                        return reader.ReadToEnd();
-                }
+                if (resp.StatusCode != System.Net.HttpStatusCode.OK) return "";
+                using (System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return reader.ReadToEnd();
             }
-            catch { return ""; }
         }
 
 
@@ -1337,8 +1336,7 @@ namespace NetGuard.Service
                 if ((DateTime.Now - _lastFetchPoll).TotalSeconds < 15) return;
                 _lastFetchPoll = DateTime.Now;
 
-                string baseUrl = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) +
-                                 ":" + BakedConfig.ServerPort;
+                string baseUrl = ServiceServerEndpoint.CurrentUrlBase();
                 string me = Environment.MachineName;
                 string resp = HttpGetString(baseUrl + "/api/forensic/pending?device=" + Uri.EscapeDataString(me), 5000);
                 if (string.IsNullOrEmpty(resp) || resp.IndexOf("\"path\"", StringComparison.Ordinal) < 0) return;
@@ -1484,8 +1482,7 @@ namespace NetGuard.Service
                     }
                     string rel = shotFile.Substring(vault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length)
                         .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
-                    string url = "http://" + (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) +
-                        ":" + BakedConfig.ServerPort + "/api/forensic/sync?device=" + Uri.EscapeDataString(Environment.MachineName) +
+                    string url = ServiceServerEndpoint.CurrentUrlBase() + "/api/forensic/sync?device=" + Uri.EscapeDataString(Environment.MachineName) +
                         "&path=" + Uri.EscapeDataString(rel) + "&sha256=" + Uri.EscapeDataString(sha);
                     string response = HttpPostFile(url, shotFile, 30000);
                     if (!string.IsNullOrEmpty(response) && response.IndexOf("\"success\":true", StringComparison.OrdinalIgnoreCase) >= 0)

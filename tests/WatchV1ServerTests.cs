@@ -45,6 +45,7 @@ internal static class WatchV1ServerTests
         tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted", "WatchV1Snapshot", PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted));
         tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_ServerEndpointPropagatesAndNormalizes", "WatchV1Snapshot", PolicyV1_ServerEndpointPropagatesAndNormalizes));
         tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes", "WatchV1Publisher", PolicyV1_AdaptiveIntervalRecoveryMatchesOnlyKnownLegacyShapes));
+        tests.Add(new EvidenceServerTests.TestEntry("PolicyV1_ServerEndpointRecoveryAcceptsImmediatelyPreviousShape", "WatchV1Publisher", PolicyV1_ServerEndpointRecoveryAcceptsImmediatelyPreviousShape));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce", "WatchV1Registry", Registry_UpdateTimeoutReplacementShutdownCompeteExactlyOnce));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_StaleRequestAndForeignOwnerCannotReplace", "WatchV1Registry", Registry_StaleRequestAndForeignOwnerCannotReplace));
         tests.Add(new EvidenceServerTests.TestEntry("Registry_SameOwnerNewerSequenceReplacesOnce", "WatchV1Registry", Registry_SameOwnerNewerSequenceReplacesOnce));
@@ -1994,6 +1995,28 @@ internal static class WatchV1ServerTests
         return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(HandBuiltPreIntervalPolicy(policyId, opacity)));
     }
 
+    // The IMMEDIATELY PREVIOUS bf1dae7 model: all adaptive fields including the interval,
+    // but no serverEndpoint. This is an independent 45-field oracle, not the projector under test.
+    private static WatchV1Policy HandBuiltPreServerEndpointPolicy(string policyId, long opacity)
+    {
+        WatchV1Policy policy = HandBuiltPreIntervalPolicy(policyId, opacity);
+        policy.Fields["adaptiveIntervalMs"] = 6000L;
+        Expect(policy.Fields.Count == 45, "the hand-written bf1dae7 oracle is not the 45-field model");
+        return policy;
+    }
+
+    private static string OraclePreServerEndpointHash(string policyId, long opacity)
+    {
+        return "sha256:" + Sha256Hex(WatchV1Canonical.PolicyBytes(HandBuiltPreServerEndpointPolicy(policyId, opacity)));
+    }
+
+    private static HashSet<string> TestPreServerEndpointRecoveryExemptFields()
+    {
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+        fields.Add("serverEndpoint");
+        return fields;
+    }
+
     private static string StrictProjectedHash(string policyId, string flat, WatchV1IdentityBinding identity)
     {
         return EffectivePolicyV1Projector.Project(policyId, 0, flat, 0, LegacyFnvOf(flat), identity).EffectiveHash;
@@ -2315,6 +2338,20 @@ internal static class WatchV1ServerTests
         EvidenceServerTests.Pass("Publisher_PreFeatureDurableStateUpgradesExactlyOnce");
     }
 
+    private static bool HasExactlyOneEmptyServerEndpointLine(string kv)
+    {
+        string[] lines = (kv ?? "").Split(new string[] { Environment.NewLine }, StringSplitOptions.None);
+        int empty = 0;
+        int total = 0;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (!lines[i].StartsWith("server_endpoint=", StringComparison.Ordinal)) continue;
+            total++;
+            if (lines[i] == "server_endpoint=") empty++;
+        }
+        return empty == 1 && total == 1;
+    }
+
     // serverEndpoint is the fleet migration address. Empty means no change; a strict host:port
     // value flows through global/effective/targeted flats and both legacy and Watch v1 KV.
     private static void PolicyV1_ServerEndpointPropagatesAndNormalizes()
@@ -2323,10 +2360,10 @@ internal static class WatchV1ServerTests
         Expect(FlatStringValue(flatDefault, "serverEndpoint") == "",
             "the default effective flat does not carry an empty serverEndpoint");
         string kvDefault = NetGuard.Server.Program.BuildPolicyKvText(flatDefault);
-        Expect(kvDefault.IndexOf("server_endpoint=", StringComparison.Ordinal) >= 0 &&
-            kvDefault.IndexOf("server_endpoint=", StringComparison.Ordinal) ==
-            kvDefault.LastIndexOf("server_endpoint=", StringComparison.Ordinal),
+        Expect(HasExactlyOneEmptyServerEndpointLine(kvDefault),
             "the default KV does not carry exactly one empty server_endpoint line");
+        Expect(!HasExactlyOneEmptyServerEndpointLine("server_endpoint=unexpected-value" + Environment.NewLine),
+            "the line-aware KV oracle accepted a non-empty server_endpoint value");
 
         string globalDefault = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
             new Type[] { typeof(string), typeof(string) }, new object[] { "{}", "{}" });
@@ -2506,6 +2543,65 @@ internal static class WatchV1ServerTests
         Expect(snapshot5000.EffectiveHash != snapshot6000.EffectiveHash,
             "an adaptiveIntervalMs-only change did not change the effective hash");
         EvidenceServerTests.Pass("PolicyV1_AdaptiveIntervalPropagatesThroughFlatKvEffectiveAndTargeted");
+    }
+
+    private static void PolicyV1_ServerEndpointRecoveryAcceptsImmediatelyPreviousShape()
+    {
+        string newGlobal = PublisherGlobalFlat("{}");
+        string previousGlobal = StripFlatMembers(newGlobal, new string[] { "serverEndpoint" });
+        string targetedFlat = "{\"opacity\":200}";
+        string previousTargetedEffective = StripFlatMembers(
+            NetGuard.Server.Program.BuildEffectiveFlat(targetedFlat, previousGlobal),
+            new string[] { "serverEndpoint" });
+        Expect(FlatIntValue(previousGlobal, "adaptiveIntervalMs") == 6000L &&
+            FlatStringValue(previousGlobal, "adaptiveScope") == "local" &&
+            FlatStringValue(previousGlobal, "adaptivePerf") == "smart" &&
+            previousGlobal.IndexOf("serverEndpoint", StringComparison.Ordinal) < 0,
+            "the fixture is not the actual bf1dae7 shape (scope+perf+interval, only endpoint missing)");
+        string oldTargetedHash = OraclePreServerEndpointHash("pol-t1", 200L);
+        string oldDefaultHash = OraclePreServerEndpointHash("pol-default-01", 31L);
+        WatchV1IdentityBinding oracleIdentity = new WatchV1IdentityBinding("oracle", "", "", 0, 0, 0);
+        Expect(EffectivePolicyV1Projector.Project("pol-default-01", 0, previousGlobal, 0,
+            LegacyFnvOf(previousGlobal), oracleIdentity, TestPreServerEndpointRecoveryExemptFields()).EffectiveHash == oldDefaultHash,
+            "the endpoint-only exemption disagrees with the independent bf1dae7 oracle");
+
+        string root = PublisherRoot("server-endpoint-immediately-previous-shape");
+        LegacyPublisherState previous = new LegacyPublisherState();
+        previous.GlobalFlat = previousGlobal;
+        previous.TargetedIds = new string[] { "pol-t1" };
+        previous.TargetedScopes = new string[] { "PC-001" };
+        previous.TargetedFlats = new string[] { targetedFlat };
+        previous.PolicyId = "pol-t1";
+        previous.EffectiveRev = 29;
+        previous.EffectiveHash = oldTargetedHash;
+        previous.LegacyHash = LegacyFnvOf(previousTargetedEffective);
+        previous.SecondDeviceId = "PC-002";
+        previous.SecondPolicyId = "pol-default-01";
+        previous.SecondEffectiveHash = oldDefaultHash;
+        previous.SecondLegacyHash = LegacyFnvOf(previousGlobal);
+        previous.Write(root);
+
+        WatchV1TargetedDefinition t1 = PublisherTargeted("pol-t1", "PC-001", targetedFlat);
+        WatchV1Definitions defs = PublisherDefs(newGlobal, t1);
+        CountingPublisherObserver firstObserver = new CountingPublisherObserver();
+        WatchV1Publisher first = new WatchV1Publisher(root, null);
+        first.RegisterObserver(firstObserver);
+        first.Recover(defs);
+        Expect(first.IsUsable && first.Generation.Value == 31 && first.LegacyRev == 26,
+            "the actual bf1dae7 durable shape did not recover and catch up exactly once");
+        Expect(firstObserver.Count == 1, "the bf1dae7 catch-up did not notify exactly once");
+        WatchV1EffectiveTuple upgradedDefault = first.LookupEffective("PC-002");
+        WatchV1IdentityBinding pc2 = new WatchV1IdentityBinding("PC-002", "pc-002", "user-b", 2, 200, 8);
+        Expect(upgradedDefault.EffectiveHash == StrictProjectedHash("pol-default-01", newGlobal, pc2),
+            "the recovered bf1dae7 tuple did not normalize to the empty serverEndpoint default");
+
+        CountingPublisherObserver secondObserver = new CountingPublisherObserver();
+        WatchV1Publisher second = new WatchV1Publisher(root, null);
+        second.RegisterObserver(secondObserver);
+        second.Recover(defs);
+        Expect(second.IsUsable && second.Generation.Value == 31 && secondObserver.Count == 0,
+            "the strict second restart after the bf1dae7 upgrade grew or notified again");
+        EvidenceServerTests.Pass("PolicyV1_ServerEndpointRecoveryAcceptsImmediatelyPreviousShape");
     }
 
     // Office-first watermark Task 1: the durable recovery knows exactly TWO legacy shapes

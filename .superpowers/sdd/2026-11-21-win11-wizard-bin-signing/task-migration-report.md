@@ -39,3 +39,26 @@ Watch v1 **is in migration scope**. The key is present in the strict effective m
 - Per instructions, no GUI was launched and no real two-server fleet cutover was performed. Wizard timing is covered by source contracts; transport migration is covered by deterministic fake-transport tests. Real Win11 UI countdown and an actual old/new server migration remain field acceptance items.
 - Older binaries that do not contain this feature ignore the new key and cannot migrate until upgraded to this build. No release artifacts were built or modified.
 - No open correctness or test failures remain in the requested suites.
+
+## Fix round: complete endpoint migration coverage and recovery
+
+### RED -> GREEN
+
+- `PolicyV1_ServerEndpointRecoveryAcceptsImmediatelyPreviousShape`: RED `WatchV1PublishException: effective flat is missing required field: serverEndpoint` on the actual bf1dae7 shape (scope+perf+interval, only endpoint absent) -> GREEN with the third endpoint-only recovery exemption, one catch-up generation and a strict zero-growth second restart.
+- `Guard_ServerEndpointMigrationAndSelfHeal`: RED missing `GuardProgram.ServerEndpointFilePathOverride` -> GREEN for policy-driven field switch, shared `%LOCALAPPDATA%\NetGuard\server_endpoint.txt` persistence, startup file precedence, invalid-file fallback, empty no-op and transport-failure baked revert/clear. Source contracts also prove Guard error/offline and Service forensic pending/upload/sync senders use the migrated endpoint.
+- `Service_PolicyFailureResetsGateOnlyForTransport`: RED missing `WatermarkWindowsService.PolicyGetOverride` -> GREEN: a genuine WebException reverts and resets `_lastPolicyPull` for an immediate baked retry, while a local IOException preserves the migration and the normal gate.
+- `Endpoint_HeartbeatReporterOnlyTransportFailureReverts`: RED `a signed error response cleared a valid heartbeat migration` -> GREEN: signed and unsigned responses retain the endpoint, a genuine connection failure clears it, and the next heartbeat immediately uses baked.
+- `PolicyV1_ServerEndpointPropagatesAndNormalizes` KV oracle: strengthened to count `Environment.NewLine`-delimited lines and require exactly one line whose complete text is `server_endpoint=`; the negative oracle rejects `server_endpoint=unexpected-value`.
+
+### Final fix-round suites
+
+- `tests\run_setup_tests.cmd`: **SETUP_WIZARD_TESTS=104 FAILURES=0**, `LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0`.
+- `tests\run_watch_v1_guard_tests.cmd`: **WATCH_V1_GUARD_TESTS=62 FAILURES=0**.
+- `tests\run_watch_v1_client_tests.cmd`: **WATCH_V1_CLIENT_TESTS=63 FAILURES=0**.
+- `tests\run_watermark_rendering_tests.cmd`: **RENDERING_TESTS=72 FAILURES=0**.
+- `node tests\ConsolePolicyPreviewTests.js`: **CONSOLE_TESTS=69 FAILURES=0**.
+- Full server suite: **EVIDENCE_TESTS=108 FAILURES=0**.
+
+### Documentation and remaining not_run
+
+README and 使用手册 now prominently warn that pre-feature binaries ignore `server_endpoint` and must be upgraded first; README also includes the wizard auto-close countdown. The runbook now explicitly covers Guard and Service senders, so old-server-quiet is a consistent retirement gate. No GUI or real two-server cutover was run; deterministic tests cover the added behavior. UTF-8/no-BOM checks remain clean.

@@ -1177,6 +1177,7 @@ public sealed class WatchV1Publisher
     // before old-hash verification; the old state file is never rewritten by the recovery.
     private static readonly HashSet<string> LegacyPreAdaptiveExemptFields = BuildLegacyPreAdaptiveExemptFields();
     private static readonly HashSet<string> LegacyPreIntervalExemptFields = BuildLegacyPreIntervalExemptFields();
+    private static readonly HashSet<string> LegacyPreServerEndpointExemptFields = BuildLegacyPreServerEndpointExemptFields();
 
     private static HashSet<string> BuildLegacyPreAdaptiveExemptFields()
     {
@@ -1192,6 +1193,13 @@ public sealed class WatchV1Publisher
     {
         HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
         fields.Add("adaptiveIntervalMs");
+        fields.Add("serverEndpoint");
+        return fields;
+    }
+
+    private static HashSet<string> BuildLegacyPreServerEndpointExemptFields()
+    {
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
         fields.Add("serverEndpoint");
         return fields;
     }
@@ -1809,8 +1817,8 @@ public sealed class WatchV1Publisher
         }
         reader.ExpectEnd();
         PreparedDefinitions definitions = new PreparedDefinitions(globalFlat, targeted, dept);
-        // Task 4 + 办公优先 Task 1: strict first. A persisted legacy generation classifies ONLY
-        // as one of the TWO known shapes (its raw durable GlobalFlat strictly lacking exactly
+        // Task 4 + 办公优先 Task 1 + serverEndpoint: strict first. A persisted legacy generation classifies ONLY
+        // as one of the THREE known shapes (its raw durable GlobalFlat strictly lacking exactly
         // the shape's fields) and re-projects with that shape's recovery exemption so its
         // stored tuples verify against the OLD canonical model. Anything else - a half
         // upgrade, a third missing or unknown field - rethrows the strict failure: ordinary
@@ -1853,10 +1861,11 @@ public sealed class WatchV1Publisher
         return new GenerationState(generation, legacyRev, definitions, keys, bindings, tuples, recoveryExemption);
     }
 
-    // The legacy classification gate: exactly TWO known shapes, each exempted ONLY for the
+    // The legacy classification gate: exactly THREE known shapes, each exempted ONLY for the
     // fields its raw durable GlobalFlat ACTUALLY lacks.
-    //   OLDER shape        - strictly lacks scope/perf/interval            -> exempt all three.
-    //   PREVIOUS-version    - declares scope+perf, strictly lacks interval -> exempt interval only.
+    //   OLDER shape         - lacks scope/perf/interval/serverEndpoint -> exempt all four.
+    //   PREVIOUS-interval   - declares scope+perf, lacks interval+endpoint -> exempt those two.
+    //   IMMEDIATELY PREVIOUS- declares scope+perf+interval, lacks ONLY serverEndpoint -> exempt endpoint.
     // Anything else (a half upgrade, an unparseable flat, an unknown third missing field)
     // returns null and the STRICT failure rethrows: fail closed.
     private static HashSet<string> ClassifyLegacyRecoveryExemption(PreparedDefinitions definitions)
@@ -1869,6 +1878,14 @@ public sealed class WatchV1Publisher
                 EffectivePolicyV1Projector.StrictlyDeclaresField(definitions.GlobalFlat, "adaptiveScope") &&
                 EffectivePolicyV1Projector.StrictlyDeclaresField(definitions.GlobalFlat, "adaptivePerf"))
                 return LegacyPreIntervalExemptFields;
+            // IMMEDIATELY PREVIOUS bf1dae7: scope/perf/interval are all present and ONLY
+            // serverEndpoint is absent. Exempt exactly that one key to verify the old hash,
+            // then let normal catch-up add the empty no-migration default atomically.
+            if (EffectivePolicyV1Projector.StrictlyLacksFields(definitions.GlobalFlat, LegacyPreServerEndpointExemptFields) &&
+                EffectivePolicyV1Projector.StrictlyDeclaresField(definitions.GlobalFlat, "adaptiveScope") &&
+                EffectivePolicyV1Projector.StrictlyDeclaresField(definitions.GlobalFlat, "adaptivePerf") &&
+                EffectivePolicyV1Projector.StrictlyDeclaresField(definitions.GlobalFlat, "adaptiveIntervalMs"))
+                return LegacyPreServerEndpointExemptFields;
         }
         catch (WatchV1PublishException) { return null; }
         catch (Exception) { return null; }

@@ -96,6 +96,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Endpoint_StartupOverrideAndInvalidFileFallsBack", "ServerEndpoint", Endpoint_StartupOverrideAndInvalidFileFallsBack));
         tests.Add(new TestEntry("Endpoint_HeartbeatFailureRevertsAndResetsBackoff", "ServerEndpoint", Endpoint_HeartbeatFailureRevertsAndResetsBackoff));
         tests.Add(new TestEntry("Endpoint_WatchPolicyDeliveryMigratesService", "ServerEndpoint", Endpoint_WatchPolicyDeliveryMigratesService));
+        tests.Add(new TestEntry("Endpoint_HeartbeatReporterOnlyTransportFailureReverts", "ServerEndpoint", Endpoint_HeartbeatReporterOnlyTransportFailureReverts));
         return tests;
     }
 
@@ -5456,6 +5457,62 @@ internal static class WatchV1ClientTests
             try { Directory.Delete(dir, true); } catch { }
         }
         Console.WriteLine("PASS Endpoint_WatchPolicyDeliveryMigratesService");
+    }
+
+    private static void Endpoint_HeartbeatReporterOnlyTransportFailureReverts()
+    {
+        string dir = EndpointTempDir("heartbeat-transport-classification");
+        string path = Path.Combine(dir, "server_endpoint.txt");
+        ReporterFixture rfx = new ReporterFixture();
+        try
+        {
+            ServiceServerEndpoint.ResetForTests(path);
+            Expect(ServiceServerEndpoint.ApplyPolicyKv("server_endpoint=172.16.91.33:9999\n"),
+                "the heartbeat fixture could not activate its migrated endpoint");
+            rfx.Reporter.UrlBaseOverride = new Func<string>(ServiceServerEndpoint.CurrentUrlBase);
+            SeedIdentity(rfx.Fx, SupIdentity("user-a", 1, 100, 5));
+            rfx.Fx.Supervisor.Start();
+
+            FireReporterScheduler(rfx);
+            Expect(rfx.Wire.Requests.Count == 1 &&
+                rfx.Wire.Requests[0].Url.IndexOf("172.16.91.33:9999", StringComparison.Ordinal) >= 0,
+                "the reporter did not use the migrated endpoint");
+            rfx.Wire.Requests[0].DeliverStream();
+            rfx.Wire.Requests[0].Complete(SignedError(rfx.Transport.Attempts[0], rfx.Transport.Calls[0],
+                500, "maintenance", TransportWallBase + 1000, 0));
+            Expect(File.Exists(path) && ServiceServerEndpoint.CurrentUrlBase() == "http://172.16.91.33:9999",
+                "a signed error response cleared a valid heartbeat migration");
+
+            FireReporterScheduler(rfx);
+            Expect(rfx.Wire.Requests.Count == 2, "the signed-error backoff did not arm the next heartbeat");
+            rfx.Wire.Requests[1].DeliverStream();
+            rfx.Wire.Requests[1].Complete(UnsignedError(rfx.Transport.Attempts[1], 500, "maintenance"));
+            Expect(File.Exists(path) && ServiceServerEndpoint.CurrentUrlBase() == "http://172.16.91.33:9999",
+                "an unsigned response cleared a valid heartbeat migration");
+
+            FireReporterScheduler(rfx);
+            Expect(rfx.Wire.Requests.Count == 3, "the unsigned-response backoff did not arm the next heartbeat");
+            rfx.Wire.Requests[2].DeliverStream();
+            rfx.Wire.Requests[2].Fail(new WebException("genuine connection failure"));
+            Expect(!File.Exists(path) && ServiceServerEndpoint.CurrentUrlBase() ==
+                "http://" + BakedConfig.ServerIp + ":" + BakedConfig.ServerPort,
+                "a genuine heartbeat transport failure did not revert to baked");
+            FireReporterScheduler(rfx);
+            Expect(rfx.Wire.Requests.Count == 4 &&
+                rfx.Wire.Requests[3].Url.IndexOf(BakedConfig.ServerIp + ":" + BakedConfig.ServerPort,
+                    StringComparison.Ordinal) >= 0,
+                "the genuine-failure retry did not immediately use the baked endpoint");
+            rfx.Reporter.Stop();
+            rfx.Fx.Supervisor.Stop();
+        }
+        finally
+        {
+            try { rfx.Reporter.Stop(); } catch { }
+            try { rfx.Fx.Supervisor.Stop(); } catch { }
+            ServiceServerEndpoint.DisableForTests();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_HeartbeatReporterOnlyTransportFailureReverts");
     }
 
     /// <summary>

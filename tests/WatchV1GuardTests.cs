@@ -222,6 +222,8 @@ internal static class WatchV1GuardTests
             Storage_SourceDeletionIsHandleBasedAndPathStable));
         // Task 13 (Watch v1): the Guard/Overlay local consumers and the full-bundle gate.
         tests.Add(new TestEntry("Guard_WatchModeNeverStartsIndependentPolicyHttp", "Bundle", Guard_WatchModeNeverStartsIndependentPolicyHttp));
+        tests.Add(new TestEntry("Guard_ServerEndpointMigrationAndSelfHeal", "Bundle", Guard_ServerEndpointMigrationAndSelfHeal));
+        tests.Add(new TestEntry("Service_PolicyFailureResetsGateOnlyForTransport", "Bundle", Service_PolicyFailureResetsGateOnlyForTransport));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
         tests.Add(new TestEntry("Overlay_HeartbeatCannotOverwriteWatchCache", "Bundle", Overlay_HeartbeatCannotOverwriteWatchCache));
         tests.Add(new TestEntry("Overlay_NonActiveSessionUsesSafeBaseline", "Bundle", Overlay_NonActiveSessionUsesSafeBaseline));
@@ -2409,6 +2411,147 @@ internal static class WatchV1GuardTests
         Expect(ParseArguments(new string[] { "" }, out root, out suite) == 2,
             "an empty argument was not rejected with exit code 2");
         Console.WriteLine("PASS Guard_RunnerMatchesCommandContract");
+    }
+
+    private static void Guard_ServerEndpointMigrationAndSelfHeal()
+    {
+        ResetGuardWatchConsumer();
+        string root = Path.Combine(Path.GetTempPath(), "ng-guard-endpoint-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string path = Path.Combine(root, "server_endpoint.txt");
+        List<string> urls = new List<string>();
+        try
+        {
+            SetField(typeof(GuardProgram), "ServerEndpointFilePathOverride", path);
+            GuardProgram.HttpPolicyUrlOverride = null;
+            Invoke(typeof(GuardProgram), "ApplyBakedConfig");
+            Func<string, string> migrate = delegate(string url)
+            {
+                urls.Add(url);
+                return "policy_rev=1\nserver_endpoint=172.16.91.33:9999\n";
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", migrate);
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard policy round did not accept the migration policy");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.33" &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == 9999,
+                "the Guard policy did not switch its server fields");
+            Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.33:9999",
+                "the Guard migration did not persist the shared user override");
+
+            Invoke(typeof(GuardProgram), "ApplyBakedConfig");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.33" &&
+                (bool)Field(typeof(GuardProgram), "_serverEndpointOverrideActive"),
+                "Guard startup did not load the override over the baked endpoint");
+            File.WriteAllText(path, "http://invalid:9999", Encoding.ASCII);
+            Invoke(typeof(GuardProgram), "ApplyBakedConfig");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == BakedConfig.ServerIp &&
+                !(bool)Field(typeof(GuardProgram), "_serverEndpointOverrideActive"),
+                "an invalid Guard override did not fall back to baked");
+
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard did not migrate again after the invalid startup fixture");
+            Func<string, string> empty = delegate(string url)
+            {
+                urls.Add(url);
+                return "policy_rev=2\nserver_endpoint=\n";
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", empty);
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the empty-endpoint Guard policy round failed");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.33" &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == 9999,
+                "an empty server_endpoint switched the Guard endpoint");
+            Expect(urls[urls.Count - 1].IndexOf("172.16.91.33:9999", StringComparison.Ordinal) >= 0,
+                "the next Guard policy pull did not use the migrated endpoint");
+
+            Func<string, string> down = delegate(string url)
+            {
+                throw new System.Net.WebException("simulated Guard transport failure");
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", down);
+            Expect(!(bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "a failed Guard transport round unexpectedly succeeded");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == BakedConfig.ServerIp &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == BakedConfig.ServerPort,
+                "the Guard transport failure did not revert to baked");
+            Expect(!File.Exists(path), "the Guard transport failure did not clear the override file");
+
+            string guardSource = File.ReadAllText(RepoFile("WatermarkGuard.cs"), Encoding.UTF8);
+            Expect(ScriptSection(guardSource, "private static void NotifyOfflineAndExit()", "private static void ReadPwdAndExit()")
+                .IndexOf("CurrentServerUrlBase()", StringComparison.Ordinal) >= 0,
+                "Guard offline reporting remains baked-only");
+            Expect(ScriptSection(guardSource, "private static bool TryPostClientErrors", "private static string JsonEsc")
+                .IndexOf("CurrentServerUrlBase()", StringComparison.Ordinal) >= 0,
+                "Guard error reporting remains baked-only");
+            string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+            Expect(ScriptSection(serviceSource, "private void ForensicFetchTick()", "private static string FindNextUnsyncedShot")
+                .IndexOf("ServiceServerEndpoint.CurrentUrlBase()", StringComparison.Ordinal) >= 0,
+                "Service forensic pending/upload senders remain baked-only");
+            Expect(ScriptSection(serviceSource, "private void AutoShotSyncTick()", "private static string JsonEscLocal")
+                .IndexOf("ServiceServerEndpoint.CurrentUrlBase()", StringComparison.Ordinal) >= 0,
+                "Service forensic sync sender remains baked-only");
+        }
+        finally
+        {
+            SetFieldIfExists(typeof(GuardProgram), "HttpPolicyGetOverride", null);
+            SetFieldIfExists(typeof(GuardProgram), "ServerEndpointFilePathOverride", null);
+            try { Invoke(typeof(GuardProgram), "ApplyBakedConfig"); } catch { }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Guard_ServerEndpointMigrationAndSelfHeal");
+    }
+
+    private static void Service_PolicyFailureResetsGateOnlyForTransport()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-service-policy-gate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string path = Path.Combine(root, "server_endpoint.txt");
+        WatermarkWindowsService service = new WatermarkWindowsService();
+        try
+        {
+            SetField(typeof(WatermarkWindowsService), "_lastWatchGateEval", DateTime.Now);
+            SetField(typeof(WatermarkWindowsService), "_watchBundleOn", false);
+            SetField(service, "_lastPolicyPull", DateTime.MinValue);
+            ServiceServerEndpoint.ResetForTests(path);
+            ServiceServerEndpoint.ApplyPolicyKv("server_endpoint=172.16.91.33:9999\n");
+            Func<string, string> down = delegate(string url)
+            {
+                throw new System.Net.WebException("simulated Service policy transport failure");
+            };
+            SetField(service, "PolicyGetOverride", down);
+            Invoke(service, "PolicyPullTick");
+            Expect(ServiceServerEndpoint.CurrentUrlBase() == "http://" + BakedConfig.ServerIp + ":" + BakedConfig.ServerPort &&
+                !File.Exists(path), "the Service policy transport failure did not revert to baked");
+            Expect((DateTime)Field(service, "_lastPolicyPull") == DateTime.MinValue,
+                "the Service policy transport revert did not reset the 30-second gate");
+
+            ServiceServerEndpoint.ApplyPolicyKv("server_endpoint=172.16.91.33:9999\n");
+            SetField(service, "_lastPolicyPull", DateTime.MinValue);
+            Func<string, string> localIo = delegate(string url)
+            {
+                throw new IOException("simulated local IO error, not a transport failure");
+            };
+            SetField(service, "PolicyGetOverride", localIo);
+            Invoke(service, "PolicyPullTick");
+            Expect(ServiceServerEndpoint.CurrentUrlBase() == "http://172.16.91.33:9999" && File.Exists(path),
+                "a local IO exception cleared a valid Service migration");
+            Expect((DateTime)Field(service, "_lastPolicyPull") != DateTime.MinValue,
+                "a local IO exception incorrectly reset the Service policy gate");
+        }
+        finally
+        {
+            try { SetField(service, "PolicyGetOverride", null); } catch { }
+            ServiceServerEndpoint.DisableForTests();
+            SetField(typeof(WatermarkWindowsService), "_watchBundleOn", false);
+            SetField(typeof(WatermarkWindowsService), "_lastWatchGateEval", DateTime.MinValue);
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Service_PolicyFailureResetsGateOnlyForTransport");
     }
 
     /// <summary>
