@@ -223,6 +223,7 @@ internal static class WatchV1GuardTests
         // Task 13 (Watch v1): the Guard/Overlay local consumers and the full-bundle gate.
         tests.Add(new TestEntry("Guard_WatchModeNeverStartsIndependentPolicyHttp", "Bundle", Guard_WatchModeNeverStartsIndependentPolicyHttp));
         tests.Add(new TestEntry("Guard_ServerEndpointMigrationAndSelfHeal", "Bundle", Guard_ServerEndpointMigrationAndSelfHeal));
+        tests.Add(new TestEntry("Guard_BareHostUsesNonDefaultBakedPort", "Bundle", Guard_BareHostUsesNonDefaultBakedPort));
         tests.Add(new TestEntry("Service_PolicyFailureResetsGateOnlyForTransport", "Bundle", Service_PolicyFailureResetsGateOnlyForTransport));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
         tests.Add(new TestEntry("Overlay_HeartbeatCannotOverwriteWatchCache", "Bundle", Overlay_HeartbeatCannotOverwriteWatchCache));
@@ -2516,6 +2517,62 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Guard_ServerEndpointMigrationAndSelfHeal");
+    }
+
+    private static void Guard_BareHostUsesNonDefaultBakedPort()
+    {
+        ResetGuardWatchConsumer();
+        string root = Path.Combine(Path.GetTempPath(), "ng-guard-nondefault-port-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string path = Path.Combine(root, "server_endpoint.txt");
+        List<string> urls = new List<string>();
+        try
+        {
+            ServerEndpointOverride.TestBakedDefaultPortOverride = 43210;
+            SetField(typeof(GuardProgram), "ServerEndpointFilePathOverride", path);
+            GuardProgram.HttpPolicyUrlOverride = null;
+            Invoke(typeof(GuardProgram), "ApplyBakedConfig");
+            Func<string, string> bare = delegate(string url)
+            {
+                urls.Add(url);
+                return "server_endpoint=172.16.91.35\n";
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", bare);
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard non-default-port bare-host apply failed");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.35" &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == 43210,
+                "the production Guard bare-host apply did not use port 43210");
+            Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.35:43210",
+                "the Guard bare-host apply did not persist host:43210");
+
+            Func<string, string> explicitPort = delegate(string url)
+            {
+                urls.Add(url);
+                return "server_endpoint=172.16.91.35:7777\n";
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", explicitPort);
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard explicit-port apply failed");
+            Expect((int)Field(typeof(GuardProgram), "_serverPort") == 7777 &&
+                File.ReadAllText(path, Encoding.ASCII) == "172.16.91.35:7777",
+                "the Guard explicit host:port did not override the non-default baked-port seam");
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard follow-up policy round failed");
+            Expect(urls[urls.Count - 1].IndexOf("172.16.91.35:7777", StringComparison.Ordinal) >= 0,
+                "the Guard next policy URL did not use the explicit host:port");
+        }
+        finally
+        {
+            SetFieldIfExists(typeof(GuardProgram), "HttpPolicyGetOverride", null);
+            SetFieldIfExists(typeof(GuardProgram), "ServerEndpointFilePathOverride", null);
+            ServerEndpointOverride.TestBakedDefaultPortOverride = 0;
+            try { Invoke(typeof(GuardProgram), "ApplyBakedConfig"); } catch { }
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Guard_BareHostUsesNonDefaultBakedPort");
     }
 
     private static void Service_PolicyFailureResetsGateOnlyForTransport()

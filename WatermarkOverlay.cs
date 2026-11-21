@@ -3324,7 +3324,7 @@ namespace NetGuard.Watermark
             if (string.IsNullOrEmpty(value)) return; // empty/unset means keep the current endpoint
             string host;
             int port;
-            if (!ServerEndpointOverride.TryParse(value, BakedConfig.ServerPort, out host, out port)) return;
+            if (!ServerEndpointOverride.TryParse(value, ServerEndpointOverride.ResolveBakedDefaultPort(), out host, out port)) return;
             if (_serverIp == host && _serverPort == port) return;
             _serverIp = host;
             _serverPort = port;
@@ -3356,7 +3356,7 @@ namespace NetGuard.Watermark
                 string overrideValue = ServerEndpointOverride.LoadOverride(ServerEndpointFilePath());
                 string host;
                 int port;
-                if (ServerEndpointOverride.TryParse(overrideValue, BakedConfig.ServerPort, out host, out port))
+                if (ServerEndpointOverride.TryParse(overrideValue, ServerEndpointOverride.ResolveBakedDefaultPort(), out host, out port))
                 {
                     _serverIp = host;
                     _serverPort = port;

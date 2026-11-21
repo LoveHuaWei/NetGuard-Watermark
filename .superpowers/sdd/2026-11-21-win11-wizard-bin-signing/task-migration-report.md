@@ -86,3 +86,20 @@ README and 使用手册 now prominently warn that pre-feature binaries ignore `s
 ### Concerns / not_run
 
 No real custom-port fleet or two-server cutover was run. The non-8888 default-port parser test and baked-port assertions cover the semantics deterministically; production callers all pass `BakedConfig.ServerPort`, and startup files remain explicitly `host:port`. No GUI was launched and UTF-8/no-BOM checks remain clean.
+
+## Fix round: pin non-default baked-port production paths
+
+### RED -> GREEN
+
+- `Endpoint_NonDefaultBakedPortDrivesOverlayAndWatch`: RED compile `ServerEndpointOverride does not contain TestBakedDefaultPortOverride` -> GREEN with the internal resolver seam at 43210. The real Overlay KV apply produces and persists `172.16.91.35:43210`; a verified Watch policy produces the next supervisor URL `http://172.16.91.35:43210` and the same persisted value. Explicit `172.16.91.35:7777` still wins in both paths.
+- `Guard_BareHostUsesNonDefaultBakedPort`: RED compile `ServerEndpointOverride does not contain TestBakedDefaultPortOverride` -> GREEN: the real Guard policy round produces and persists `172.16.91.35:43210`; explicit `host:7777` wins and the following policy URL uses that explicit port.
+- Production default-port arguments in Overlay apply/startup, Guard apply/startup and Service init/Watch policy paths now route through `ResolveBakedDefaultPort()`. The override is reset to zero in every test teardown, so production behavior remains `BakedConfig.ServerPort`.
+
+### Final suites
+
+- `tests\run_setup_tests.cmd`: **SETUP_WIZARD_TESTS=104 FAILURES=0**, `LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0`.
+- `tests\run_watch_v1_guard_tests.cmd`: **WATCH_V1_GUARD_TESTS=63 FAILURES=0**.
+- `tests\run_watch_v1_client_tests.cmd`: **WATCH_V1_CLIENT_TESTS=64 FAILURES=0**.
+- `tests\run_watermark_rendering_tests.cmd`: **RENDERING_TESTS=72 FAILURES=0**.
+- `node tests\ConsolePolicyPreviewTests.js`: **CONSOLE_TESTS=69 FAILURES=0**.
+- Full server suite: **EVIDENCE_TESTS=108 FAILURES=0**.

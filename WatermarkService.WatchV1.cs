@@ -742,7 +742,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             string candidate = "127.0.0.1:8888";
             try { candidate = (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort; }
             catch { }
-            if (!ServerEndpointOverride.TryParse(candidate, BakedConfig.ServerPort, out host, out port))
+            if (!ServerEndpointOverride.TryParse(candidate, ServerEndpointOverride.ResolveBakedDefaultPort(), out host, out port))
             {
                 host = "127.0.0.1";
                 port = 8888;
@@ -753,7 +753,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             _currentPort = port;
             _overrideActive = false;
             string value = ServerEndpointOverride.LoadOverride(OverrideFilePath());
-            if (ServerEndpointOverride.TryParse(value, BakedConfig.ServerPort, out host, out port))
+            if (ServerEndpointOverride.TryParse(value, ServerEndpointOverride.ResolveBakedDefaultPort(), out host, out port))
             {
                 _currentHost = host;
                 _currentPort = port;
@@ -784,7 +784,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 if (value.Length == 0) continue;
                 string host;
                 int port;
-                if (!ServerEndpointOverride.TryParse(value, BakedConfig.ServerPort, out host, out port)) continue;
+                if (!ServerEndpointOverride.TryParse(value, ServerEndpointOverride.ResolveBakedDefaultPort(), out host, out port)) continue;
                 lock (Sync)
                 {
                     EnsureInitializedLocked();

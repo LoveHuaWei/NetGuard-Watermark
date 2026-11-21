@@ -263,6 +263,13 @@ public static class WatchV1SafeBaseline
 /// </summary>
 public static class ServerEndpointOverride
 {
+    internal static int TestBakedDefaultPortOverride = 0;
+
+    internal static int ResolveBakedDefaultPort()
+    {
+        return TestBakedDefaultPortOverride > 0 ? TestBakedDefaultPortOverride : BakedConfig.ServerPort;
+    }
+
     public static bool TryParse(string value, int defaultPort, out string host, out int port)
     {
         host = "";

@@ -96,6 +96,7 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Endpoint_StartupOverrideAndInvalidFileFallsBack", "ServerEndpoint", Endpoint_StartupOverrideAndInvalidFileFallsBack));
         tests.Add(new TestEntry("Endpoint_HeartbeatFailureRevertsAndResetsBackoff", "ServerEndpoint", Endpoint_HeartbeatFailureRevertsAndResetsBackoff));
         tests.Add(new TestEntry("Endpoint_WatchPolicyDeliveryMigratesService", "ServerEndpoint", Endpoint_WatchPolicyDeliveryMigratesService));
+        tests.Add(new TestEntry("Endpoint_NonDefaultBakedPortDrivesOverlayAndWatch", "ServerEndpoint", Endpoint_NonDefaultBakedPortDrivesOverlayAndWatch));
         tests.Add(new TestEntry("Endpoint_HeartbeatReporterOnlyTransportFailureReverts", "ServerEndpoint", Endpoint_HeartbeatReporterOnlyTransportFailureReverts));
         return tests;
     }
@@ -5470,6 +5471,59 @@ internal static class WatchV1ClientTests
             try { Directory.Delete(dir, true); } catch { }
         }
         Console.WriteLine("PASS Endpoint_WatchPolicyDeliveryMigratesService");
+    }
+
+    private static void Endpoint_NonDefaultBakedPortDrivesOverlayAndWatch()
+    {
+        string dir = EndpointTempDir("nondefault-baked-port");
+        string overlayPath = Path.Combine(dir, "overlay_endpoint.txt");
+        string watchPath = Path.Combine(dir, "watch_endpoint.txt");
+        WatermarkForm form = NewEndpointForm();
+        SupervisorFixture fx = NewSupervisorFixture();
+        try
+        {
+            ServerEndpointOverride.TestBakedDefaultPortOverride = 43210;
+            SetEndpointField(form, "ServerEndpointFilePathOverride", overlayPath);
+            EndpointInvoke(form, "ApplyBakedConfig");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=172.16.91.35" } });
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.35" &&
+                (int)EndpointField(form, "_serverPort") == 43210,
+                "the production Overlay bare-host apply did not use the non-default baked port");
+            Expect(File.ReadAllText(overlayPath, Encoding.ASCII) == "172.16.91.35:43210",
+                "the Overlay bare-host apply did not persist host:43210");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=172.16.91.35:7777" } });
+            Expect((int)EndpointField(form, "_serverPort") == 7777 &&
+                File.ReadAllText(overlayPath, Encoding.ASCII) == "172.16.91.35:7777",
+                "an explicit host:port did not override the non-default baked-port seam");
+
+            ServiceServerEndpoint.ResetForTests(watchPath);
+            fx.Supervisor.UrlBaseOverride = new Func<string>(ServiceServerEndpoint.CurrentUrlBase);
+            SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+            fx.Supervisor.Start();
+            fx.Wire.Requests[0].Complete(Signed200WithEndpoint(AttemptOf(fx, 0), CallOf(fx, 0),
+                TransportWallBase, "pol-bare-port", 41, "172.16.91.35"));
+            Expect(CallOf(fx, 1).UrlBase == "http://172.16.91.35:43210",
+                "the production Watch bare-host apply did not use host:43210: " + CallOf(fx, 1).UrlBase);
+            Expect(File.ReadAllText(watchPath, Encoding.ASCII) == "172.16.91.35:43210",
+                "the Watch bare-host apply did not persist host:43210");
+            fx.Wire.Requests[1].Complete(Signed200WithEndpoint(AttemptOf(fx, 1), CallOf(fx, 1),
+                TransportWallBase + 1000, "pol-explicit-port", 42, "172.16.91.35:7777"));
+            Expect(CallOf(fx, 2).UrlBase == "http://172.16.91.35:7777" &&
+                File.ReadAllText(watchPath, Encoding.ASCII) == "172.16.91.35:7777",
+                "the Watch explicit host:port did not override the non-default baked-port seam");
+            fx.Supervisor.Stop();
+        }
+        finally
+        {
+            try { fx.Supervisor.Stop(); } catch { }
+            form.Dispose();
+            ServiceServerEndpoint.DisableForTests();
+            ServerEndpointOverride.TestBakedDefaultPortOverride = 0;
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("PASS Endpoint_NonDefaultBakedPortDrivesOverlayAndWatch");
     }
 
     private static void Endpoint_HeartbeatReporterOnlyTransportFailureReverts()
