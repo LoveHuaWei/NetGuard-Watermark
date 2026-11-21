@@ -567,3 +567,51 @@ oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`-
 - win-x64 包只证明 Windows 开发机本机行为（--self-check/--version 冒烟）；linux-arm64 包在 Windows 上仅做 ELF/大小/内容静态核验，不执行；
 - 所有麒麟实机项（systemd、loginctl、/etc 权限、X11 现场、字体、剪贴板 IM、性能）not_run；
 - 机器布局：/etc/netguard（配置与 device.credential，root 所有）与 /var/lib/netguard（policy.cache、identity-v1.json、policy-generation-v1.json、watch-time-v1.txt 机器数据，root 所有）保持 root 所有、普通用户不可写；用户暂存在 HOME 下 .local/share/netguard。发布包绝不包含 device.credential、任何运行时状态文件或测试哨兵。
+
+## 十九、代码签名（sign_all.cmd）
+
+`build_all.bat` 完成后可对五个交付 exe 做 Authenticode 代码签名（SHA-256），提升合规性与杀软信誉：
+
+```
+sign_all.cmd            rem 先签名、后验证
+sign_all.cmd /verify    rem 只验证已有签名
+```
+
+签名对象：`release\client\NetGuardSetup.exe`、`release\client\bin\` 下三个水印 exe、`release\server\WatermarkServer.exe`。客户端文件缺失即失败退出；服务端 exe 缺失只打印 WARN 并跳过（可只交付客户端时签名）。脚本调用系统自带 PowerShell 的 `Set-AuthenticodeSignature -Hash SHA256`，不依赖 signtool / Windows SDK，纯离线内网可用；密码只经环境变量传入，绝不回显。
+
+### 19.1 证书从哪来（重要）
+
+- 代码签名证书**必须以单位名义向 CA 申请**（OV/EV 类型；2023 年起的规范要求私钥存放于 USB token 或云 HSM，不接受纯文件私钥）。国内可选 CFCA 等，也可用国际 CA。
+- 或者使用**企业内部 CA** 签发——但内部 CA 的根证书必须**下发到全部终端**并加入受信任根，终端上才会显示"有效"；没装根证书的终端会提示"未知发布者"。
+- **证书无法由程序自动注册/代办**：sign_all.cmd 只做签名与验证，不生成、不申请、不导入根证书。
+
+### 19.2 sign_all.cmd 用法（两种证书输入）
+
+```bat
+rem 方式一：证书已在编译机证书库中（按指纹查找，先 Cert:\CurrentUser\My 后 Cert:\LocalMachine\My）
+set NG_SIGN_THUMBPRINT=<证书指纹>
+sign_all.cmd
+
+rem 方式二：直接给 PFX 文件（临时内存载入 EphemeralKeySet，不永久装进系统证书库）
+set NG_SIGN_PFX=D:\certs\my-org-codesign.pfx
+set NG_SIGN_PFX_PASS=<PFX 密码>
+sign_all.cmd
+```
+
+- 可选 `set NG_SIGN_TSA=<时间戳服务器URL>`：RFC 3161 时间戳（`-TimestampServer`）。**隔离内网通常不设**——不设时间戳时，**签名有效期等于证书有效期**（证书到期后签名即失效，需换证书重签）；能连通时间戳服务器时建议设置。
+- 可选 `set NG_SIGN_PUBLISHER=<期望的主题文本>`：验证阶段额外要求签名者 Subject 包含该文本（防止签错证书）。
+- 退出码：`0`=全部有效；`1`=签名或验证失败（逐文件打印原因）；`2`=用法错误（未设置任一证书输入）。
+
+### 19.3 三端兼容结论
+
+| 终端 | 结论 |
+|------|------|
+| Windows XP | **无法校验 SHA-256 Authenticode**（不影响运行，XP 也没有 SmartScreen） |
+| Windows 7 | 需安装 **KB4474419（SHA-2 更新）** 才能校验签名；不装不影响运行，只是看不到"有效" |
+| 银河麒麟 / Linux | Authenticode 不适用；交付包完整性由包内 **SHA256SUMS 清单 + `sha256sum -c`** 校验保障 |
+
+### 19.4 预期管理（诚实说明）
+
+- 签名提升**合规性与杀软信誉**（火绒、Defender 等对已签名程序的启发式拦截明显更少），但**不保证**未知 exe 首次运行零拦截——杀软仍可能按行为启发式提示。
+- 建议把安装包**从可移动介质拷贝到本地固定磁盘后再运行**（部分杀软对直接运行 U 盘/网络共享里的 exe 更敏感，且可避免介质拔出导致安装中断）。
+- 首次运行 `NetGuardSetup.exe` 时出现杀软提示属**正常现象**（首次见到的未知名可执行文件），确认发布者信息后放行即可。

@@ -1997,6 +1997,148 @@ internal static class SetupWizardTests
             "the manual delivery section must document the bin\\ subfolder in the whole-folder delivery");
     }
 
+    // =====================================================================
+    // Code signing pipeline contract (sign_all.cmd)
+    // =====================================================================
+
+    // sign_all.cmd is pure ASCII; read it with the same GBK decoder used for
+    // the other batch files so any accidental non-ASCII byte still decodes.
+    private static string ReadSignScript()
+    {
+        return File.ReadAllText(RepoPath("sign_all.cmd"), Encoding.GetEncoding(936));
+    }
+
+    private static void Sign_ScriptExistsAtRepoRoot()
+    {
+        Check(File.Exists(RepoPath("sign_all.cmd")),
+            "sign_all.cmd must exist at the repo root as the code signing pipeline entry");
+        string script = ReadSignScript();
+        Check(script.Length > 0, "sign_all.cmd must not be empty");
+        Check(script.StartsWith("@echo off", StringComparison.Ordinal),
+            "sign_all.cmd must start with @echo off");
+    }
+
+    private static void Sign_TargetsExactlyFiveReleaseArtifacts()
+    {
+        string script = ReadSignScript();
+        string[] targets = new string[]
+        {
+            "release\\client\\NetGuardSetup.exe",
+            "release\\client\\bin\\WatermarkOverlay.exe",
+            "release\\client\\bin\\WatermarkGuard.exe",
+            "release\\client\\bin\\WatermarkService.exe",
+            "release\\server\\WatermarkServer.exe"
+        };
+        for (int i = 0; i < targets.Length; i++)
+        {
+            int n = 0, at = script.IndexOf(targets[i], StringComparison.Ordinal);
+            while (at >= 0)
+            {
+                n++;
+                at = script.IndexOf(targets[i], at + 1, StringComparison.Ordinal);
+            }
+            Check(n >= 2,
+                "sign_all.cmd must target " + targets[i] + " in BOTH the sign and the verify pass, found " + n);
+        }
+        // exactly these five: scrub the known paths, nothing else under
+        // release\client or release\server may be targeted
+        string scrubbed = script;
+        for (int i = 0; i < targets.Length; i++) scrubbed = scrubbed.Replace(targets[i], "");
+        Check(!HasText(scrubbed, "release\\client"),
+            "sign_all.cmd must not target anything else under release\\client");
+        Check(!HasText(scrubbed, "release\\server"),
+            "sign_all.cmd must not target anything else under release\\server");
+        // a missing CLIENT file is a hard failure, a missing SERVER file warns
+        Check(HasText(script, "missing CLIENT file") && HasText(script, "missing SERVER file"),
+            "sign_all.cmd must fail hard on a missing client file and only warn on the server file");
+    }
+
+    private static void Sign_UsesAuthenticodeSha256WithCertInputs()
+    {
+        string script = ReadSignScript();
+        Check(HasText(script, "Set-AuthenticodeSignature"),
+            "sign_all.cmd must sign through PowerShell Set-AuthenticodeSignature");
+        Check(HasText(script, "-Hash SHA256"),
+            "sign_all.cmd must sign with the SHA256 hash algorithm");
+        Check(!HasText(script, "signtool.exe"),
+            "sign_all.cmd must not invoke signtool.exe (the build machine has no Windows SDK)");
+        // thumbprint input: exact lookup in the user store then the machine store
+        Check(HasText(script, "NG_SIGN_THUMBPRINT") &&
+            HasText(script, "Cert:\\CurrentUser\\My") &&
+            HasText(script, "Cert:\\LocalMachine\\My"),
+            "sign_all.cmd must resolve NG_SIGN_THUMBPRINT in Cert:\\CurrentUser\\My then Cert:\\LocalMachine\\My");
+        // PFX input: loaded into an ephemeral key set, never installed persistently
+        Check(HasText(script, "NG_SIGN_PFX") && HasText(script, "EphemeralKeySet"),
+            "sign_all.cmd must load NG_SIGN_PFX into an in-memory ephemeral key set, never install it persistently");
+        Check(HasText(script, "$env:NG_SIGN_PFX_PASS"),
+            "sign_all.cmd must read the PFX password from the environment inside PowerShell");
+    }
+
+    private static void Sign_VerifyModeRequiresValidStatus()
+    {
+        string script = ReadSignScript();
+        Check(HasText(script, "/verify"),
+            "sign_all.cmd must support a /verify-only mode");
+        Check(HasText(script, "Get-AuthenticodeSignature"),
+            "the verify pass must use Get-AuthenticodeSignature");
+        Check(HasText(script, "-ne 'Valid'"),
+            "the verify pass must require Status Valid on every signed file");
+        Check(HasText(script, "NG_SIGN_PUBLISHER") && HasText(script, "SignerCertificate"),
+            "the verify pass must also check NG_SIGN_PUBLISHER against the signer Subject when set");
+        Check(HasText(script, "exit /b 1"),
+            "any signing or verification failure must exit 1");
+        Check(HasText(script, "exit /b 0"),
+            "the all-valid path must exit 0");
+        Check(HasText(script, "exit /b 2"),
+            "usage errors (no certificate input) must exit 2");
+    }
+
+    private static void Sign_OptionalTimestampPassthrough()
+    {
+        string script = ReadSignScript();
+        Check(HasText(script, "NG_SIGN_TSA") && HasText(script, "-TimestampServer"),
+            "sign_all.cmd must pass NG_SIGN_TSA through as -TimestampServer when set");
+        Check(HasText(script, "-TimestampServer $env:NG_SIGN_TSA"),
+            "the timestamp server URL must flow from NG_SIGN_TSA into -TimestampServer");
+        Check(HasText(script, "if($env:NG_SIGN_TSA)"),
+            "the sign call must still work with NG_SIGN_TSA unset (isolated intranet)");
+    }
+
+    private static void Sign_NeverEchoesPfxPassword()
+    {
+        string script = ReadSignScript();
+        Check(!HasText(script, "echo %NG_SIGN_PFX_PASS%"),
+            "sign_all.cmd must never echo the PFX password through cmd expansion");
+        Check(!HasText(script, "NG_SIGN_PFX_PASS!"),
+            "sign_all.cmd must never echo the PFX password through delayed expansion");
+        // the password value is read from the environment exactly once, as a
+        // bare constructor argument - never spliced into printed text
+        int n = 0, at = script.IndexOf("$env:NG_SIGN_PFX_PASS", StringComparison.Ordinal);
+        while (at >= 0)
+        {
+            n++;
+            at = script.IndexOf("$env:NG_SIGN_PFX_PASS", at + 1, StringComparison.Ordinal);
+        }
+        Check(n == 1, "the PFX password must be read from the environment exactly once, found " + n);
+        at = script.IndexOf("$env:NG_SIGN_PFX_PASS", StringComparison.Ordinal);
+        Check(script[at - 1] == ',' && script[at + 21] == ',',
+            "the password read must be a bare constructor argument, never concatenated into output");
+        // every other mention of the variable NAME must be a comment, a usage
+        // echo or the definition check - none of those can print the value
+        string scrubbed = script.Replace("$env:NG_SIGN_PFX_PASS", "");
+        string[] lines = scrubbed.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (!HasText(lines[i], "NG_SIGN_PFX_PASS")) continue;
+            string t = lines[i].TrimStart();
+            Check(t.StartsWith("rem ", StringComparison.Ordinal) ||
+                t.StartsWith("::", StringComparison.Ordinal) ||
+                t.StartsWith("echo", StringComparison.Ordinal) ||
+                HasText(lines[i], "if not defined NG_SIGN_PFX_PASS"),
+                "sign_all.cmd mentions NG_SIGN_PFX_PASS outside the allowed forms (comment, usage text, definition check, environment read) on line " + (i + 1));
+        }
+    }
+
     private static void Manual_DocumentsCurrentVersion()
     {
         string manual = ReadManual();
@@ -2305,6 +2447,12 @@ internal static class SetupWizardTests
             "Install_SourcesRuntimeFilesFromBin",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
+            "Sign_ScriptExistsAtRepoRoot",
+            "Sign_TargetsExactlyFiveReleaseArtifacts",
+            "Sign_UsesAuthenticodeSha256WithCertInputs",
+            "Sign_VerifyModeRequiresValidStatus",
+            "Sign_OptionalTimestampPassthrough",
+            "Sign_NeverEchoesPfxPassword",
             "Manual_DocumentsCurrentVersion",
             "Manual_OverviewCountsResidentExesAndSetupWizard",
             "Manual_InstallLocationScopesCommandLineDefault",
@@ -2398,6 +2546,12 @@ internal static class SetupWizardTests
             new Action(Install_SourcesRuntimeFilesFromBin),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
+            new Action(Sign_ScriptExistsAtRepoRoot),
+            new Action(Sign_TargetsExactlyFiveReleaseArtifacts),
+            new Action(Sign_UsesAuthenticodeSha256WithCertInputs),
+            new Action(Sign_VerifyModeRequiresValidStatus),
+            new Action(Sign_OptionalTimestampPassthrough),
+            new Action(Sign_NeverEchoesPfxPassword),
             new Action(Manual_DocumentsCurrentVersion),
             new Action(Manual_OverviewCountsResidentExesAndSetupWizard),
             new Action(Manual_InstallLocationScopesCommandLineDefault),
