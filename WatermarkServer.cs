@@ -5412,6 +5412,17 @@ namespace NetGuard.Server
             string raw = ExtractJsonString(source, "serverEndpoint");
             if (raw.Length == 0) return true;
             int colon = raw.IndexOf(':');
+            if (colon < 0)
+            {
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    char bare = raw[i];
+                    if (!((bare >= 'A' && bare <= 'Z') || (bare >= 'a' && bare <= 'z') ||
+                        (bare >= '0' && bare <= '9') || bare == '.' || bare == '-')) return false;
+                }
+                normalized = raw; // bare host stays verbatim; each client keeps its OWN baked port
+                return true;
+            }
             if (colon <= 0 || colon != raw.LastIndexOf(':') || colon == raw.Length - 1) return false;
             string host = raw.Substring(0, colon);
             string portText = raw.Substring(colon + 1);

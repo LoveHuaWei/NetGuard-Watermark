@@ -5293,18 +5293,22 @@ internal static class WatchV1ClientTests
         string[] valid = new string[] { "172.16.91.33:1", "server.example.com:65535", "a-b.c:8888" };
         for (int i = 0; i < valid.Length; i++)
         {
-            object[] args = new object[] { valid[i], null, 0 };
-            Expect((bool)parse.Invoke(null, args) && (string)args[1] == valid[i].Substring(0, valid[i].LastIndexOf(':')),
+            object[] args = new object[] { valid[i], BakedConfig.ServerPort, null, 0 };
+            Expect((bool)parse.Invoke(null, args) && (string)args[2] == valid[i].Substring(0, valid[i].LastIndexOf(':')),
                 "a valid endpoint was rejected: " + valid[i]);
-            Expect((int)args[2] == int.Parse(valid[i].Substring(valid[i].LastIndexOf(':') + 1), CultureInfo.InvariantCulture),
+            Expect((int)args[3] == int.Parse(valid[i].Substring(valid[i].LastIndexOf(':') + 1), CultureInfo.InvariantCulture),
                 "a valid endpoint port was not parsed: " + valid[i]);
         }
+        object[] bareArgs = new object[] { "172.16.91.34", 43210, null, 0 };
+        Expect((bool)parse.Invoke(null, bareArgs) && (string)bareArgs[2] == "172.16.91.34" &&
+            (int)bareArgs[3] == 43210,
+            "a bare host did not resolve against the supplied baked/default port");
         string[] invalid = new string[] { "", null, "http://host:8888", "host:8888/path", " host:8888",
-            "host:8888 ", "host", "host:0", "host:65536", "host:-1", "host:+8", "[::1]:8888",
+            "host:8888 ", "host:0", "host:65536", "host:-1", "host:+8", "[::1]:8888",
             "host_name:8888", ":8888", "host:port", "host:8888:1" };
         for (int i = 0; i < invalid.Length; i++)
         {
-            object[] args = new object[] { invalid[i], null, 0 };
+            object[] args = new object[] { invalid[i], BakedConfig.ServerPort, null, 0 };
             Expect(!(bool)parse.Invoke(null, args), "an invalid endpoint was accepted: " + invalid[i]);
         }
         Console.WriteLine("PASS Endpoint_StrictValidationAndSafeBaseline");
@@ -5325,13 +5329,21 @@ internal static class WatchV1ClientTests
                 "KV apply did not switch the current endpoint");
             Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.33:9999",
                 "KV apply did not persist the ASCII endpoint override");
+            EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
+                new string[] { "server_endpoint=172.16.91.34" } });
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.34" &&
+                (int)EndpointField(form, "_serverPort") == BakedConfig.ServerPort,
+                "a bare host did not keep the client's baked port");
+            Expect(File.ReadAllText(path, Encoding.ASCII) ==
+                "172.16.91.34:" + BakedConfig.ServerPort.ToString(CultureInfo.InvariantCulture),
+                "a bare-host apply did not persist the resolved explicit host:baked-port");
             EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] { new string[] { "server_endpoint=" } });
-            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33" &&
-                (int)EndpointField(form, "_serverPort") == 9999,
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.34" &&
+                (int)EndpointField(form, "_serverPort") == BakedConfig.ServerPort,
                 "an empty KV value changed the current endpoint");
             EndpointInvoke(form, "ApplyPolicyKeyValueLines", new object[] {
                 new string[] { "server_endpoint=http://bad:1" } });
-            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.33",
+            Expect((string)EndpointField(form, "_serverIp") == "172.16.91.34",
                 "an invalid KV value changed the current endpoint");
             EndpointInvoke(form, "ParseServerConfigResponse", new object[] {
                 "{\"serverEndpoint\":\"server.example.com:8888\"}" });
@@ -5435,12 +5447,13 @@ internal static class WatchV1ClientTests
             SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
             fx.Supervisor.Start();
             fx.Wire.Requests[0].Complete(Signed200WithEndpoint(AttemptOf(fx, 0), CallOf(fx, 0),
-                TransportWallBase, "pol-endpoint-01", 41, "172.16.91.33:9999"));
+                TransportWallBase, "pol-endpoint-01", 41, "172.16.91.33"));
             Expect(fx.Wire.Requests.Count == 2, "the Watch policy 200 did not begin the next round");
-            Expect(CallOf(fx, 1).UrlBase == "http://172.16.91.33:9999",
-                "the verified Watch policy did not migrate the Service policy URL: " + CallOf(fx, 1).UrlBase);
-            Expect(File.ReadAllText(path, Encoding.ASCII) == "172.16.91.33:9999",
-                "the Watch Service migration did not persist its ProgramData override");
+            Expect(CallOf(fx, 1).UrlBase == "http://172.16.91.33:" + BakedConfig.ServerPort,
+                "the verified Watch bare host did not keep the Service baked port: " + CallOf(fx, 1).UrlBase);
+            Expect(File.ReadAllText(path, Encoding.ASCII) ==
+                "172.16.91.33:" + BakedConfig.ServerPort.ToString(CultureInfo.InvariantCulture),
+                "the Watch bare-host migration did not persist the resolved explicit override");
 
             fx.Wire.Requests[1].Fail(new WebException("new server unavailable"));
             FireScheduler(fx);

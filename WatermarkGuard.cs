@@ -1336,7 +1336,7 @@ namespace NetGuard.Guard
             if (string.IsNullOrEmpty(value)) return;
             string host;
             int port;
-            if (!ServerEndpointOverride.TryParse(value, out host, out port)) return;
+            if (!ServerEndpointOverride.TryParse(value, BakedConfig.ServerPort, out host, out port)) return;
             if (_serverIp == host && _serverPort == port) return;
             _serverIp = host;
             _serverPort = port;
@@ -1361,7 +1361,7 @@ namespace NetGuard.Guard
             string candidate = "127.0.0.1:8888";
             try { candidate = (BakedConfig.ServerIp == null ? "127.0.0.1" : BakedConfig.ServerIp.Trim()) + ":" + BakedConfig.ServerPort; }
             catch { }
-            if (!ServerEndpointOverride.TryParse(candidate, out host, out port))
+            if (!ServerEndpointOverride.TryParse(candidate, BakedConfig.ServerPort, out host, out port))
             {
                 host = "127.0.0.1";
                 port = 8888;
@@ -1372,7 +1372,7 @@ namespace NetGuard.Guard
             _serverPort = port;
             _serverEndpointOverrideActive = false;
             string persisted = ServerEndpointOverride.LoadOverride(ServerEndpointFilePath());
-            if (ServerEndpointOverride.TryParse(persisted, out host, out port))
+            if (ServerEndpointOverride.TryParse(persisted, BakedConfig.ServerPort, out host, out port))
             {
                 _serverIp = host;
                 _serverPort = port;

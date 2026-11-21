@@ -263,12 +263,25 @@ public static class WatchV1SafeBaseline
 /// </summary>
 public static class ServerEndpointOverride
 {
-    public static bool TryParse(string value, out string host, out int port)
+    public static bool TryParse(string value, int defaultPort, out string host, out int port)
     {
         host = "";
         port = 0;
         if (string.IsNullOrEmpty(value)) return false;
         int colon = value.IndexOf(':');
+        if (colon < 0)
+        {
+            if (defaultPort < 1 || defaultPort > 65535) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char bare = value[i];
+                if (!((bare >= 'A' && bare <= 'Z') || (bare >= 'a' && bare <= 'z') ||
+                    (bare >= '0' && bare <= '9') || bare == '.' || bare == '-')) return false;
+            }
+            host = value;
+            port = defaultPort;
+            return true;
+        }
         if (colon <= 0 || colon != value.LastIndexOf(':') || colon == value.Length - 1) return false;
         string candidateHost = value.Substring(0, colon);
         string portText = value.Substring(colon + 1);
@@ -294,9 +307,10 @@ public static class ServerEndpointOverride
         {
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
             string raw = File.ReadAllText(filePath, Encoding.ASCII);
+            if (raw.IndexOf(':') < 0) return null; // persisted overrides are ALWAYS fully explicit
             string host;
             int port;
-            if (!TryParse(raw, out host, out port)) return null;
+            if (!TryParse(raw, 8888, out host, out port)) return null;
             return host + ":" + port.ToString(CultureInfo.InvariantCulture);
         }
         catch { return null; }
@@ -309,7 +323,7 @@ public static class ServerEndpointOverride
             string value = (host == null ? "" : host) + ":" + port.ToString(CultureInfo.InvariantCulture);
             string validHost;
             int validPort;
-            if (!TryParse(value, out validHost, out validPort)) return;
+            if (!TryParse(value, port, out validHost, out validPort)) return;
             string parent = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
             File.WriteAllText(filePath, validHost + ":" + validPort.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);

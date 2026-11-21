@@ -2452,6 +2452,20 @@ internal static class WatchV1GuardTests
 
             Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
                 "the Guard did not migrate again after the invalid startup fixture");
+            Func<string, string> bare = delegate(string url)
+            {
+                urls.Add(url);
+                return "policy_rev=2\nserver_endpoint=172.16.91.34\n";
+            };
+            SetField(typeof(GuardProgram), "HttpPolicyGetOverride", bare);
+            Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
+                "the Guard bare-host policy round failed");
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.34" &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == BakedConfig.ServerPort,
+                "the Guard bare host did not keep BakedConfig.ServerPort");
+            Expect(File.ReadAllText(path, Encoding.ASCII) ==
+                "172.16.91.34:" + BakedConfig.ServerPort.ToString(CultureInfo.InvariantCulture),
+                "the Guard bare-host apply did not persist the resolved explicit endpoint");
             Func<string, string> empty = delegate(string url)
             {
                 urls.Add(url);
@@ -2460,10 +2474,10 @@ internal static class WatchV1GuardTests
             SetField(typeof(GuardProgram), "HttpPolicyGetOverride", empty);
             Expect((bool)Invoke(typeof(GuardProgram), "RunHttpPolicyRound"),
                 "the empty-endpoint Guard policy round failed");
-            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.33" &&
-                (int)Field(typeof(GuardProgram), "_serverPort") == 9999,
+            Expect((string)Field(typeof(GuardProgram), "_serverIp") == "172.16.91.34" &&
+                (int)Field(typeof(GuardProgram), "_serverPort") == BakedConfig.ServerPort,
                 "an empty server_endpoint switched the Guard endpoint");
-            Expect(urls[urls.Count - 1].IndexOf("172.16.91.33:9999", StringComparison.Ordinal) >= 0,
+            Expect(urls[urls.Count - 1].IndexOf("172.16.91.34:" + BakedConfig.ServerPort, StringComparison.Ordinal) >= 0,
                 "the next Guard policy pull did not use the migrated endpoint");
 
             Func<string, string> down = delegate(string url)

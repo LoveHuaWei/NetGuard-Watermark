@@ -2390,6 +2390,27 @@ internal static class WatchV1ServerTests
         Expect(targetedEmpty == "{\"serverEndpoint\":\"\"}",
             "an explicit empty targeted serverEndpoint did not reset the inherited address");
 
+        // A bare host is preserved VERBATIM through every projection; the server never
+        // appends a port because each client resolves it against its own baked ServerPort.
+        string globalBare = (string)PublisherInvokeProgram("BuildFlatConfigFromPolicy",
+            new Type[] { typeof(string), typeof(string) },
+            new object[] { "{\"serverEndpoint\":\"172.16.91.34\"}", globalDefault });
+        Expect(FlatStringValue(globalBare, "serverEndpoint") == "172.16.91.34",
+            "a bare host was rejected or rewritten instead of being preserved verbatim");
+        string kvBare = NetGuard.Server.Program.BuildPolicyKvText(globalBare);
+        Expect(kvBare.IndexOf("server_endpoint=172.16.91.34" + Environment.NewLine, StringComparison.Ordinal) >= 0 &&
+            kvBare.IndexOf("server_endpoint=172.16.91.34:", StringComparison.Ordinal) < 0,
+            "the bare-host KV was missing or had a port appended");
+        string effectiveBare = NetGuard.Server.Program.BuildEffectiveFlat(
+            "{\"serverEndpoint\":\"172.16.91.34\"}", globalNew);
+        Expect(FlatStringValue(effectiveBare, "serverEndpoint") == "172.16.91.34",
+            "the bare host did not reach the effective flat verbatim");
+        string targetedBare = (string)PublisherInvokeProgram("BuildTargetedOverrideFromPolicy",
+            new Type[] { typeof(string), typeof(string), typeof(string) },
+            new object[] { "{\"serverEndpoint\":\"172.16.91.34\"}", globalDefault, "{}" });
+        Expect(targetedBare == "{\"serverEndpoint\":\"172.16.91.34\"}",
+            "the targeted bare host was not preserved exactly: " + targetedBare);
+
         WatchV1IdentityBinding identity = SnapshotIdentity("alice", 5, 100, 3);
         EffectivePolicyV1Snapshot snapshot = EffectivePolicyV1Projector.Project(
             "pol-default-01", 41, effectiveNew, 7, LegacyFnvOf(effectiveNew), identity);
@@ -2397,10 +2418,15 @@ internal static class WatchV1ServerTests
             "the strict Watch v1 model lost serverEndpoint");
         Expect(snapshot.Kv.IndexOf("server_endpoint=server.example.com:65535", StringComparison.Ordinal) >= 0,
             "the Watch v1 verified KV did not carry serverEndpoint");
+        EffectivePolicyV1Snapshot snapshotBare = EffectivePolicyV1Projector.Project(
+            "pol-default-01", 42, effectiveBare, 7, LegacyFnvOf(effectiveBare), identity);
+        Expect((string)snapshotBare.Model.Fields["serverEndpoint"] == "172.16.91.34" &&
+            snapshotBare.Kv.IndexOf("server_endpoint=172.16.91.34" + Environment.NewLine, StringComparison.Ordinal) >= 0,
+            "the strict Watch projector did not preserve the bare host verbatim");
 
         string[] invalid = new string[] {
             "http://172.16.91.33:8888", "172.16.91.33:8888/path", " 172.16.91.33:8888",
-            "172.16.91.33:8888 ", "172.16.91.33", "172.16.91.33:0", "172.16.91.33:65536",
+            "172.16.91.33:8888 ", "172.16.91.33:0", "172.16.91.33:65536",
             "172.16.91.33:-1", "172.16.91.33:+8", "[::1]:8888", "host_name:8888", ":8888"
         };
         for (int i = 0; i < invalid.Length; i++)

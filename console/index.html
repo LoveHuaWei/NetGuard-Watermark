@@ -764,8 +764,8 @@ table.data tr:hover td { background: #f8fbff; }
         </div>
         <div class="form-item">
           <label>服务器地址</label>
-          <input type="text" id="f_serverEndpoint" value="" placeholder="留空=不迁移；例如 172.16.91.33:8888" title="服务器迁移地址，仅 host:port；空值保持当前服务器" onchange="normalizeServerEndpointControl()">
-          <div class="hint" style="margin:4px 0 0;">用于服务器 IP 无缝迁移：客户端下一轮策略同步后自动切换并保存；仅接受 host:port，留空不改变当前地址，新地址不可达时自动回退。</div>
+          <input type="text" id="f_serverEndpoint" value="" placeholder="留空=不迁移；仅 IP 或 host:port" title="只填 IP = 仅迁移 IP,端口沿用构建时烧录的 ServerPort;也可显式 host:port。" onchange="normalizeServerEndpointControl()">
+          <div class="hint" style="margin:4px 0 0;">只填 IP = 仅迁移 IP,端口沿用构建时烧录的 ServerPort;也可显式 host:port。留空不改变当前地址，新地址不可达时自动回退。</div>
         </div>
         <div class="form-item">
           <label>平铺水印</label>
@@ -2497,8 +2497,9 @@ table.data tr:hover td { background: #f8fbff; }
   function canonicalServerEndpointValue(value) {
     if (typeof value !== "string") return null;
     if (value === "") return "";
-    var match = /^([A-Za-z0-9.-]+):([0-9]+)$/.exec(value);
+    var match = /^([A-Za-z0-9.-]+)(?::([0-9]+))?$/.exec(value);
     if (!match) return null;
+    if (match[2] === undefined) return match[1];
     var port = Number(match[2]);
     if (!isFinite(port) || Math.floor(port) !== port || port < 1 || port > 65535) return null;
     return match[1] + ":" + String(port);

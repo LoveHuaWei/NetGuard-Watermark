@@ -2091,6 +2091,23 @@ function Console_ServerEndpointRoundTripsAndNormalizes() {
     assert.ok(effectiveHtml.indexOf("服务器地址") >= 0, "the effective preview omitted the server endpoint row");
     assert.ok(effectiveHtml.indexOf("172.16.91.33:8888") >= 0, "the effective preview omitted the raw server endpoint");
 
+    c.server.effective.flat = flatFixture({ serverEndpoint: "172.16.91.34" });
+    c.context.previewEffective();
+    var bareEffectiveHtml = c.elements.effResult.innerHTML;
+    assert.ok(bareEffectiveHtml.indexOf("172.16.91.34") >= 0,
+        "the effective preview omitted the bare host");
+    assert.ok(bareEffectiveHtml.indexOf("172.16.91.34:8888") < 0,
+        "the effective preview appended a port to the bare host");
+    c.api.fillFormFromFlat(flatFixture({ serverEndpoint: "172.16.91.34" }));
+    assert.strictEqual(input.value, "172.16.91.34", "a bare host did not hydrate verbatim");
+    assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "172.16.91.34",
+        "buildPolicyObject rewrote the bare host");
+    assert.strictEqual(c.api.buildDualPreviewEffectiveFlat().serverEndpoint, "172.16.91.34",
+        "the dual preview appended a port to the bare host");
+    c.context.savePolicyOnly();
+    assert.strictEqual(c.server.lastPolicyPost().serverEndpoint, "172.16.91.34",
+        "the save body appended a port to the bare host");
+
     c.server.effective.flat = flatFixture({ serverEndpoint: "" });
     c.context.previewEffective();
     assert.ok(c.elements.effResult.innerHTML.indexOf("未迁移/默认") >= 0,
@@ -2106,7 +2123,7 @@ function Console_ServerEndpointRoundTripsAndNormalizes() {
     assert.strictEqual(c.api.buildPolicyObject().serverEndpoint, "", "an empty endpoint did not stay empty");
 
     var invalid = ["http://172.16.91.33:8888", "172.16.91.33:8888/path", " 172.16.91.33:8888",
-        "172.16.91.33:8888 ", "172.16.91.33", "172.16.91.33:0", "172.16.91.33:65536",
+        "172.16.91.33:8888 ", "172.16.91.33:0", "172.16.91.33:65536",
         "172.16.91.33:-1", "172.16.91.33:+8", "[::1]:8888", "host_name:8888", "host:port", ":8888"];
     for (var i = 0; i < invalid.length; i++) {
         c.elements.f_serverEndpoint.value = invalid[i];
