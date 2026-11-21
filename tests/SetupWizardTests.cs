@@ -1973,6 +1973,55 @@ internal static class SetupWizardTests
             "a failed probe must exit 11");
     }
 
+    // The [RESULT] SUCCESS line must be written by the install bodies themselves
+    // (their stdout runs through the call redirection handle). The wrapper's own
+    // ">> %LOG%" append re-opens the log file, and that open fails with "file in
+    // use" once the started overlay/guard children inherit and hold the log handle
+    // - which made every real successful install look like "rc 0 but no SUCCESS
+    // line" to the wizard (field cases 2026-11-21 13:47 and the isolated repro).
+    private static void Install_SuccessLineWrittenInsideBody()
+    {
+        string install = ReadInstallTemplate();
+        int first = install.IndexOf("echo [RESULT] SUCCESS rc=0", StringComparison.Ordinal);
+        Check(first >= 0, "the bodies must write the [RESULT] SUCCESS line through the call redirection");
+        int second = first < 0 ? -1 : install.IndexOf("echo [RESULT] SUCCESS rc=0", first + 1, StringComparison.Ordinal);
+        Check(second > first,
+            "BOTH the admin body and the user body success endings must write the line");
+        Check(!install.Contains(">> \"%LOG%\" echo [RESULT] SUCCESS rc=0"),
+            "the wrapper must no longer re-open the log for the SUCCESS line (started children hold the handle)");
+    }
+
+    // Selecting a drive root or any folder in the wizard always lands inside a
+    // dedicated NetGuardWatermark folder under the selection (never a bare drive
+    // root, which the shared validator rejects).
+    private static void SetupFlow_AppendDefaultFolderTest()
+    {
+        Check(SetupFlow.AppendDefaultFolder("D:\\") == "D:\\NetGuardWatermark",
+            "a drive root gets the dedicated subfolder");
+        Check(SetupFlow.AppendDefaultFolder("D:") == "D:\\NetGuardWatermark",
+            "a drive without a slash gets the dedicated subfolder");
+        Check(SetupFlow.AppendDefaultFolder("D:\\11") == "D:\\11\\NetGuardWatermark",
+            "a folder gets the dedicated subfolder");
+        Check(SetupFlow.AppendDefaultFolder("D:\\111meichen\\\\") == "D:\\111meichen\\NetGuardWatermark",
+            "trailing slashes are normalized before appending");
+        Check(SetupFlow.AppendDefaultFolder("D:\\NetGuardWatermark") == "D:\\NetGuardWatermark",
+            "a folder already named NetGuardWatermark is used as-is");
+        Check(SetupFlow.AppendDefaultFolder("D:\\netguardwatermark") == "D:\\netguardwatermark",
+            "the name comparison is case-insensitive");
+        Check(SetupFlow.AppendDefaultFolder(null) == null && SetupFlow.AppendDefaultFolder("") == "" &&
+            SetupFlow.AppendDefaultFolder("   ") == "   ",
+            "null/empty/blank selections pass through unchanged");
+    }
+
+    // The wizard's browse handler routes the folder selection through the append
+    // logic so the destination textbox shows the real install directory.
+    private static void Wizard_BrowseAppendsDefaultFolder()
+    {
+        string source = File.ReadAllText(RepoPath("SetupWizard.cs"), Encoding.UTF8);
+        Check(source.Contains("txtDest.Text = SetupFlow.AppendDefaultFolder(dialog.SelectedPath);"),
+            "BrowseClick must run the selection through SetupFlow.AppendDefaultFolder");
+    }
+
     // README documents the root + bin\ client layout.
     private static void Readme_DocumentsBinLayout()
     {
@@ -2511,6 +2560,9 @@ internal static class SetupWizardTests
             "Install_SourcesRuntimeFilesFromBin",
             "Install_DestTightenIsSingleAtomicIcaclsCall",
             "Install_DestWriteProbeFailsFast",
+            "Install_SuccessLineWrittenInsideBody",
+            "SetupFlow_AppendDefaultFolderTest",
+            "Wizard_BrowseAppendsDefaultFolder",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2613,6 +2665,9 @@ internal static class SetupWizardTests
             new Action(Install_SourcesRuntimeFilesFromBin),
             new Action(Install_DestTightenIsSingleAtomicIcaclsCall),
             new Action(Install_DestWriteProbeFailsFast),
+            new Action(Install_SuccessLineWrittenInsideBody),
+            new Action(SetupFlow_AppendDefaultFolderTest),
+            new Action(Wizard_BrowseAppendsDefaultFolder),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),

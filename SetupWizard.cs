@@ -782,6 +782,34 @@ namespace NetGuard.Setup
             return Path.Combine(all, "NetGuardWatermark");
         }
 
+        /// <summary>The dedicated folder name used under a selected parent directory.</summary>
+        public const string DefaultFolderName = "NetGuardWatermark";
+
+        /// <summary>
+        /// Normalizes a folder-dialog selection into the real install directory:
+        /// a selected drive root (or any folder) always installs into a dedicated
+        /// NetGuardWatermark folder inside it, so the wizard never points at a bare
+        /// drive root (which the shared validator rejects) and never scatters the
+        /// installation into a folder holding other content. A selection already
+        /// named NetGuardWatermark is used as-is. Null/empty passes through so the
+        /// caller's validation path reports it.
+        /// </summary>
+        public static string AppendDefaultFolder(string selected)
+        {
+            if (selected == null || selected.Length == 0) return selected;
+            string p = selected.Trim();
+            if (p.Length == 0) return selected;
+            while (p.Length > 3 && p.EndsWith("\\")) p = p.Substring(0, p.Length - 1);
+            string core = p.TrimEnd('\\');
+            string name = null;
+            try { name = Path.GetFileName(core); }
+            catch { name = null; }
+            if (name != null && name.Length > 0 &&
+                string.Equals(name, DefaultFolderName, StringComparison.OrdinalIgnoreCase))
+                return core;
+            return core + "\\" + DefaultFolderName;
+        }
+
         /// <summary>The machine Vault evidence root (admin mode).</summary>
         public static string VaultPath()
         {
@@ -1943,7 +1971,13 @@ namespace NetGuard.Setup
                     catch { }
                 }
                 if (dialog.ShowDialog(this) == DialogResult.OK)
-                    txtDest.Text = dialog.SelectedPath;
+                {
+                    // never install into the bare selection: the destination always
+                    // lands inside a dedicated NetGuardWatermark folder under it (a
+                    // bare drive root is rejected by the shared validator, and a
+                    // plain folder would scatter the install into existing content)
+                    txtDest.Text = SetupFlow.AppendDefaultFolder(dialog.SelectedPath);
+                }
             }
         }
 

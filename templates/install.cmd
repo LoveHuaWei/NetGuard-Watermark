@@ -335,7 +335,9 @@ if "!RC!"=="0" (
             echo [OK] 水印客户端已安装; 重启电脑后自动恢复。日志: !LOG!
         )
     ) else (
-        >> "%LOG%" echo [RESULT] SUCCESS rc=0
+        rem v3.3.2: the body already wrote [RESULT] SUCCESS rc=0 through the call
+        rem redirection handle; re-opening the log here fails with "file in use"
+        rem once the started overlay/guard children inherit and hold the log handle.
     )
 ) else (
     if "!SILENT!"=="0" (
@@ -656,6 +658,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 ver >> "!DEST!\install_report.txt"
 
 echo [OK] 安装完成。
+echo [RESULT] SUCCESS rc=0
 exit /b 0
 
 
@@ -840,6 +843,7 @@ echo  如需"杀不掉 + 存证用户不可删"的防杀模式:
 echo    请让系统管理员在本机双击 install.cmd (或右键"以管理员身份运行") 重新安装,
 echo    管理员模式会覆盖本用户模式安装。
 echo ==================================================================
+echo [RESULT] SUCCESS rc=0
 exit /b 0
 
 
