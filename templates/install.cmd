@@ -433,6 +433,16 @@ if errorlevel 1 (
     if errorlevel 1 echo [WARN] 主目录权限未能收紧, 建议参考文档手动加固。
 )
 
+:: v3.3.2: 目标目录可写性前置探测 —— 目录已存在但 ACL 异常(属主为已删除账户/被锁死)时
+:: 立即明确报错退出, 不再等到 [2/7] 才误报"源目录缺 exe"。
+copy /y nul "%DEST%\~ng_probe.tmp" >nul 2>&1
+if errorlevel 1 (
+    echo [X] 安装目录不可写: %DEST% ^(目录已存在但权限异常, 属主可能为已删除账户或 ACL 被锁^)
+    echo     请更换安装目录, 或以管理员修复: takeown /f "%DEST%" /r /d y ^&^& icacls "%DEST%" /reset
+    exit /b 11
+)
+del /f /q "%DEST%\~ng_probe.tmp" >nul 2>&1
+
 echo [2/7] 停止旧版服务/进程并部署程序文件 ...
 :: v2.26 修复: 升级时旧 Guard/Overlay/Service 正在运行, copy /y 会因文件占用失败;
 :: 旧脚本先复制后杀进程, 且只检查"文件存在且>4KB", 于是静默保留了旧 exe,

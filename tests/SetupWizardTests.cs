@@ -1950,6 +1950,29 @@ internal static class SetupWizardTests
             "no standalone /inheritance:r line may remain: it locks a fresh directory before the grant runs");
     }
 
+    // A pre-existing destination directory whose ACL is unusable (field case 2026-11-21:
+    // D:\111meichen was owned by a deleted account - after the tighten stripped its
+    // inherited ACEs NO live account could repair it and every later install failed at
+    // [2/7] with the misleading "source directory lacks the 3 exes" error) must fail
+    // FAST at [1/7] with an explicit destination error and repair hint, before any
+    // deployment is attempted.
+    private static void Install_DestWriteProbeFailsFast()
+    {
+        string install = ReadInstallTemplate();
+        Check(HasText(install, "copy /y nul \"%DEST%\\~ng_probe.tmp\" >nul 2>&1"),
+            "the destination write probe must run before [2/7] deployment");
+        int probe = install.IndexOf("copy /y nul \"%DEST%\\~ng_probe.tmp\"", StringComparison.Ordinal);
+        int deploy = install.IndexOf("echo [2/7]", StringComparison.Ordinal);
+        Check(probe >= 0 && deploy >= 0 && probe < deploy,
+            "the write probe must precede the [2/7] deploy step");
+        Check(HasText(install, "takeown /f \"%DEST%\" /r /d y"),
+            "the fail-fast error must carry the takeown repair hint");
+        int badMsg = install.IndexOf("~ng_probe.tmp", StringComparison.Ordinal);
+        int exitIdx = badMsg < 0 ? -1 : install.IndexOf("exit /b 11", badMsg, StringComparison.Ordinal);
+        Check(badMsg >= 0 && exitIdx >= 0,
+            "a failed probe must exit 11");
+    }
+
     // README documents the root + bin\ client layout.
     private static void Readme_DocumentsBinLayout()
     {
@@ -2487,6 +2510,7 @@ internal static class SetupWizardTests
             "Build_ClientRuntimeFilesLiveInBin",
             "Install_SourcesRuntimeFilesFromBin",
             "Install_DestTightenIsSingleAtomicIcaclsCall",
+            "Install_DestWriteProbeFailsFast",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2588,6 +2612,7 @@ internal static class SetupWizardTests
             new Action(Build_ClientRuntimeFilesLiveInBin),
             new Action(Install_SourcesRuntimeFilesFromBin),
             new Action(Install_DestTightenIsSingleAtomicIcaclsCall),
+            new Action(Install_DestWriteProbeFailsFast),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),
