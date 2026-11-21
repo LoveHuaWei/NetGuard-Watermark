@@ -45,6 +45,7 @@ if /i "%~1"=="/verify" set "MODE=VERIFY_ONLY"
 
 if "%MODE%"=="VERIFY_ONLY" goto :VERIFY
 
+if defined NG_SIGN_THUMBPRINT if defined NG_SIGN_PFX goto :USAGE_BOTH
 if not defined NG_SIGN_THUMBPRINT if not defined NG_SIGN_PFX goto :USAGE
 if not defined NG_SIGN_THUMBPRINT if not defined NG_SIGN_PFX_PASS goto :USAGE
 
@@ -76,6 +77,11 @@ echo ======================================================================
 echo  [X] Code signing FAILED - see the per-file lines above. Exit code 1.
 echo ======================================================================
 exit /b 1
+
+:USAGE_BOTH
+echo [X] Set exactly ONE certificate input - found both NG_SIGN_THUMBPRINT and NG_SIGN_PFX.
+echo.
+goto :USAGE
 
 :USAGE
 echo Usage: sign_all.cmd [/verify]

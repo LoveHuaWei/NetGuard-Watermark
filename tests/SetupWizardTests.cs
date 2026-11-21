@@ -2139,6 +2139,28 @@ internal static class SetupWizardTests
         }
     }
 
+    private static void Sign_RejectsBothCertificateInputs()
+    {
+        string script = ReadSignScript();
+        int both = script.IndexOf(
+            "if defined NG_SIGN_THUMBPRINT if defined NG_SIGN_PFX goto :USAGE_BOTH", StringComparison.Ordinal);
+        Check(both >= 0,
+            "sign_all.cmd must reject setting BOTH NG_SIGN_THUMBPRINT and NG_SIGN_PFX with a usage error " +
+            "instead of silently preferring the thumbprint");
+        int n = 0, at = script.IndexOf(":USAGE_BOTH", StringComparison.Ordinal);
+        while (at >= 0)
+        {
+            n++;
+            at = script.IndexOf(":USAGE_BOTH", at + 1, StringComparison.Ordinal);
+        }
+        Check(n == 2,
+            "the both-inputs rejection needs its goto and its :USAGE_BOTH handler, found " + n + " mentions");
+        int neither = script.IndexOf(
+            "if not defined NG_SIGN_THUMBPRINT if not defined NG_SIGN_PFX goto :USAGE", StringComparison.Ordinal);
+        Check(neither > both,
+            "the both-inputs check must run before the neither-input usage check");
+    }
+
     private static void Manual_DocumentsCurrentVersion()
     {
         string manual = ReadManual();
@@ -2453,6 +2475,7 @@ internal static class SetupWizardTests
             "Sign_VerifyModeRequiresValidStatus",
             "Sign_OptionalTimestampPassthrough",
             "Sign_NeverEchoesPfxPassword",
+            "Sign_RejectsBothCertificateInputs",
             "Manual_DocumentsCurrentVersion",
             "Manual_OverviewCountsResidentExesAndSetupWizard",
             "Manual_InstallLocationScopesCommandLineDefault",
@@ -2552,6 +2575,7 @@ internal static class SetupWizardTests
             new Action(Sign_VerifyModeRequiresValidStatus),
             new Action(Sign_OptionalTimestampPassthrough),
             new Action(Sign_NeverEchoesPfxPassword),
+            new Action(Sign_RejectsBothCertificateInputs),
             new Action(Manual_DocumentsCurrentVersion),
             new Action(Manual_OverviewCountsResidentExesAndSetupWizard),
             new Action(Manual_InstallLocationScopesCommandLineDefault),

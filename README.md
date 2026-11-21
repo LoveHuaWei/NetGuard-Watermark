@@ -231,7 +231,7 @@ bin\uninstall.cmd /silent /key:<卸载密码>
 ### 管理员取证（解密）
 解密密钥由编译期固化的卸载密码哈希派生，**同一构建产出的 Guard.exe 即取证工具**，无需额外密钥管理。读取保管库**需要管理员权限**。
 
-**方式一（推荐，双击即用，按需只导一张）**：在终端安装目录**右键以管理员运行 `export_shots.cmd`**。它自动定位保管库并列出存证总数，然后：
+**方式一（推荐，双击即用，按需只导一张）**：在终端交付包的 `bin\` 子目录**右键以管理员运行 `export_shots.cmd`**。它自动定位保管库并列出存证总数，然后：
 
 - **只导出其中一张**：按提示输入存证 ID（如 `NG_20261011_180734_705d`，控制台可复制）→ 只解密这一张，秒完成。
 - **导出全部**：直接回车。
@@ -483,7 +483,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
   - **不要删除 `NetGuardSetup.exe`**：它是共享目录校验器，`install.cmd /dest:` 自定义目录安装依赖它；删掉它后所有 `/dest` 安装一律拒绝（退出码 `11`），默认目录安装不受影响。
   - 安装完成后不需要任何常驻快捷方式/托盘程序：水印由 SYSTEM 服务按登录会话拉起，用户只需使用电脑。
   - 修复/升级：用新包的 `install.cmd` 在终端重新安装即可原地升级，保留 `<安装目录>\data` 截图证据。
-  - 卸载仍需进入安装目录运行 `uninstall.cmd`（需卸载密码）。
+  - 卸载在交付包的 `bin\` 子目录运行 `uninstall.cmd`（需卸载密码；它不会复制进安装目录）。
 - **服务端日志**：每天一个 `logs\server_yyyyMMdd.log`，不再按单日 200MB 滚动，保留 90 天；启动时只清理 90 天前日志。控制台「运行日志」页签支持级别/类别/日期/关键字 + **重点操作** 筛选（`scope=ops`）。
 - **审计历史查询**：`GET /api/audit/events` 在带 `date`/`device`/`type`/`q`/`offset` 时从审计 `watermark_audit_yyyyMMdd.jsonl` 服务端过滤+分页（`stats.total/returned/hasMore`），不再受 20k 内存环限制；控制台审计页增加“历史日期、终端名、上一页/下一页”。截图存证查询用 `GET /api/shots?date=...&device=...&q=...&offset=...`（只返回 shot_archived 元数据，图像仍在终端保管库，按 shotId 取证）。
 - **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 现包含 **7 个 SHA256** 条目（3 个客户端 exe + `NetGuardSetup.exe` + 3 个服务端文件），交付前必须逐条核对哈希，**尤其是 `NetGuardSetup.exe`**，缺任何一条哈希即不得交付。（交付方案自 v2.29 起为直接分发 `release/client/` 文件夹；v3.0 移除的旧单文件打包 build_setup.bat/Setup.exe 不再恢复，v3.3 以 `NetGuardSetup.exe` 可视化安装向导取代。）
@@ -600,7 +600,9 @@ sign_all.cmd
 
 - 可选 `set NG_SIGN_TSA=<时间戳服务器URL>`：RFC 3161 时间戳（`-TimestampServer`）。**隔离内网通常不设**——不设时间戳时，**签名有效期等于证书有效期**（证书到期后签名即失效，需换证书重签）；能连通时间戳服务器时建议设置。
 - 可选 `set NG_SIGN_PUBLISHER=<期望的主题文本>`：验证阶段额外要求签名者 Subject 包含该文本（防止签错证书）。
-- 退出码：`0`=全部有效；`1`=签名或验证失败（逐文件打印原因）；`2`=用法错误（未设置任一证书输入）。
+- 退出码：`0`=全部有效；`1`=签名或验证失败（逐文件打印原因）；`2`=用法错误（未设置或同时设置两种证书输入）。
+- 运行环境需要 Windows PowerShell 5.1 / .NET 4.6.2+（EphemeralKeySet 与 SHA256 参数），Win10/11 构建机默认满足。
+- sign_all.cmd 的目标清单为默认文件名构建；改名部署（自定义 NG_OVERLAY 等名称）需自行扩展签名清单。
 
 ### 19.3 三端兼容结论
 
@@ -608,7 +610,7 @@ sign_all.cmd
 |------|------|
 | Windows XP | **无法校验 SHA-256 Authenticode**（不影响运行，XP 也没有 SmartScreen） |
 | Windows 7 | 需安装 **KB4474419（SHA-2 更新）** 才能校验签名；不装不影响运行，只是看不到"有效" |
-| 银河麒麟 / Linux | Authenticode 不适用；交付包完整性由包内 **SHA256SUMS 清单 + `sha256sum -c`** 校验保障 |
+| 银河麒麟 / Linux | Authenticode 不适用；交付包根目录附带 **SHA256SUMS** 清单（打包时生成，覆盖 release-client 全部文件与 kylin/linux-arm64 产物），在包根目录用 `sha256sum -c SHA256SUMS` 校验 |
 
 ### 19.4 预期管理（诚实说明）
 
