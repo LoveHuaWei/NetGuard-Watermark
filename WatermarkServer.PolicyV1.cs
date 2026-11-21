@@ -1164,7 +1164,7 @@ public sealed class WatchV1Publisher
     // Persisted pre-feature definitions lack adaptive fields the strict projector now
     // requires, while Recover verifies the old state BEFORE its normal Publish catch-up.
     // These private publisher-owned sets are the ONLY non-null exemptions that ever reach
-    // the projector, and there are exactly TWO known legacy shapes - each exempted ONLY
+    // the projector, and there are exactly THREE known legacy shapes - each exempted ONLY
     // for the fields its raw durable GlobalFlat lacks:
     //   1. The OLDER state: GlobalFlat strictly lacks adaptiveScope/adaptivePerf/
     //      adaptiveIntervalMs/serverEndpoint -> exempt all four.
@@ -1172,6 +1172,9 @@ public sealed class WatchV1Publisher
     //      strictly lacks adaptiveIntervalMs/serverEndpoint -> exempt those two ONLY. A blanket
     //      four-field skip would drop scope/perf from the canonical model and could never
     //      verify the previous-version old hash.
+    //   3. The PRE-_ENDPOINT state (server migration feature): GlobalFlat carries
+    //      scope/perf/interval and strictly lacks serverEndpoint only -> exempt that one
+    //      field ONLY. Any wider skip could never verify the bf1dae7-era old hash.
     // Any other missing/unknown/corrupt field rethrows the strict failure (fail closed) -
     // ordinary corruption and half upgrades are never migratable. No default is injected
     // before old-hash verification; the old state file is never rewritten by the recovery.
