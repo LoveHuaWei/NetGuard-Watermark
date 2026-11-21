@@ -1645,6 +1645,12 @@ internal static class SetupWizardTests
         return File.ReadAllText(RepoPath("build_all.bat"), Encoding.GetEncoding(936));
     }
 
+    // templates/install.cmd is ANSI/GBK like build_all.bat.
+    private static string ReadInstallTemplate()
+    {
+        return File.ReadAllText(RepoPath("templates\\install.cmd"), Encoding.GetEncoding(936));
+    }
+
     // 使用手册.md is UTF-8 without BOM.
     private static string ReadManual()
     {
@@ -1707,10 +1713,10 @@ internal static class SetupWizardTests
     private static void Build_SetupCompilePositionAndNumbering()
     {
         string build = ReadBuildScript();
-        int service = build.IndexOf("/out:\"release\\client\\!NG_SERVICE!\"", StringComparison.Ordinal);
+        int service = build.IndexOf("/out:\"release\\client\\bin\\!NG_SERVICE!\"", StringComparison.Ordinal);
         int setup = build.IndexOf("/out:\"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
         int server = build.IndexOf("/out:\"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
-        Check(service >= 0, "build_all.bat must still compile WatermarkService.exe into release\\client");
+        Check(service >= 0, "build_all.bat must still compile WatermarkService.exe into release\\client\\bin");
         Check(setup >= 0, "build_all.bat must compile NetGuardSetup.exe");
         Check(server >= 0, "build_all.bat must still compile WatermarkServer.exe");
         Check(service < setup && setup < server,
@@ -1778,11 +1784,11 @@ internal static class SetupWizardTests
             "the final manifest echo must count 7 SHA256 entries");
         Check(!HasText(build, ", 6 SHA256 entries]"),
             "the stale 6 SHA256 entry count must be gone");
-        int svc = build.IndexOf("call :NG_SHA256 \"release\\client\\!NG_SERVICE!\"", StringComparison.Ordinal);
+        int svc = build.IndexOf("call :NG_SHA256 \"release\\client\\bin\\!NG_SERVICE!\"", StringComparison.Ordinal);
         int setup = build.IndexOf("call :NG_SHA256 \"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
         int server = build.IndexOf("call :NG_SHA256 \"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
         Check(svc >= 0 && setup >= 0 && server >= 0 && svc < setup && setup < server,
-            "the NetGuardSetup.exe hash call must sit after the client service hash and " +
+            "the NetGuardSetup.exe hash call must sit after the client service hash (release\\client\\bin\\) and " +
             "before the server hash");
     }
 
@@ -1816,6 +1822,179 @@ internal static class SetupWizardTests
             "FolderBrowserDialog deadlocks the wizard UI on an MTA thread");
         Check(head.Substring(trimmed.Length).IndexOf('\n') >= 0,
             "[STAThread] must sit on its own line directly above Main, not beside it");
+    }
+
+    // The bin\ layout contract (commit 2): the client runtime files (3
+    // watermark exes + 3 configs + _version.cmd + _names.cmd +
+    // uninstall/diagnose/export_shots) build into release\client\bin\, and
+    // only NetGuardSetup.exe + NetGuardSetup.exe.config + install.cmd stay at
+    // the release\client root beside each other. The INSTALLED destination
+    // layout stays flat - only the source SRCDIR changes.
+    private static void Build_ClientRuntimeFilesLiveInBin()
+    {
+        string build = ReadBuildScript();
+        // bin\ must exist before the first watermark compile (csc /out: does
+        // not create output directories)
+        int mkdirBin = build.IndexOf(
+            "if not exist \"release\\client\\bin\" mkdir \"release\\client\\bin\"", StringComparison.Ordinal);
+        Check(mkdirBin >= 0,
+            "build_all.bat must mkdir release\\client\\bin before the [1/5] compile (csc /out: does not create directories)");
+        int overlayCompile = build.IndexOf("/out:\"release\\client\\bin\\!NG_OVERLAY!\"", StringComparison.Ordinal);
+        int guardCompile = build.IndexOf("/out:\"release\\client\\bin\\!NG_GUARD!\"", StringComparison.Ordinal);
+        int serviceCompile = build.IndexOf("/out:\"release\\client\\bin\\!NG_SERVICE!\"", StringComparison.Ordinal);
+        Check(overlayCompile >= 0 && guardCompile >= 0 && serviceCompile >= 0,
+            "all three watermark exes must compile into release\\client\\bin\\");
+        Check(mkdirBin >= 0 && mkdirBin < overlayCompile,
+            "the release\\client\\bin mkdir must precede the first watermark compile");
+        // the three configs are written beside their exes in bin\
+        Check(HasText(build, "> \"release\\client\\bin\\!NG_OVERLAY!.config\""),
+            "WatermarkOverlay.exe.config must be written into release\\client\\bin\\");
+        Check(HasText(build, "> \"release\\client\\bin\\!NG_GUARD!.config\""),
+            "WatermarkGuard.exe.config must be written into release\\client\\bin\\");
+        Check(HasText(build, "> \"release\\client\\bin\\!NG_SERVICE!.config\""),
+            "WatermarkService.exe.config must be written into release\\client\\bin\\");
+        // NetGuardSetup.exe stays at the release\client root (beside install.cmd)
+        Check(HasText(build, "/out:\"release\\client\\NetGuardSetup.exe\""),
+            "NetGuardSetup.exe must stay at the release\\client root (install.cmd resolves it via %~dp0)");
+        Check(!HasText(build, "/out:\"release\\client\\bin\\NetGuardSetup.exe\""),
+            "NetGuardSetup.exe must NOT move into bin\\ (install.cmd and the wizard expect it at the root)");
+        // _version.cmd / _names.cmd are generated into bin\
+        Check(HasText(build, "> \"release\\client\\bin\\_version.cmd\""),
+            "build_all.bat must generate _version.cmd into release\\client\\bin\\");
+        Check(HasText(build, "> \"release\\client\\bin\\_names.cmd\""),
+            "build_all.bat must generate _names.cmd into release\\client\\bin\\ (custom-name builds)");
+        // the three template scripts are copied into bin\, install.cmd stays at the root
+        Check(HasText(build, "copy /y \"templates\\uninstall.cmd\" \"release\\client\\bin\\uninstall.cmd\""),
+            "uninstall.cmd must be copied into release\\client\\bin\\");
+        Check(HasText(build, "copy /y \"templates\\diagnose.cmd\" \"release\\client\\bin\\diagnose.cmd\""),
+            "diagnose.cmd must be copied into release\\client\\bin\\");
+        Check(HasText(build, "copy /y \"templates\\export_shots.cmd\" \"release\\client\\bin\\export_shots.cmd\""),
+            "export_shots.cmd must be copied into release\\client\\bin\\");
+        Check(HasText(build, "copy /y \"templates\\install.cmd\" \"release\\client\\install.cmd\""),
+            "install.cmd must stay at the release\\client root (beside NetGuardSetup.exe)");
+        // Step 2b cleanup: an incremental rebuild over an old flat tree must
+        // never ship the ten stale root-level runtime files beside bin\
+        Check(HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_OVERLAY!\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_GUARD!\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_SERVICE!\""),
+            "the Step 2b cleanup must delete the old flat root-level watermark exes");
+        Check(HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_OVERLAY!.config\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_GUARD!.config\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\!NG_SERVICE!.config\""),
+            "the Step 2b cleanup must delete the old flat root-level configs");
+        Check(HasText(build, "call :NG_DEL_FILE \"release\\client\\_version.cmd\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\_names.cmd\""),
+            "the Step 2b cleanup must delete the old flat _version.cmd and _names.cmd");
+        Check(HasText(build, "call :NG_DEL_FILE \"release\\client\\uninstall.cmd\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\diagnose.cmd\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\export_shots.cmd\""),
+            "the Step 2b cleanup must delete the old flat uninstall/diagnose/export_shots.cmd");
+        // Step 6 verifies the three exes at their bin\ paths and NetGuardSetup.exe at the root
+        Check(HasText(build, "for %%F in (\"release\\client\\bin\\!NG_OVERLAY!\" " +
+            "\"release\\client\\bin\\!NG_GUARD!\" \"release\\client\\bin\\!NG_SERVICE!\" " +
+            "\"release\\client\\NetGuardSetup.exe\")"),
+            "the Step 6 artifact loop must verify the three watermark exes in bin\\ and NetGuardSetup.exe at the root");
+        // Step 7 hashes and the manifest list the bin\ paths; the hash count stays 7
+        Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_OVERLAY!\"") &&
+            HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_GUARD!\""),
+            "Step 7 must hash the overlay and the guard from release\\client\\bin\\");
+        Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_SERVICE!\""),
+            "Step 7 must hash the service from release\\client\\bin\\");
+        Check(HasText(build, "!NG_SHA_OVL!  release\\client\\bin\\!NG_OVERLAY!"),
+            "the VERSION.txt manifest must list the overlay hash at its bin\\ path");
+        Check(HasText(build, "!NG_SHA_GRD!  release\\client\\bin\\!NG_GUARD!"),
+            "the VERSION.txt manifest must list the guard hash at its bin\\ path");
+        Check(HasText(build, "!NG_SHA_SVC!  release\\client\\bin\\!NG_SERVICE!"),
+            "the VERSION.txt manifest must list the service hash at its bin\\ path");
+        Check(HasText(build, "!NG_SHA_SETUP!  release\\client\\NetGuardSetup.exe"),
+            "the VERSION.txt manifest line for NetGuardSetup.exe stays at the release\\client root");
+    }
+
+    // install.cmd stays at the release\client root beside NetGuardSetup.exe but
+    // sources the runtime files from bin\ (the six pinned line edits).
+    private static void Install_SourcesRuntimeFilesFromBin()
+    {
+        string install = ReadInstallTemplate();
+        Check(HasText(install, "if exist \"%~dp0bin\\_version.cmd\" call \"%~dp0bin\\_version.cmd\""),
+            "install.cmd must read _version.cmd from bin\\");
+        Check(HasText(install, "if exist \"%~dp0bin\\_names.cmd\" (") &&
+            HasText(install, "findstr /b /c:\"set\" \"%~dp0bin\\_names.cmd\" >nul 2>&1") &&
+            HasText(install, "if not errorlevel 1 call \"%~dp0bin\\_names.cmd\""),
+            "install.cmd must find, sanity-check and call _names.cmd from bin\\");
+        Check(!HasText(install, "%~dp0_version.cmd") && !HasText(install, "%~dp0_names.cmd"),
+            "install.cmd must no longer reference the flat root-level _version.cmd/_names.cmd");
+        Check(HasText(install, "set \"SRCDIR=%~dp0bin\\\""),
+            "both the admin-mode and user-mode copy sources must point at bin\\");
+        Check(!HasText(install, "set \"SRCDIR=%~dp0\""),
+            "no SRCDIR may remain at the delivery root (the runtime files live in bin\\)");
+        Check(HasText(install, "\"%~dp0NetGuardSetup.exe\" --validate-dest"),
+            "install.cmd must still resolve the NetGuardSetup.exe validator at its own root");
+    }
+
+    // README documents the root + bin\ client layout.
+    private static void Readme_DocumentsBinLayout()
+    {
+        string readme = ReadReadme();
+        // quick-start build output list names the bin\ paths
+        Check(HasText(readme, "release/client/bin/WatermarkOverlay.exe") &&
+            HasText(readme, "release/client/bin/WatermarkGuard.exe") &&
+            HasText(readme, "release/client/bin/WatermarkService.exe"),
+            "README quick start must list the three resident exes at release/client/bin/");
+        Check(HasText(readme, "release/client/bin/_version.cmd"),
+            "README quick start must list _version.cmd under bin\\");
+        // the pipeline diagram shows the split
+        Check(HasText(readme, "release/client/bin/*.exe"),
+            "the README pipeline diagram must show the exes landing in release/client/bin/");
+        // client inventory keeps the pinned count but documents the split
+        string clientInventory = DocumentSection(readme,
+            "### 客户端 (release/client/)", "### 服务端 (release/server/)");
+        Check(HasText(clientInventory, "4 个 exe + 4 个 config"),
+            "README client inventory must still state 4 exe + 4 config");
+        Check(HasText(clientInventory, "根目录（`release/client/`）") &&
+            HasText(clientInventory, "运行时目录（`release/client/bin/`）"),
+            "README client inventory must split into a root group and a bin\\ runtime group");
+        // silent uninstall runs from the delivery bin\ subfolder
+        Check(HasText(readme, "bin\\uninstall.cmd /silent /key:"),
+            "README silent uninstall must run bin\\uninstall.cmd from the delivery folder");
+        // the delivery description still ships the whole folder, now with bin\
+        string delivery = DocumentSection(readme,
+            "## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询", "## 十七、v2.29：");
+        Check(HasText(delivery, "4 个 exe + 4 个 config"),
+            "README delivery description must keep the 4 exe + 4 config count");
+        Check(HasText(delivery, "bin\\"),
+            "README delivery description must tell operators the folder now contains a bin\\ subfolder");
+    }
+
+    // 使用手册 documents the root + bin\ client layout.
+    private static void Manual_DocumentsBinLayout()
+    {
+        string manual = ReadManual();
+        // overview keeps the pinned phrase and notes the bin\ location
+        string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
+        Check(HasText(overview, "3 个常驻 exe + `NetGuardSetup.exe` 安装向导"),
+            "the manual overview must keep the resident-exe + setup-wizard phrase");
+        Check(HasText(overview, "bin\\"),
+            "the manual overview must note the resident exes ship under bin\\");
+        // section 十 documents the root + bin\ split
+        string clientFiles = DocumentSection(manual, "## 十、文件清单", "## 十一、");
+        Check(HasText(clientFiles, "### 客户端 `release/client/`"),
+            "the manual client inventory heading must stay");
+        Check(HasText(clientFiles, "`bin\\` 子目录 10 个文件"),
+            "the manual client inventory must count the bin\\ runtime files");
+        Check(HasText(clientFiles, "把 `_names.cmd` 一并生成到 `bin\\`"),
+            "the manual custom-name note must state _names.cmd lands in bin\\");
+        // uninstall runs from the delivery bin\ folder, not the install directory
+        string uninstall = DocumentSection(manual, "### 8.2 卸载", "### 8.3 诊断");
+        Check(HasText(uninstall, "bin\\uninstall.cmd /silent /key:"),
+            "the manual silent uninstall must run bin\\uninstall.cmd");
+        Check(HasText(uninstall, "不会复制进安装目录") || HasText(uninstall, "交付包"),
+            "the manual must say uninstall.cmd runs from the delivery package, not the install directory");
+        // the delivery section keeps the whole-folder rule with bin\
+        string delivery = DocumentSection(manual, "## 十六、可视化安装器与单文件安装包历史", "## 十七、");
+        Check(HasText(delivery, "双击 `NetGuardSetup.exe`"),
+            "the manual delivery section must keep the double-click NetGuardSetup.exe recommendation");
+        Check(HasText(delivery, "bin\\"),
+            "the manual delivery section must document the bin\\ subfolder in the whole-folder delivery");
     }
 
     private static void Manual_DocumentsCurrentVersion()
@@ -2122,6 +2301,10 @@ internal static class SetupWizardTests
             "Build_SetupManifestHashesVisualSetup",
             "Build_ArtifactCommentCountsFourClientExes",
             "Startup_WizardMainIsStaThread",
+            "Build_ClientRuntimeFilesLiveInBin",
+            "Install_SourcesRuntimeFilesFromBin",
+            "Readme_DocumentsBinLayout",
+            "Manual_DocumentsBinLayout",
             "Manual_DocumentsCurrentVersion",
             "Manual_OverviewCountsResidentExesAndSetupWizard",
             "Manual_InstallLocationScopesCommandLineDefault",
@@ -2211,6 +2394,10 @@ internal static class SetupWizardTests
             new Action(Build_SetupManifestHashesVisualSetup),
             new Action(Build_ArtifactCommentCountsFourClientExes),
             new Action(Startup_WizardMainIsStaThread),
+            new Action(Build_ClientRuntimeFilesLiveInBin),
+            new Action(Install_SourcesRuntimeFilesFromBin),
+            new Action(Readme_DocumentsBinLayout),
+            new Action(Manual_DocumentsBinLayout),
             new Action(Manual_DocumentsCurrentVersion),
             new Action(Manual_OverviewCountsResidentExesAndSetupWizard),
             new Action(Manual_InstallLocationScopesCommandLineDefault),

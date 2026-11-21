@@ -262,6 +262,7 @@ echo      - [OK] Baked into exes: ConfigBaked.cs generated for compilation.
 
 :: ── 2. 产物目录 ──
 if not exist "release\client" mkdir "release\client"
+if not exist "release\client\bin" mkdir "release\client\bin"
 if not exist "release\server" mkdir "release\server"
 if not exist "templates\install.cmd" (
     color 0C
@@ -293,6 +294,7 @@ echo      release\server\server_shots*        [files and directories]
 echo      release\server\evidence\            [whole directory]
 echo      release\server\logs\                [whole directory]
 echo      release\VERSION.txt                 [stale manifest]
+echo      release\client\ flat runtime files [pre-bin\ layout only]
 echo   KEEP: admins.json, index.html, login.html, start_server.cmd/.sh, netguard-server.service, watermark_config.json
 call :NG_DEL_FILE "release\server\watermark_clients.json"
 call :NG_DEL_FILE "release\server\watermark_auth.jsonl"
@@ -302,6 +304,19 @@ call :NG_DEL_GLOB "release\server\server_shots*"
 call :NG_DEL_DIR  "release\server\evidence"
 call :NG_DEL_DIR  "release\server\logs"
 call :NG_DEL_FILE "release\VERSION.txt"
+:: v3.3.x bin\ layout: delete the OLD flat root-level runtime files so an
+:: incremental rebuild never ships flat+bin duplicates (they live in bin\ now).
+call :NG_DEL_FILE "release\client\!NG_OVERLAY!"
+call :NG_DEL_FILE "release\client\!NG_GUARD!"
+call :NG_DEL_FILE "release\client\!NG_SERVICE!"
+call :NG_DEL_FILE "release\client\!NG_OVERLAY!.config"
+call :NG_DEL_FILE "release\client\!NG_GUARD!.config"
+call :NG_DEL_FILE "release\client\!NG_SERVICE!.config"
+call :NG_DEL_FILE "release\client\_version.cmd"
+call :NG_DEL_FILE "release\client\_names.cmd"
+call :NG_DEL_FILE "release\client\uninstall.cmd"
+call :NG_DEL_FILE "release\client\diagnose.cmd"
+call :NG_DEL_FILE "release\client\export_shots.cmd"
 if "!NG_ADMINS_BEFORE!"=="1" if not exist "release\server\admins.json" (
     color 0C
     echo ======================================================================
@@ -319,7 +334,7 @@ echo.
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
 echo [*] [1/5] Compiling WatermarkOverlay.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\bin\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkOverlay.exe compilation failed!
@@ -329,20 +344,20 @@ if !errorlevel! neq 0 (
 )
 :: .config 双保险: CLR 优先 2.0(3.5) 缺失时回退 4.0 [Win10 未启用 3.5 也能跑];
 :: legacyUnhandledExceptionPolicy 兜底任何漏网异常, 进程不再弹系统错误框
-> "release\client\!NG_OVERLAY!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\!NG_OVERLAY!.config" echo ^<configuration^>
->> "release\client\!NG_OVERLAY!.config" echo   ^<startup^>
->> "release\client\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\!NG_OVERLAY!.config" echo   ^</startup^>
->> "release\client\!NG_OVERLAY!.config" echo   ^<runtime^>
->> "release\client\!NG_OVERLAY!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\!NG_OVERLAY!.config" echo   ^</runtime^>
->> "release\client\!NG_OVERLAY!.config" echo ^</configuration^>
-echo      - [OK] release\client\WatermarkOverlay.exe
+> "release\client\bin\!NG_OVERLAY!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo ^<configuration^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo   ^<startup^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo   ^</startup^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo   ^<runtime^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo   ^</runtime^>
+>> "release\client\bin\!NG_OVERLAY!.config" echo ^</configuration^>
+echo      - [OK] release\client\bin\WatermarkOverlay.exe
 
 echo [*] [2/5] Compiling WatermarkGuard.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\!NG_GUARD!" WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\bin\!NG_GUARD!" WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkGuard.exe compilation failed!
@@ -350,20 +365,20 @@ if !errorlevel! neq 0 (
     pause
     exit /b 1
 )
-> "release\client\!NG_GUARD!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\!NG_GUARD!.config" echo ^<configuration^>
->> "release\client\!NG_GUARD!.config" echo   ^<startup^>
->> "release\client\!NG_GUARD!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\!NG_GUARD!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\!NG_GUARD!.config" echo   ^</startup^>
->> "release\client\!NG_GUARD!.config" echo   ^<runtime^>
->> "release\client\!NG_GUARD!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\!NG_GUARD!.config" echo   ^</runtime^>
->> "release\client\!NG_GUARD!.config" echo ^</configuration^>
-echo      - [OK] release\client\WatermarkGuard.exe
+> "release\client\bin\!NG_GUARD!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>> "release\client\bin\!NG_GUARD!.config" echo ^<configuration^>
+>> "release\client\bin\!NG_GUARD!.config" echo   ^<startup^>
+>> "release\client\bin\!NG_GUARD!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
+>> "release\client\bin\!NG_GUARD!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
+>> "release\client\bin\!NG_GUARD!.config" echo   ^</startup^>
+>> "release\client\bin\!NG_GUARD!.config" echo   ^<runtime^>
+>> "release\client\bin\!NG_GUARD!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
+>> "release\client\bin\!NG_GUARD!.config" echo   ^</runtime^>
+>> "release\client\bin\!NG_GUARD!.config" echo ^</configuration^>
+echo      - [OK] release\client\bin\WatermarkGuard.exe
 
 echo [*] [3/5] Compiling WatermarkService.exe...
-"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\bin\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkService.exe compilation failed!
@@ -371,17 +386,17 @@ if !errorlevel! neq 0 (
     pause
     exit /b 1
 )
-> "release\client\!NG_SERVICE!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\!NG_SERVICE!.config" echo ^<configuration^>
->> "release\client\!NG_SERVICE!.config" echo   ^<startup^>
->> "release\client\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\!NG_SERVICE!.config" echo   ^</startup^>
->> "release\client\!NG_SERVICE!.config" echo   ^<runtime^>
->> "release\client\!NG_SERVICE!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\!NG_SERVICE!.config" echo   ^</runtime^>
->> "release\client\!NG_SERVICE!.config" echo ^</configuration^>
-echo      - [OK] release\client\WatermarkService.exe
+> "release\client\bin\!NG_SERVICE!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>> "release\client\bin\!NG_SERVICE!.config" echo ^<configuration^>
+>> "release\client\bin\!NG_SERVICE!.config" echo   ^<startup^>
+>> "release\client\bin\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
+>> "release\client\bin\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
+>> "release\client\bin\!NG_SERVICE!.config" echo   ^</startup^>
+>> "release\client\bin\!NG_SERVICE!.config" echo   ^<runtime^>
+>> "release\client\bin\!NG_SERVICE!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
+>> "release\client\bin\!NG_SERVICE!.config" echo   ^</runtime^>
+>> "release\client\bin\!NG_SERVICE!.config" echo ^</configuration^>
+echo      - [OK] release\client\bin\WatermarkService.exe
 
 echo [*] [4/5] Compiling NetGuardSetup.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu /main:NetGuard.Setup.NetGuardSetup /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"release\client\NetGuardSetup.exe" SetupWizard.cs
@@ -467,19 +482,19 @@ if exist "console\login.html" (
 )
 
 :: ── 5. 部署 XP/Win7 兼容客户端脚本 [v2.17 起模板化于 templates\, 不再 echo 逐行生成] ──
-copy /y "templates\install.cmd"      "release\client\install.cmd"      >nul
-copy /y "templates\uninstall.cmd"    "release\client\uninstall.cmd"    >nul
-copy /y "templates\diagnose.cmd"     "release\client\diagnose.cmd"     >nul
-copy /y "templates\export_shots.cmd" "release\client\export_shots.cmd" >nul
+copy /y "templates\install.cmd" "release\client\install.cmd" >nul
+copy /y "templates\uninstall.cmd" "release\client\bin\uninstall.cmd" >nul
+copy /y "templates\diagnose.cmd" "release\client\bin\diagnose.cmd" >nul
+copy /y "templates\export_shots.cmd" "release\client\bin\export_shots.cmd" >nul
 
 :: v3.0.2: _version.cmd -- install.cmd reads NG_VERSION from here so the
 :: registry Version / ARP DisplayVersion always match version.txt.
 :: v3.0.3: also ship NG_UNINSTALL_HASH so uninstall.cmd can verify the
 :: password LOCALLY when Guard.exe is unrunnable (missing CLR etc).
-> "release\client\_version.cmd" echo @echo off
->> "release\client\_version.cmd" echo set "NG_VERSION=!NG_VERSION!"
->> "release\client\_version.cmd" echo set "NG_UNINSTALL_HASH=!BAKE_HASH!"
-echo      - [OK] release\client\_version.cmd (NG_VERSION=!NG_VERSION! + uninstall hash)
+> "release\client\bin\_version.cmd" echo @echo off
+>> "release\client\bin\_version.cmd" echo set "NG_VERSION=!NG_VERSION!"
+>> "release\client\bin\_version.cmd" echo set "NG_UNINSTALL_HASH=!BAKE_HASH!"
+echo      - [OK] release\client\bin\_version.cmd (NG_VERSION=!NG_VERSION! + uninstall hash)
 
 :: v3.0: default names -> skip _names.cmd generation (scripts fall back to built-ins;
 ::         fewer files shipped to end users). Only generated when names were changed.
@@ -487,20 +502,20 @@ if /i "!NG_OVERLAY!"=="WatermarkOverlay.exe" if /i "!NG_GUARD!"=="WatermarkGuard
 :: v3.0: _names.cmd -- deploy scripts read exe/service names from here.
 :: Generated from the same vars that named the compiled exes, so scripts and
 :: binaries can never disagree (critical for the 3-way watchdog).
-> "release\client\_names.cmd" echo @echo off
->> "release\client\_names.cmd" echo REM AUTO-GENERATED by build_all.bat - do not edit.
->> "release\client\_names.cmd" echo set "NG_OVERLAY=!NG_OVERLAY!"
->> "release\client\_names.cmd" echo set "NG_GUARD=!NG_GUARD!"
->> "release\client\_names.cmd" echo set "NG_SERVICE=!NG_SERVICE!"
->> "release\client\_names.cmd" echo set "NG_SVCNAME=!NG_SVCNAME!"
->> "release\client\_names.cmd" echo set "NG_RUNDISPLAY=!NG_SVCNAME!"
-echo      - [OK] release\client\_names.cmd (overlay=!NG_OVERLAY! guard=!NG_GUARD! svc=!NG_SVCNAME!)
+> "release\client\bin\_names.cmd" echo @echo off
+>> "release\client\bin\_names.cmd" echo REM AUTO-GENERATED by build_all.bat - do not edit.
+>> "release\client\bin\_names.cmd" echo set "NG_OVERLAY=!NG_OVERLAY!"
+>> "release\client\bin\_names.cmd" echo set "NG_GUARD=!NG_GUARD!"
+>> "release\client\bin\_names.cmd" echo set "NG_SERVICE=!NG_SERVICE!"
+>> "release\client\bin\_names.cmd" echo set "NG_SVCNAME=!NG_SVCNAME!"
+>> "release\client\bin\_names.cmd" echo set "NG_RUNDISPLAY=!NG_SVCNAME!"
+echo      - [OK] release\client\bin\_names.cmd (overlay=!NG_OVERLAY! guard=!NG_GUARD! svc=!NG_SVCNAME!)
 
 :AFTER_NAMES
 copy /y "templates\start_server.cmd" "release\server\start_server.cmd" >nul
 copy /y "templates\start_server.sh" "release\server\start_server.sh" >nul
 copy /y "templates\netguard-server.service" "release\server\netguard-server.service" >nul
-echo      - [OK] release\client\install.cmd / uninstall.cmd / diagnose.cmd / export_shots.cmd (XP/Win7 compatible)
+echo      - [OK] release\client\install.cmd + release\client\bin\uninstall.cmd / diagnose.cmd / export_shots.cmd (XP/Win7 compatible)
 echo      - [OK] release\server\start_server.cmd
 echo      - [OK] release\server\start_server.sh / netguard-server.service (Ubuntu 22.04)
 echo.
@@ -514,7 +529,7 @@ echo ======================================================================
 echo  [Step 6] Verify compiled artifacts
 echo ======================================================================
 set "NG_VFAIL=0"
-for %%F in ("release\client\!NG_OVERLAY!" "release\client\!NG_GUARD!" "release\client\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
+for %%F in ("release\client\bin\!NG_OVERLAY!" "release\client\bin\!NG_GUARD!" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
     set "NG_SZ=%%~zF"
     if "!NG_SZ!"=="" set "NG_SZ=0"
     if !NG_SZ! LEQ 4096 (
@@ -568,11 +583,11 @@ if not defined NG_BUILD_UTC (
     set "NG_BUILD_UTC=%DATE% %TIME%"
     set "NG_UTC_NOTE=   [WARN: PowerShell missing, local time, NOT verified UTC]"
 )
-call :NG_SHA256 "release\client\!NG_OVERLAY!"
+call :NG_SHA256 "release\client\bin\!NG_OVERLAY!"
 set "NG_SHA_OVL=!NG_HASH!"
-call :NG_SHA256 "release\client\!NG_GUARD!"
+call :NG_SHA256 "release\client\bin\!NG_GUARD!"
 set "NG_SHA_GRD=!NG_HASH!"
-call :NG_SHA256 "release\client\!NG_SERVICE!"
+call :NG_SHA256 "release\client\bin\!NG_SERVICE!"
 set "NG_SHA_SVC=!NG_HASH!"
 call :NG_SHA256 "release\client\NetGuardSetup.exe"
 set "NG_SHA_SETUP=!NG_HASH!"
@@ -611,9 +626,9 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo Compiler: .NET !NG_CLR! csc
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo SHA256 [verify: certutil -hashfile ^<file^> SHA256]:
->> "release\VERSION.txt" echo !NG_SHA_OVL!  release\client\!NG_OVERLAY!
->> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\!NG_GUARD!
->> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\!NG_SERVICE!
+>> "release\VERSION.txt" echo !NG_SHA_OVL!  release\client\bin\!NG_OVERLAY!
+>> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\bin\!NG_GUARD!
+>> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\bin\!NG_SERVICE!
 >> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
 >> "release\VERSION.txt" echo !NG_SHA_LINUX_SH!  release\server\start_server.sh
@@ -635,7 +650,7 @@ echo [OK] All components compiled successfully!
 echo.
 echo WHAT TO DO NEXT:
 echo   1. Give employees the WHOLE release\client folder:
-echo        install.cmd + uninstall.cmd + diagnose.cmd + export_shots.cmd + NetGuardSetup.exe + 3 exe + 4 config
+echo        install.cmd + NetGuardSetup.exe at the folder root + bin\ with uninstall.cmd + diagnose.cmd + export_shots.cmd + _version.cmd + 3 exe + 3 config
 echo      They double-click NetGuardSetup.exe (visual setup) or install.cmd, click "Yes" once, done.
 echo   2. Start policy server : Run as Admin release\server\start_server.cmd
 echo      Ubuntu 22.04 : use release\server\start_server.sh and netguard-server.service

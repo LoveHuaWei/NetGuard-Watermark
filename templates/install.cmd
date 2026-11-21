@@ -188,13 +188,13 @@ set "NG_SERVICE=WatermarkService.exe"
 set "NG_SVCNAME=NetGuardWatermarkService"
 :: v3.0.2: 版本号来源 _version.cmd (构建期生成, 与 version.txt 同源); 缺失回退默认
 set "NG_VERSION=3.0"
-if exist "%~dp0_version.cmd" call "%~dp0_version.cmd"
+if exist "%~dp0bin\_version.cmd" call "%~dp0bin\_version.cmd"
 :: v2.29.4: _names.cmd content sanity check before call - a corrupted or
 :: garbage _names.cmd (bad build / partial copy) used to execute random lines
 :: and pop up errors on some machines only. Only call it when it looks valid.
-if exist "%~dp0_names.cmd" (
-    findstr /b /c:"set" "%~dp0_names.cmd" >nul 2>&1
-    if not errorlevel 1 call "%~dp0_names.cmd"
+if exist "%~dp0bin\_names.cmd" (
+    findstr /b /c:"set" "%~dp0bin\_names.cmd" >nul 2>&1
+    if not errorlevel 1 call "%~dp0bin\_names.cmd"
 )
 
 :: -- 网络共享推送: cd /d 对 UNC 会失败, pushd 会自动映射盘符 --
@@ -451,7 +451,7 @@ taskkill /f /im Water.exe >nul 2>&1
 taskkill /f /im Watermark.exe >nul 2>&1
 taskkill /f /im Guard.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
-set "SRCDIR=%~dp0"
+set "SRCDIR=%~dp0bin\"
 set "COPY_FAIL=0"
 :: v3.0: 记住升级前的安装路径/版本 —— 新安装目录可能在 D:, 回滚必须回到旧 C: 安装。
 set "PREV_INSTALL="
@@ -753,7 +753,7 @@ ping -n 3 127.0.0.1 >nul
 
 echo [2/5] 部署程序文件到用户目录 ...
 echo       目录: %DEST%
-set "SRCDIR=%~dp0"
+set "SRCDIR=%~dp0bin\"
 set "COPY_FAIL=0"
 for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!") do (
     copy /y "!SRCDIR!%%~F" "!DEST!\" >nul 2>&1

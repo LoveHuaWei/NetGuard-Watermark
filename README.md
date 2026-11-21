@@ -16,11 +16,12 @@
 1. 在源码根目录（`build_all.bat` 所在目录）操作。
 2. **双击运行 `build_all.bat`**。
 3. 批处理会自动调用系统内置 .NET 3.5 编译器，编译 4 个组件，并在 `release` 目录下生成：
-   - `release/client/WatermarkOverlay.exe`（全屏防截屏水印核心）
-   - `release/client/WatermarkGuard.exe`（轻量防杀守护进程）
-   - `release/client/WatermarkService.exe`（SYSTEM 服务，开机自启 + 巡检拉活）
+   - `release/client/NetGuardSetup.exe`（可视化安装向导，位于 client 根目录）
+   - `release/client/bin/WatermarkOverlay.exe`（全屏防截屏水印核心）
+   - `release/client/bin/WatermarkGuard.exe`（轻量防杀守护进程）
+   - `release/client/bin/WatermarkService.exe`（SYSTEM 服务，开机自启 + 巡检拉活）
    - `release/server/WatermarkServer.exe`（独立内网服务端）
-   - `release/client/_version.cmd`（构建期生成的版本号与卸载密码哈希，install/uninstall 脚本读取）
+   - `release/client/bin/_version.cmd`（构建期生成的版本号与卸载密码哈希，install/uninstall 脚本读取）
 4. 服务器地址与卸载密码在编译时烘焙进 exe，无需任何配置文件。
 
 > **可选：改名部署降低可识别性**。运行 `build_all.bat` 前先设置环境变量即可，三个组件与部署脚本的名称都由它统一决定，不会出现互相找不到的情况：
@@ -122,9 +123,9 @@ install.cmd /silent
 - **已有管理员安装机器上的未提权 `/dest`（v3.3.1）**：交互运行会先请求一次 UAC 并在提升后重新校验目的地；提升后仍为 `12` 则中止，绝不回退默认目录；静默未提权仍返回 `10`；`/user` 模式遇已有管理员安装返回 `0`（既有 ALREADY_ADMIN 行为，不叠加用户模式）。
 - **后台检测规则（SCCM 用）**：注册表 `HKLM\SOFTWARE\NetGuard` 下 `Installed=1`、`Version`、`InstallPath`、`ServiceName`。
 
-**静默卸载**（后台批量移除，需提供卸载密码）：
+**静默卸载**（后台批量移除，需提供卸载密码；`uninstall.cmd` 位于交付包 `bin\` 子目录，从交付文件夹运行）：
 ```
-uninstall.cmd /silent /key:<卸载密码>
+bin\uninstall.cmd /silent /key:<卸载密码>
 ```
 退出码：`0`=成功 `10`=非管理员 `11`=未找到客户端 `12`=密码错误或未提供。
 
@@ -285,12 +286,13 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 **一句话理解流水线**：
 
 ```
-   *.cs + ConfigBaked.cs ──build_all.bat ──►  release/client/*.exe
-                                    （编译）
-   templates/*.cmd ─────────────────────────►  release/client/*.cmd
+   *.cs + ConfigBaked.cs ──build_all.bat ──►  release/client/NetGuardSetup.exe（根目录）
+                                    （编译）  release/client/bin/*.exe（3 个常驻 exe + 3 config）
+   templates/install.cmd ─────────────────►  release/client/install.cmd（根目录）
+   templates/uninstall/diagnose/export_shots.cmd ──►  release/client/bin/*.cmd
    console/index.html ──────────────────────►  release/server/index.html
 
-   员工只拿 release/client；服务器只放 release/server。
+   员工只拿 release/client（含 bin\ 子目录，整个文件夹原样分发）；服务器只放 release/server。
 ```
 
 > `templates/` 与 `release/*.cmd` 内容一致（前者是"源"，后者是"复制品"）。**改脚本请改 `templates/` 再重新构建**，否则下次构建会用模板把你直接改在 `release/` 的修改覆盖掉。
@@ -354,7 +356,18 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ## 十、文件清单
 
 ### 客户端 (release/client/)
-客户端交付包含 **4 个 exe + 4 个 config**，以及下表脚本与版本文件：
+客户端交付包含 **4 个 exe + 4 个 config**，以及下表脚本与版本文件；根目录只放安装入口，三个常驻 exe 与运维脚本都在 `bin\` 子目录（整个文件夹照原样分发，`bin\` 必须随包）：
+
+**根目录（`release/client/`）**——安装入口：
+
+| 文件 | 说明 |
+|------|------|
+| NetGuardSetup.exe | 可视化安装向导；同时作为 install.cmd /dest 的共享目录校验器 |
+| NetGuardSetup.exe.config | 运行时配置（.NET 2.0/4.0 双声明） |
+| install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动）；运行时文件从 `bin\` 子目录取 |
+
+**运行时目录（`release/client/bin/`）**——三个常驻 exe、config 与运维脚本：
+
 | 文件 | 说明 |
 |------|------|
 | WatermarkOverlay.exe | 全屏透明水印窗口 |
@@ -363,13 +376,12 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 | WatermarkGuard.exe.config | 运行时配置 |
 | WatermarkService.exe | SYSTEM 服务（开机自启 + 巡检拉活） |
 | WatermarkService.exe.config | 运行时配置 |
-| NetGuardSetup.exe | 可视化安装向导；同时作为 install.cmd /dest 的共享目录校验器 |
-| NetGuardSetup.exe.config | 运行时配置（.NET 2.0/4.0 双声明） |
 | _version.cmd | 构建期生成的版本号（NG_VERSION）与卸载密码哈希（NG_UNINSTALL_HASH），install/uninstall 运行时读取 |
-| install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动） |
 | uninstall.cmd | 管理员卸载（需输入卸载密码） |
 | diagnose.cmd | 一键诊断（服务状态/进程/策略/日志/存证目录统计） |
 | export_shots.cmd | 一键取证导出（机器保管库/用户暂存存证解密为 PNG，仅显式运行时产生明文） |
+
+改名部署时 `build_all.bat` 生成的 `_names.cmd` 同样位于 `bin\` 子目录。
 
 ### 服务端 (release/server/)
 随盘分发文件：
@@ -464,7 +476,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **分发方式（v3.3 现行）**：直接分发 `release/client/` 文件夹（4 个 exe + 4 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本，其中含可视化安装器 `NetGuardSetup.exe`）。v3.0 移除的是 v2.28 旧单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`），该单文件打包方式不再恢复；v3.3 恢复的是 `NetGuardSetup.exe` 可视化安装向导，交付仍是整文件夹分发，不回到单文件。
+- **分发方式（v3.3 现行）**：直接分发 `release/client/` 文件夹（4 个 exe + 4 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本，其中含可视化安装器 `NetGuardSetup.exe`；根目录只保留 `NetGuardSetup.exe` 与 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。v3.0 移除的是 v2.28 旧单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`），该单文件打包方式不再恢复；v3.3 恢复的是 `NetGuardSetup.exe` 可视化安装向导，交付仍是整文件夹分发，不回到单文件。
   - 交互安装（v3.3 推荐）：把整个文件夹拷到终端后，员工**双击 `NetGuardSetup.exe`**，在向导里选择安装模式与安装目录，确认一次 UAC 提权即完成。
   - 脚本安装：仍是**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
   - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
