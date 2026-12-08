@@ -62,3 +62,23 @@ Additional script audit: the installer already uses `cacls` on XP and `icacls` o
 - No GUI, real install, XP or Win7 machine was run. In-place install and compatibility results are source/byte contracts and deterministic test evidence, not field acceptance on those OS versions.
 - XP cannot provide WDA black-screen capture; it degrades honestly to `wdaEffective=false` while watermarking, sampling and audit continue. No Linux/WDA equivalence is claimed.
 - The standard package documentation excludes the wizard, but no release zip was rebuilt or modified in this task.
+
+## Fix round: exit grace, renamed packages and UNC rejection
+
+### RED -> GREEN
+
+- `Diagnostics_StartupWatchdogWaitsForFirstPresentAndForceArms`: RED missing `ShouldExitUiWatchdogStall` -> GREEN. The new exit decision applies the same 3-second arm-age grace as logging, including the final pre-exit recheck. The concrete 4.2-second first ULW success case no longer exits immediately; a real stall after the grace still permits `Environment.Exit(7)`. Source pins bind `StartUiWatchdog` to the helper and pin the first-`ulwOk` arming site.
+- `Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator`: RED `the in-place path does not probe custom-renamed executables AFTER loading _names.cmd` -> GREEN. Probes now run after `bin\_names.cmd` and use `!NG_OVERLAY!`, `!NG_GUARD!`, `!NG_SERVICE!`; literal standard-name probes are gone. UNC in-place exits 11 with a clear local-copy message, while explicit `/dest` remains on the validator path. The trailing-backslash trim is also pinned correctly in bytes.
+- `Docs_InPlaceDeliveryExcludesWizardAndKeepsOptionalDest`: RED `README must reject UNC in-place and require copying the package locally first` -> GREEN. README/manual now reject UNC in-place and preserve explicit `/dest` to a LOCAL directory.
+- `templates/install.cmd` remains GBK/CRLF with zero bare LF; all previous install contracts remain green.
+
+### Final fix-round suites
+
+- `tests\run_setup_tests.cmd`: **SETUP_WIZARD_TESTS=105 FAILURES=0**, `LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0`.
+- `tests\run_watch_v1_guard_tests.cmd`: **WATCH_V1_GUARD_TESTS=64 FAILURES=0**.
+- `tests\run_watch_v1_client_tests.cmd`: **WATCH_V1_CLIENT_TESTS=64 FAILURES=0**.
+- `tests\run_watermark_rendering_tests.cmd`: **RENDERING_TESTS=74 FAILURES=0**.
+- `node tests\ConsolePolicyPreviewTests.js`: **CONSOLE_TESTS=69 FAILURES=0**.
+- Full server suite: **EVIDENCE_TESTS=108 FAILURES=0**.
+
+No GUI or real UNC/custom-renamed installation was run; these are source/byte contracts and deterministic tests. No release artifacts were modified.

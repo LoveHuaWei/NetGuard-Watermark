@@ -2301,6 +2301,21 @@ internal static class WatermarkRenderingTests
         Assert(rateLog.Messages.Count == 2, "identical failure did not become eligible after 300 seconds");
     }
 
+    private static string ProductSourcePath(string relativeName)
+    {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        for (int i = 0; i < 8; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "WatermarkServer.cs")) &&
+                File.Exists(Path.Combine(dir, "WatermarkOverlay.cs")))
+                return Path.Combine(dir, relativeName);
+            DirectoryInfo parent = Directory.GetParent(dir);
+            if (parent == null) break;
+            dir = parent.FullName;
+        }
+        throw new Exception("repository root not found");
+    }
+
     private static bool UiDecision(string name, params object[] args)
     {
         MethodInfo method = typeof(WatermarkForm).GetMethod(name,
@@ -2325,12 +2340,34 @@ internal static class WatermarkRenderingTests
             "the first successful ULW present did not arm the watchdog");
         Assert(UiDecision("ShouldLogUiWatchdogStall",afterGrace, firstPresent, heartbeat),
             "a post-startup stall after first present did not emit the watchdog diagnostic");
+        Assert(UiDecision("ShouldExitUiWatchdogStall",afterGrace, firstPresent, heartbeat),
+            "a real post-startup stall after the arm grace did not permit the watchdog exit");
+
+        long slowFirstPresent = startup + 4200L * TimeSpan.TicksPerMillisecond;
+        long justAfterPresent = slowFirstPresent + 250L * TimeSpan.TicksPerMillisecond;
+        Assert(!UiDecision("ShouldExitUiWatchdogStall",justAfterPresent, slowFirstPresent, heartbeat),
+            "a successful first ULW older than 4.2s caused an immediate exit inside the arm grace");
+        Assert(!UiDecision("ShouldLogUiWatchdogStall",justAfterPresent, slowFirstPresent, heartbeat),
+            "a successful first ULW inside the arm grace emitted a stall log");
 
         long forceAt = startup + 30L * TimeSpan.TicksPerSecond;
         Assert(UiDecision("ShouldArmUiWatchdog",forceAt, startup, 0L),
             "the absolute 30-second startup force-arm cap did not fire");
         Assert(UiDecision("ShouldLogUiWatchdogStall",forceAt + 4L * TimeSpan.TicksPerSecond,
             forceAt, heartbeat), "a real startup hang after the force-arm cap did not emit");
+        Assert(UiDecision("ShouldExitUiWatchdogStall",forceAt + 5L * TimeSpan.TicksPerSecond,
+            forceAt, heartbeat), "a real startup hang after the force-arm cap did not permit exit");
+
+        string source = File.ReadAllText(ProductSourcePath("WatermarkOverlay.cs"), Encoding.UTF8);
+        string loop = source.Substring(source.IndexOf("private void StartUiWatchdog()", StringComparison.Ordinal));
+        loop = loop.Substring(0, loop.IndexOf("private static void LogSlowRedraw", StringComparison.Ordinal));
+        Assert(loop.IndexOf("if (ShouldExitUiWatchdogStall(nowTicks, armed, beat))", StringComparison.Ordinal) >= 0,
+            "the production watchdog EXIT branch bypasses the arm-age grace");
+        Assert(loop.IndexOf("ShouldExitUiWatchdogStall(DateTime.Now.Ticks, armed, beat2)", StringComparison.Ordinal) >= 0,
+            "the final pre-exit recheck bypasses the arm-age grace");
+        Assert(source.IndexOf("if (ulwOk)", StringComparison.Ordinal) >= 0 &&
+            source.IndexOf("Interlocked.CompareExchange(ref _uiWatchdogArmedTicks", StringComparison.Ordinal) >= 0,
+            "the production first-successful-ULW arming site is missing");
     }
 
     private static void Sample_NonInteractiveRejectionSkipsAuditButProtectedStillEmits()

@@ -1771,6 +1771,13 @@ namespace NetGuard.Watermark
             return nowTicks - heartbeatTicks >= 3L * TimeSpan.TicksPerSecond;
         }
 
+        internal static bool ShouldExitUiWatchdogStall(long nowTicks, long armedTicks, long heartbeatTicks)
+        {
+            if (armedTicks <= 0 || heartbeatTicks <= 0 || nowTicks < armedTicks) return false;
+            if (nowTicks - armedTicks < 3L * TimeSpan.TicksPerSecond) return false;
+            return nowTicks - heartbeatTicks >= (long)(HangExitSeconds * TimeSpan.TicksPerSecond);
+        }
+
         /// <summary>UI 卡死看门狗: 后台每 250ms 检查一次心跳; 早于 Windows 5s 未响应判定主动退出。</summary>
         private void StartUiWatchdog()
         {
@@ -1815,12 +1822,11 @@ namespace NetGuard.Watermark
                                     EmitRenderDiagnostic("watchdog", "stall", fields);
                                 });
                             }
-                            if (stall >= HangExitSeconds)
+                            if (ShouldExitUiWatchdogStall(nowTicks, armed, beat))
                             {
                                 // 退出前再确认一次: 若刚恢复心跳就放过; 真卡死则由 Guard/Service 2s 内复活
                                 long beat2 = Interlocked.Read(ref _uiHeartbeatTicks);
-                                double stall2 = (DateTime.Now.Ticks - beat2) / (double)TimeSpan.TicksPerSecond;
-                                if (stall2 >= HangExitSeconds)
+                                if (ShouldExitUiWatchdogStall(DateTime.Now.Ticks, armed, beat2))
                                 {
                                     try { Environment.Exit(7); } catch { }
                                 }

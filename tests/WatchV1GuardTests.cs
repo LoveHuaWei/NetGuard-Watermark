@@ -4342,10 +4342,19 @@ internal static class WatchV1GuardTests
         int inPlaceAt = install.IndexOf("set \"DEST=%~dp0\"", StringComparison.Ordinal);
         Expect(noDestAt >= 0 && validateAt > noDestAt && inPlaceAt > validateAt,
             "the in-place script-folder assignment is not AFTER the explicit-destination validator block");
-        Expect(install.IndexOf("if not exist \"%~dp0bin\\WatermarkOverlay.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0 &&
-            install.IndexOf("if not exist \"%~dp0bin\\WatermarkGuard.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0 &&
-            install.IndexOf("if not exist \"%~dp0bin\\WatermarkService.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0,
-            "the in-place path does not probe all three shipped bin executables");
+        int namesLoadAt = install.IndexOf("if exist \"%~dp0bin\\_names.cmd\" (", StringComparison.Ordinal);
+        int overlayProbeAt = install.IndexOf("if not exist \"%~dp0bin\\!NG_OVERLAY!\" goto :NGD_REJECT", StringComparison.Ordinal);
+        Expect(namesLoadAt >= 0 && overlayProbeAt > namesLoadAt &&
+            install.IndexOf("if not exist \"%~dp0bin\\!NG_GUARD!\" goto :NGD_REJECT", overlayProbeAt, StringComparison.Ordinal) >= 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\!NG_SERVICE!\" goto :NGD_REJECT", overlayProbeAt, StringComparison.Ordinal) >= 0,
+            "the in-place path does not probe custom-renamed executables AFTER loading _names.cmd");
+        Expect(install.IndexOf("%~dp0bin\\WatermarkOverlay.exe", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("%~dp0bin\\WatermarkGuard.exe", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("%~dp0bin\\WatermarkService.exe", StringComparison.Ordinal) < 0,
+            "the in-place probes still hardcode the standard exe names before _names.cmd");
+        Expect(install.IndexOf("if \"!DEST:~0,2!\"==\"\\\\\" (", StringComparison.Ordinal) >= 0 &&
+            install.IndexOf("Copy the package to a local disk first", StringComparison.OrdinalIgnoreCase) >= 0,
+            "UNC in-place is not explicitly rejected with a local-copy instruction");
         int pickDriveAt = install.IndexOf("call :PickDrive admin", StringComparison.Ordinal);
         Expect(pickDriveAt < 0 || inPlaceAt < pickDriveAt,
             "the no-argument flow reaches PickDrive before assigning the script folder");

@@ -182,10 +182,12 @@ rem In-place default: no /dest means install into THIS extracted folder.
 rem The shared NetGuardSetup validator above is reached ONLY for an explicit destination.
 if defined DEST goto :NGD_DESTREADY
 set "DEST=%~dp0"
-if "!DEST:~-1!"=="" set "DEST=!DEST:~0,-1!"
-if not exist "%~dp0bin\WatermarkOverlay.exe" goto :NGD_REJECT
-if not exist "%~dp0bin\WatermarkGuard.exe" goto :NGD_REJECT
-if not exist "%~dp0bin\WatermarkService.exe" goto :NGD_REJECT
+if "!DEST:~-1!"=="\" set "DEST=!DEST:~0,-1!"
+if "!DEST:~0,2!"=="\\" (
+    echo [X] In-place install cannot run from a UNC share. Copy the package to a local disk first, or use /dest with a LOCAL directory.
+    exit /b 11
+)
+
 :NGD_DESTREADY
 set "NGD_RC="
 set "NGD_HAVDEST="
@@ -205,6 +207,10 @@ if exist "%~dp0bin\_names.cmd" (
     findstr /b /c:"set" "%~dp0bin\_names.cmd" >nul 2>&1
     if not errorlevel 1 call "%~dp0bin\_names.cmd"
 )
+rem In-place probes use the names loaded from bin\_names.cmd (custom-renamed builds included).
+if not exist "%~dp0bin\!NG_OVERLAY!" goto :NGD_REJECT
+if not exist "%~dp0bin\!NG_GUARD!" goto :NGD_REJECT
+if not exist "%~dp0bin\!NG_SERVICE!" goto :NGD_REJECT
 
 :: -- 网络共享推送: cd /d 对 UNC 会失败, pushd 会自动映射盘符 --
 pushd "%~dp0"

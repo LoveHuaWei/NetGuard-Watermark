@@ -2073,8 +2073,10 @@ internal static class SetupWizardTests
             "README quick start must document in-place install.cmd from the extracted folder");
         Check(!HasText(quick, "双击 `NetGuardSetup.exe`"),
             "README quick start still recommends the removed setup wizard");
-        Check(HasText(quick, "/dest") && HasText(quick, "仅限需要时"),
-            "README must keep explicit /dest as an optional wizard-validator path");
+        Check(HasText(quick, "UNC 共享目录不可原地安装") && HasText(quick, "本地磁盘"),
+            "README must reject UNC in-place and require copying the package locally first");
+        Check(HasText(quick, "/dest") && HasText(quick, "本地目录"),
+            "README must preserve explicit /dest to a LOCAL directory from a UNC package");
         string inventory = DocumentSection(readme, "### 客户端 (release/client/)", "### 服务端 (release/server/)");
         Check(HasText(inventory, "3 个 exe + 3 个 config"),
             "README delivery inventory must contain only the three resident exes and configs");
@@ -2088,8 +2090,10 @@ internal static class SetupWizardTests
         string install = DocumentSection(manual, "#### 8.1.1", "### 8.2 卸载");
         Check(HasText(install, "原地安装") && HasText(install, "不再包含 NetGuardSetup.exe"),
             "manual install section must document in-place install and wizard exclusion");
-        Check(HasText(install, "/dest") && HasText(install, "仅限需要时"),
-            "manual must keep explicit /dest as the optional wizard-validator path");
+        Check(HasText(install, "UNC 共享目录不可原地安装") && HasText(install, "本地磁盘"),
+            "manual must reject UNC in-place and require a local copy first");
+        Check(HasText(install, "/dest") && HasText(install, "本地目录"),
+            "manual must preserve explicit /dest to a LOCAL directory");
         Check(!HasText(install, "双击 `NetGuardSetup.exe`"),
             "manual still recommends the removed setup wizard");
         Check(!HasText(manual, "管理员模式程序目录才默认 D 盘优先"),
