@@ -16,7 +16,7 @@
 1. 在源码根目录（`build_all.bat` 所在目录）操作。
 2. **双击运行 `build_all.bat`**。
 3. 批处理会自动调用系统内置 .NET 3.5 编译器，编译 4 个组件，并在 `release` 目录下生成：
-   - `release/client/NetGuardSetup.exe`（可视化安装向导，位于 client 根目录）
+   - `release/client/NetGuardSetup.exe`（仅构建期保留，供显式 `/dest` 校验；**不再打入标准交付包**）
    - `release/client/bin/WatermarkOverlay.exe`（全屏防截屏水印核心）
    - `release/client/bin/WatermarkGuard.exe`（轻量防杀守护进程）
    - `release/client/bin/WatermarkService.exe`（SYSTEM 服务，开机自启 + 巡检拉活）
@@ -107,9 +107,9 @@ unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本�
 ### 第二步：客户端安装（两种方式）
 
 **方式 A：交互安装（单机 / 小批量）**
-1. 将 `release/client/` 整个文件夹分发到员工机。
-2. 推荐**双击 `NetGuardSetup.exe`**，在向导中选择安装模式与安装目录；管理员模式确认一次 UAC 提权。真实安装成功后，「安装」按钮禁用并显示 5 秒自动关闭倒计时；失败或未启动保持窗口打开，也可随时手动关闭。
-3. 也可**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
+1. 将 `release/client/` 整个文件夹分发到员工机并解压，保留其中的 `bin\` 子目录。
+2. **右键"以管理员身份运行" `install.cmd`**（或直接双击并确认 UAC）→ 就在解压目录**原地安装**，SYSTEM 服务也指向该目录；旧的 D 盘优先/默认目录流程不再使用。
+3. 标准交付包**不再包含 `NetGuardSetup.exe` 或其 `.config`**。如需改装到别处，仍可用 `install.cmd /dest:<目录>`，但仅限需要时把构建出的 `NetGuardSetup.exe` 放到脚本旁用于校验。
 4. 屏幕立即显示水印；重启后自动生效。
 
 **方式 B：后台静默推送（SCCM / 域启动脚本 / 管理软件，推荐大规模）**
@@ -307,6 +307,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
    console/index.html ──────────────────────►  release/server/index.html
 
    员工只拿 release/client（含 bin\ 子目录，整个文件夹原样分发）；服务器只放 release/server。
+   注：NetGuardSetup.exe 仅构建期保留，标准交付包不包含它或其 .config。
 ```
 
 > `templates/` 与 `release/*.cmd` 内容一致（前者是"源"，后者是"复制品"）。**改脚本请改 `templates/` 再重新构建**，否则下次构建会用模板把你直接改在 `release/` 的修改覆盖掉。
@@ -370,15 +371,15 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ## 十、文件清单
 
 ### 客户端 (release/client/)
-客户端交付包含 **4 个 exe + 4 个 config**，以及下表脚本与版本文件；根目录只放安装入口，三个常驻 exe 与运维脚本都在 `bin\` 子目录（整个文件夹照原样分发，`bin\` 必须随包）：
+客户端交付包含 **3 个 exe + 3 个 config**，以及下表脚本与版本文件；根目录只放 `install.cmd`，三个常驻 exe 与运维脚本都在 `bin\` 子目录（整个文件夹照原样分发，`bin\` 必须随包）：
 
 **根目录（`release/client/`）**——安装入口：
 
 | 文件 | 说明 |
 |------|------|
-| NetGuardSetup.exe | 可视化安装向导；同时作为 install.cmd /dest 的共享目录校验器 |
-| NetGuardSetup.exe.config | 运行时配置（.NET 2.0/4.0 双声明） |
-| install.cmd | 一键安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动）；运行时文件从 `bin\` 子目录取 |
+| install.cmd | 一键原地安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动）；运行时文件从 `bin\` 子目录取 |
+
+标准交付包不再包含 `NetGuardSetup.exe` / `NetGuardSetup.exe.config`；它们仅在构建目录保留，供确实需要显式 `/dest` 时校验目的地。
 
 **运行时目录（`release/client/bin/`）**——三个常驻 exe、config 与运维脚本：
 
@@ -458,9 +459,9 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 > **v3.1 现行**：截图暂存在**当前用户** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，机器保管库固定在 `%ALLUSERSPROFILE%\NetGuard\Vault`，不再使用 `<安装目录>\data\screens` 与 `<安装目录>\data\Vault`（历史段保留在下，仅作背景）。
 
 ### 15.1 安装位置
-- 只有 `install.cmd` 未显式指定目的地时，管理员模式才默认优先安装到 `D:\NetGuardWatermark`（D 不可写时依次尝试 E:/F:/G:/H:/I:/J:，都不可写才回退 `%ALLUSERSPROFILE%\NetGuardWatermark`）；GUI 显式传入 `NG_INSTALL_DEST` 后不会执行 D 盘探测。
+- 未显式指定目的地时，`install.cmd` 直接在脚本所在文件夹**原地安装**，不再执行 D 盘优先或其它默认目录探测；如需其它位置，显式 `/dest` 才沿用共享校验流程。
 - `install.cmd` 用户模式默认 `%LOCALAPPDATA%\NetGuardWatermark`，**不再探测数据盘**。
-- `NetGuardSetup.exe` 的 GUI 默认目录见《使用手册》8.1.1：管理员默认 `%ALLUSERSPROFILE%\NetGuardWatermark`，用户默认 `%LOCALAPPDATA%\NetGuardWatermark`。
+- 显式 `/dest` 仍要求 `NetGuardSetup.exe` 在脚本旁用于目的地校验；标准原地安装不调用它，因此交付包无需携带该 exe。
 - 可用参数指定：`install.cmd /dest:D:\NetGuardWatermark`（必须是盘符绝对路径）。
 - 安装目录主 ACL 为"用户只读"，普通用户不能替换 exe；`audit` 仍允许当前用户写入；管理员安装会在服务启动前创建并加固机器保管库（断继承，仅 SYSTEM+Administrators 完全控制），且不预写任何用户暂存目录（暂存由 Guard 运行时创建）。
 
@@ -490,17 +491,17 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **分发方式（v3.3 现行）**：直接分发 `release/client/` 文件夹（4 个 exe + 4 个 config + _version.cmd + install/uninstall/diagnose/export_shots 四个脚本，其中含可视化安装器 `NetGuardSetup.exe`；根目录只保留 `NetGuardSetup.exe` 与 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。v3.0 移除的是 v2.28 旧单文件安装包（`NetGuard-Setup.exe` / `build_setup.bat` / `InstallAsAdmin.exe`），该单文件打包方式不再恢复；v3.3 恢复的是 `NetGuardSetup.exe` 可视化安装向导，交付仍是整文件夹分发，不回到单文件。
-  - 交互安装（v3.3 推荐）：把整个文件夹拷到终端后，员工**双击 `NetGuardSetup.exe`**，在向导里选择安装模式与安装目录，确认一次 UAC 提权即完成。
-  - 脚本安装：仍是**右键"以管理员身份运行" `install.cmd`** → UAC 点"是"。
+- **分发方式（现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + `_version.cmd` + install/uninstall/diagnose/export_shots 四个脚本；根目录只保留 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。**标准交付包不再包含 `NetGuardSetup.exe` 或其 `.config`**，它只在构建目录保留供显式 `/dest` 使用；v2.28 旧单文件安装包不再恢复。
+  - 交互安装：把整个文件夹拷到终端并解压，**右键"以管理员身份运行" `install.cmd`**，确认 UAC 后就在解压目录原地安装。
+  - 脚本安装：与交互入口相同，无需安装向导。
   - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
-  - **不要删除 `NetGuardSetup.exe`**：它是共享目录校验器，`install.cmd /dest:` 自定义目录安装依赖它；删掉它后所有 `/dest` 安装一律拒绝（退出码 `11`），默认目录安装不受影响。
+  - 显式 `/dest:` 自定义目录仍依赖 `NetGuardSetup.exe` 校验，仅限需要时把该 exe 放到脚本旁；标准原地安装不调用它。
   - 安装完成后不需要任何常驻快捷方式/托盘程序：水印由 SYSTEM 服务按登录会话拉起，用户只需使用电脑。
   - 修复/升级：用新包的 `install.cmd` 在终端重新安装即可原地升级，保留 `<安装目录>\data` 截图证据。
   - 卸载在交付包的 `bin\` 子目录运行 `uninstall.cmd`（需卸载密码；它不会复制进安装目录）。
 - **服务端日志**：每天一个 `logs\server_yyyyMMdd.log`，不再按单日 200MB 滚动，保留 90 天；启动时只清理 90 天前日志。控制台「运行日志」页签支持级别/类别/日期/关键字 + **重点操作** 筛选（`scope=ops`）。
 - **审计历史查询**：`GET /api/audit/events` 在带 `date`/`device`/`type`/`q`/`offset` 时从审计 `watermark_audit_yyyyMMdd.jsonl` 服务端过滤+分页（`stats.total/returned/hasMore`），不再受 20k 内存环限制；控制台审计页增加“历史日期、终端名、上一页/下一页”。截图存证查询用 `GET /api/shots?date=...&device=...&q=...&offset=...`（只返回 shot_archived 元数据，图像仍在终端保管库，按 shotId 取证）。
-- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 现包含 **7 个 SHA256** 条目（3 个客户端 exe + `NetGuardSetup.exe` + 3 个服务端文件），交付前必须逐条核对哈希，**尤其是 `NetGuardSetup.exe`**，缺任何一条哈希即不得交付。（交付方案自 v2.29 起为直接分发 `release/client/` 文件夹；v3.0 移除的旧单文件打包 build_setup.bat/Setup.exe 不再恢复，v3.3 以 `NetGuardSetup.exe` 可视化安装向导取代。）
+- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 的构建清单仍含 **7 个 SHA256** 条目（3 个常驻客户端 exe + 构建辅助 `NetGuardSetup.exe` + 3 个服务端文件）；标准交付包只取其中实际随包的文件逐条核对，`NetGuardSetup.exe` 不再随包分发，仅限显式 `/dest` 需要时使用。
 
 ## 十七、v2.29：银河麒麟 V10 服务端、日志/数据独立目录、截图存储 ACL 自愈
 
@@ -630,4 +631,4 @@ sign_all.cmd
 
 - 签名提升**合规性与杀软信誉**（火绒、Defender 等对已签名程序的启发式拦截明显更少），但**不保证**未知 exe 首次运行零拦截——杀软仍可能按行为启发式提示。
 - 建议把安装包**从可移动介质拷贝到本地固定磁盘后再运行**（部分杀软对直接运行 U 盘/网络共享里的 exe 更敏感，且可避免介质拔出导致安装中断）。
-- 首次运行 `NetGuardSetup.exe` 时出现杀软提示属**正常现象**（首次见到的未知名可执行文件），确认发布者信息后放行即可。
+- 首次运行 `install.cmd` 或其部署的水印 exe 时出现杀软提示属**正常现象**（首次见到的未知名可执行文件），确认发布者信息后放行即可。

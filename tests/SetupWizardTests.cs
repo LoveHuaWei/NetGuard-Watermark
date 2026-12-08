@@ -2065,6 +2065,37 @@ internal static class SetupWizardTests
     }
 
     // README documents the root + bin\ client layout.
+    private static void Docs_InPlaceDeliveryExcludesWizardAndKeepsOptionalDest()
+    {
+        string readme = ReadReadme();
+        string quick = DocumentSection(readme, "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
+        Check(HasText(quick, "原地安装") && HasText(quick, "install.cmd"),
+            "README quick start must document in-place install.cmd from the extracted folder");
+        Check(!HasText(quick, "双击 `NetGuardSetup.exe`"),
+            "README quick start still recommends the removed setup wizard");
+        Check(HasText(quick, "/dest") && HasText(quick, "仅限需要时"),
+            "README must keep explicit /dest as an optional wizard-validator path");
+        string inventory = DocumentSection(readme, "### 客户端 (release/client/)", "### 服务端 (release/server/)");
+        Check(HasText(inventory, "3 个 exe + 3 个 config"),
+            "README delivery inventory must contain only the three resident exes and configs");
+        Check(!HasText(inventory, "| NetGuardSetup.exe |") &&
+            !HasText(inventory, "| NetGuardSetup.exe.config |"),
+            "README delivery inventory still ships the wizard or its config");
+        Check(!HasText(readme, "默认优先安装到 `D:\\NetGuardWatermark`"),
+            "README still documents the retired D-drive default");
+
+        string manual = ReadManual();
+        string install = DocumentSection(manual, "#### 8.1.1", "### 8.2 卸载");
+        Check(HasText(install, "原地安装") && HasText(install, "不再包含 NetGuardSetup.exe"),
+            "manual install section must document in-place install and wizard exclusion");
+        Check(HasText(install, "/dest") && HasText(install, "仅限需要时"),
+            "manual must keep explicit /dest as the optional wizard-validator path");
+        Check(!HasText(install, "双击 `NetGuardSetup.exe`"),
+            "manual still recommends the removed setup wizard");
+        Check(!HasText(manual, "管理员模式程序目录才默认 D 盘优先"),
+            "manual still documents the retired D-drive default");
+    }
+
     private static void Readme_DocumentsBinLayout()
     {
         string readme = ReadReadme();
@@ -2081,8 +2112,8 @@ internal static class SetupWizardTests
         // client inventory keeps the pinned count but documents the split
         string clientInventory = DocumentSection(readme,
             "### 客户端 (release/client/)", "### 服务端 (release/server/)");
-        Check(HasText(clientInventory, "4 个 exe + 4 个 config"),
-            "README client inventory must still state 4 exe + 4 config");
+        Check(HasText(clientInventory, "3 个 exe + 3 个 config"),
+            "README client inventory must state the wizard-free 3 exe + 3 config delivery");
         Check(HasText(clientInventory, "根目录（`release/client/`）") &&
             HasText(clientInventory, "运行时目录（`release/client/bin/`）"),
             "README client inventory must split into a root group and a bin\\ runtime group");
@@ -2092,8 +2123,8 @@ internal static class SetupWizardTests
         // the delivery description still ships the whole folder, now with bin\
         string delivery = DocumentSection(readme,
             "## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询", "## 十七、v2.29：");
-        Check(HasText(delivery, "4 个 exe + 4 个 config"),
-            "README delivery description must keep the 4 exe + 4 config count");
+        Check(HasText(delivery, "3 个 exe + 3 个 config"),
+            "README delivery description must state the wizard-free 3 exe + 3 config count");
         Check(HasText(delivery, "bin\\"),
             "README delivery description must tell operators the folder now contains a bin\\ subfolder");
     }
@@ -2104,16 +2135,16 @@ internal static class SetupWizardTests
         string manual = ReadManual();
         // overview keeps the pinned phrase and notes the bin\ location
         string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
-        Check(HasText(overview, "3 个常驻 exe + `NetGuardSetup.exe` 安装向导"),
-            "the manual overview must keep the resident-exe + setup-wizard phrase");
+        Check(HasText(overview, "3 个常驻 exe") && !HasText(overview, "安装向导"),
+            "the manual overview must list only the three resident exes, not a setup wizard");
         Check(HasText(overview, "bin\\"),
             "the manual overview must note the resident exes ship under bin\\");
         // section 十 documents the root + bin\ split
         string clientFiles = DocumentSection(manual, "## 十、文件清单", "## 十一、");
         Check(HasText(clientFiles, "### 客户端 `release/client/`"),
             "the manual client inventory heading must stay");
-        Check(HasText(clientFiles, "`bin\\` 子目录 10 个文件"),
-            "the manual client inventory must count the bin\\ runtime files");
+        Check(HasText(clientFiles, "`bin\\` 子目录"),
+            "the manual client inventory must keep the bin\\ runtime folder");
         Check(HasText(clientFiles, "把 `_names.cmd` 一并生成到 `bin\\`"),
             "the manual custom-name note must state _names.cmd lands in bin\\");
         // uninstall runs from the delivery bin\ folder, not the install directory
@@ -2124,8 +2155,8 @@ internal static class SetupWizardTests
             "the manual must say uninstall.cmd runs from the delivery package, not the install directory");
         // the delivery section keeps the whole-folder rule with bin\
         string delivery = DocumentSection(manual, "## 十六、可视化安装器与单文件安装包历史", "## 十七、");
-        Check(HasText(delivery, "双击 `NetGuardSetup.exe`"),
-            "the manual delivery section must keep the double-click NetGuardSetup.exe recommendation");
+        Check(HasText(delivery, "右键\"以管理员身份运行\" `install.cmd`"),
+            "the manual delivery section must recommend in-place install.cmd instead of the wizard");
         Check(HasText(delivery, "bin\\"),
             "the manual delivery section must document the bin\\ subfolder in the whole-folder delivery");
     }
@@ -2307,10 +2338,10 @@ internal static class SetupWizardTests
     {
         string manual = ReadManual();
         string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
-        Check(HasText(overview, "3 个常驻 exe + `NetGuardSetup.exe` 安装向导"),
-            "the component overview must distinguish three resident exes from the setup wizard");
-        Check(!HasText(overview, "`release/client/` 3 个 exe"),
-            "the overview must no longer describe the whole client delivery as only three exes");
+        Check(HasText(overview, "3 个常驻 exe") && !HasText(overview, "安装向导"),
+            "the component overview must contain only three resident exes and no setup wizard");
+        Check(!HasText(overview, "NetGuardSetup.exe"),
+            "the overview must not list the setup wizard as a client component");
     }
 
     private static void Manual_InstallLocationScopesCommandLineDefault()
@@ -2318,49 +2349,36 @@ internal static class SetupWizardTests
         string manual = ReadManual();
         string installLocation = DocumentSection(manual,
             "## 十五、安装位置与截图目录", "## 十六、可视化安装器与单文件安装包历史");
-        Check(HasText(installLocation, "只有 `install.cmd` 未显式指定目的地时"),
-            "manual section 15 must limit D-drive probing to install.cmd without an explicit destination");
-        Check(HasText(installLocation, "GUI 默认目录见 8.1.1") &&
-            HasText(installLocation, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`") &&
-            HasText(installLocation, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
-            "manual section 15 must cross-reference the actual GUI defaults in section 8.1.1");
-        Check(!HasText(installLocation, "管理员模式程序目录仍默认 D 盘优先"),
-            "manual section 15 must not present D-drive priority as an unqualified current default");
+        Check(HasText(installLocation, "无 `/dest`") && HasText(installLocation, "原地安装"),
+            "manual section 15 must make in-place install the default when /dest is absent");
+        Check(HasText(installLocation, "显式 `/dest`") && HasText(installLocation, "仅限需要时"),
+            "manual section 15 must keep explicit /dest as the optional alternate destination path");
+        Check(!HasText(installLocation, "才默认 D 盘优先") &&
+            !HasText(installLocation, "用户模式固定"),
+            "manual section 15 must retire the old default-directory flow");
     }
 
     private static void Manual_DocumentsVisualSetupWizard()
     {
         string manual = ReadManual();
-        Check(HasText(manual, "NetGuardSetup.exe"), "manual must document NetGuardSetup.exe");
-        Check(HasText(manual, "可视化安装向导"), "manual must document the visual setup wizard");
-        Check(HasText(manual, "目录选择"), "manual must document directory selection in the wizard");
-        Check(HasText(manual, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`"),
-            "manual must document the actual GUI admin default destination");
-        Check(HasText(manual, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
-            "manual must document the actual GUI user default destination");
-        Check(HasText(manual, "只有 `install.cmd` 未显式指定目的地时才按 D 盘优先探测") &&
-            HasText(manual, "GUI 显式传入 `NG_INSTALL_DEST` 后不会执行 D 盘探测"),
-            "manual must limit D-drive probing to install.cmd without an explicit destination");
-        Check(!HasText(manual, "默认管理员模式D盘优先") &&
-            !HasText(manual, "默认管理员模式 D 盘优先"),
-            "manual must not describe D-drive priority as the GUI admin default");
-        Check(HasText(manual, "证据路径不变"), "manual must state the evidence paths stay unchanged");
-        Check(HasText(manual, "单次 UAC"), "manual must document the single UAC elevation");
-        Check(HasText(manual, "已有管理员安装"),
-            "manual must document the existing-admin-install block in the wizard");
-        Check(HasText(manual, "共享校验"),
-            "manual must document the shared validation core used by GUI and install.cmd");
-        Check(HasText(manual, "元字符"), "manual must document the metacharacter rejection");
-        Check(HasText(manual, "install.cmd"), "manual must keep the install.cmd instructions");
-        Check(HasText(manual, "/dest"), "manual must keep the /dest documentation");
-        Check(HasText(manual, "not_run"), "manual must state the not_run boundary");
-        Check(HasText(manual, "真实 UI"), "manual must mark the real UI as not_run");
-        Check(HasText(manual, "真实 runas/UAC"),
-            "manual must mark real runas/UAC elevation as not_run");
-        Check(HasText(manual, "真实安装/升级/迁移/回滚"),
+        string install = DocumentSection(manual, "#### 8.1.1", "### 8.2 卸载");
+        Check(HasText(install, "原地安装"), "manual must document in-place install.cmd");
+        Check(HasText(install, "不再包含 NetGuardSetup.exe"),
+            "manual must exclude the setup wizard from the delivery package");
+        Check(HasText(install, "不再使用") && HasText(install, "D 盘优先"),
+            "manual must retire the D-drive default flow");
+        Check(HasText(install, "仅限需要时") && HasText(install, "/dest"),
+            "manual must scope the setup validator to optional explicit /dest installs");
+        Check(HasText(install, "证据路径不变"), "manual must state the evidence paths stay unchanged");
+        Check(HasText(install, "共享校验"), "manual must retain the explicit-/dest shared validator");
+        Check(HasText(install, "元字符"), "manual must document metacharacter rejection");
+        Check(HasText(install, "已有管理员安装"), "manual must keep existing-admin behavior");
+        Check(HasText(install, "not_run"), "manual must state the not_run boundary");
+        Check(HasText(install, "真实 runas/UAC"), "manual must mark real elevation as not_run");
+        Check(HasText(install, "真实安装/升级/迁移/回滚"),
             "manual must mark real install/upgrade/migration/rollback as not_run");
-        Check(HasText(manual, "XP/Win7"), "manual must mark XP/Win7 as not_run");
-        Check(HasText(manual, "DPI"), "manual must mark high DPI as not_run");
+        Check(HasText(install, "XP/Win7") && HasText(install, "DPI"),
+            "manual must mark XP/Win7 and high DPI as not_run");
     }
 
     private static void Manual_DocumentsExitCodeAndLimits()
@@ -2399,45 +2417,25 @@ internal static class SetupWizardTests
         string readme = ReadReadme();
         string quickStart = DocumentSection(readme,
             "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
-        Check(HasText(quickStart, "NetGuardSetup.exe"),
-            "README quick start must list NetGuardSetup.exe in the client delivery");
-        Check(HasText(quickStart, "双击 `NetGuardSetup.exe`") && HasText(quickStart, "推荐"),
-            "README quick start must recommend double-clicking the visual setup wizard");
+        Check(HasText(quickStart, "原地安装") && HasText(quickStart, "install.cmd"),
+            "README quick start must recommend in-place install.cmd");
+        Check(HasText(quickStart, "不再包含 `NetGuardSetup.exe`"),
+            "README quick start must exclude the setup wizard from the delivery");
         string clientInventory = DocumentSection(readme,
             "### 客户端 (release/client/)", "### 服务端 (release/server/)");
-        Check(HasText(clientInventory, "4 个 exe + 4 个 config"),
-            "README client inventory must state 4 exe + 4 config");
-        Check(HasText(clientInventory, "NetGuardSetup.exe"),
-            "README client inventory must list NetGuardSetup.exe");
-        Check(HasText(clientInventory, "NetGuardSetup.exe.config"),
-            "README client inventory must list NetGuardSetup.exe.config");
-        Check(HasText(readme, "4 个 exe + 4 个 config"),
-            "README delivery section must state release/client contains 4 exe + 4 config " +
-            "including NetGuardSetup.exe");
-        Check(HasText(readme, "NetGuardSetup.exe"),
-            "README must document the NetGuardSetup.exe visual installer");
-        Check(HasText(readme, "可视化安装向导"),
-            "README must document the visual setup wizard");
-        Check(HasText(readme, "双击 `NetGuardSetup.exe`"),
-            "README must recommend double-clicking NetGuardSetup.exe as the interactive path");
-        Check(HasText(readme, "右键"),
-            "README must keep the right-click admin install.cmd script path");
-        Check(HasText(readme, "install.cmd /silent"),
-            "README must keep the silent install path");
-        Check(HasText(readme, "不要删除 `NetGuardSetup.exe`"),
-            "README must say NetGuardSetup.exe must not be deleted (shared destination validator)");
-        Check(HasText(readme, "/dest"),
-            "README must tie /dest installs to NetGuardSetup.exe");
-        Check(HasText(readme, "退出码 `11`"),
-            "README must state deleting NetGuardSetup.exe disables /dest installs (exit 11)");
+        Check(HasText(clientInventory, "3 个 exe + 3 个 config"),
+            "README client inventory must state the wizard-free 3 exe + 3 config count");
+        Check(HasText(clientInventory, "不再包含 `NetGuardSetup.exe`"),
+            "README client inventory must explicitly exclude the wizard and config");
+        Check(HasText(readme, "右键"), "README must keep the right-click admin install.cmd path");
+        Check(HasText(readme, "install.cmd /silent"), "README must keep silent install");
+        Check(HasText(readme, "/dest") && HasText(readme, "仅限需要时"),
+            "README must keep explicit /dest as the optional wizard-validator path");
+        Check(HasText(quickStart, "`11`="), "README must keep the /dest exit-11 contract");
         Check(HasText(readme, "7 个 SHA256"),
-            "README must state VERSION.txt now carries 7 SHA256 entries");
-        Check(HasText(readme, "尤其是 `NetGuardSetup.exe`"),
-            "README must tell shipping to verify the NetGuardSetup.exe hash");
-        Check(!HasText(readme, "3 个 exe + 3 个 config"),
-            "the stale 3 exe + 3 config delivery count must be gone");
-        Check(!HasText(readme, "v3.0 已移除 build_setup.bat/Setup.exe。"),
-            "the stale v3.0-removed note must be updated for the v3.3 wizard");
+            "README must state the build VERSION.txt carries 7 SHA256 entries");
+        Check(HasText(readme, "不再随包分发"),
+            "README must clarify that the wizard's build hash does not put it in the delivery");
     }
 
     private static void Readme_QuickStartDocumentsDualExitCodes()
@@ -2459,14 +2457,13 @@ internal static class SetupWizardTests
     {
         string readme = ReadReadme();
         string installLocation = DocumentSection(readme, "### 15.1 安装位置", "### 15.2 数据目录");
-        Check(HasText(installLocation, "只有 `install.cmd` 未显式指定目的地时"),
-            "README section 15.1 must limit D-drive probing to install.cmd without an explicit destination");
-        Check(HasText(installLocation, "《使用手册》8.1.1") &&
-            HasText(installLocation, "管理员默认 `%ALLUSERSPROFILE%\\NetGuardWatermark`") &&
-            HasText(installLocation, "用户默认 `%LOCALAPPDATA%\\NetGuardWatermark`"),
-            "README section 15.1 must cross-reference the actual GUI defaults in manual section 8.1.1");
-        Check(!HasText(installLocation, "- 管理员模式默认优先安装到 `D:\\NetGuardWatermark`"),
-            "README section 15.1 must not present D-drive priority as an unqualified admin default");
+        Check(HasText(installLocation, "未显式指定目的地") && HasText(installLocation, "原地安装"),
+            "README section 15.1 must make in-place install the no-/dest default");
+        Check(HasText(installLocation, "显式 `/dest`") && HasText(installLocation, "共享校验"),
+            "README section 15.1 must keep explicit /dest on the shared validation path");
+        Check(!HasText(installLocation, "默认优先安装到 `D:\\NetGuardWatermark`") &&
+            !HasText(installLocation, "GUI 默认目录"),
+            "README section 15.1 must retire D-drive and GUI default-directory language");
     }
 
     // =====================================================================
@@ -2607,6 +2604,7 @@ internal static class SetupWizardTests
             "Wizard_BrowseAppendsDefaultFolder",
             "Wizard_AutoClosesAfterSuccess",
             "Policy_ServerEndpointSourceContracts",
+            "Docs_InPlaceDeliveryExcludesWizardAndKeepsOptionalDest",
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
@@ -2714,6 +2712,7 @@ internal static class SetupWizardTests
             new Action(Wizard_BrowseAppendsDefaultFolder),
             new Action(Wizard_AutoClosesAfterSuccess),
             new Action(Policy_ServerEndpointSourceContracts),
+            new Action(Docs_InPlaceDeliveryExcludesWizardAndKeepsOptionalDest),
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),

@@ -264,6 +264,8 @@ internal static class WatchV1GuardTests
         // Task 4: the delivery scripts aligned with the user-evidence storage model.
         tests.Add(new TestEntry("Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure", "Install",
             Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure));
+        tests.Add(new TestEntry("Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator", "Install",
+            Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator));
         tests.Add(new TestEntry("Install_PreviousRootSavedForMigrationAndNoDefaultD", "Install",
             Install_PreviousRootSavedForMigrationAndNoDefaultD));
         tests.Add(new TestEntry("Install_BatchParenthesesAndEvidenceDocsStayConsistent", "Install",
@@ -4329,6 +4331,36 @@ internal static class WatchV1GuardTests
             if (line.IndexOf(" rd ", StringComparison.OrdinalIgnoreCase) >= 0) return false;
         }
         return true;
+    }
+
+    private static void Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator()
+    {
+        string path = RepoFile("templates\\install.cmd");
+        string install = ReadScript(path);
+        int noDestAt = install.IndexOf("if not defined DEST goto :NGD_DESTDONE", StringComparison.Ordinal);
+        int validateAt = install.IndexOf("\"%~dp0NetGuardSetup.exe\" --validate-dest", StringComparison.Ordinal);
+        int inPlaceAt = install.IndexOf("set \"DEST=%~dp0\"", StringComparison.Ordinal);
+        Expect(noDestAt >= 0 && validateAt > noDestAt && inPlaceAt > validateAt,
+            "the in-place script-folder assignment is not AFTER the explicit-destination validator block");
+        Expect(install.IndexOf("if not exist \"%~dp0bin\\WatermarkOverlay.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\WatermarkGuard.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\WatermarkService.exe\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0,
+            "the in-place path does not probe all three shipped bin executables");
+        int pickDriveAt = install.IndexOf("call :PickDrive admin", StringComparison.Ordinal);
+        Expect(pickDriveAt < 0 || inPlaceAt < pickDriveAt,
+            "the no-argument flow reaches PickDrive before assigning the script folder");
+        int createdAt = install.IndexOf("set \"DEST_CREATED=0\"", StringComparison.Ordinal);
+        int rollbackDeleteAt = install.IndexOf("if \"!DEST_CREATED!\"==\"1\" (", StringComparison.Ordinal);
+        Expect(createdAt >= 0 && rollbackDeleteAt > createdAt,
+            "the pre-existing in-place folder is not protected by DEST_CREATED=0 rollback semantics");
+        Expect(install.IndexOf("set \"SRCDIR=%~dp0bin\\\"", StringComparison.Ordinal) >= 0,
+            "the flat in-place deploy no longer copies from the shipped bin folder");
+
+        byte[] bytes = File.ReadAllBytes(path);
+        for (int i = 0; i < bytes.Length; i++)
+            if (bytes[i] == (byte)'\n' && (i == 0 || bytes[i - 1] != (byte)'\r'))
+                throw new Exception("install.cmd contains a bare LF at byte " + i);
+        Console.WriteLine("PASS Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator");
     }
 
     /// <summary>

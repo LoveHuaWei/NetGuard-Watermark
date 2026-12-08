@@ -42,7 +42,7 @@ rem inside the shift /1 argument walk below, exactly like /user.
 rem MODE=interactive/silent is derived from SILENT only AFTER the walk below
 rem completes - it is never assigned or read before the arguments are
 rem resolved.
-:: v3.0: 可选安装目录 /dest:D:\NetGuardWatermark (默认优先 D: 等非系统盘)
+:: /dest:D:\NetGuardWatermark is optional; without /dest the install stays IN THIS FOLDER
 rem v3.3 (shared validation Task 2): the destination channel still collects
 rem the destination exactly as before - the argument walk uses `shift /1`,
 rem an explicit /dest wins over the GUI-injected NG_INSTALL_DEST environment
@@ -178,6 +178,15 @@ echo [X] setup destination cannot be safely validated - the install is aborted, 
 popd
 exit /b 12
 :NGD_DESTDONE
+rem In-place default: no /dest means install into THIS extracted folder.
+rem The shared NetGuardSetup validator above is reached ONLY for an explicit destination.
+if defined DEST goto :NGD_DESTREADY
+set "DEST=%~dp0"
+if "!DEST:~-1!"=="" set "DEST=!DEST:~0,-1!"
+if not exist "%~dp0bin\WatermarkOverlay.exe" goto :NGD_REJECT
+if not exist "%~dp0bin\WatermarkGuard.exe" goto :NGD_REJECT
+if not exist "%~dp0bin\WatermarkService.exe" goto :NGD_REJECT
+:NGD_DESTREADY
 set "NGD_RC="
 set "NGD_HAVDEST="
 
