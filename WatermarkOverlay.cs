@@ -823,6 +823,9 @@ namespace NetGuard.Watermark
         private void EmitSampleFailure(MonitorKey key, MonitorSampleResult result,
             SamplingSnapshot current, SampleRejection rejection)
         {
+            // Lock/disconnect is an EXPECTED protective rejection: LastKnownGood stays on
+            // screen. It is not a client error and must not become server audit noise.
+            if (rejection == SampleRejection.NonInteractive) return;
             if (_diagnostics == null) return;
             string error = result.Error == null ? "" : result.Error.Replace("\r", " ").Replace("\n", " ");
             MonitorBucketState state = _cache.Resolve(key);
@@ -1754,6 +1757,20 @@ namespace NetGuard.Watermark
             catch { try { Interlocked.Exchange(ref _netRefreshInFlight, 0); } catch { } }
         }
 
+        internal static bool ShouldArmUiWatchdog(long nowTicks, long startupTicks, long armedTicks)
+        {
+            if (armedTicks > 0) return true;
+            return startupTicks > 0 && nowTicks >= startupTicks &&
+                nowTicks - startupTicks >= 30L * TimeSpan.TicksPerSecond;
+        }
+
+        internal static bool ShouldLogUiWatchdogStall(long nowTicks, long armedTicks, long heartbeatTicks)
+        {
+            if (armedTicks <= 0 || heartbeatTicks <= 0 || nowTicks < armedTicks) return false;
+            if (nowTicks - armedTicks < 3L * TimeSpan.TicksPerSecond) return false;
+            return nowTicks - heartbeatTicks >= 3L * TimeSpan.TicksPerSecond;
+        }
+
         /// <summary>UI 卡死看门狗: 后台每 250ms 检查一次心跳; 早于 Windows 5s 未响应判定主动退出。</summary>
         private void StartUiWatchdog()
         {
@@ -1773,8 +1790,14 @@ namespace NetGuard.Watermark
                             long suppress = Interlocked.Read(ref _uiWatchdogSuppressUntilTicks);
                             if (nowTicks < suppress) continue;
                             long armed = Interlocked.Read(ref _uiWatchdogArmedTicks);
-                            if (armed == 0) continue;
-                            if ((nowTicks - armed) < 3L * TimeSpan.TicksPerSecond) continue; // OnLoad 后 3s 宽限
+                            if (armed == 0 && ShouldArmUiWatchdog(nowTicks,
+                                Interlocked.Read(ref _uiWatchdogStartupTicks), armed))
+                            {
+                                // Absolute startup cap: no first present in 30s means a REAL hang.
+                                armed = DateTime.Now.Ticks;
+                                Interlocked.Exchange(ref _uiWatchdogArmedTicks, armed);
+                            }
+                            if (armed == 0) continue; // first ULW present (or the 30s cap) not reached
                             long beat = Interlocked.Read(ref _uiHeartbeatTicks);
                             if (beat == 0) continue;
                             double stall = (nowTicks - beat) / (double)TimeSpan.TicksPerSecond;
@@ -1782,7 +1805,8 @@ namespace NetGuard.Watermark
                             // 不在此处用 BeatUi 伪装"恢复": 否则 >60s 的真卡死会被永久掩盖。
                             // 睡眠/休眠由 PowerModeChanged 提前给 30s 宽限；无事件的时钟跳变
                             // 宁可让 Guard/Service 快速重启，也不留下一个卡死的透明窗口。
-                            if (stall >= HangLogSeconds && Interlocked.Exchange(ref _uiHangLogged, 1) == 0)
+                            if (ShouldLogUiWatchdogStall(nowTicks, armed, beat) &&
+                                Interlocked.Exchange(ref _uiHangLogged, 1) == 0)
                             {
                                 string fields = BuildWatchdogFields(stall);
                                 // 写日志放线程池: 若 UI 卡在磁盘 I/O, 看门狗不能被同一磁盘再卡住
@@ -2144,7 +2168,8 @@ namespace NetGuard.Watermark
         private static string _uiLastOperation = "startup";        // 最后进入的 UI 操作, 卡死时定位
         private static readonly object _uiWatchLock = new object();
         private static volatile bool _uiWatchdogStop = false;
-        private static long _uiWatchdogArmedTicks = 0;             // OnLoad 后开始计时; 0=未武装
+        private static long _uiWatchdogArmedTicks = 0;             // 首次 ULW 成功呈现后开始计时; 0=未武装
+        private static long _uiWatchdogStartupTicks = 0;           // OnLoad 起点: 30s 无首次呈现则强制武装
         private static long _uiWatchdogSuppressUntilTicks = 0;     // 睡眠唤醒/切会话宽限
         private static int _uiHangLogged = 0;                      // 一次卡死只写一条详细日志
         private static int _uiWatchdogStarted = 0;
@@ -2735,8 +2760,9 @@ namespace NetGuard.Watermark
         {
             base.OnLoad(e);
 
-            // FIX-C: 窗体已创建, 武装 UI 看门狗; 3s 宽限后若 UI 心跳停滞即记录/主动退出
-            Interlocked.Exchange(ref _uiWatchdogArmedTicks, DateTime.Now.Ticks);
+            // OnLoad only records the startup origin. The first successful ULW present arms
+            // the watchdog; a 30s no-present cap still catches a genuine startup hang later.
+            Interlocked.Exchange(ref _uiWatchdogStartupTicks, DateTime.Now.Ticks);
             BeatUi("loaded");
 
             // Prime real pixels only while the loaded policy permits an actually unprotected window.
@@ -5021,6 +5047,9 @@ namespace NetGuard.Watermark
 
             if (ulwOk)
             {
+                // Only the FIRST real present ends the startup window; repeated presents
+                // never move the arm baseline or suppress a later genuine UI stall.
+                Interlocked.CompareExchange(ref _uiWatchdogArmedTicks, DateTime.Now.Ticks, 0L);
                 _renderOperationStats.PresentedSequence++;
                 Interlocked.Increment(ref _renderDiagnosticSnapshot.PresentedSequence);
                 _presentedRenderSig = renderSig;

@@ -87,6 +87,8 @@ internal static class WatermarkRenderingTests
         new TestEntry("Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff", Ulw_FailureKeepsPresentedSignatureAndUsesIndependentBackoff),
         new TestEntry("Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate", Ulw_ResizeFailureKeepsPreviousPresentationAndRetriesCandidate),
         new TestEntry("Diagnostics_SampleFrameUlwWatchdogAreDistinct", Diagnostics_SampleFrameUlwWatchdogAreDistinct),
+        new TestEntry("Diagnostics_StartupWatchdogWaitsForFirstPresentAndForceArms", Diagnostics_StartupWatchdogWaitsForFirstPresentAndForceArms),
+        new TestEntry("Sample_NonInteractiveRejectionSkipsAuditButProtectedStillEmits", Sample_NonInteractiveRejectionSkipsAuditButProtectedStillEmits),
         new TestEntry("Client_JsonAndKvApplySameSmartPolicy", Client_JsonAndKvApplySameSmartPolicy),
         new TestEntry("Client_AdaptiveScopeAndPerfApplyFromJsonAndKv", Client_AdaptiveScopeAndPerfApplyFromJsonAndKv),
         new TestEntry("Client_AdaptivePolicyDrivesScopeGridAndInterval", Client_AdaptivePolicyDrivesScopeGridAndInterval),
@@ -2297,6 +2299,66 @@ internal static class WatermarkRenderingTests
         rateClock.AdvanceMs(1000);
         rateLimited.Transition("frame", "build-failed", "topology=7 dimensions=640x540 bytes=1382400 error=first");
         Assert(rateLog.Messages.Count == 2, "identical failure did not become eligible after 300 seconds");
+    }
+
+    private static bool UiDecision(string name, params object[] args)
+    {
+        MethodInfo method = typeof(WatermarkForm).GetMethod(name,
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (method == null) throw new MissingMethodException(typeof(WatermarkForm).FullName + "." + name);
+        return (bool)method.Invoke(null, args);
+    }
+
+    private static void Diagnostics_StartupWatchdogWaitsForFirstPresentAndForceArms()
+    {
+        long startup = new DateTime(2026, 12, 8, 10, 0, 0).Ticks;
+        long heartbeat = startup;
+        long beforePresent = startup + 5L * TimeSpan.TicksPerSecond;
+        Assert(!UiDecision("ShouldArmUiWatchdog",beforePresent, startup, 0L),
+            "the watchdog armed during the startup first-frame window");
+        Assert(!UiDecision("ShouldLogUiWatchdogStall",beforePresent, 0L, heartbeat),
+            "a startup first-frame stall emitted the watchdog diagnostic before first present");
+
+        long firstPresent = startup + 6L * TimeSpan.TicksPerSecond;
+        long afterGrace = firstPresent + 4L * TimeSpan.TicksPerSecond;
+        Assert(UiDecision("ShouldArmUiWatchdog",afterGrace, startup, firstPresent),
+            "the first successful ULW present did not arm the watchdog");
+        Assert(UiDecision("ShouldLogUiWatchdogStall",afterGrace, firstPresent, heartbeat),
+            "a post-startup stall after first present did not emit the watchdog diagnostic");
+
+        long forceAt = startup + 30L * TimeSpan.TicksPerSecond;
+        Assert(UiDecision("ShouldArmUiWatchdog",forceAt, startup, 0L),
+            "the absolute 30-second startup force-arm cap did not fire");
+        Assert(UiDecision("ShouldLogUiWatchdogStall",forceAt + 4L * TimeSpan.TicksPerSecond,
+            forceAt, heartbeat), "a real startup hang after the force-arm cap did not emit");
+    }
+
+    private static void Sample_NonInteractiveRejectionSkipsAuditButProtectedStillEmits()
+    {
+        MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 100, 100));
+        TopologySnapshot topology = OneMonitorTopology(key);
+        AffinitySessionTracker tracker = NonBlockTracker();
+        tracker.OnSessionChanged(false);
+        FakeMonitorPixelSampler sampler = new FakeMonitorPixelSampler();
+        CollectingRenderDiagnostics diagnostics = new CollectingRenderDiagnostics();
+        MonitorSamplingWorker worker = new MonitorSamplingWorker(sampler,
+            delegate { return CurrentSampling(topology, tracker, "audit"); }, diagnostics,
+            new RenderDiagnosticSnapshot());
+        try
+        {
+            worker.RunOnce();
+            Assert(diagnostics.Count("sample") == 0,
+                "routine NonInteractive rejection emitted a server-bound sample audit");
+
+            tracker.OnSessionChanged(true);
+            tracker.OnAffinityApplied(DisplayAffinityState.Block);
+            worker.RunOnce();
+            Assert(diagnostics.Count("sample") == 1,
+                "ProtectedOrUnknown rejection did not keep its audit emission");
+            Assert(diagnostics.Entries[0].Fields.IndexOf("trust=ProtectedOrUnknown", StringComparison.Ordinal) >= 0,
+                "the remaining rejection was not ProtectedOrUnknown: " + diagnostics.Entries[0].Fields);
+        }
+        finally { worker.Dispose(); }
     }
 
     private static string ActualOsVersion()
