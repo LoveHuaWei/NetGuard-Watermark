@@ -233,6 +233,20 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe", "StyleSnapshot", Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe));
         tests.Add(new TestEntry("Overlay_HeartbeatRealPolicyOutranksStyle", "StyleSnapshot", Overlay_HeartbeatRealPolicyOutranksStyle));
         tests.Add(new TestEntry("Overlay_FirstFrameOrderingTrustedReadyWins", "StyleSnapshot", Overlay_FirstFrameOrderingTrustedReadyWins));
+        // Fix round 2: Guard composition is endpoint-scoped; these pin each composition
+        // path and the trusted-real-KV -> style-fence -> pending-baseline state chain.
+        tests.Add(new TestEntry("Guard_StyleComposedBaselineAndEndpointContract", "StyleSnapshot",
+            Guard_StyleComposedBaselineAndEndpointContract));
+        tests.Add(new TestEntry("Guard_StyleOnlyReapplyAcrossCacheSeqDedupe", "StyleSnapshot",
+            Guard_StyleOnlyReapplyAcrossCacheSeqDedupe));
+        tests.Add(new TestEntry("Guard_StyleStartupHklmBaselineComposition", "StyleSnapshot",
+            Guard_StyleStartupHklmBaselineComposition));
+        tests.Add(new TestEntry("Guard_StyleHttpRoundBaselineComposition", "StyleSnapshot",
+            Guard_StyleHttpRoundBaselineComposition));
+        tests.Add(new TestEntry("Guard_StyleLegacyFallbackBaselineComposition", "StyleSnapshot",
+            Guard_StyleLegacyFallbackBaselineComposition));
+        tests.Add(new TestEntry("Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline", "StyleSnapshot",
+            Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
         tests.Add(new TestEntry("Overlay_HeartbeatCannotOverwriteWatchCache", "Bundle", Overlay_HeartbeatCannotOverwriteWatchCache));
         tests.Add(new TestEntry("Overlay_NonActiveSessionUsesSafeBaseline", "Bundle", Overlay_NonActiveSessionUsesSafeBaseline));
@@ -402,6 +416,43 @@ internal static class WatchV1GuardTests
         GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
     }
 
+    // Guard's CurrentStyleEndpoint() is built from the STATIC _serverIp/_serverPort, which
+    // earlier migration tests mutate. ResetGuardWatchConsumer() now restores them, so the
+    // signed fixture endpoint and the product endpoint agree in the full suite AND in a
+    // focused --suite run; the contract is asserted by every Guard style test below.
+    private static string GuardCurrentStyleEndpoint()
+    {
+        return (string)Invoke(typeof(GuardProgram), "CurrentStyleEndpoint");
+    }
+
+    private static string GuardComposedBaseline()
+    {
+        return (string)Invoke(typeof(GuardProgram), "ComposeStyleIfBaseline", WatchV1SafeBaseline.KvText);
+    }
+
+    /// <summary>Non-vacuous composition assertion: 938-char frozen baseline + the 23 verified
+    /// whitelisted style chars = 961, with the product endpoint shape pinned.</summary>
+    private static void ExpectComposedGuardBaseline(string composed, string path)
+    {
+        Expect(WatchV1SafeBaseline.KvText.Length == 938,
+            "the frozen bare SafeBaseline length changed");
+        Expect(composed != null && composed.Length == 961,
+            path + " did not compose the 961-char baseline+style payload (got "
+            + (composed == null ? -1 : composed.Length) + ")");
+        Expect(composed.StartsWith(WatchV1SafeBaseline.KvText, StringComparison.Ordinal),
+            path + " did not keep the exact frozen SafeBaseline prefix");
+        Expect(composed.Substring(WatchV1SafeBaseline.KvText.Length) == "opacity=12\nfont_size=9\n",
+            path + " did not append exactly the verified whitelisted style lines");
+        Expect(GuardCurrentStyleEndpoint() == StyleTestEndpoint,
+            path + " changed the product CurrentStyleEndpoint() away from the signed fixture endpoint " + StyleTestEndpoint);
+    }
+
+    private static void ExpectGuardStyleFenceIsComposed(string composed, string path)
+    {
+        Expect((string)Field(typeof(GuardProgram), "_lastAppliedStyleBaselineKv") == composed,
+            path + " did not record the exact composed baseline in the style dedupe fence");
+    }
+
     private static WatchV1CacheWriter NewWriter(IWatchV1PolicyCacheStore store)
     {
         return new WatchV1CacheWriter(store, LocalPolicyKey(), null);
@@ -503,8 +554,21 @@ internal static class WatchV1GuardTests
         Directory.CreateDirectory(tempDir);
         TempDirs.Add(tempDir);
         SetField(typeof(GuardProgram), "_appDir", tempDir);
+        // The Guard style snapshot is endpoint-scoped and CurrentStyleEndpoint() reads these
+        // statics. Earlier migration tests leave _serverIp = BakedConfig.ServerIp, which made
+        // every Guard composition fail closed (and the style test pass vacuously). Restore the
+        // endpoint statics to the fixture's signed endpoint before each Guard consumer test.
+        SetField(typeof(GuardProgram), "_serverIp", "127.0.0.1");
+        SetField(typeof(GuardProgram), "_serverPort", 8888);
+        SetField(typeof(GuardProgram), "_bakedServerIp", "127.0.0.1");
+        SetField(typeof(GuardProgram), "_bakedServerPort", 8888);
+        SetField(typeof(GuardProgram), "_serverEndpointOverrideActive", false);
+        SetFieldIfExists(typeof(GuardProgram), "ServerEndpointFilePathOverride", null);
+        SetFieldIfExists(typeof(GuardProgram), "HttpPolicyGetOverride", null);
+        SetFieldIfExists(typeof(GuardProgram), "HklmPolicyTextOverride", null);
         SetField(typeof(GuardProgram), "_watchAppliedCacheSeq", -1L);
         SetField(typeof(GuardProgram), "_lastAppliedStyleBaselineKv", null);
+        SetField(typeof(GuardProgram), "_lastWatchLegacyText", null);
         SetField(typeof(GuardProgram), "_httpPolicyLoopStop", true);
         SetField(typeof(GuardProgram), "_lastHttpPolicyAt", DateTime.MinValue);
         GuardProgram.HttpPolicyUrlOverride = "http://127.254.1.7:8788/api/policy";
@@ -2991,6 +3055,348 @@ internal static class WatchV1GuardTests
             TempDirs.Remove(root);
         }
         Console.WriteLine("PASS Overlay_FirstFrameOrderingTrustedReadyWins");
+    }
+
+    // ============ fix round 2: non-vacuous Guard composition and the state chain ============
+
+    private static void Guard_StyleComposedBaselineAndEndpointContract()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        try
+        {
+            using (new LocalIdentityScope("user-b", 3))
+            {
+                ExpectComposedGuardBaseline(GuardComposedBaseline(), "Guard current endpoint/composer");
+                string realKv = "font_size=9\nopacity=12\nemp_id=user-b\npolicy_rev=7\n";
+                Expect((string)Invoke(typeof(GuardProgram), "ComposeStyleIfBaseline", realKv) == realKv,
+                    "Guard composed the offline style into a real trusted KV");
+            }
+            using (new LocalIdentityScope("mallory", 3))
+            {
+                Expect(GuardComposedBaseline() == WatchV1SafeBaseline.KvText,
+                    "Guard composed a different user's verified style");
+            }
+            SetField(typeof(GuardProgram), "_serverIp", "172.16.91.99");
+            Expect(GuardComposedBaseline() == WatchV1SafeBaseline.KvText,
+                "Guard composed a style signed for a different endpoint");
+        }
+        finally
+        {
+            SetField(typeof(GuardProgram), "_serverIp", "127.0.0.1");
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+        }
+        Console.WriteLine("PASS Guard_StyleComposedBaselineAndEndpointContract");
+    }
+
+    /// <summary>WatermarkGuard.cs dedupe branch (ComposeStyleIfBaseline + style-only reapply).</summary>
+    private static void Guard_StyleOnlyReapplyAcrossCacheSeqDedupe()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        MemoryStore store = new MemoryStore();
+        try
+        {
+            WritePendingWire(store, Ident("user-b", 3, 100, 5));
+            GuardProgram.WatchCacheStoreOverride = store;
+            SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Watch);
+            using (new LocalIdentityScope("user-b", 3))
+            {
+                string composed = GuardComposedBaseline();
+                ExpectComposedGuardBaseline(composed, "Guard dedupe-branch style-only reapply");
+                Expect(GuardProgram.RunWatchPolicyTick(), "the first Guard pending baseline tick did not run");
+                ExpectGuardStyleFenceIsComposed(composed, "the initial Guard pending tick");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "the dedupe-branch baseline changed the Guard SafeBaseline security state");
+                long cacheSeq = (long)Field(typeof(GuardProgram), "_watchAppliedCacheSeq");
+                bool identityMatch = (bool)Field(typeof(GuardProgram), "_watchAppliedIdentityMatch");
+
+                raw = StyleBuildForTest("font_size=10\nopacity=13\n", "user-b");
+                string recomposed = GuardComposedBaseline();
+                Expect(recomposed.Length > WatchV1SafeBaseline.KvText.Length && recomposed != composed
+                    && recomposed.Substring(WatchV1SafeBaseline.KvText.Length) == "opacity=13\nfont_size=10\n",
+                    "the Guard style-only change did not produce a different composed baseline+style payload");
+                Expect(GuardProgram.RunWatchPolicyTick(),
+                    "a Guard style-only change was hidden by the cacheSeq dedupe branch");
+                ExpectGuardStyleFenceIsComposed(recomposed, "the Guard style-only reapply");
+                Expect((long)Field(typeof(GuardProgram), "_watchAppliedCacheSeq") == cacheSeq
+                    && (bool)Field(typeof(GuardProgram), "_watchAppliedIdentityMatch") == identityMatch,
+                    "the Guard style-only reapply changed a Watch cacheSeq/identity fence");
+                Expect(!GuardProgram.RunWatchPolicyTick(),
+                    "an unchanged Guard baseline+style bypassed the dedupe branch");
+            }
+        }
+        finally
+        {
+            GuardProgram.WatchCacheStoreOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+            SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Legacy);
+        }
+        Console.WriteLine("PASS Guard_StyleOnlyReapplyAcrossCacheSeqDedupe");
+    }
+
+    /// <summary>WatermarkGuard.cs startup HKLM composition (ApplyHklmPolicyCache).</summary>
+    private static void Guard_StyleStartupHklmBaselineComposition()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        GuardProgram.HklmPolicyTextOverride = delegate { return LegacyWire(WatchV1SafeBaseline.KvText); };
+        try
+        {
+            using (new LocalIdentityScope("user-b", 3))
+            {
+                string composed = GuardComposedBaseline();
+                ExpectComposedGuardBaseline(composed, "Guard ApplyHklmPolicyCache startup");
+                SetField(typeof(GuardProgram), "_screenshotPolicy", "allow");
+                SetField(typeof(GuardProgram), "_lastAppliedStyleBaselineKv", null);
+                Invoke(typeof(GuardProgram), "ApplyHklmPolicyCache");
+                ExpectGuardStyleFenceIsComposed(composed, "Guard ApplyHklmPolicyCache startup");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "the Guard startup composed baseline did not restore screenshot block");
+
+                GuardProgram.HklmPolicyTextOverride = delegate
+                {
+                    return LegacyWire("screenshot_policy=allow\npolicy_rev=7\n");
+                };
+                Invoke(typeof(GuardProgram), "ApplyHklmPolicyCache");
+                Expect((string)Field(typeof(GuardProgram), "_lastAppliedStyleBaselineKv") == null,
+                    "Guard startup kept a stale composed-baseline fence after a real trusted KV");
+                Expect(GuardScreenshotPolicy() == "allow"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 7,
+                    "a real trusted startup KV was incorrectly composed with the offline style");
+            }
+        }
+        finally
+        {
+            GuardProgram.HklmPolicyTextOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+        }
+        Console.WriteLine("PASS Guard_StyleStartupHklmBaselineComposition");
+    }
+
+    /// <summary>WatermarkGuard.cs HTTP baseline-equivalent composition (RunHttpPolicyRound).</summary>
+    private static void Guard_StyleHttpRoundBaselineComposition()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        GuardProgram.HttpPolicyGetOverride = delegate(string url)
+        {
+            return LegacyWire(WatchV1SafeBaseline.KvText);
+        };
+        try
+        {
+            using (new LocalIdentityScope("user-b", 3))
+            {
+                string composed = GuardComposedBaseline();
+                ExpectComposedGuardBaseline(composed, "Guard RunHttpPolicyRound");
+                SetField(typeof(GuardProgram), "_screenshotPolicy", "allow");
+                SetField(typeof(GuardProgram), "_lastAppliedStyleBaselineKv", null);
+                Expect(GuardProgram.RunHttpPolicyRound(), "the Guard HTTP baseline round failed");
+                ExpectGuardStyleFenceIsComposed(composed, "Guard RunHttpPolicyRound");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "the Guard HTTP composed baseline did not restore screenshot block");
+
+                GuardProgram.HttpPolicyGetOverride = delegate(string url)
+                {
+                    return "screenshot_policy=allow\npolicy_rev=7\n";
+                };
+                Expect(GuardProgram.RunHttpPolicyRound(), "the Guard real HTTP policy round failed");
+                Expect((string)Field(typeof(GuardProgram), "_lastAppliedStyleBaselineKv") == null,
+                    "Guard HTTP round kept a stale composed-baseline fence after a real KV");
+                Expect(GuardScreenshotPolicy() == "allow"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 7,
+                    "a real HTTP KV was incorrectly composed with the offline style");
+            }
+        }
+        finally
+        {
+            GuardProgram.HttpPolicyGetOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+        }
+        Console.WriteLine("PASS Guard_StyleHttpRoundBaselineComposition");
+    }
+
+    /// <summary>WatermarkGuard.cs Watch-mode legacy fallback composition (RunWatchPolicyTick).</summary>
+    private static void Guard_StyleLegacyFallbackBaselineComposition()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        MemoryStore store = new MemoryStore();
+        store.Save(LegacyWire(WatchV1SafeBaseline.KvText));
+        GuardProgram.WatchCacheStoreOverride = store;
+        SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Watch);
+        try
+        {
+            using (new LocalIdentityScope("user-b", 3))
+            {
+                string composed = GuardComposedBaseline();
+                ExpectComposedGuardBaseline(composed, "Guard Watch legacy fallback");
+                SetField(typeof(GuardProgram), "_screenshotPolicy", "allow");
+                Expect(GuardProgram.RunWatchPolicyTick(), "the Guard Watch legacy-baseline fallback did not apply");
+                ExpectGuardStyleFenceIsComposed(composed, "Guard Watch legacy fallback");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "the Guard legacy-fallback composed baseline did not restore screenshot block");
+
+                store.Save(LegacyWire("screenshot_policy=allow\npolicy_rev=7\n"));
+                Expect(GuardProgram.RunWatchPolicyTick(), "the Guard real legacy fallback did not apply");
+                Expect((string)Field(typeof(GuardProgram), "_lastAppliedStyleBaselineKv") == null,
+                    "Guard legacy fallback kept a stale composed-baseline fence after a real trusted KV");
+                Expect(GuardScreenshotPolicy() == "allow"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 7,
+                    "a real trusted legacy KV was incorrectly composed with the offline style");
+            }
+        }
+        finally
+        {
+            GuardProgram.WatchCacheStoreOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+            SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Legacy);
+        }
+        Console.WriteLine("PASS Guard_StyleLegacyFallbackBaselineComposition");
+    }
+
+    /// <summary>
+    /// Release-blocking state chain (both consumers): step1 identity-pending SafeBaseline
+    /// (fence = composed baseline, block, empty identity, rev 0, empty hash) -> step2 an
+    /// HMAC-trusted legacy REAL KV through the Watch legacy fallback (allow, alice, rev 7,
+    /// real-hash; every cacheSeq/interactive/identity fence unchanged) -> step3 the pending
+    /// wire returns with the SAME cacheSeq. The real KV must invalidate the style fence so
+    /// the dedupe branch reapplies the COMPOSED SafeBaseline instead of lying in the heartbeat.
+    /// </summary>
+    private static void Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline()
+    {
+        const string RealKv = "screenshot_policy=allow\nemp_id=alice\npolicy_rev=7\npolicy_hash=real-hash\n";
+        string composed = WatchV1SafeBaseline.KvText + "opacity=12\nfont_size=9\n";
+
+        // ---------------- (a) OVERLAY consumer ----------------
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "alice");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        MemoryStore store = new MemoryStore();
+        form.WatchCacheStoreOverride = store;
+        form.BundleMode = WatchV1BundleMode.Watch;
+        SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+        try
+        {
+            using (new LocalIdentityScope("alice", 1))
+            {
+                WritePendingWire(store, Ident("alice", 1, 100, 5));
+                Expect(form.RunWatchCacheTick(), "Overlay step1 identity-pending baseline did not run");
+                Expect((string)Field(form, "_lastAppliedStyleBaselineKv") == composed,
+                    "Overlay step1 did not set the style fence to the composed SafeBaseline");
+                Expect((int)Field(form, "_fontSize") == 9 && (int)Field(form, "_opacity") == 12
+                    && (string)Field(form, "_screenshotPolicy") == "block"
+                    && (string)Field(form, "_empId") == ""
+                    && (int)Field(form, "_appliedRev") == 0 && (string)Field(form, "_appliedHash") == "",
+                    "Overlay step1 did not apply the composed SafeBaseline (block, empty identity, rev 0, empty hash)");
+                long seq = (long)Field(form, "_watchAppliedCacheSeq");
+                bool interactive = (bool)Field(form, "_watchAppliedInteractive");
+                bool identity = (bool)Field(form, "_watchAppliedIdentityMatch");
+
+                store.Save(LegacyWire(RealKv));
+                SetField(form, "_lastWatchLegacyText", null);
+                Expect(form.RunWatchCacheTick(), "Overlay step2 trusted legacy real KV did not apply");
+                Expect((string)Field(form, "_screenshotPolicy") == "allow"
+                    && (string)Field(form, "_empId") == "alice"
+                    && (int)Field(form, "_appliedRev") == 7
+                    && (string)Field(form, "_appliedHash") == "real-hash",
+                    "Overlay step2 trusted real KV did not apply unchanged");
+                Expect((string)Field(form, "_lastAppliedStyleBaselineKv") == null,
+                    "Overlay step2 trusted real KV did not invalidate the style dedupe fence");
+                Expect((long)Field(form, "_watchAppliedCacheSeq") == seq
+                    && (bool)Field(form, "_watchAppliedInteractive") == interactive
+                    && (bool)Field(form, "_watchAppliedIdentityMatch") == identity,
+                    "Overlay step2 changed a Watch cacheSeq/interactive/identity fence");
+
+                WritePendingWire(store, Ident("alice", 1, 100, 5));
+                WatchV1CacheSnapshot snap = new WatchV1CacheReader(store, LocalPolicyKey()).ReadVerified();
+                Expect(snap != null && snap.CacheSeq == seq,
+                    "Overlay step3 pending wire did not return with an unchanged cacheSeq");
+                Expect(form.RunWatchCacheTick(),
+                    "Overlay step3 composed SafeBaseline was suppressed by a stale style fence");
+                Expect((string)Field(form, "_lastAppliedStyleBaselineKv") == composed,
+                    "Overlay step3 did not record the composed SafeBaseline in the style fence");
+                Expect((int)Field(form, "_fontSize") == 9 && (int)Field(form, "_opacity") == 12,
+                    "Overlay step3 did not reapply the composed (styled) SafeBaseline");
+                // _appliedRev/_appliedHash/_screenshotPolicy are exactly the fields the
+                // heartbeat JSON reports: they must be back at the frozen baseline tuple.
+                Expect((string)Field(form, "_screenshotPolicy") == "block"
+                    && (string)Field(form, "_empId") == ""
+                    && (int)Field(form, "_appliedRev") == 0
+                    && (string)Field(form, "_appliedHash") == ""
+                    && (string)Field(form, "_badgeText") == "泄露必究，拍照留痕",
+                    "Overlay step3 did not restore the SafeBaseline security/identity/heartbeat tuple");
+                Expect((long)Field(form, "_watchAppliedCacheSeq") == seq
+                    && (bool)Field(form, "_watchAppliedInteractive") == interactive
+                    && (bool)Field(form, "_watchAppliedIdentityMatch") == identity,
+                    "Overlay step3 changed a Watch cacheSeq/interactive/identity fence");
+            }
+        }
+        finally
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            form.Dispose();
+        }
+
+        // ---------------- (b) GUARD consumer ----------------
+        ResetGuardWatchConsumer();
+        GuardProgram.StyleSnapshotTextOverride = delegate { return raw; };
+        MemoryStore guardStore = new MemoryStore();
+        GuardProgram.WatchCacheStoreOverride = guardStore;
+        SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Watch);
+        try
+        {
+            using (new LocalIdentityScope("alice", 1))
+            {
+                WritePendingWire(guardStore, Ident("alice", 1, 100, 5));
+                Expect(GuardProgram.RunWatchPolicyTick(), "Guard step1 identity-pending baseline did not run");
+                string guardComposed = GuardComposedBaseline();
+                ExpectComposedGuardBaseline(guardComposed, "Guard state chain step1");
+                ExpectGuardStyleFenceIsComposed(guardComposed, "Guard state chain step1");
+                Expect(GuardScreenshotPolicy() == "block"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 0,
+                    "Guard step1 did not apply the frozen block/rev0 baseline tuple");
+                long seq = (long)Field(typeof(GuardProgram), "_watchAppliedCacheSeq");
+                bool identity = (bool)Field(typeof(GuardProgram), "_watchAppliedIdentityMatch");
+
+                guardStore.Save(LegacyWire(RealKv));
+                Expect(GuardProgram.RunWatchPolicyTick(), "Guard step2 trusted legacy real KV did not apply");
+                Expect(GuardScreenshotPolicy() == "allow"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 7,
+                    "Guard step2 trusted real KV did not apply unchanged");
+                Expect((string)Field(typeof(GuardProgram), "_lastAppliedStyleBaselineKv") == null,
+                    "Guard step2 trusted real KV did not invalidate the style dedupe fence");
+                Expect((long)Field(typeof(GuardProgram), "_watchAppliedCacheSeq") == seq
+                    && (bool)Field(typeof(GuardProgram), "_watchAppliedIdentityMatch") == identity,
+                    "Guard step2 changed a Watch cacheSeq/identity fence");
+
+                WritePendingWire(guardStore, Ident("alice", 1, 100, 5));
+                WatchV1CacheSnapshot snap = new WatchV1CacheReader(guardStore, LocalPolicyKey()).ReadVerified();
+                Expect(snap != null && snap.CacheSeq == seq,
+                    "Guard step3 pending wire did not return with an unchanged cacheSeq");
+                Expect(GuardProgram.RunWatchPolicyTick(),
+                    "Guard step3 composed SafeBaseline was suppressed by a stale style fence");
+                ExpectGuardStyleFenceIsComposed(guardComposed, "Guard state chain step3");
+                Expect(GuardScreenshotPolicy() == "block"
+                    && (int)Field(typeof(GuardProgram), "_policyRev") == 0,
+                    "Guard step3 did not restore the frozen block/rev0 tuple");
+                Expect((long)Field(typeof(GuardProgram), "_watchAppliedCacheSeq") == seq
+                    && (bool)Field(typeof(GuardProgram), "_watchAppliedIdentityMatch") == identity,
+                    "Guard step3 changed a Watch cacheSeq/identity fence");
+            }
+        }
+        finally
+        {
+            GuardProgram.WatchCacheStoreOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+            SetField(typeof(GuardProgram), "_watchBundleMode", WatchV1BundleMode.Legacy);
+        }
+        Console.WriteLine("PASS Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline");
     }
 
     /// <summary>

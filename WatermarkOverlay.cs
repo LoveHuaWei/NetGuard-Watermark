@@ -2900,9 +2900,34 @@ namespace NetGuard.Watermark
             return WatchV1StyleSnapshot.ComposeIfBaseline(kv, CurrentStyleEndpoint());
         }
 
+        /// <summary>
+        /// True only for the exact frozen SafeBaseline KV (bare, or the trusted legacy
+        /// form with its single trailing #hmac= line). Mirrors the shared composer's
+        /// IsExactBaseline so a real trusted KV is never mistaken for a baseline.
+        /// </summary>
+        private static bool IsExactBaselinePolicyText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string normalized = text.Replace("\r\n", "\n");
+            if (normalized.IndexOf('\r') >= 0) return false;
+            if (string.Equals(normalized, WatchV1SafeBaseline.KvText, StringComparison.Ordinal)) return true;
+            int hmac = normalized.LastIndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal);
+            return hmac > 0
+                && normalized.Substring(0, hmac) == WatchV1SafeBaseline.KvText
+                && normalized.IndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal) == hmac
+                && normalized[normalized.Length - 1] != '\n';
+        }
+
         private void ApplyVerifiedPolicyText(string text)
         {
             string composed = ComposeStyleIfBaseline(text);
+            // The style dedupe fence describes ONLY the last applied composed SafeBaseline.
+            // A real HMAC-trusted KV (legacy-wire fallback, HKLM poll or startup) must
+            // invalidate it; otherwise the next pending/revoked/identity-mismatched wire
+            // with an unchanged cacheSeq would skip the SafeBaseline reset and leave the
+            // previous policy (including its identity/rev/hash) applied and reported.
+            // No cacheSeq/rev/interactive/identity fence is touched here.
+            _lastAppliedStyleBaselineKv = IsExactBaselinePolicyText(text) ? composed : null;
             ApplyPolicyKeyValueLines(composed.Replace("\r\n", "\n").Split('\n'));
         }
 

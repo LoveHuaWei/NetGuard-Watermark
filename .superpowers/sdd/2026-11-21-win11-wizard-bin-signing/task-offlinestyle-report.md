@@ -103,3 +103,42 @@ Additional compatibility check: production .NET 3.5 csc lines for Overlay and Gu
 - No required test seam was dropped. Watch accepted/Unchanged/Rejected/pending/revoked/rebind/downgrade paths are driven through in-memory stores; no test writes real HKLM.
 - Not run: real SYSTEM HKLM write/ACL validation, physical cold-boot camera/eye readability, signed binary/package validation. Controller retains those delivery steps. Existing ACL is reused rather than newly asserted.
 - Expected boundary: Watch v1 only; same normalized user and endpoint only; only the 15 visual keys continue offline. Other users and absent/corrupt/cleared snapshots intentionally show today's fixed SafeBaseline; legacy behavior is unchanged.
+
+## Fix round 2 (independent-review NO-GO must-fix items)
+
+Verdict: `.superpowers/sdd/2026-11-21-win11-wizard-bin-signing/task-offlinestyle-review-verdict.md`. Both must-fix items landed; no cacheSeq/rev/high-water/interactive/identity fence was changed, the SafeBaseline KV bytes and watch wire are untouched, and endpoint/username verification is unweakened. `build_all.bat`, `ConfigBaked.cs`, `install.cmd`, ACLs and every forbidden file are unchanged.
+
+1. Release-blocking: `WatermarkOverlay.cs::ApplyVerifiedPolicyText` and `WatermarkGuard.cs::ApplyVerifiedPolicyText` now set `_lastAppliedStyleBaselineKv` only when the applied text is exactly the frozen SafeBaseline (bare or the trusted single-`#hmac=` legacy form), to the composed value; any real HMAC-trusted KV through the legacy-wire fallback, HKLM poll, HTTP round or startup path sets the fence to null. A local `IsExactBaselinePolicyText` mirrors the shared composer's `IsExactBaseline` so a real KV can never be mistaken for a baseline. This restores the SafeBaseline reset on the next unchanged-cacheSeq pending/revoked/identity-mismatched tick.
+2. Verification-blocking: `ResetGuardWatchConsumer()` now restores `_serverIp`/`_serverPort` (and the baked endpoint/override statics) to the signed `StyleTestEndpoint` (127.0.0.1:8888), so focused `--suite StyleSnapshot` and the full suite resolve the SAME `CurrentStyleEndpoint()`. A Guard-only `HklmPolicyTextOverride` read seam (null = production read-only HKLM) lets `ApplyHklmPolicyCache` be tested without touching real HKLM; all fixtures remain in-memory. Six new `StyleSnapshot` tests assert the exact 961-char composed payload (938-char bare SafeBaseline + `opacity=12\nfont_size=9\n`), the product endpoint shape, the exact style fence content, and the state chain on BOTH consumers (`Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline`: step1 pending composed baseline -> step2 trusted legacy real KV (allow/alice/rev 7/real-hash) -> step3 pending wire with unchanged cacheSeq -> composed SafeBaseline (block, empty identity, rev 0, empty hash, frozen badge text, correct heartbeat tuple fields), with every Watch fence unchanged). Guard composition is pinned at the dedupe branch, `ApplyHklmPolicyCache`, `RunHttpPolicyRound` and the legacy fallback.
+
+### Fix-round RED → GREEN
+
+Focused suite before the product fence fix (`offlinestyle-fixround-red-guard.txt`, rc=1):
+
+```
+WATCH_V1_GUARD_TESTS=10 FAILURES=4
+FAIL Guard_StyleStartupHklmBaselineComposition: Guard ApplyHklmPolicyCache startup did not record the exact composed baseline in the style dedupe fence
+FAIL Guard_StyleHttpRoundBaselineComposition: Guard RunHttpPolicyRound did not record the exact composed baseline in the style dedupe fence
+FAIL Guard_StyleLegacyFallbackBaselineComposition: Guard Watch legacy fallback did not record the exact composed baseline in the style dedupe fence
+FAIL Style_StateChainTrustedLegacyRealPolicyRestoresComposedSafeBaseline: Overlay step2 trusted real KV did not invalidate the style dedupe fence
+```
+
+Focused suite after the fix (`offlinestyle-fixround-green-guard.txt`, rc=0): `WATCH_V1_GUARD_TESTS=14 FAILURES=0` (14/14 StyleSnapshot tests). Full suite (`offlinestyle-fixround-full-guard.txt`, rc=0): `WATCH_V1_GUARD_TESTS=78 FAILURES=0`; the six new tests pass in both runs, so both compose the same 961-char baseline+style payload (previously the Guard composition test was vacuous at 938 chars in the full suite).
+
+Non-vacuity proof (`offlinestyle-fixround-mutations.txt`, isolated scratch harness; 8 deliberate product breakages, each restoring the pristine copy afterwards): `RED_FOR_ALL True`. Breaking `CurrentStyleEndpoint()` yields `WATCH_V1_GUARD_TESTS=8 FAILURES=6` (each FAIL reports `did not compose the 961-char baseline+style payload (got 938)`); breaking Guard `ApplyVerifiedPolicyText` composition yields 11/3; Guard dedupe recompose 12/2; Guard `ApplyHklmPolicyCache` call 13/1; Guard `RunHttpPolicyRound` call 13/1; Guard legacy fallback call 12/2; Overlay `ApplyVerifiedPolicyText` composition 13/1; Overlay dedupe recompose 12/2. Every composition path and the endpoint helper are pinned by a Guard test.
+
+### Fix-round six exact suite lines (fresh run, logs `fixround-six-*.txt`)
+
+1. `tests\run_setup_tests.cmd` → `SETUP_WIZARD_TESTS=105 FAILURES=0 LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0` (rc=0)
+2. `tests\run_watch_v1_guard_tests.cmd` → `WATCH_V1_GUARD_TESTS=78 FAILURES=0` (rc=0)
+3. `tests\run_watch_v1_client_tests.cmd` → `WATCH_V1_CLIENT_TESTS=73 FAILURES=0` (rc=0)
+4. `tests\run_watermark_rendering_tests.cmd` → `RENDERING_TESTS=74 FAILURES=0` (rc=0)
+5. `node tests\ConsolePolicyPreviewTests.js` → `CONSOLE_TESTS=69 FAILURES=4` (rc=1) — **NOT caused by this fix round**: another agent's uncommitted `console/index.html` / `tests/ConsolePolicyPreviewTests.js` (Fleet checkbox dispatch work) is in flight. Exact failure output:
+   `FAIL Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging: fleetDeviceChecked is not implemented`;
+   `FAIL Fleet_DepartmentFilterCombinesAndSelectAllUsesFullFilteredSet: distinct department options were not rendered`;
+   `FAIL Fleet_SelectAllFilteredSpansEveryPage: c.context.fleetSelectAll is not a function`;
+   `FAIL Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds: c.context.fleetDeviceChecked is not a function`.
+   A later rerun while their files were still changing gave `CONSOLE_TESTS=68 FAILURES=5` with the same Fleet failures plus `FAIL Fleet_DetailInlineDeptUsesExistingEndpoint: successful save did not refresh the detail`. Their files were not edited by this fix round.
+6. `"C:/Users/songbinghao/AppData/Local/Microsoft/dotnet/dotnet.exe" run --project server-dotnet/NetGuardServer.Tests.csproj` → `EVIDENCE_TESTS=108 FAILURES=0` (rc=0)
+
+`git diff --check`: clean (rc=0; only an unrelated `sign_all.cmd` LF→CRLF warning from another agent's in-flight change). Production .NET 3.5 csc recipes (Overlay and Guard, no `System.Core.dll`) both compile rc=0 with only the existing CS1607 warnings (`fixround-prodcompile/out.txt`); `build_all.bat` was not run. No merge, push, signing or packaging was performed.
