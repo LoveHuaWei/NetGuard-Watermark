@@ -373,10 +373,36 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 - `ip:175.16.*` —— 该网段全部终端
 - `host:PC-FIN-*` —— 该前缀的全部机器
 
-匹配优先级（由特异到宽泛）：**精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; `ip:` 网段 &gt; `host:` 前缀**。
+匹配优先级（由特异到宽泛）：**精确 deviceId / 精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; `dept:` 部门标签 &gt; `ip:` 网段 &gt; `host:` 前缀**（同类前缀取最长匹配；`dept:` 以 deviceId 为键，见「终端管理」`+ 部门`）。
 因此既可以给整组一个默认策略，又能给组内个别机器单独"开小灶"，互不冲突。
 
 > 分组定义存 `release/server` 运行目录下的 `watermark_groups.json`（行式文本，也可手工编辑后重启服务）。
+
+### 勾选式跨部门下发（精确 deviceId）
+
+想给 50 个部门里「同部门不同人不同策略」，不必新增分组或改解析器：一条**已保存策略 = 一条定向规则**，勾选产生的精确 `deviceId` 令牌累积进该规则 `scope`。`deviceId` 来自「终端管理」终端列表（`GET /api/clients`），**不是**计算机名、用户名或 IP；精确 deviceId 优先于 `dept:` 部门标签与 `ip:`/`host:` 分组前缀，因此同部门的不同人可以用不同策略。
+
+流程（全在「终端管理 / 终端与分组」页，不新增页签或弹窗）：
+
+```
+部门下拉 / 搜索 / 分组 / 状态 / 策略筛选（可组合）
+  → 勾选终端（或「全选筛选结果」，作用于全部筛选结果，不只是当前 100 行分页）
+  → 选择条里选一条已保存策略
+  → 【应用到勾选终端】/【取消定向指派】
+  → confirm 显示台数、策略名、冲突台数
+  → POST /api/targeted/dispatch（管理员 X-Admin-Token）
+  → 成功后自动刷新定向策略列表与终端列表
+```
+
+- 请求体 `{"policyId":"<已保存策略 id>","deviceIds":["PC-001",...],"mode":"assign"|"unassign","steal":true|false}`；响应 `{"success":true,"policyId":..,"count":N,"scopeCount":M,"rev":R,"stolen":[...]}`。
+- `assign`：目标规则（`id==policyId`，不存在则按稀疏差异覆盖新建）`scope = 旧令牌 ∪ 勾选 deviceIds`，保留 `dept:`/`ip:`/`host:` 组级默认令牌。勾选「从其它策略移出」即 `steal=true`，一次事务把冲突终端从其它规则移出；不勾选时同 deviceId 已在别的规则里则返回 **409** `{"success":false,"error":"conflict","conflicts":[...]}`，整批不写状态，控制台显示冲突明细并保留勾选集。
+- `unassign`：从所有规则的精确令牌中移除这些 id（不需要 `policyId`），组级默认保留，终端回落到部门/分组默认。
+- 上限与净化：单次 ≤1000 ids、每条规则 ≤5000 个精确令牌、≤64 条规则、body ≤256KB；令牌 `Trim().ToLowerInvariant()`，拒绝空串、>128 字符、含 `, ; \n \r |` 或空格、`:` 前缀的 id（`invalid_device_id` / `selection_too_large` / `invalid_json` / `invalid_mode` / `policy_not_found` 均 400）。一个精确 deviceId 最多出现在一条规则的 scope 中。
+- 一次批量 = 一次 `_policyRev++` + 一次 `SaveTargetedPolicies()` + 恰好一次 Watch v1 发布 + 一行 `watermark_policy_history.jsonl`；`watermark_policy_ui.json` 不被新端点写入，不改两条解析器 / manifest 校验和 / 客户端三个 exe。
+- 同 pass 内按定向规则列表顺序「先定义先命中」，列表顺序不被本功能重排。**分组**（IP/主机名前缀）、**部门标签**（`dept:`，以 deviceId 为键）、**精确选人**（deviceId）是三个不同概念。
+- **不是推送**：仍靠下一次心跳（4.5-6 秒，控制台文案 ≤6 秒）/ 30 秒 KV 拉取。结果立即持久化在 `watermark_policies.json`，离线、已卸载、从未上线终端只有下次上报才取到；`POST /api/clients/{id}/sync` 只是状态回显。一次批量会 bump 全局 rev，全网默认终端会短暂显示「滞后」，与既有定向下发行为一致。
+- **安全边界如实说明**：legacy `/api/clients/heartbeat` 与 `GET /api/policy` 在 `IsPublicEndpoint` 白名单内、身份自报且免认证，精确选人**不能当作「已认证下发」**；可信身份路径是 Watch v1 的 HMAC 通道。新端点位于 `CheckAdminToken` 之后，需要管理员令牌。
+- **能力边界**：勾选集只在浏览器会话内（`fleetState.checked`），不是命名/可复用对象；没有「保存选人组」或「整批撤销」。被 `steal` 移出的其它规则范围变化只在 `stolen` 响应与日志可见；回滚沿用既有局限（历史是 full flat，会把稀疏差异覆盖冻成近全量，且只恢复一条规则）。
 
 ---
 
