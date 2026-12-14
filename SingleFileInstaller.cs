@@ -123,9 +123,49 @@ namespace NetGuard.SingleFile
         }
     }
 
+    public sealed class InstallerEnvironmentException : Exception
+    {
+        public InstallerEnvironmentException(string message) : base(message) { }
+    }
+
     public sealed class SystemInstallerEnvironment : IInstallerEnvironment
     {
-        public string TempPath { get { return Path.GetTempPath(); } }
+        // Defined close-out code when the validated %TEMP% anchor is unusable.
+        public const int TempPathUnusableExitCode = 24;
+
+        // %TEMP% is the exact value templates/install.cmd:223 uses for
+        // NetGuard_install.log, and the exact value the wrapper stage log must
+        // use. The BCL temp helper is TMP-first (Win32 GetTempPath checks TMP
+        // before TEMP): a push agent with TMP != TEMP would otherwise leave the
+        // wrapper reading a different, possibly user-writable log than the
+        // child install.cmd writes. This is a read-only validation; it creates
+        // no ACL, registry, network or policy-cache writes.
+        public string TempPath
+        {
+            get
+            {
+                string temp = Environment.GetEnvironmentVariable("TEMP");
+                if (temp == null || temp.Length == 0)
+                    throw new InstallerEnvironmentException("%TEMP% is missing");
+                if (temp != temp.Trim())
+                    throw new InstallerEnvironmentException("%TEMP% has leading or trailing whitespace");
+                if (InstallerPaths.IsUncPath(temp))
+                    throw new InstallerEnvironmentException("%TEMP% must be local");
+                string full;
+                try { full = Path.GetFullPath(temp); }
+                catch (Exception ex)
+                {
+                    throw new InstallerEnvironmentException("%TEMP% cannot be canonicalized: " + ex.Message);
+                }
+                string root = Path.GetPathRoot(full);
+                if (!Path.IsPathRooted(full) || root == null || root.Length != 3 || root[1] != ':' ||
+                    InstallerPaths.IsUncPath(full))
+                    throw new InstallerEnvironmentException("%TEMP% is not a local absolute directory");
+                if (!Directory.Exists(full))
+                    throw new InstallerEnvironmentException("%TEMP% directory does not exist");
+                return full;
+            }
+        }
 
         public string ProgramFilesInstallDirectory
         {
@@ -234,7 +274,14 @@ namespace NetGuard.SingleFile
     public static class InstallerPaths
     {
         [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern uint QueryDosDeviceW(string deviceName, StringBuilder targetPath, int targetChars);
+        private static extern uint QueryDosDeviceW(string deviceName, IntPtr targetPath, int targetChars);
+
+        // QueryDosDeviceW returns NUL-separated targets in one raw buffer; a
+        // StringBuilder would silently truncate at the first embedded NUL.
+        // Production always uses this size; the buffer-size argument is the
+        // overflow fail-close seam (DestValidator's DriveBufferChars idiom).
+        internal const int DriveBufferChars = 4096;
+        private const string LocalVolumePrefix = "\\Device\\HarddiskVolume";
 
         public static bool IsUncPath(string path)
         {
@@ -311,13 +358,71 @@ namespace NetGuard.SingleFile
 
         private static bool IsSubstDrive(string driveWithColon)
         {
-            StringBuilder target = new StringBuilder(2048);
-            uint length = QueryDosDeviceW(driveWithColon, target, target.Capacity);
-            if (length == 0 || length >= (uint)target.Capacity)
-                throw new IOException("cannot verify the destination volume identity");
-            string value = target.ToString();
-            return value.StartsWith("\\??\\", StringComparison.Ordinal) ||
-                value.StartsWith("\\??\\Volume", StringComparison.Ordinal);
+            string[] targets = QueryVolumeTargets(driveWithColon, DriveBufferChars);
+            for (int i = 0; i < targets.Length; i++)
+                if (targets[i].StartsWith("\\??\\", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        // Read-only QueryDosDeviceW resolution. Any failure, including a
+        // truncated target list that could hide a second volume identity,
+        // fails closed as IOException (caller rejects the destination).
+        internal static string[] QueryVolumeTargets(string driveWithColon, int bufferChars)
+        {
+            if (bufferChars < 1) bufferChars = 1;
+            IntPtr buffer = Marshal.AllocHGlobal(bufferChars * 2);
+            string targets;
+            uint n;
+            try
+            {
+                n = QueryDosDeviceW(driveWithColon, buffer, bufferChars);
+                if (n == 0)
+                    throw new IOException("cannot verify the drive volume identity (error " +
+                        Marshal.GetLastWin32Error() + ")");
+                if (n > (uint)bufferChars)
+                    throw new IOException("cannot verify the drive volume identity (truncated target list)");
+                targets = Marshal.PtrToStringUni(buffer, (int)n);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+            return targets.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        internal static List<string> VolumeIdentities(string driveWithColon, int bufferChars)
+        {
+            string[] targets = QueryVolumeTargets(driveWithColon, bufferChars);
+            List<string> identities = new List<string>();
+            bool substOrMapped = false;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                string entry = targets[i];
+                if (entry.StartsWith("\\??\\", StringComparison.Ordinal)) substOrMapped = true;
+                if (IsLocalHarddiskVolume(entry)) identities.Add(entry);
+            }
+            if (substOrMapped || identities.Count == 0)
+                throw new IOException("cannot verify a local harddisk volume identity for " + driveWithColon);
+            return identities;
+        }
+
+        private static bool IsLocalHarddiskVolume(string target)
+        {
+            if (target.Length <= LocalVolumePrefix.Length ||
+                !target.StartsWith(LocalVolumePrefix, StringComparison.Ordinal)) return false;
+            string digits = target.Substring(LocalVolumePrefix.Length);
+            for (int i = 0; i < digits.Length; i++)
+                if (digits[i] < '0' || digits[i] > '9') return false;
+            return true;
+        }
+
+        private static List<string> VolumeIdentitiesForPath(string path, int bufferChars)
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (IsUncPath(full) || root == null || root.Length != 3 || root[1] != ':')
+                throw new IOException("cannot verify the volume identity of a non-local path");
+            return VolumeIdentities(root.Substring(0, 2), bufferChars);
         }
 
         private static bool HasReparsePoint(string full, string root, out string error)
@@ -359,10 +464,50 @@ namespace NetGuard.SingleFile
 
         private static bool PathsOverlap(string left, string right)
         {
-            string a = Path.GetFullPath(left).TrimEnd('\\') + "\\";
-            string b = Path.GetFullPath(right).TrimEnd('\\') + "\\";
-            return a.StartsWith(b, StringComparison.OrdinalIgnoreCase) ||
-                b.StartsWith(a, StringComparison.OrdinalIgnoreCase);
+            return PathsOverlap(left, right,
+                VolumeIdentitiesForPath(left, DriveBufferChars),
+                VolumeIdentitiesForPath(right, DriveBufferChars));
+        }
+
+        // Overlap by VOLUME IDENTITY, not drive-letter text. Production resolves
+        // both lists with QueryDosDeviceW; the injected-list overload is a test
+        // seam proving that a second drive letter on the same
+        // \Device\HarddiskVolumeN cannot hide an at/inside/above overlap of the
+        // wrapper's own Vault/Staging roots. Only the canonicalized tails below
+        // the drive prefix are compared once the volume identities intersect.
+        internal static bool PathsOverlap(string left, string right,
+            List<string> leftVolumes, List<string> rightVolumes)
+        {
+            if (leftVolumes == null || rightVolumes == null)
+                throw new IOException("volume identities are unavailable");
+            if (!VolumesIntersect(leftVolumes, rightVolumes)) return false;
+            string a = TailAfterDrive(Path.GetFullPath(left).TrimEnd('\\'));
+            string b = TailAfterDrive(Path.GetFullPath(right).TrimEnd('\\'));
+            if (a.Length == 0 || b.Length == 0) return true;
+            if (string.Compare(a, b, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            return StartsWithSegment(a, b) || StartsWithSegment(b, a);
+        }
+
+        private static bool VolumesIntersect(List<string> a, List<string> b)
+        {
+            for (int i = 0; i < a.Count; i++)
+                for (int j = 0; j < b.Count; j++)
+                    if (string.Compare(a[i], b[j], StringComparison.OrdinalIgnoreCase) == 0) return true;
+            return false;
+        }
+
+        private static string TailAfterDrive(string normalizedPath)
+        {
+            if (normalizedPath == null || normalizedPath.Length <= 3) return "";
+            return normalizedPath.Substring(3);
+        }
+
+        private static bool StartsWithSegment(string s, string prefix)
+        {
+            if (prefix.Length == 0 || s.Length <= prefix.Length) return false;
+            if (string.Compare(s, 0, prefix, 0, prefix.Length, StringComparison.OrdinalIgnoreCase) != 0)
+                return false;
+            return s[prefix.Length] == '\\' || prefix[prefix.Length - 1] == '\\';
         }
     }
 
@@ -622,6 +767,23 @@ namespace NetGuard.SingleFile
 
     public static class InstallSuccessGate
     {
+        private static bool IsPhasePre(string line)
+        {
+            return line.StartsWith("phase=pre ", StringComparison.Ordinal) || line == "phase=pre";
+        }
+
+        // A watch-mode run of install.cmd jumps to :WATCH_PROVISION /
+        // :WATCH_DOWNGRADE before the body that emits SUCCESS, so a fresh
+        // phase=pre is the only honest evidence that this child ran at all.
+        public static bool HasFreshPre(string appendedText)
+        {
+            if (appendedText == null) return false;
+            string[] lines = appendedText.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+                if (IsPhasePre(lines[i].Trim())) return true;
+            return false;
+        }
+
         public static bool HasFreshSuccess(string appendedText)
         {
             if (appendedText == null) return false;
@@ -630,7 +792,7 @@ namespace NetGuard.SingleFile
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].Trim();
-                if (line.StartsWith("phase=pre ", StringComparison.Ordinal) || line == "phase=pre")
+                if (IsPhasePre(line))
                 {
                     freshPre = true;
                     continue;
@@ -688,7 +850,16 @@ namespace NetGuard.SingleFile
 
         public int Run(string[] args)
         {
-            InstallerLog log = new InstallerLog(environment.TempPath);
+            string tempPath;
+            try { tempPath = environment.TempPath; }
+            catch (Exception ex)
+            {
+                int environmentCode = SystemInstallerEnvironment.TempPathUnusableExitCode;
+                Console.Error.WriteLine("NetGuardClientSetup: phase=environment error=" + ex.Message +
+                    " (exit " + environmentCode + ")");
+                return environmentCode;
+            }
+            InstallerLog log = new InstallerLog(tempPath);
             log.Write("phase=start");
             InstallerOptions options;
             string error;
@@ -731,7 +902,7 @@ namespace NetGuard.SingleFile
             }
 
             int exitCode;
-            InstallLogTail successTail = InstallLogTail.Begin(Path.Combine(environment.TempPath, "NetGuard_install.log"));
+            InstallLogTail successTail = InstallLogTail.Begin(Path.Combine(tempPath, "NetGuard_install.log"));
             try
             {
                 log.Write("phase=launch arguments=" + options.InstallArguments);
@@ -745,9 +916,23 @@ namespace NetGuard.SingleFile
             if (exitCode == 0)
             {
                 string appended = successTail.ReadAppended();
-                if (!InstallSuccessGate.HasFreshSuccess(appended))
-                    return Finish(log, 23, "phase=success-gate error=no-fresh-phase-pre-and-success");
-                log.Write("phase=success-gate result=fresh-success");
+                bool watchOperation = options.ProvisionWatch || options.DowngradeWatch;
+                if (watchOperation)
+                {
+                    // install.cmd's watch branches jump before the body call
+                    // that emits [RESULT] SUCCESS rc=0; they still log a fresh
+                    // phase=pre. Require that tail, never claim install success.
+                    if (!InstallSuccessGate.HasFreshPre(appended))
+                        return Finish(log, 23, "phase=success-gate error=no-fresh-phase-pre-on-watch-run");
+                    log.Write("phase=success-gate status=watch operation, not an install success");
+                    Console.WriteLine("NetGuardClientSetup: watch operation, not an install success");
+                }
+                else
+                {
+                    if (!InstallSuccessGate.HasFreshSuccess(appended))
+                        return Finish(log, 23, "phase=success-gate error=no-fresh-phase-pre-and-success");
+                    log.Write("phase=success-gate result=fresh-success");
+                }
             }
             log.Write("phase=exit code=" + exitCode);
             Console.WriteLine("NetGuardClientSetup: install.cmd exit code " + exitCode);

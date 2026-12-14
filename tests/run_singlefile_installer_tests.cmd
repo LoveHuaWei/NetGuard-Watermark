@@ -17,6 +17,7 @@ if exist "%WORK%" rmdir /s /q "%WORK%"
 if exist "%WORK%" exit /b 1
 mkdir "%WORK%\payload\bin" || exit /b 1
 mkdir "%WORK%\temp" || exit /b 1
+mkdir "%WORK%\tmp" || exit /b 1
 mkdir "%WORK%\sentinel" || exit /b 1
 
 >"%WORK%\payload\install.cmd" echo @echo off
@@ -34,10 +35,11 @@ for %%F in (_version uninstall diagnose export_shots) do (
 "%CSC%" /nologo /codepage:65001 /target:exe /platform:anycpu /main:SingleFileInstallerTests /r:System.dll /out:"%~dp0bin\SingleFileInstallerTests.exe" "%ROOT%\SingleFileInstaller.cs" "%~dp0SingleFileInstallerTests.cs"
 if errorlevel 1 exit /b 1
 
-rem TEMP/TMP are redirected before the standalone build and all tests. The
-rem production wrapper therefore has no route to the machine's real TEMP.
+rem TEMP/TMP are redirected to two DIFFERENT isolated roots before the build
+rem and all tests, so the production wrapper must read %TEMP% (not TMP-first
+rem Path.GetTempPath()) and has no route to the machine's real TEMP.
 set "TEMP=%WORK%\temp"
-set "TMP=%WORK%\temp"
+set "TMP=%WORK%\tmp"
 set "NG_TEST_INSTALL_LOG_SENTINEL=%WORK%\sentinel\NetGuard_install.log"
 call "%ROOT%\build_singlefile_installer.cmd" "%WORK%\payload" "%WORK%\NetGuardClientSetup.exe"
 if errorlevel 1 exit /b 1

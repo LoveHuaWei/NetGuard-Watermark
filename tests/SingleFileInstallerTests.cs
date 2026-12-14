@@ -140,9 +140,17 @@ internal static class SingleFileInstallerTests
 
     private sealed class FakeEnvironment : IInstallerEnvironment
     {
+        public bool ThrowOnTempPath;
         public string TempDirectory;
         public string DefaultInstallDirectory;
-        public string TempPath { get { return TempDirectory; } }
+        public string TempPath
+        {
+            get
+            {
+                if (ThrowOnTempPath) throw new InstallerEnvironmentException("injected unusable %TEMP%");
+                return TempDirectory;
+            }
+        }
         public string ProgramFilesInstallDirectory { get { return DefaultInstallDirectory; } }
     }
 
@@ -208,10 +216,103 @@ internal static class SingleFileInstallerTests
         }
     }
 
-    private static void ReplaceResourceAndManifestHash(Fixture f, string relative, byte[] bytes)
+    // The REAL composition-root fixture: SystemInstallerEnvironment (real %TEMP%),
+    // CmdInstallerLauncher (real cmd.exe) and InstallLogTail (used both by
+    // InstallerRunner and by the observer below). The launched install.cmd is a
+    // harmless fixture script extracted from the fake resources; it only appends
+    // install-log-shaped lines to redirected TEMP/TMP scratch files and exits 0.
+    // The audited templates/install.cmd is NEVER executed.
+    private sealed class RealComposition
     {
-        f.Resources.Bytes[ResourceName(relative)] = bytes;
-        string manifest = Encoding.ASCII.GetString(f.Resources.Bytes[PayloadLayout.ManifestResourceName]);
+        public string TempDir;
+        public string TmpDir;
+        public string TempStageLog;
+        public string TmpStageLog;
+        public string InstallLog;
+        public string TmpInstallLog;
+        public string Appended;
+        public string StageText;
+        public string TmpStageText;
+        public int ExitCode;
+    }
+
+    private const string FixtureSuccessLauncher =
+        "@echo off\r\n" +
+        "rem TEST FIXTURE ONLY - never the real install.cmd\r\n" +
+        ">> \"%TEMP%\\NetGuard_install.log\" echo phase=pre src=\"fixture\" args=%* mode=silent\r\n" +
+        ">> \"%TEMP%\\NetGuard_install.log\" echo [RESULT] SUCCESS rc=0\r\n" +
+        "exit /b 0\r\n";
+
+    private const string FixtureWatchLauncher =
+        "@echo off\r\n" +
+        "rem TEST FIXTURE ONLY - never the real install.cmd\r\n" +
+        ">> \"%TEMP%\\NetGuard_install.log\" echo phase=pre src=\"fixture\" args=%* mode=watch\r\n" +
+        "echo [OK] Watch v1 fixture\r\n" +
+        "exit /b 0\r\n";
+
+    private const string FixtureForgedTmpLauncher =
+        "@echo off\r\n" +
+        "rem TEST FIXTURE ONLY - never the real install.cmd\r\n" +
+        ">> \"%TEMP%\\NetGuard_install.log\" echo phase=pre src=\"fixture\" args=%* mode=silent\r\n" +
+        ">> \"%TMP%\\NetGuard_install.log\" echo phase=pre src=\"forged\" args=%*\r\n" +
+        ">> \"%TMP%\\NetGuard_install.log\" echo [RESULT] SUCCESS rc=0\r\n" +
+        "exit /b 0\r\n";
+
+    private const string FixtureNoLogLauncher = "@echo off\r\nexit /b 0\r\n";
+
+    private static RealComposition RunRealComposition(string name, string extraArgument,
+        string fixtureLauncher, bool staleTempSuccess)
+    {
+        string root = NewTempRoot("rc-" + name);
+        string tempDir = Path.Combine(root, "TEMP");
+        string tmpDir = Path.Combine(root, "TMP");
+        Directory.CreateDirectory(tempDir);
+        Directory.CreateDirectory(tmpDir);
+        string destination = Path.Combine(root, "Dest");
+        RealComposition result = new RealComposition();
+        result.TempDir = tempDir;
+        result.TmpDir = tmpDir;
+        result.TempStageLog = Path.Combine(tempDir, "NetGuardClientSetup.log");
+        result.TmpStageLog = Path.Combine(tmpDir, "NetGuardClientSetup.log");
+        result.InstallLog = Path.Combine(tempDir, "NetGuard_install.log");
+        result.TmpInstallLog = Path.Combine(tmpDir, "NetGuard_install.log");
+        if (staleTempSuccess)
+            File.WriteAllText(result.InstallLog, "phase=pre stale\r\n[RESULT] SUCCESS rc=0\r\n", Encoding.ASCII);
+
+        string oldTemp = Environment.GetEnvironmentVariable("TEMP");
+        string oldTmp = Environment.GetEnvironmentVariable("TMP");
+        try
+        {
+            Environment.SetEnvironmentVariable("TEMP", tempDir);
+            Environment.SetEnvironmentVariable("TMP", tmpDir);
+            Check(tempDir != tmpDir, "composition fixture really has TMP != TEMP");
+            FakeResources resources = FakeResources.CreateValid();
+            ReplaceResourceAndManifestHash(resources, "install.cmd", Encoding.ASCII.GetBytes(fixtureLauncher));
+            InstallerRunner runner = new InstallerRunner(resources, new FakeIdentity(),
+                new SystemInstallerEnvironment(), new CmdInstallerLauncher());
+            InstallLogTail observer = InstallLogTail.Begin(result.InstallLog);
+            string[] args = extraArgument == null
+                ? new string[] { "/dest:" + destination }
+                : new string[] { extraArgument, "/dest:" + destination };
+            result.ExitCode = runner.Run(args);
+            result.Appended = observer.ReadAppended();
+            result.StageText = File.Exists(result.TempStageLog)
+                ? File.ReadAllText(result.TempStageLog, Encoding.UTF8) : null;
+            result.TmpStageText = File.Exists(result.TmpStageLog)
+                ? File.ReadAllText(result.TmpStageLog, Encoding.UTF8) : null;
+            return result;
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TEMP", oldTemp);
+            Environment.SetEnvironmentVariable("TMP", oldTmp);
+        }
+    }
+
+    private static void ReplaceResourceAndManifestHash(FakeResources resources, string relative, byte[] bytes)
+    {
+        resources.Bytes[ResourceName(relative)] = bytes;
+        string manifest = Encoding.ASCII.GetString(resources.Bytes[PayloadLayout.ManifestResourceName]);
         string[] lines = manifest.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
         bool replaced = false;
         for (int i = 0; i < lines.Length; i++)
@@ -221,7 +322,7 @@ internal static class SingleFileInstallerTests
             replaced = true;
         }
         Check(replaced, "manifest entry found for replacement " + relative);
-        f.Resources.Bytes[PayloadLayout.ManifestResourceName] =
+        resources.Bytes[PayloadLayout.ManifestResourceName] =
             Encoding.ASCII.GetBytes(string.Join("\n", lines) + "\n");
     }
 
@@ -371,6 +472,48 @@ internal static class SingleFileInstallerTests
         }
     }
 
+    private static void Destination_VolumeAliasOverlapIsRejected()
+    {
+        // A second mountvol letter for the same volume is simulated through the
+        // volume-identity seam (no drive letters are mounted, no ACLs touched).
+        List<string> sameVolume = new List<string>(new string[] { "\\Device\\HarddiskVolume4" });
+        List<string> otherVolume = new List<string>(new string[] { "\\Device\\HarddiskVolume5" });
+        string evidence = "Y:\\Users\\alice\\AppData\\Local\\NetGuard\\Evidence\\Staging";
+        string[] atInsideAbove = new string[]
+        {
+            "X:\\Users\\alice\\AppData\\Local\\NetGuard\\Evidence\\Staging",
+            "X:\\Users\\alice\\AppData\\Local\\NetGuard\\Evidence\\Staging\\Child",
+            "X:\\Users\\alice\\AppData\\Local\\NetGuard"
+        };
+        for (int i = 0; i < atInsideAbove.Length; i++)
+            Check(InstallerPaths.PathsOverlap(atInsideAbove[i], evidence, sameVolume, sameVolume),
+                "different drive letters on the same volume still overlap: " + atInsideAbove[i]);
+        Check(!InstallerPaths.PathsOverlap(atInsideAbove[0], evidence, sameVolume, otherVolume),
+            "different volume identities do not overlap even with equal tails");
+        Check(InstallerPaths.DriveBufferChars >= 4096,
+            "production volume-identity buffer is not truncated");
+
+        string root = NewTempRoot("volumealias");
+        string drive = Path.GetPathRoot(Path.GetFullPath(root)).Substring(0, 2);
+        Check(InstallerPaths.VolumeIdentities(drive, InstallerPaths.DriveBufferChars).Count > 0,
+            "real local drive resolves to a harddisk volume identity");
+        bool failedClosed = false;
+        try { InstallerPaths.VolumeIdentities(drive, 1); }
+        catch (IOException) { failedClosed = true; }
+        Check(failedClosed, "a truncated QueryDosDeviceW target list fails closed");
+        bool missingFailedClosed = false;
+        string missingDrive = null;
+        for (char letter = 'Q'; letter <= 'Z'; letter++)
+        {
+            string candidate = letter.ToString() + ":";
+            if (!Directory.Exists(candidate + "\\")) { missingDrive = candidate; break; }
+        }
+        Check(missingDrive != null, "a nonexistent drive letter is available for the fail-closed probe");
+        try { InstallerPaths.VolumeIdentities(missingDrive, InstallerPaths.DriveBufferChars); }
+        catch (IOException) { missingFailedClosed = true; }
+        Check(missingFailedClosed, "an unusable drive letter fails closed");
+    }
+
     private static void Startup_UncLocationIsRejected()
     {
         Check(InstallerPaths.IsUncPath("\\\\server\\share\\NetGuardClientSetup.exe"),
@@ -478,7 +621,7 @@ internal static class SingleFileInstallerTests
     private static void Resources_ExecutableAtOrBelow4KbIsRejected()
     {
         Fixture f = Fixture.Create("tinyexe");
-        ReplaceResourceAndManifestHash(f, "bin/WatermarkOverlay.exe", new byte[4096]);
+        ReplaceResourceAndManifestHash(f.Resources, "bin/WatermarkOverlay.exe", new byte[4096]);
         Expect(20, f.Run(), "4096-byte executable rejection");
         Check(f.Launcher.Calls == 0, "tiny executable never launches install.cmd");
     }
@@ -509,7 +652,7 @@ internal static class SingleFileInstallerTests
 
     private static void Launch_ChildExitCodesArePropagatedExactly()
     {
-        int[] codes = new int[] { 0, 10, 11, 12, 37 };
+        int[] codes = new int[] { 0, 10, 11, 12, 13, 37, 40 };
         for (int i = 0; i < codes.Length; i++)
         {
             Fixture f = Fixture.Create("exit" + codes[i]);
@@ -519,17 +662,69 @@ internal static class SingleFileInstallerTests
         }
     }
 
-    private static void Launch_WatchFlagsArePassedExactly()
+    private static void Launch_RealWatchFlagsNeedOnlyFreshPre()
     {
-        Fixture provision = Fixture.Create("provision");
-        Expect(0, provision.Runner.Run(new string[] { "/provision-watch", "/dest:" + provision.Destination }),
-            "provision-watch run");
-        Check(provision.Launcher.Arguments == "/silent /provision-watch", "provision-watch child arguments");
+        string[] flags = new string[] { "/provision-watch", "/downgrade-watch" };
+        for (int i = 0; i < flags.Length; i++)
+        {
+            RealComposition c = RunRealComposition("watch" + i, flags[i], FixtureWatchLauncher, false);
+            Expect(0, c.ExitCode, flags[i] + " real composition run");
+            Check(c.Appended != null && c.Appended.IndexOf("args=/silent " + flags[i],
+                StringComparison.Ordinal) >= 0, "real launcher passes exactly /silent " + flags[i]);
+            Check(c.Appended != null && c.Appended.IndexOf("phase=pre ", StringComparison.Ordinal) >= 0,
+                "watch run has a fresh phase=pre tail");
+            Check(!InstallSuccessGate.HasFreshSuccess(c.Appended),
+                "watch fixture never emits [RESULT] SUCCESS rc=0");
+            Check(File.Exists(c.TempStageLog), flags[i] + " wrapper stage log is anchored to %TEMP%");
+            string stage = File.ReadAllText(c.TempStageLog, Encoding.UTF8);
+            Check(stage.IndexOf("phase=launch arguments=/silent " + flags[i], StringComparison.Ordinal) >= 0,
+                "stage log records exact watch arguments");
+            Check(stage.IndexOf("watch operation, not an install success", StringComparison.Ordinal) >= 0,
+                "watch run logs the explicit not-an-install-success status");
+            Check(stage.IndexOf("result=fresh-success", StringComparison.Ordinal) < 0,
+                "watch run never claims install success");
+        }
+    }
 
-        Fixture downgrade = Fixture.Create("downgrade");
-        Expect(0, downgrade.Runner.Run(new string[] { "/downgrade-watch", "/dest:" + downgrade.Destination }),
-            "downgrade-watch run");
-        Check(downgrade.Launcher.Arguments == "/silent /downgrade-watch", "downgrade-watch child arguments");
+    private static void Launch_RealSilentWithoutFreshSuccessReturns23()
+    {
+        RealComposition absent = RunRealComposition("absentsuccess", null, FixtureWatchLauncher, false);
+        Expect(23, absent.ExitCode, "real /silent with only a fresh phase=pre returns 23 (stage=" + absent.StageText + " tmpstage=" + absent.TmpStageText + ")");
+        RealComposition stale = RunRealComposition("stalesuccess", null, FixtureNoLogLauncher, true);
+        Expect(23, stale.ExitCode, "real /silent with a stale SUCCESS and no appended tail returns 23");
+        Check(File.Exists(stale.TempStageLog), "stage log still anchors %TEMP% on close-out 23");
+    }
+
+    private static void Composition_RealRootsWithTmpDifferentFromTemp()
+    {
+        RealComposition c = RunRealComposition("silent", null, FixtureSuccessLauncher, false);
+        Expect(0, c.ExitCode, "real composition root with TMP != TEMP returns 0");
+        Check(File.Exists(c.TempStageLog), "wrapper stage log is under the validated %TEMP%");
+        Check(!File.Exists(c.TmpStageLog), "no wrapper stage log is written under %TMP%");
+        Check(File.Exists(c.InstallLog), "harmless fixture launcher appended real lines to %TEMP%");
+        Check(InstallSuccessGate.HasFreshSuccess(c.Appended),
+            "real InstallLogTail observes the fresh phase=pre + SUCCESS in %TEMP%");
+        string stage = File.ReadAllText(c.TempStageLog, Encoding.UTF8);
+        Check(stage.IndexOf("phase=extract", StringComparison.Ordinal) >= 0 &&
+            stage.IndexOf("phase=launch arguments=/silent", StringComparison.Ordinal) >= 0 &&
+            stage.IndexOf("phase=success-gate result=fresh-success", StringComparison.Ordinal) >= 0 &&
+            stage.IndexOf("phase=exit code=0", StringComparison.Ordinal) >= 0,
+            "real composition stage log records the full honest-success chain");
+    }
+
+    private static void Composition_ForgedTmpSuccessCannotPassGate()
+    {
+        RealComposition c = RunRealComposition("forged", null, FixtureForgedTmpLauncher, false);
+        Expect(23, c.ExitCode, "a TMP-side forged SUCCESS must not pass the %TEMP% success gate");
+        Check(File.Exists(c.TmpInstallLog) &&
+            File.ReadAllText(c.TmpInstallLog, Encoding.ASCII).IndexOf("[RESULT] SUCCESS rc=0",
+            StringComparison.Ordinal) >= 0, "the forged TMP-side SUCCESS really exists");
+        Check(c.Appended == null || c.Appended.IndexOf("[RESULT] SUCCESS rc=0",
+            StringComparison.Ordinal) < 0, "the %TEMP% fresh tail has no SUCCESS line");
+        Check(File.Exists(c.TempStageLog), "wrapper stage log remains anchored to %TEMP%");
+        string stage = File.ReadAllText(c.TempStageLog, Encoding.UTF8);
+        Check(stage.IndexOf("phase=success-gate error=no-fresh-phase-pre-and-success",
+            StringComparison.Ordinal) >= 0, "close-out 23 names the strict /silent success gate");
     }
 
     private static void Launch_ProcessStartScrubsInheritedInstallVariablesOnly()
@@ -559,6 +754,66 @@ internal static class SingleFileInstallerTests
         }
     }
 
+    private static void Environment_RealTempPathUsesTempNotTmp()
+    {
+        string root = NewTempRoot("envtemp");
+        string tempDir = Path.Combine(root, "TEMP");
+        string tmpDir = Path.Combine(root, "TMP");
+        Directory.CreateDirectory(tempDir);
+        Directory.CreateDirectory(tmpDir);
+        string oldTemp = Environment.GetEnvironmentVariable("TEMP");
+        string oldTmp = Environment.GetEnvironmentVariable("TMP");
+        try
+        {
+            Environment.SetEnvironmentVariable("TEMP", tempDir);
+            Environment.SetEnvironmentVariable("TMP", tmpDir);
+            SystemInstallerEnvironment environment = new SystemInstallerEnvironment();
+            Check(environment.TempPath == tempDir, "%TEMP% is the validated anchor, not TMP-first Path.GetTempPath()");
+            Environment.SetEnvironmentVariable("TEMP", null);
+            bool failedClosed = false;
+            try { string unused = environment.TempPath; }
+            catch (InstallerEnvironmentException) { failedClosed = true; }
+            Check(failedClosed, "missing %TEMP% fails closed");
+            Environment.SetEnvironmentVariable("TEMP", Path.Combine(root, "missing-directory"));
+            failedClosed = false;
+            try { string unused = environment.TempPath; }
+            catch (InstallerEnvironmentException) { failedClosed = true; }
+            Check(failedClosed, "nonexistent %TEMP% directory fails closed");
+            Expect(24, SystemInstallerEnvironment.TempPathUnusableExitCode, "defined unusable-TEMP exit code");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TEMP", oldTemp);
+            Environment.SetEnvironmentVariable("TMP", oldTmp);
+        }
+    }
+
+    private static void Environment_UnusableTempStartsNothing()
+    {
+        Fixture f = Fixture.Create("badtempenv");
+        f.Environment.ThrowOnTempPath = true;
+        Expect(SystemInstallerEnvironment.TempPathUnusableExitCode, f.Run(),
+            "unusable %TEMP% returns the defined fail-closed exit code");
+        Check(f.Resources.Opens.Count == 0, "unusable %TEMP% reads no payload resources");
+        Check(f.Launcher.Calls == 0, "unusable %TEMP% never launches install.cmd");
+        Check(!Directory.Exists(f.Destination), "unusable %TEMP% creates no install directory");
+    }
+
+    private static void Launch_WatchWithoutFreshPreReturns23()
+    {
+        string[] flags = new string[] { "/provision-watch", "/downgrade-watch" };
+        for (int i = 0; i < flags.Length; i++)
+        {
+            Fixture f = Fixture.Create("watchnopre" + i);
+            f.Launcher.ZeroExitTail = null;
+            Expect(23, f.Runner.Run(new string[] { flags[i], "/dest:" + f.Destination }),
+                flags[i] + " child 0 without a fresh phase=pre is still rejected");
+            string stage = File.ReadAllText(f.LogPath, Encoding.UTF8);
+            Check(stage.IndexOf("error=no-fresh-phase-pre-on-watch-run", StringComparison.Ordinal) >= 0,
+                flags[i] + " close-out 23 names the watch-run tail gate");
+        }
+    }
+
     private static void SuccessGate_RequiresFreshPreAndSuccess()
     {
         string root = NewTempRoot("tailgate");
@@ -572,6 +827,10 @@ internal static class SingleFileInstallerTests
         Check(!InstallSuccessGate.HasFreshSuccess(tail.ReadAppended()), "SUCCESS without a fresh phase=pre is rejected");
         File.AppendAllText(path, "phase=pre second current args=/silent\r\n[RESULT] SUCCESS rc=0\r\n", Encoding.ASCII);
         Check(InstallSuccessGate.HasFreshSuccess(tail.ReadAppended()), "fresh phase=pre plus SUCCESS passes");
+        File.AppendAllText(path, "phase=pre watch args=/silent /provision-watch\r\n[OK] Watch v1 enabled\r\n", Encoding.ASCII);
+        string watchTail = tail.ReadAppended();
+        Check(InstallSuccessGate.HasFreshPre(watchTail), "watch-only tail has a fresh phase=pre");
+        Check(!InstallSuccessGate.HasFreshSuccess(watchTail), "watch-only tail never claims install success");
     }
 
     private static void Launch_ChildZeroWithoutFreshSuccessReturns23()
@@ -778,13 +1037,39 @@ internal static class SingleFileInstallerTests
 
     private static void Build_OptionalClrConfigIsProduced()
     {
-        string config = Path.Combine(Path.GetDirectoryName(builtInstallerPath), "NetGuardClientSetup.exe.config");
-        Check(File.Exists(config), "standalone build copies the optional CLR companion");
+        string config = builtInstallerPath + ".config";
+        Check(Path.GetFileName(config) == Path.GetFileName(builtInstallerPath) + ".config",
+            "the CLR sidecar name is derived from the built exe name");
+        Check(File.Exists(config), "standalone build copies the optional CLR companion next to its exe");
         string xml = File.ReadAllText(config, Encoding.UTF8);
         Check(xml.IndexOf("supportedRuntime version=\"v2.0.50727\"", StringComparison.Ordinal) >= 0 &&
             xml.IndexOf("supportedRuntime version=\"v4.0\"", StringComparison.Ordinal) >= 0 &&
             xml.IndexOf("legacyUnhandledExceptionPolicy", StringComparison.Ordinal) >= 0,
             "CLR companion supports v2 first, v4 fallback and legacy unhandled exceptions");
+    }
+
+    private static void Build_CustomOutputSidecarNameMatchesExe()
+    {
+        string root = NewTempRoot("customoutput");
+        string payload = Path.Combine(root, "payload");
+        FakeResources resources = FakeResources.CreateValid();
+        WritePayloadFiles(payload, resources);
+        string custom = Path.Combine(root, "PushBundle.exe");
+        string temp = Path.Combine(root, "temp");
+        Directory.CreateDirectory(temp);
+        string outputText;
+        int rc = RunStandaloneBuild(payload, custom, temp, out outputText);
+        Expect(0, rc, "custom output-name standalone build: " + outputText);
+        Check(File.Exists(custom), "custom-name bundle was built");
+        string sidecar = custom + ".config";
+        Check(File.Exists(sidecar), "CLR sidecar is named <output-exe>.config, not the fixed default name");
+        Check(!File.Exists(Path.Combine(root, "NetGuardClientSetup.exe.config")),
+            "custom output build writes no fixed-name sidecar");
+        string canonicalConfig = RepoPath("NetGuardClientSetup.exe.config");
+        Check(File.ReadAllText(sidecar, Encoding.UTF8) == File.ReadAllText(canonicalConfig, Encoding.UTF8),
+            "derived sidecar is a byte-identical copy of the audited CLR companion");
+        Check(new FileInfo(custom).Length > 4096,
+            "custom output-name bundle is a real compiled exe (its 12 resources are pinned by the canonical build test)");
     }
 
     private static void Build_ActualResourcesMatchSourcePayloadAndSha256Sums()
@@ -798,7 +1083,7 @@ internal static class SingleFileInstallerTests
         string releaseClient = Path.Combine(package, "release-client");
         string bundle = Path.Combine(package, "NetGuardClientSetup.exe");
         File.Copy(builtInstallerPath, bundle);
-        string configSource = Path.Combine(Path.GetDirectoryName(builtInstallerPath), "NetGuardClientSetup.exe.config");
+        string configSource = builtInstallerPath + ".config";
         string configDest = Path.Combine(package, "NetGuardClientSetup.exe.config");
         if (File.Exists(configSource)) File.Copy(configSource, configDest);
         StringBuilder sums = new StringBuilder();
@@ -840,6 +1125,8 @@ internal static class SingleFileInstallerTests
         Check(script.IndexOf("/resource:", StringComparison.Ordinal) >= 0, "build uses managed /resource embedding");
         Check(script.IndexOf("NetGuard.Payload.payload.sha256", StringComparison.Ordinal) >= 0, "build embeds the manifest");
         Check(script.IndexOf("/platform:anycpu", StringComparison.Ordinal) >= 0, "single-file installer builds AnyCPU");
+        Check(script.IndexOf("%OUTPUT%.config", StringComparison.Ordinal) >= 0,
+            "the CLR companion name is derived from OUTPUT, not fixed");
         Check(script.IndexOf("build_all.bat", StringComparison.OrdinalIgnoreCase) < 0, "standalone build never invokes build_all.bat");
         Check(script.IndexOf("ConfigBaked.cs", StringComparison.OrdinalIgnoreCase) < 0, "standalone build never reads ConfigBaked.cs");
         Check(script.IndexOf("powershell", StringComparison.OrdinalIgnoreCase) < 0, "standalone build creates no PowerShell channel");
@@ -853,7 +1140,9 @@ internal static class SingleFileInstallerTests
             "interface IPayloadResourceSource", "interface IInstallerIdentity", "interface IInstallerEnvironment",
             "interface IInstallerLauncher", "GetManifestResourceStream", "SHA256Managed",
             "WorkingDirectory", "File.Replace", "FileAttributes.ReparsePoint", "FileAccess.Read",
-            "EnvironmentVariables.Remove(\"NG_INSTALL_DEST\")"
+            "EnvironmentVariables.Remove(\"NG_INSTALL_DEST\")",
+            "Environment.GetEnvironmentVariable(\"TEMP\")", "QueryDosDeviceW", "DriveBufferChars",
+            "HasFreshPre", "watch operation, not an install success", "TempPathUnusableExitCode"
         };
         for (int i = 0; i < required.Length; i++)
             Check(source.IndexOf(required[i], StringComparison.Ordinal) >= 0, "production seam/implementation " + required[i]);
@@ -865,6 +1154,8 @@ internal static class SingleFileInstallerTests
         for (int i = 0; i < forbidden.Length; i++)
             Check(source.IndexOf(forbidden[i], StringComparison.OrdinalIgnoreCase) < 0,
                 "single-file wrapper must not contain " + forbidden[i]);
+        Check(source.IndexOf("Path.GetTempPath()", StringComparison.Ordinal) < 0,
+            "production wrapper must never use TMP-first Path.GetTempPath()");
     }
 
     private static void Sign_BundleModeAndOptionalNormalPassContract()
@@ -951,6 +1242,7 @@ internal static class SingleFileInstallerTests
             "Destination_AcceptsIsolatedLocalAbsoluteDirectory",
             "Destination_RejectsJunctionComponents",
             "Destination_RejectsEvidenceOverlap",
+            "Destination_VolumeAliasOverlapIsRejected",
             "Startup_UncLocationIsRejected",
             "Identity_NonAdministratorStartsNothing",
             "Identity_InvalidDestinationStartsNothing",
@@ -963,10 +1255,16 @@ internal static class SingleFileInstallerTests
             "Resources_ExecutableAtOrBelow4KbIsRejected",
             "Extract_AllElevenFilesThenLaunchSilent",
             "Launch_ChildExitCodesArePropagatedExactly",
-            "Launch_WatchFlagsArePassedExactly",
+            "Launch_RealWatchFlagsNeedOnlyFreshPre",
+            "Launch_RealSilentWithoutFreshSuccessReturns23",
+            "Composition_RealRootsWithTmpDifferentFromTemp",
+            "Composition_ForgedTmpSuccessCannotPassGate",
             "Launch_ProcessStartScrubsInheritedInstallVariablesOnly",
+            "Environment_RealTempPathUsesTempNotTmp",
+            "Environment_UnusableTempStartsNothing",
             "SuccessGate_RequiresFreshPreAndSuccess",
             "Launch_ChildZeroWithoutFreshSuccessReturns23",
+            "Launch_WatchWithoutFreshPreReturns23",
             "Launch_FailureReturns22AndLeavesCompletePayload",
             "Extract_UpgradePreservesEvidenceAndUnrelatedFiles",
             "Resource_ReadFailureReturns20WithoutLaunch",
@@ -980,6 +1278,7 @@ internal static class SingleFileInstallerTests
             "Build_IncompletePayloadIsRejected",
             "Build_RenamedPayloadFailsClosed",
             "Build_OptionalClrConfigIsProduced",
+            "Build_CustomOutputSidecarNameMatchesExe",
             "Build_ScriptIsStandaloneAndAvoidsForbiddenInputs",
             "Source_UsesSeamsAndAddsNoMachineOrNetworkModel",
             "Sign_BundleModeAndOptionalNormalPassContract",
@@ -995,6 +1294,7 @@ internal static class SingleFileInstallerTests
             new Action(Destination_AcceptsIsolatedLocalAbsoluteDirectory),
             new Action(Destination_RejectsJunctionComponents),
             new Action(Destination_RejectsEvidenceOverlap),
+            new Action(Destination_VolumeAliasOverlapIsRejected),
             new Action(Startup_UncLocationIsRejected),
             new Action(Identity_NonAdministratorStartsNothing),
             new Action(Identity_InvalidDestinationStartsNothing),
@@ -1007,10 +1307,16 @@ internal static class SingleFileInstallerTests
             new Action(Resources_ExecutableAtOrBelow4KbIsRejected),
             new Action(Extract_AllElevenFilesThenLaunchSilent),
             new Action(Launch_ChildExitCodesArePropagatedExactly),
-            new Action(Launch_WatchFlagsArePassedExactly),
+            new Action(Launch_RealWatchFlagsNeedOnlyFreshPre),
+            new Action(Launch_RealSilentWithoutFreshSuccessReturns23),
+            new Action(Composition_RealRootsWithTmpDifferentFromTemp),
+            new Action(Composition_ForgedTmpSuccessCannotPassGate),
             new Action(Launch_ProcessStartScrubsInheritedInstallVariablesOnly),
+            new Action(Environment_RealTempPathUsesTempNotTmp),
+            new Action(Environment_UnusableTempStartsNothing),
             new Action(SuccessGate_RequiresFreshPreAndSuccess),
             new Action(Launch_ChildZeroWithoutFreshSuccessReturns23),
+            new Action(Launch_WatchWithoutFreshPreReturns23),
             new Action(Launch_FailureReturns22AndLeavesCompletePayload),
             new Action(Extract_UpgradePreservesEvidenceAndUnrelatedFiles),
             new Action(Resource_ReadFailureReturns20WithoutLaunch),
@@ -1024,6 +1330,7 @@ internal static class SingleFileInstallerTests
             new Action(Build_IncompletePayloadIsRejected),
             new Action(Build_RenamedPayloadFailsClosed),
             new Action(Build_OptionalClrConfigIsProduced),
+            new Action(Build_CustomOutputSidecarNameMatchesExe),
             new Action(Build_ScriptIsStandaloneAndAvoidsForbiddenInputs),
             new Action(Source_UsesSeamsAndAddsNoMachineOrNetworkModel),
             new Action(Sign_BundleModeAndOptionalNormalPassContract),

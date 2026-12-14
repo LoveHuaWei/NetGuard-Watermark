@@ -123,11 +123,11 @@ rem 可选本地目录；缺省为 %ProgramFiles%\NetGuardWatermark
 NetGuardClientSetup.exe /silent /dest:D:\NetGuardWatermark
 ```
 - 以**管理员或 SYSTEM** 运行；无参数也按 `/silent` 处理，不弹 UAC、不等待输入。`/dest:` 只是外层释放目录，**不会转发给 install.cmd**；该目录是永久安装目录，成功后绝不删除。
-- 已启用 .NET 3.5 的 XP SP3/Win7/受管 Win10-11 可只推一个 exe。若 Win10/11 未启用 3.5，需同时推旁边的 `NetGuardClientSetup.exe.config`（CLR v2.0.50727 优先、v4.0 回退），或用获批离线源启用 3.5；不联网下载运行时。
+- 已启用 .NET 3.5 的 XP SP3/Win7/受管 Win10-11 可只推一个 exe。若 Win10/11 未启用 3.5，需同时推旁边的 `NetGuardClientSetup.exe.config`（CLR v2.0.50727 优先、v4.0 回退），或用获批离线源启用 3.5；不联网下载运行时。伴随配置必须与外层 exe 同目录同名：构建脚本按 `[output-exe]` 生成 `<输出名>.exe.config`，标准交付的固定名就是 `NetGuardClientSetup.exe.config`。
 - exe 校验精确 12 个资源名、释放全部 11 文件并逐文件核对 SHA256，再以该目录为工作目录调用 `install.cmd /silent`。它清除子进程继承的 `NG_INSTALL_DEST/NG_INSTALL_UI/NG_INSTALL_ROOT`，避免错误目的地、会话 0 直启和证据根重定向；服务注册、自启动、证据和目录 ACL 仍完全由既有 `install.cmd` 负责。
 - `/provision-watch` 与 `/downgrade-watch` 互斥；Watch 凭据只经环境变量传递。`/provision-watch` 要求已有管理员安装及能力标记，是安装完成后的**第二次**运行操作，不是首次推送步骤。
-- 单文件日志：`%TEMP%\NetGuardClientSetup.log`；安装脚本仍写 `%TEMP%\NetGuard_install.log`。外层只读本次新增日志尾，必须看到新的 `phase=pre` 和 `[RESULT] SUCCESS rc=0` 才返回 0；无用户登录时 `deferred-to-logon` 可随真实 SUCCESS 返回 0，但不把它冒充实机水印可见性。
-- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 3 个 bin exe、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS。任何非零都按失败处理。
+- 单文件日志：`%TEMP%\NetGuardClientSetup.log`；安装脚本仍写 `%TEMP%\NetGuard_install.log`。外层只读 `%TEMP%` 下本次新增日志尾（不读 TMP 优先的临时目录），普通 `/silent` 安装必须看到新的 `phase=pre` 和 `[RESULT] SUCCESS rc=0` 才返回 0；`/provision-watch` 与 `/downgrade-watch` 因安装脚本在发出 SUCCESS 前跳转 watch 分支，只要求本次新增 `phase=pre`，并在阶段日志明确记为 watch operation, not an install success，绝不宣称安装成功。无用户登录的安装仍可随真实 SUCCESS 返回 0（水印由服务/HKLM Run 在登录时拉起），外层不输出任何"延迟到登录"的状态令牌，也不把它冒充实机水印可见性。
+- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 3 个 bin exe、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS/`phase=pre`、`24`=`%TEMP%` 缺失或不可用（失败关闭）。任何非零都按失败处理。
 - **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，并探测同目录 `bin\` 下的 3 个常驻 exe；缺少 `bin\` 及这些文件会返回 `11`，即使文本显示 invalid setup destination 也可能实际是 bin 缺失，所以策略通道可显示下发成功而水印不触发。服务器“策略成功”不是终端安装/可见性回执。
 - **not_run**：真实 XP SP3/Win7、真实 SCCM/域/SYSTEM 推送及规模、真实安装/升级/回滚、无登录/重启后可见性、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均须现场验收。
 

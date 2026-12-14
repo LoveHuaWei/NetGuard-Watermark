@@ -72,3 +72,46 @@ The first server invocation without `--project` was a CLI usage failure (“proj
 - **Not run:** real administrator/SYSTEM SCCM/domain/terminal push, fresh install, running-resident upgrade, injected rollback 40, second push, no-user-logged-on/deferred-to-logon, reboot persistence, or 5000-endpoint scale.
 - **Not run:** XP SP3/Win7, .NET 3.5-disabled Win10/11 process launch with the companion config, XP/Win7-without-KB4474419 Authenticode behavior, real UAC/runas, high DPI, AV/SmartScreen first-seen reputation, interactive-session watermark visibility, or phone-camera legibility.
 - No `build_all.bat` execution, no `ConfigBaked.cs` edit, no temporary PowerShell scripts, no merge, and no push.
+
+## FIX-ROUND — focused review NO-GO (4 must-fix items), 2026-12-14
+
+Authoritative verdict: `task-installer-review-verdict.md` (§ "Exactly what must change before merging"). Scope: `SingleFileInstaller.cs`, `build_singlefile_installer.cmd`, `tests/SingleFileInstallerTests.cs`, `tests/run_singlefile_installer_tests.cmd`, `README.md`, `使用手册.md`, and this report. No change to `templates/install.cmd`, `build_all.bat`, `ConfigBaked.cs`, `WatermarkServer.cs`, `console/index.html`, `sign_all.cmd`, or Watch/PolicyStyle files; no merge/push/sign/package.
+
+### Changes (exactly the 4 accepted items plus tests and doc precision)
+
+1. **P0-1 `%TEMP%` anchor.** `SystemInstallerEnvironment.TempPath` no longer uses TMP-first `Path.GetTempPath()`: it returns the validated absolute `%TEMP%` (the value `templates/install.cmd:223` uses), rejects missing/whitespace/UNC/non-drive/nonexistent values with `InstallerEnvironmentException`, and `InstallerRunner.Run` closes out with the defined code `24` (`TempPathUnusableExitCode`) when that anchor is unusable. One validated `tempPath` local feeds BOTH the wrapper stage log (`InstallerLog`) and `InstallLogTail.Begin(...\NetGuard_install.log)`. No ACL/registry/network writes; the check is read-only.
+2. **P0-2 watch gate.** The strict fresh `phase=pre` + `[RESULT] SUCCESS rc=0` requirement now applies only to ordinary `/silent`. For `/provision-watch` and `/downgrade-watch`, `InstallSuccessGate.HasFreshPre` on the fresh tail is required, and the stage log/console explicitly record `watch operation, not an install success`; no `result=fresh-success` is written. A child 0 without that tail still returns `23` (`no-fresh-phase-pre-on-watch-run`), so `:ALREADY_ADMIN` false success and blanket child-0 pass-through remain closed.
+3. **P1-3 volume-alias overlap.** `InstallerPaths` resolves `QueryDosDeviceW` volume identities through a raw NUL-separated buffer (`DriveBufferChars = 4096`, DestValidator's overflow fail-close idiom), keeps only `\Device\HarddiskVolumeN` entries, and `PathsOverlap` rejects at/inside/above by canonicalized tails when the destination's and the wrapper's OWN two roots' volume identities intersect. `IsSubstDrive` still rejects `\??\` aliases. The injected-list `PathsOverlap` overload is a test seam; no other-user enumeration, no evidence ACL reads/writes, no install.cmd change. Unresolvable/truncated identities fail closed as `IOException` → destination rejection `11`.
+4. **P2-4 CLR sidecar name.** `build_singlefile_installer.cmd:70` copies the audited `NetGuardClientSetup.exe.config` to `"%OUTPUT%.config"` (CLR's `<exename>.exe.config`), with a matching usage comment. Docs now say the companion is derived from `[output-exe]` and must sit beside its exe.
+
+**Doc precision:** 使用手册.md §8.1 scopes the Vault/Staging overlap check to the wrapper's own two roots (by volume identity) and warns that admin-supplied `/dest:` must not target other users' evidence dirs; README.md:129 / 使用手册.md:297 no longer imply a literal `deferred-to-logon` token, and both describe the `/silent`-only strict gate, watch-mode tail + explicit status, and new exit `24`. All pinned doc-contract phrases checked by `tests/SetupWizardTests.cs` remain.
+
+### Test additions (49 registered tests)
+
+- `tests/run_singlefile_installer_tests.cmd` now redirects `TEMP` and `TMP` to two DIFFERENT isolated roots; sentinel and fixture `install.cmd` never executed unchanged.
+- Real composition root (`SystemInstallerEnvironment` + `CmdInstallerLauncher` + `InstallLogTail` + a harmless fixture launcher appending real install-log lines to `%TEMP%`): `Composition_RealRootsWithTmpDifferentFromTemp` (rc=0, stage log only in `%TEMP%`, real tail sees fresh pre+SUCCESS) and `Composition_ForgedTmpSuccessCannotPassGate` (forged TMP-side SUCCESS → `23`).
+- `Launch_RealWatchFlagsNeedOnlyFreshPre` (both watch flags → 0, exact `/silent <flag>` arguments, no SUCCESS line, explicit not-an-install-success status), `Launch_RealSilentWithoutFreshSuccessReturns23` (real launcher/real tail, stale and absent SUCCESS on plain `/silent` → 23), `Launch_WatchWithoutFreshPreReturns23` (no blanket child-0 pass-through).
+- `Launch_ChildExitCodesArePropagatedExactly` extended to `{0,10,11,12,13,37,40}`.
+- `Destination_VolumeAliasOverlapIsRejected`: different drive letters on the same injected `\Device\HarddiskVolume4` at/inside/above are rejected, different volume identities with equal tails are not, and the `DriveBufferChars`/buffer-overflow and missing-drive seams fail closed.
+- `Environment_RealTempPathUsesTempNotTmp`, `Environment_UnusableTempStartsNothing` (defined exit `24`, no resources/launch/destination), `SuccessGate_RequiresFreshPreAndSuccess` extended with `HasFreshPre`, and `Source_UsesSeamsAndAddsNoMachineOrNetworkModel` pins the new seams and forbids `Path.GetTempPath()` in production source.
+- `Build_OptionalClrConfigIsProduced` asserts the sidecar name matches the built exe; `Build_CustomOutputSidecarNameMatchesExe` builds `PushBundle.exe` and asserts `PushBundle.exe.config`, no fixed-name sidecar, byte-identical companion; `Build_ScriptIsStandaloneAndAvoidsForbiddenInputs` pins `%OUTPUT%.config`.
+
+### RED → GREEN evidence
+
+- **RED** (new tests against the pre-fix product, `fixround-installer-red.txt`): `SINGLE_FILE_INSTALLER_TESTS=39 FAILURES=6 LEFTOVER_ROOTS=0`, rc=1, with `FAIL Launch_RealWatchFlagsNeedOnlyFreshPre: /provision-watch real composition run: expected 0 but got 23`, `FAIL Launch_RealSilentWithoutFreshSuccessReturns23: check failed: stage log still anchors %TEMP% on close-out 23`, `FAIL Composition_RealRootsWithTmpDifferentFromTemp: real composition root with TMP != TEMP returns 0: expected 0 but got 23`, `FAIL Composition_ForgedTmpSuccessCannotPassGate: a TMP-side forged SUCCESS must not pass the %TEMP% success gate: expected 23 but got 0`, `FAIL Build_CustomOutputSidecarNameMatchesExe: check failed: CLR sidecar is named <output-exe>.config, not the fixed default name`, and `FAIL Build_ScriptIsStandaloneAndAvoidsForbiddenInputs: check failed: the CLR companion name is derived from OUTPUT, not fixed`.
+- First green after the four fixes: `fixround-installer-green1.txt` = `SINGLE_FILE_INSTALLER_TESTS=45 FAILURES=0 LEFTOVER_ROOTS=1` (one leaked root from `Assembly.LoadFile` locking the custom-output exe in a `TempRoots` dir; removed that redundant load and deleted the scratch root).
+- Second green: `fixround-installer-green2.txt` = `SINGLE_FILE_INSTALLER_TESTS=48 FAILURES=1 LEFTOVER_ROOTS=0` — the only failure was the new static text contract finding the literal `Path.GetTempPath()` inside an explanatory comment; reworded the comment, no behavior change.
+- After adding the four seam/environment tests: `SINGLE_FILE_INSTALLER_TESTS=49 FAILURES=0 LEFTOVER_ROOTS=0`.
+
+### Exact fix-round suite lines
+
+| Command | Fix-round output |
+|---|---|
+| `MSYS2_ARG_CONV_EXCL='*' cmd.exe /c 'tests\run_singlefile_installer_tests.cmd'` | `SINGLE_FILE_INSTALLER_TESTS=49 FAILURES=0 LEFTOVER_ROOTS=0` (rc=0; `fixround-installer-final.txt`) |
+| `MSYS2_ARG_CONV_EXCL='*' cmd.exe /c 'tests\run_setup_tests.cmd'` | `SETUP_WIZARD_TESTS=105 FAILURES=0 LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0` (rc=0; `fixround-installer-setup.txt`) |
+| `git diff --check` | rc=0 (only Git's pre-existing LF/CRLF warnings) |
+| `git diff --exit-code HEAD -- templates/install.cmd build_all.bat` | rc=0 — both byte-unchanged |
+
+Still green in the 49-test suite (exact PASS lines in `fixround-installer-final.txt`): `PASS Build_ActualExeContainsExactlyElevenPayloadsAndManifest` (exactly 12 resources), `PASS Build_ActualManifestHashesMatchActualResources` (payload.sha256), `PASS Build_ActualResourcesMatchSourcePayloadAndSha256Sums` (BundleInspect-style hash/SHA256SUMS equality), and `PASS Sign_BundleModeAndOptionalNormalPassContract` (`/sign-bundle`). `git diff --stat HEAD` for the six owned tracked files: 548 insertions, 52 deletions.
+
+Isolation: redirected `TEMP`/`TMP`/evidence roots, unchanged install-log sentinel, harmless fixture launcher only (never `templates/install.cmd`), no HKLM/services/Vault/ACL writes, no `build_all.bat` run, no temporary PowerShell scripts, no merge/push/sign/package. Not run: real admin/SYSTEM push, real signing/packaging, real XP/Win7 hosts and phone-camera watermark legibility (unchanged from the sections above).

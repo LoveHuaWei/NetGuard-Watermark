@@ -4,6 +4,8 @@ rem Build NetGuardClientSetup.exe without the legacy full build or baked config.
 rem Usage: build_singlefile_installer.cmd [payload-directory] [output-exe]
 rem Defaults: release\client and release\client\NetGuardClientSetup.exe.
 rem The input directory must contain the eleven audited delivery files.
+rem The CLR companion is copied next to OUTPUT as <output-exe>.config, since
+rem the CLR loads <exename>.exe.config from the exe's own directory.
 rem Exit codes: 0 built, 1 build/payload failure, 2 usage/toolchain error.
 set "ROOT=%~dp0"
 if not "%~3"=="" (
@@ -67,7 +69,7 @@ if errorlevel 1 goto :CLEANUP
  /resource:"%WORK%\payload.sha256",NetGuard.Payload.payload.sha256 ^
  "%ROOT%SingleFileInstaller.cs"
 if errorlevel 1 goto :CLEANUP
-copy /y "%ROOT%NetGuardClientSetup.exe.config" "%OUTDIR%NetGuardClientSetup.exe.config" >nul
+copy /y "%ROOT%NetGuardClientSetup.exe.config" "%OUTPUT%.config" >nul
 if errorlevel 1 goto :CLEANUP
 set "RC=0"
 echo [OK] Built %OUTPUT% with eleven payload files and payload.sha256
