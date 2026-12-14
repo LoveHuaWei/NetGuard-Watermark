@@ -211,6 +211,9 @@ async function startFixtureServer() {
         if (method === "GET" && pathname === "/api/policy/get") return flatFixture();
         if (method === "GET" && pathname === "/api/policies") return { data: empty ? [] : [savedPolicyFixture()] };
         if (method === "POST" && pathname === "/api/policies") return { success: true };
+        if (method === "POST" && pathname === "/api/targeted/dispatch") {
+            return { success: true, policyId: "pol-isolated-fixture", count: 1, scopeCount: 1, rev: 8, stolen: [] };
+        }
         if (method === "GET" && pathname === "/api/clients") {
             return {
                 data: empty ? [] : [clientFixture()],
@@ -667,6 +670,25 @@ test("FleetDetailUsesIsolatedDataAndDepartmentPostStaysDecoupled", async ({ brow
     assert.deepStrictEqual(post.body, { dept: "Fixture Dept" });
     assert.strictEqual(Object.prototype.hasOwnProperty.call(post.body, "visibleWatermark"), false);
     assert.strictEqual(Object.prototype.hasOwnProperty.call(post.body, "screenshotPolicy"), false);
+});
+
+test("FleetCheckboxSelectionDispatchesExactDeviceId", async ({ browser, fixture }) => {
+    await openWorkspace(browser, "fleet");
+    await browser.waitFor("document.querySelector('#fleetTableBody input[type=checkbox]') !== null", "fleet selection checkbox");
+    await browser.click("#fleetTableBody input[type=checkbox]");
+    await browser.waitFor("document.getElementById('selCount').textContent.indexOf('1') >= 0", "selection count");
+    await browser.evaluate("window.confirm=function(){return true;};document.getElementById('selPolicy').value='pol-isolated-fixture';true");
+    const before = fixture.state.posts.length;
+    await browser.click("#selAssign");
+    await browser.waitFor("document.getElementById('selMsg').textContent.indexOf('已') >= 0", "selection dispatch result");
+    const post = fixture.state.posts.slice(before).find((entry) => entry.path === "/api/targeted/dispatch");
+    assert.ok(post, "selection apply did not POST the dispatch route");
+    assert.deepStrictEqual(post.body, {
+        policyId: "pol-isolated-fixture",
+        deviceIds: [FIXTURE_DEVICE],
+        mode: "assign",
+        steal: true
+    });
 });
 
 test("DualAndBlackWhiteBluePreviewsRenderAndDialogConstrainsAndRestoresFocus", async ({ browser }) => {

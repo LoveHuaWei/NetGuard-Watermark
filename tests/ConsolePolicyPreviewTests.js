@@ -244,6 +244,7 @@ function fakeServer() {
         shotStats: { count: 0, totalBytes: 0 },
         evidence: [],
         shotFetchAccepted: true,
+        dispatchResponse: null,
         flat: flatFixture(),
         effective: null,
         clients: [],
@@ -292,6 +293,16 @@ function fakeServer() {
             }
             if (method === "GET" && requestPath.indexOf("/api/version?") === 0) return { build: "test" };
             if (method === "GET" && requestPath.indexOf("/api/targeted") === 0) return { data: clone(this.targeted) };
+            if (method === "POST" && requestPath === "/api/targeted/dispatch") {
+                return this.dispatchResponse ? clone(this.dispatchResponse) : {
+                    success: true,
+                    policyId: parsedBody && parsedBody.policyId || "",
+                    count: parsedBody && parsedBody.deviceIds ? parsedBody.deviceIds.length : 0,
+                    scopeCount: parsedBody && parsedBody.deviceIds ? parsedBody.deviceIds.length : 0,
+                    rev: 2,
+                    stolen: []
+                };
+            }
             if (method === "GET" && requestPath.indexOf("/api/fleet") === 0) return { data: [], stats: {} };
             if (method === "GET" && requestPath.indexOf("/api/clients?") === 0) {
                 return { data: clone(this.clients), metrics: clone(this.stats) };
@@ -336,6 +347,14 @@ function fakeServer() {
         lastPolicyPost: function () {
             for (var i = this.requests.length - 1; i >= 0; i--) {
                 if (this.requests[i].method === "POST" && this.requests[i].path.indexOf("/api/policies") === 0) {
+                    return this.requests[i].body;
+                }
+            }
+            return null;
+        },
+        lastDispatchPost: function () {
+            for (var i = this.requests.length - 1; i >= 0; i--) {
+                if (this.requests[i].method === "POST" && this.requests[i].path === "/api/targeted/dispatch") {
                     return this.requests[i].body;
                 }
             }
@@ -4124,6 +4143,164 @@ function mutationCount(server) {
     return count;
 }
 
+function selectionPolicy(id, name) {
+    var policy = rawPolicyFixture();
+    policy.id = id;
+    policy.name = name;
+    return policy;
+}
+
+function selectionClient(index) {
+    var id = "PC-" + ("00" + index).slice(-3);
+    var client = fleetClientFixture(id);
+    client.hostname = "HOST-" + id;
+    client.department = index % 2 === 0 ? "Finance" : "HR";
+    client.group = index % 2 === 0 ? "G-Finance" : "G-HR";
+    client.policyId = index % 3 === 0 ? "pol-a" : "pol-default-01";
+    client.lastHeartbeatTimestamp = index % 4 === 0 ? Date.now() : 0;
+    client.status = index % 4 === 0 ? "online" : "offline";
+    client.policySynced = true;
+    return client;
+}
+
+function selectionConsole(clientCount) {
+    var c = createConsole();
+    c.server.savedPolicies = [selectionPolicy("pol-a", "Alpha"), selectionPolicy("pol-b", "Beta")];
+    c.server.targeted = [
+        { id: "pol-a", name: "Alpha", scope: "dept:finance", scopeCount: 1 },
+        { id: "pol-b", name: "Beta", scope: "pc-100\nhost:lab-", scopeCount: 2 }
+    ];
+    c.server.clients = [];
+    for (var i = 0; i < clientCount; i++) c.server.clients.push(selectionClient(i));
+    c.context.switchTab("fleet");
+    c.api.loadPolicies();
+    c.api.loadTargeted();
+    return c;
+}
+
+function Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging() {
+    var c = selectionConsole(101);
+    assert.ok(c.elements.selDispatch && c.elements.selPolicy && c.elements.selSteal && c.elements.selMsg,
+        "selection dispatch panel controls are missing");
+    assert.ok((" " + c.elements.selDispatch.className + " ").indexOf(" card ") < 0,
+        "selection panel must not become a 22nd business card");
+    assert.ok(c.elements.fleetDept && c.elements.fleetSelectAll, "department filter or select-all checkbox is missing");
+    requireFunction(c.context.fleetDeviceChecked, "fleetDeviceChecked");
+    requireFunction(c.context.fleetSelectAll, "fleetSelectAll");
+    requireFunction(c.context.selectionAssign, "selectionAssign");
+
+    c.context.fleetDeviceChecked("PC-000", true);
+    c.context.fleetPage(1);
+    assert.ok(String(c.elements.fleetTableBody.innerHTML).indexOf("PC-100") >= 0, "second fleet page did not render");
+    c.context.fleetDeviceChecked("PC-100", true);
+    c.server.clients[0].hostname = "HOST-REFRESHED";
+    c.context.switchTab("fleet");
+    assert.ok(String(c.elements.selCount.innerHTML).indexOf("2") >= 0, "refresh dropped cross-page checked state");
+    assert.ok(String(c.elements.fleetTableBody.innerHTML).indexOf("checked") >= 0, "refreshed row did not render its checked state");
+
+    c.elements.selPolicy.value = "pol-a";
+    c.elements.selSteal.checked = true;
+    var confirmation = "";
+    c.context.confirm = function (message) { confirmation = String(message); return true; };
+    c.context.selectionAssign();
+    var post = c.server.lastDispatchPost();
+    assert.ok(post, "selection assign did not use POST /api/targeted/dispatch");
+    assert.deepStrictEqual(post.deviceIds.slice().sort(), ["PC-000", "PC-100"], "dispatch did not send the exact checked deviceId set");
+    assert.strictEqual(post.policyId, "pol-a");
+    assert.strictEqual(post.mode, "assign");
+    assert.strictEqual(post.steal, true);
+    assert.ok(confirmation.indexOf("Alpha") >= 0 && confirmation.indexOf("2") >= 0 && confirmation.indexOf("1") >= 0,
+        "confirmation omitted selected count, policy name, or predicted conflict count: " + confirmation);
+    assert.ok(String(c.elements.selMsg.innerHTML).indexOf("✔") >= 0, "successful dispatch did not report success");
+    assert.strictEqual(c.elements.selDispatch.style.display, "block", "success message was hidden with the cleared selection");
+    assert.ok(String(c.elements.selCount.innerHTML).indexOf("0") >= 0, "successful dispatch did not clear the session selection");
+}
+
+function Fleet_DepartmentFilterCombinesAndSelectAllUsesFullFilteredSet() {
+    var c = selectionConsole(8);
+    // PC-000 is the single device that satisfies all four combined filters (Finance / G-Finance / online / pol-a);
+    // each other device is excluded by exactly one of department, group, status or policy.
+    var statuses = ["online", "online", "online", "online", "online", "online", "online", "online"];
+    var departments = ["Finance", "HR", "HR", "Finance", "Finance", "Finance", "Finance", "Finance"];
+    var groups = ["G-Finance", "G-Finance", "G-Finance", "G-Other", "G-Finance", "G-Finance", "G-Finance", "G-Finance"];
+    var policies = ["pol-a", "pol-a", "pol-a", "pol-a", "pol-b", "pol-a", "pol-a", "pol-a"];
+    for (var i = 0; i < c.server.clients.length; i++) {
+        c.server.clients[i].status = statuses[i];
+        c.server.clients[i].lastHeartbeatTimestamp = statuses[i] === "online" ? Date.now() : 0;
+        c.server.clients[i].department = departments[i];
+        c.server.clients[i].group = groups[i];
+        c.server.clients[i].policyId = policies[i];
+    }
+    c.server.clients[5].status = "tampered";
+    c.server.clients[6].department = "Finance";
+    c.server.clients[6].policyId = "pol-default-01";
+    c.server.clients[7].department = "HR";
+    c.server.clients[7].group = "G-HR";
+    c.context.switchTab("fleet");
+    assert.ok(String(c.elements.fleetDept.innerHTML).indexOf("Finance") >= 0 &&
+        String(c.elements.fleetDept.innerHTML).indexOf("HR") >= 0, "distinct department options were not rendered");
+
+    c.elements.fleetDept.value = "Finance";
+    c.context.fleetFilterChanged();
+    c.elements.fleetGroup.value = "G-Finance";
+    c.context.fleetGroupChanged();
+    c.elements.fleetStatus.value = "online";
+    c.elements.fleetPol.value = "pol-a";
+    c.context.fleetFilterChanged();
+    var rows = String(c.elements.fleetTableBody.innerHTML);
+    assert.ok(String(c.elements.fleetInfo.innerHTML).indexOf("筛出 <b>1</b> 台") >= 0,
+        "combined filters did not narrow the full fleet cache to exactly one device");
+    assert.ok(rows.indexOf("PC-000") >= 0, "combined filters excluded the matching device");
+    for (var i = 1; i < 8; i++) {
+        var id = "PC-" + ("00" + i).slice(-3);
+        assert.ok(rows.indexOf(id) < 0, "combined filters leaked " + id + " into the result");
+    }
+    c.context.fleetSelectAll(true);
+    c.elements.selPolicy.value = "pol-a";
+    c.context.selectionAssign();
+    assert.deepStrictEqual(c.server.lastDispatchPost().deviceIds, ["PC-000"],
+        "select-all did not operate on the complete combined filtered result");
+}
+
+function Fleet_SelectAllFilteredSpansEveryPage() {
+    var c = selectionConsole(101);
+    c.context.fleetSelectAll(true);
+    c.elements.selPolicy.value = "pol-a";
+    c.context.selectionAssign();
+    var post = c.server.lastDispatchPost();
+    assert.strictEqual(post.deviceIds.length, 101, "select-all stopped at the 100-row page boundary");
+    assert.strictEqual(post.deviceIds[100], "PC-100", "select-all omitted the second page deviceId");
+}
+
+function Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds() {
+    var c = selectionConsole(1);
+    c.server.targeted[1].scope = "pc-000";
+    c.api.loadTargeted();
+    c.context.fleetDeviceChecked("PC-000", true);
+    c.elements.selPolicy.value = "pol-a";
+    c.elements.selSteal.checked = false;
+    c.server.dispatchResponse = {
+        success: false,
+        error: "conflict",
+        conflicts: [{ deviceId: "pc-000", ruleId: "pol-b" }]
+    };
+    c.server.failPaths["/api/targeted/dispatch"] = 409;
+    c.context.selectionAssign();
+    assert.ok(String(c.elements.selMsg.innerHTML).indexOf("pc-000") >= 0 &&
+        String(c.elements.selMsg.innerHTML).indexOf("pol-b") >= 0, "409 response did not expose conflict details");
+    assert.ok(String(c.elements.selCount.innerHTML).indexOf("1") >= 0, "409 cleared the checked selection");
+    assert.ok(String(c.elements.fleetTableBody.innerHTML).indexOf("checked") >= 0, "409 unchecked the rendered row");
+
+    delete c.server.failPaths["/api/targeted/dispatch"];
+    c.server.dispatchResponse = null;
+    c.context.selectionUnassign();
+    var post = c.server.lastDispatchPost();
+    assert.deepStrictEqual(post.deviceIds, ["PC-000"], "unassign changed the exact checked deviceId set");
+    assert.strictEqual(post.mode, "unassign");
+    assert.strictEqual(post.policyId, "");
+    assert.strictEqual(post.steal, false);
+}
+
 function Fleet_DetailInlineDeptUsesExistingEndpoint() {
     var c = createConsole();
     requireFunction(c.api.openFleetDetail, "openFleetDetail");
@@ -5076,6 +5253,10 @@ function BootGate_FallbackTimerCreationFailureTerminatesAfterInitialRedirect() {
 }
 
 var TESTS = [
+    { name: "Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging", run: Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging },
+    { name: "Fleet_DepartmentFilterCombinesAndSelectAllUsesFullFilteredSet", run: Fleet_DepartmentFilterCombinesAndSelectAllUsesFullFilteredSet },
+    { name: "Fleet_SelectAllFilteredSpansEveryPage", run: Fleet_SelectAllFilteredSpansEveryPage },
+    { name: "Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds", run: Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds },
     { name: "Fleet_DeferredDeptSavePreservesLaterEdits", run: Fleet_DeferredDeptSavePreservesLaterEdits },
     { name: "Fleet_DeferredGroupSavePreservesLaterEdits", run: Fleet_DeferredGroupSavePreservesLaterEdits },
     { name: "Fleet_GroupRawSavePreservesOriginalText", run: Fleet_GroupRawSavePreservesOriginalText },

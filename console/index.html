@@ -480,6 +480,7 @@ table.data tr:hover td { background: #f8fbff; }
       <button type="button" class="pn-btn" onclick="pnGo('card-saved','policy')">已保存策略</button>
       <button type="button" class="pn-btn" onclick="pnGo('card-targeted','policy')">定向策略</button>
       <button type="button" class="pn-btn" onclick="pnGo('card-groups','fleet')">终端分组</button>
+      <button type="button" class="pn-btn" onclick="pnGo('card-fleet','fleet')">勾选下发</button>
     </div>
     <div class="action-bar" id="policyActions">
       <button class="btn btn-primary" onclick="dispatchPolicy()">保存并全网下发</button>
@@ -943,7 +944,8 @@ table.data tr:hover td { background: #f8fbff; }
         <b>支持按部门匹配</b>：先在「终端管理」页给终端点 <code>+ 部门</code> 打部门标签，
         这里令牌写 <code>dept:财务部</code> 即可命中该部门全部终端。优先级由特异到宽泛：
         精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; <code>dept:</code> 部门 &gt; <code>ip:</code> 网段 &gt; <code>host:</code> 前缀（同类前缀取最长匹配）。<br>
-        <b>v2.26 差异覆盖</b>：定向策略只落库与全网当前值不同的字段，全局改透明度/字号后部门策略会自动继承，不必逐条重发。</div>
+        <b>v2.26 差异覆盖</b>：定向策略只落库与全网当前值不同的字段，全局改透明度/字号后部门策略会自动继承，不必逐条重发。<br>
+        也可到「终端与分组」的终端表格勾选人员，跨部门批量应用一条已保存策略；勾选写入精确 deviceId，优先级高于部门/分组默认。</div>
       <div class="tgt-form">
         <div class="tgt-row">
           <div class="tr-label">1. 选择策略</div>
@@ -970,7 +972,7 @@ table.data tr:hover td { background: #f8fbff; }
             <div class="tgt-hint">只控制屏幕平铺水印；右上角红色标语由其独立开关控制。</div>
           </div>
         </div>
-        <div class="tgt-hint">优先级：计算机名 &gt; 用户名 &gt; IP &gt; 部门标签 &gt; ip:网段 &gt; host:前缀。同一策略重复下发会更新清单而不是产生重复条目。</div>
+        <div class="tgt-hint">优先级：计算机名 &gt; 用户名 &gt; IP &gt; 部门标签 &gt; ip:网段 &gt; host:前缀。同一策略重复下发会更新清单而不是产生重复条目。终端表格的「勾选下发」使用精确 deviceId，可在同部门内给不同人员应用不同策略。</div>
         <div class="tgt-row" style="margin-bottom:0;">
           <div class="tr-label"></div>
           <div class="tr-field">
@@ -1136,14 +1138,30 @@ table.data tr:hover td { background: #f8fbff; }
           组内个别终端仍可用更精确的定向策略单独覆盖。
         </div>
       </div>
+      <div id="selDispatch" style="display:none;margin:0 0 12px 0;padding:10px 12px;border:1px solid #c9d8f5;background:#f4f8ff;border-radius:8px;font-size:13px;">
+        已勾选 <b id="selCount">0</b> 台终端；应用到
+        <select id="selPolicy" aria-label="选择勾选下发策略" style="min-width:220px;"></select>
+        <label for="selSteal" style="display:inline-block;"><input type="checkbox" id="selSteal" checked aria-label="从其它策略移出"> 从其它策略移出</label>
+        <button type="button" class="btn btn-primary" id="selAssign" onclick="selectionAssign()">应用到勾选终端</button>
+        <button type="button" class="btn" id="selUnassign" onclick="selectionUnassign()">取消定向指派</button>
+        <button type="button" class="btn" onclick="fleetSelectAll(true)">全选筛选结果</button>
+        <button type="button" class="btn" id="selClear" onclick="selectionClear()">清空选择</button>
+        <span class="save-msg" aria-live="polite" id="selMsg"></span>
+        <div class="tgt-hint">精确 deviceId 优先于部门标签与 IP/主机名分组；终端在下一心跳（≤6 秒）生效，离线或已卸载终端在下次上报时才取到。勾选「从其它策略移出」会在一次事务中转移冲突终端；不勾选时冲突返回 409，选择不会丢失。</div>
+      </div>
       <div class="fleet-toolbar">
         <div class="ft-cell ft-search">
           <label class="visually-hidden" for="fleetQ">搜索终端、用户、IP、工号、部门或分组</label>
           <input type="text" id="fleetQ" placeholder="🔍 搜索: 终端名 / 用户 / IP / 工号 / 部门 / 分组…" oninput="fleetFilterChanged()">
         </div>
         <div class="ft-cell">
-          <select id="fleetGroup" onchange="fleetGroupChanged()">
+          <select id="fleetGroup" aria-label="按分组筛选终端" onchange="fleetGroupChanged()">
             <option value="all">分组: 全部</option>
+          </select>
+        </div>
+        <div class="ft-cell">
+          <select id="fleetDept" aria-label="按部门标签筛选终端" onchange="fleetFilterChanged()">
+            <option value="all">部门: 全部</option>
           </select>
         </div>
         <div class="ft-cell">
@@ -1173,11 +1191,12 @@ table.data tr:hover td { background: #f8fbff; }
         <table class="data" id="fleetTable">
           <thead>
             <tr>
+              <th><input type="checkbox" id="fleetSelectAll" aria-label="全选本页终端" onclick="fleetSelectAllChanged(this.checked)"></th>
               <th>终端</th><th>用户</th><th>分组</th><th>IP</th><th>操作系统</th><th>状态</th>
               <th>截图策略</th><th>策略版本</th><th>心跳</th><th>防篡改</th>
             </tr>
           </thead>
-          <tbody id="fleetTableBody"><tr class="empty-row"><td colspan="10">加载中…</td></tr></tbody>
+          <tbody id="fleetTableBody"><tr class="empty-row"><td colspan="11">加载中…</td></tr></tbody>
         </table>
       </div>
       <div id="fleetDetail" style="display:none;margin-top:14px;padding:12px;border:1px solid #d6e0ec;border-radius:8px;background:#f8fafc;">
@@ -5063,7 +5082,7 @@ table.data tr:hover td { background: #f8fbff; }
   };
 
   /* ── 终端管理 (v2.8: 搜索 + 筛选 + 分页, 支持 5000+ 终端) ── */
-  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", page: 1, pageSize: 100, selectedDeviceId: "", deptDirty: false, deptRevision: 0 };
+  var fleetState = { cache: [], q: "", status: "all", pol: "all", group: "all", dept: "all", checked: {}, page: 1, pageSize: 100, selectedDeviceId: "", deptDirty: false, deptRevision: 0 };
   var groupState = { list: [], ungrouped: { total: 0, online: 0, lag: 0 }, editor: [], editorDirty: false, editorRevision: 0, editorSource: "", editorRawLines: [], editorRowLines: [] };   // v2.21 分组
 
   function fleetDeviceById(deviceId) {
@@ -5177,6 +5196,7 @@ table.data tr:hover td { background: #f8fbff; }
     fleetState.q = ($("fleetQ").value || "").replace(/^\s+|\s+$/g, "").toLowerCase();
     fleetState.status = $("fleetStatus").value;
     fleetState.pol = $("fleetPol").value;
+    fleetState.dept = $("fleetDept").value || "all";
     fleetState.page = 1;
     renderFleetRows();
   }
@@ -5192,6 +5212,7 @@ table.data tr:hover td { background: #f8fbff; }
       var c = list[i];
       var live = c.lastHeartbeatTimestamp && (new Date().getTime() - c.lastHeartbeatTimestamp) < 60000;
       var st = live ? (c.status || "online") : "offline";
+      if (fleetState.dept !== "all" && (c.department || "") !== fleetState.dept) continue;
       if (fleetState.status === "online" && st !== "online") continue;
       if (fleetState.status === "offline" && st !== "offline") continue;
       if (fleetState.status === "alert" && st !== "tampered" && st !== "warning") continue;
@@ -5242,8 +5263,9 @@ table.data tr:hover td { background: #f8fbff; }
   function renderFleetRows() {
     var tbody = $("fleetTableBody");
     if (!fleetState.cache.length) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="10">暂无终端接入 —— 请在终端执行 install.cmd 完成安装</td></tr>';
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="11">暂无终端接入 —— 请在终端执行 install.cmd 完成安装</td></tr>';
       $("fleetInfo").innerHTML = "共 <b>0</b> 台";
+      renderSelectionBar();
       return;
     }
     var rows = fleetFiltered();
@@ -5256,7 +5278,12 @@ table.data tr:hover td { background: #f8fbff; }
     for (var i = 0; i < slice.length; i++) {
       var c = slice[i];
       var synced = !!c.policySynced;
+      var rowDeviceId = String(c.deviceId || "");
+      var rowChecked = rowDeviceId && fleetState.checked[rowDeviceId] === true;
       html += "<tr>" +
+        '<td><input type="checkbox" aria-label="选择终端 ' + esc(rowDeviceId || c.hostname || "未命名") +
+        '" onclick="fleetDeviceChecked(\'' + jsArgEsc(rowDeviceId) + '\',this.checked)"' +
+        (rowDeviceId ? "" : " disabled") + (rowChecked ? " checked" : "") + "></td>" +
         "<td><b>" + esc(c.hostname || c.deviceId) + '</b><div class="td-sub">' + esc(c.deviceId) + "</div>" +
         '<button type="button" class="btn btn-sm" style="margin-top:4px;" onclick="openFleetDetail(\'' + jsArgEsc(c.deviceId || "") + '\')">详情</button></td>' +
         "<td>" + esc(c.username || "-") + '<div class="td-sub">' + esc(c.empId || "") + "</div></td>" +
@@ -5276,12 +5303,13 @@ table.data tr:hover td { background: #f8fbff; }
         "<td>" + ((c.tamperCount || 0) > 0 ? '<span class="badge badge-tampered">' + c.tamperCount + " 次</span>" : '<span class="td-sub">0</span>') + "</td>" +
         "</tr>";
     }
-    if (!slice.length) html = '<tr class="empty-row"><td colspan="10">暂无匹配终端 —— 请调整搜索 / 筛选条件</td></tr>';
+    if (!slice.length) html = '<tr class="empty-row"><td colspan="11">暂无匹配终端 —— 请调整搜索 / 筛选条件</td></tr>';
     tbody.innerHTML = html;
     $("fleetInfo").innerHTML = "共 <b>" + fleetState.cache.length + "</b> 台 · 筛出 <b>" + rows.length + "</b> 台 · 第 " +
       fleetState.page + "/" + pages + " 页";
     $("fleetPrev").disabled = fleetState.page <= 1;
     $("fleetNext").disabled = fleetState.page >= pages;
+    renderSelectionBar();
   }
 
   function fleetMetric(value) {
@@ -5294,10 +5322,12 @@ table.data tr:hover td { background: #f8fbff; }
         var failedIds = ["mTotal", "mOnline", "mAlert", "mCompliant"];
         for (var i = 0; i < failedIds.length; i++) $(failedIds[i]).innerHTML = "—";
         fleetState.cache = [];
-        $("fleetTableBody").innerHTML = '<tr class="empty-row"><td colspan="10">终端列表加载失败，未显示模拟终端 · 请重试</td></tr>';
+        $("fleetTableBody").innerHTML = '<tr class="empty-row"><td colspan="11">终端列表加载失败，未显示模拟终端 · 请重试</td></tr>';
         $("fleetInfo").innerHTML = "终端数据不可用";
         $("fleetPrev").disabled = true;
         $("fleetNext").disabled = true;
+        renderDeptSelect();
+        renderSelectionBar();
         renderFleetDetail();
         return;
       }
@@ -5308,6 +5338,7 @@ table.data tr:hover td { background: #f8fbff; }
       $("mAlert").innerHTML = fleetMetric(m.alerts);
       $("mCompliant").innerHTML = fleetMetric(m.policyCompliant);
       fleetState.cache = res.data;
+      renderDeptSelect();
       renderFleetRows();
       renderFleetDetail();
     });
@@ -5556,6 +5587,30 @@ table.data tr:hover td { background: #f8fbff; }
     if (!sel.value) sel.value = "all";
   }
 
+  function renderDeptSelect() {
+    var sel = $("fleetDept");
+    if (!sel) return;
+    var cur = fleetState.dept || sel.value || "all";
+    var seen = {}, departments = [];
+    for (var i = 0; i < fleetState.cache.length; i++) {
+      var dept = String(fleetState.cache[i].department || "");
+      if (!dept || seen[dept]) continue;
+      seen[dept] = true;
+      departments.push(dept);
+    }
+    departments.sort();
+    var html = '<option value="all">部门: 全部</option>';
+    var found = cur === "all";
+    for (var j = 0; j < departments.length; j++) {
+      if (departments[j] === cur) found = true;
+      html += '<option value="' + esc(departments[j]) + '">' + esc(departments[j]) + "</option>";
+    }
+    sel.innerHTML = html;
+    if (!found) cur = "all";
+    sel.value = cur;
+    fleetState.dept = cur;
+  }
+
   function fleetSetGroup(name) {
     fleetState.group = name;
     fleetState.page = 1;
@@ -5661,6 +5716,167 @@ table.data tr:hover td { background: #f8fbff; }
     });
   }
   window.groupDispatchGo = groupDispatchGo;
+
+  /* ── 勾选式跨部门下发: deviceId 选择态仅存本页会话, 写入走单个原子端点 ── */
+  function selectionDeviceIds() {
+    var ids = [];
+    for (var id in fleetState.checked) {
+      if (Object.prototype.hasOwnProperty.call(fleetState.checked, id) && fleetState.checked[id] === true) ids.push(id);
+    }
+    return ids;
+  }
+
+  function fleetDeviceChecked(deviceId, checked) {
+    var id = String(deviceId === null || deviceId === undefined ? "" : deviceId);
+    if (!id) return;
+    if (checked) fleetState.checked[id] = true;
+    else delete fleetState.checked[id];
+    renderFleetRows();
+  }
+  window.fleetDeviceChecked = fleetDeviceChecked;
+
+  function fleetSelectAll(checked) {
+    var rows = fleetFiltered();
+    for (var i = 0; i < rows.length; i++) {
+      var id = String(rows[i].deviceId || "");
+      if (!id) continue;
+      if (checked) fleetState.checked[id] = true;
+      else delete fleetState.checked[id];
+    }
+    renderFleetRows();
+  }
+  window.fleetSelectAll = fleetSelectAll;
+
+  function fleetSelectAllChanged(checked) { fleetSelectAll(checked); }
+  window.fleetSelectAllChanged = fleetSelectAllChanged;
+
+  function selectionClear() {
+    fleetState.checked = {};
+    renderFleetRows();
+  }
+  window.selectionClear = selectionClear;
+
+  function renderSelectionBar() {
+    var panel = $("selDispatch");
+    if (!panel) return;
+    var ids = selectionDeviceIds();
+    var present = {}, i;
+    for (i = 0; i < fleetState.cache.length; i++) present[String(fleetState.cache[i].deviceId || "")] = true;
+    var stale = 0;
+    for (i = 0; i < ids.length; i++) if (!present[ids[i]]) stale++;
+    $("selCount").innerHTML = ids.length + (stale ? ' <span class="td-sub">（' + stale + ' 台已不在当前列表，仍保留选择）</span>' : "");
+    // 成功后勾选集已清空, 但 #selMsg 的结果仍要可见, 否则 6 秒提示被面板一起隐藏。
+    var hasMsg = !!String($("selMsg").innerHTML).replace(/^\s+|\s+$/g, "");
+    panel.style.display = ids.length || hasMsg ? "block" : "none";
+    $("selAssign").disabled = ids.length === 0;
+    $("selUnassign").disabled = ids.length === 0;
+    $("selClear").disabled = ids.length === 0;
+
+    var rows = fleetFiltered();
+    var selectable = 0, selected = 0;
+    for (i = 0; i < rows.length; i++) {
+      var id = String(rows[i].deviceId || "");
+      if (!id) continue;
+      selectable++;
+      if (fleetState.checked[id] === true) selected++;
+    }
+    var all = $("fleetSelectAll");
+    if (all) {
+      all.checked = selectable > 0 && selected === selectable;
+      all.indeterminate = selected > 0 && selected < selectable;
+    }
+  }
+  window.renderSelectionBar = renderSelectionBar;
+
+  function renderSelectionPolicySelect() {
+    var sel = $("selPolicy");
+    if (!sel) return;
+    var saved = state.savedPolicies || [];
+    var cur = sel.value || "";
+    var html = "", found = false;
+    for (var i = 0; i < saved.length; i++) {
+      if (saved[i].id === cur) found = true;
+      html += '<option value="' + esc(saved[i].id) + '">' + esc(saved[i].name || saved[i].id) + "</option>";
+    }
+    if (!html) html = '<option value="">-- 暂无已保存策略 --</option>';
+    sel.innerHTML = html;
+    sel.value = found ? cur : (saved.length ? saved[0].id : "");
+  }
+
+  function selectionScopeTokens(scope) {
+    var parts = String(scope || "").toLowerCase().split(/[,;\n\r| ]+/);
+    var seen = {}, tokens = [];
+    for (var i = 0; i < parts.length; i++) {
+      var token = parts[i].replace(/^\s+|\s+$/g, "");
+      if (!token || seen[token]) continue;
+      seen[token] = true;
+      tokens.push(token);
+    }
+    return tokens;
+  }
+
+  function selectionConflictCount(policyId, ids) {
+    var conflicts = 0;
+    var targeted = state.targetedList || [];
+    for (var i = 0; i < targeted.length; i++) {
+      if (String(targeted[i].id).toLowerCase() === String(policyId).toLowerCase()) continue;
+      var tokens = selectionScopeTokens(targeted[i].scope);
+      var byId = {};
+      for (var t = 0; t < tokens.length; t++) byId[tokens[t]] = true;
+      for (var j = 0; j < ids.length; j++) if (byId[String(ids[j]).toLowerCase()]) conflicts++;
+    }
+    return conflicts;
+  }
+
+  function selectionSavedPolicyName(policyId) {
+    var saved = state.savedPolicies || [];
+    for (var i = 0; i < saved.length; i++) if (saved[i].id === policyId) return saved[i].name || saved[i].id;
+    return policyId;
+  }
+
+  function selectionDispatch(mode) {
+    var ids = selectionDeviceIds();
+    if (!ids.length) { setMsg("selMsg", "请先勾选至少一台终端", false); return; }
+    if (ids.length > 1000) { setMsg("selMsg", "一次最多下发 1000 台；当前已勾选 " + ids.length + " 台，请分批操作", false); return; }
+    var policyId = mode === "assign" ? ($("selPolicy").value || "") : "";
+    if (mode === "assign" && !policyId) { setMsg("selMsg", "请先选择一条已保存策略", false); return; }
+    var steal = mode === "assign" ? !!$("selSteal").checked : false;
+    var conflicts = mode === "assign" ? selectionConflictCount(policyId, ids) : 0;
+    var policyName = mode === "assign" ? selectionSavedPolicyName(policyId) : "全部定向策略";
+    var message = mode === "assign"
+      ? "将 " + ids.length + " 台勾选终端应用到「" + policyName + "」。检测到 " + conflicts + " 台与其它策略冲突；" +
+        (steal ? "确认后从其它策略移出并一次性转移。" : "未允许移出，存在冲突时服务器将拒绝整批操作。")
+      : "取消 " + ids.length + " 台勾选终端的精确定向指派？dept:/ip:/host: 分组默认会保留，终端下次心跳按剩余规则重新匹配。";
+    if (!window.confirm(message)) return;
+    var msg = $("selMsg");
+    msg.innerHTML = "提交中…";
+    msg.className = "save-msg";
+    api("POST", "/api/targeted/dispatch", { policyId: policyId, deviceIds: ids, mode: mode, steal: steal }, function (err, res) {
+      if (err || !res || res.success === false) {
+        if (res && res.error === "conflict") {
+          var details = [], list = res.conflicts || [];
+          for (var i = 0; i < list.length && i < 12; i++) details.push((list[i].deviceId || "") + " → " + (list[i].ruleId || ""));
+          setMsg("selMsg", "下发冲突（" + list.length + " 台）：" + details.join("；") + (list.length > 12 ? "…" : "") + "。选择已保留，可勾选“从其它策略移出”后重试。", false);
+        } else {
+          setMsg("selMsg", "勾选下发失败: " + ((res && res.error) || err || "未知错误"), false);
+        }
+        return;
+      }
+      fleetState.checked = {};
+      var stolenCount = res.stolen ? res.stolen.length : 0;
+      setMsg("selMsg", mode === "assign"
+        ? "✔ 已应用 " + (res.count || ids.length) + " 台，策略范围共 " + (res.scopeCount || 0) + " 标识" + (stolenCount ? "；移出 " + stolenCount + " 条旧规则" : "")
+        : "✔ 已取消 " + (res.count || ids.length) + " 台的精确指派；分组默认保留", true);
+      renderFleetRows();
+      loadTargeted();
+      refreshFleet();
+    });
+  }
+
+  function selectionAssign() { selectionDispatch("assign"); }
+  function selectionUnassign() { selectionDispatch("unassign"); }
+  window.selectionAssign = selectionAssign;
+  window.selectionUnassign = selectionUnassign;
 
   // 一键把某组匹配式填进"定向策略"清单 —— 复用既有定向下发流程
   function groupToPolicy(name, type, pattern) {
@@ -5786,6 +6002,7 @@ table.data tr:hover td { background: #f8fbff; }
     for (var m2 = 0; m2 < fp.options.length; m2++) if (fp.options[m2].value === curFp) { foundFp = true; break; }
     fp.value = foundFp ? curFp : "all";
     fleetState.pol = fp.value;
+    renderSelectionPolicySelect();
   }
   window.dispatchTargeted = function () {
     var pid = $("tgtPolicy").value;
