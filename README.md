@@ -113,6 +113,25 @@ unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本�
 4. 屏幕立即显示水印；重启后自动生效。
 
 **方式 B：后台静默推送（SCCM / 域启动脚本 / 管理软件，推荐大规模）**
+
+**首选：管理员终端推送 `NetGuardClientSetup.exe`（与整包并存）。** 签名和构建顺序必须是：先运行 `sign_all.cmd` 签好 3 个内部水印 exe（此时 bundle 尚不存在只 WARN）→ 从这些**最终签名字节**运行 `build_singlefile_installer.cmd` 生成内嵌 11 文件与 `payload.sha256` 的 bundle → 运行 `sign_all.cmd /sign-bundle` 只签外层 exe 并验证全部目标。最后组包，把 `NetGuardClientSetup.exe` 和可选 `NetGuardClientSetup.exe.config` 加入根目录 `SHA256SUMS`；改名构建使用整包，不支持此固定 11 文件 bundle。
+```
+rem 从共享推送时先复制到本地固定磁盘，不能直接从 UNC 运行
+copy \\server\share\NetGuardClientSetup.exe C:\ProgramData\NetGuardPush\
+C:\ProgramData\NetGuardPush\NetGuardClientSetup.exe /silent
+rem 可选本地目录；缺省为 %ProgramFiles%\NetGuardWatermark
+NetGuardClientSetup.exe /silent /dest:D:\NetGuardWatermark
+```
+- 以**管理员或 SYSTEM** 运行；无参数也按 `/silent` 处理，不弹 UAC、不等待输入。`/dest:` 只是外层释放目录，**不会转发给 install.cmd**；该目录是永久安装目录，成功后绝不删除。
+- 已启用 .NET 3.5 的 XP SP3/Win7/受管 Win10-11 可只推一个 exe。若 Win10/11 未启用 3.5，需同时推旁边的 `NetGuardClientSetup.exe.config`（CLR v2.0.50727 优先、v4.0 回退），或用获批离线源启用 3.5；不联网下载运行时。
+- exe 校验精确 12 个资源名、释放全部 11 文件并逐文件核对 SHA256，再以该目录为工作目录调用 `install.cmd /silent`。它清除子进程继承的 `NG_INSTALL_DEST/NG_INSTALL_UI/NG_INSTALL_ROOT`，避免错误目的地、会话 0 直启和证据根重定向；服务注册、自启动、证据和目录 ACL 仍完全由既有 `install.cmd` 负责。
+- `/provision-watch` 与 `/downgrade-watch` 互斥；Watch 凭据只经环境变量传递。`/provision-watch` 要求已有管理员安装及能力标记，是安装完成后的**第二次**运行操作，不是首次推送步骤。
+- 单文件日志：`%TEMP%\NetGuardClientSetup.log`；安装脚本仍写 `%TEMP%\NetGuard_install.log`。外层只读本次新增日志尾，必须看到新的 `phase=pre` 和 `[RESULT] SUCCESS rc=0` 才返回 0；无用户登录时 `deferred-to-logon` 可随真实 SUCCESS 返回 0，但不把它冒充实机水印可见性。
+- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 3 个 bin exe、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS。任何非零都按失败处理。
+- **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，并探测同目录 `bin\` 下的 3 个常驻 exe；缺少 `bin\` 及这些文件会返回 `11`，即使文本显示 invalid setup destination 也可能实际是 bin 缺失，所以策略通道可显示下发成功而水印不触发。服务器“策略成功”不是终端安装/可见性回执。
+- **not_run**：真实 XP SP3/Win7、真实 SCCM/域/SYSTEM 推送及规模、真实安装/升级/回滚、无登录/重启后可见性、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均须现场验收。
+
+**备选：完整文件夹静默安装**（先复制整个 `release/client/`，保留 `bin\`）：
 ```
 install.cmd /silent
 ```
@@ -127,6 +146,7 @@ install.cmd /silent
 ```
 bin\uninstall.cmd /silent /key:<卸载密码>
 ```
+已安装机器也可执行 `"<DEST>\bin\uninstall.cmd" /silent /key:<卸载密码>`。ARP 历史 `UninstallString` 若指向 `<DEST>\uninstall.cmd` 属于既有不一致；请显式使用上述 `bin\` 路径，不创建新卸载 shim。
 退出码：`0`=成功 `10`=非管理员 `11`=未找到客户端 `12`=密码错误或未提供。
 
 ### 第三步：服务端启动
@@ -499,7 +519,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **分发方式（现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + `_version.cmd` + install/uninstall/diagnose/export_shots 四个脚本；根目录只保留 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。**标准交付包不再包含 `NetGuardSetup.exe` 或其 `.config`**，它只在构建目录保留供显式 `/dest` 使用；v2.28 旧单文件安装包不再恢复。
+- **分发方式（现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + `_version.cmd` + install/uninstall/diagnose/export_shots 四个脚本；根目录只保留 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。**标准交付包不再包含 `NetGuardSetup.exe` 或其 `.config`**，它只在构建目录保留供显式 `/dest` 使用；v2.28 旧 GUI 单文件安装包不恢复，当前新增的 `NetGuardClientSetup.exe` 是专供管理员/SYSTEM 终端推送的 bundle，两者不是同一入口。
   - 交互安装：把整个文件夹拷到终端并解压，**右键"以管理员身份运行" `install.cmd`**，确认 UAC 后就在解压目录原地安装。
   - 脚本安装：与交互入口相同，无需安装向导。
   - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
@@ -593,14 +613,15 @@ oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`-
 
 ## 十九、代码签名（sign_all.cmd）
 
-`build_all.bat` 完成后可对五个交付 exe 做 Authenticode 代码签名（SHA-256），提升合规性与杀软信誉：
-
+`build_all.bat` 完成后可对六个交付 exe 做 Authenticode 代码签名（SHA-256），提升合规性与杀软信誉。先签内部，再构建 bundle，最后只签外层：
 ```
-sign_all.cmd            rem 先签名、后验证
-sign_all.cmd /verify    rem 只验证已有签名
+sign_all.cmd               rem 先签 5 个原始目标；bundle 尚未生成只 WARN，再验证
+build_singlefile_installer.cmd
+sign_all.cmd /sign-bundle  rem 只签 NetGuardClientSetup.exe，再验证现有签名
+sign_all.cmd /verify       rem 只验证已有签名；bundle 存在时合计六个目标
 ```
 
-签名对象：`release\client\NetGuardSetup.exe`、`release\client\bin\` 下三个水印 exe、`release\server\WatermarkServer.exe`。客户端文件缺失即失败退出；服务端 exe 缺失只打印 WARN 并跳过（可只交付客户端时签名）。脚本调用系统自带 PowerShell 的 `Set-AuthenticodeSignature -Hash SHA256`，不依赖 signtool / Windows SDK，纯离线内网可用；密码只经环境变量传入，绝不回显。
+签名对象：`release\client\NetGuardSetup.exe`、`release\client\bin\` 下三个水印 exe、`release\server\WatermarkServer.exe`，以及独立构建的 `release\client\NetGuardClientSetup.exe`。原始客户端文件缺失即失败；服务端与尚未生成的 bundle 缺失只 WARN。`/sign-bundle` 则强制要求 bundle 存在且只重写它的签名，避免嵌入后再次改写内部 exe 导致资源字节与 `release-client/bin/*`、`SHA256SUMS` 分叉。脚本调用系统自带 PowerShell 的 `Set-AuthenticodeSignature -Hash SHA256`，不依赖 signtool / Windows SDK，纯离线内网可用；密码只经环境变量传入，绝不回显。
 
 ### 19.1 证书从哪来（重要）
 

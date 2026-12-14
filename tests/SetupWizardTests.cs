@@ -2186,11 +2186,12 @@ internal static class SetupWizardTests
             "sign_all.cmd must start with @echo off");
     }
 
-    private static void Sign_TargetsExactlyFiveReleaseArtifacts()
+    private static void Sign_TargetsExactlySixReleaseArtifacts()
     {
         string script = ReadSignScript();
         string[] targets = new string[]
         {
+            "release\\client\\NetGuardClientSetup.exe",
             "release\\client\\NetGuardSetup.exe",
             "release\\client\\bin\\WatermarkOverlay.exe",
             "release\\client\\bin\\WatermarkGuard.exe",
@@ -2208,7 +2209,7 @@ internal static class SetupWizardTests
             Check(n >= 2,
                 "sign_all.cmd must target " + targets[i] + " in BOTH the sign and the verify pass, found " + n);
         }
-        // exactly these five: scrub the known paths, nothing else under
+        // exactly these six: scrub the known paths, nothing else under
         // release\client or release\server may be targeted
         string scrubbed = script;
         for (int i = 0; i < targets.Length; i++) scrubbed = scrubbed.Replace(targets[i], "");
@@ -2612,7 +2613,7 @@ internal static class SetupWizardTests
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
-            "Sign_TargetsExactlyFiveReleaseArtifacts",
+            "Sign_TargetsExactlySixReleaseArtifacts",
             "Sign_UsesAuthenticodeSha256WithCertInputs",
             "Sign_VerifyModeRequiresValidStatus",
             "Sign_OptionalTimestampPassthrough",
@@ -2720,7 +2721,7 @@ internal static class SetupWizardTests
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),
-            new Action(Sign_TargetsExactlyFiveReleaseArtifacts),
+            new Action(Sign_TargetsExactlySixReleaseArtifacts),
             new Action(Sign_UsesAuthenticodeSha256WithCertInputs),
             new Action(Sign_VerifyModeRequiresValidStatus),
             new Action(Sign_OptionalTimestampPassthrough),
