@@ -3135,6 +3135,20 @@ namespace NetGuard.Server
                     response.ContentLength64 = buffer.Length;
                     response.OutputStream.Write(buffer, 0, buffer.Length);
                 }
+                // 勾选式跨部门下发: 仅管理员; 一次请求原子合并/移出精确 deviceId 范围。
+                else if (path == "/api/targeted/dispatch" && request.HttpMethod == "POST")
+                {
+                    string dispatchBody = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 256 * 1024) : "";
+                    if (dispatchBody == null) { ReplyError(context, 413, "body too large"); return; }
+                    if (!IsValidJsonObject(dispatchBody)) { ReplyError(context, 400, "invalid json"); return; }
+                    int dispatchStatus;
+                    string dispatchJson = HandleTargetedDispatch(dispatchBody, CurrentAdminUser(request), out dispatchStatus);
+                    byte[] dispatchBytes = Encoding.UTF8.GetBytes(dispatchJson);
+                    response.StatusCode = dispatchStatus;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = dispatchBytes.Length;
+                    response.OutputStream.Write(dispatchBytes, 0, dispatchBytes.Length);
+                }
                 // v2.8: 解除定向 (只删定向条目, 控制台策略原件保留; 终端回落到全网默认策略)
                 else if (path.StartsWith("/api/targeted/") && request.HttpMethod == "DELETE")
                 {
@@ -4547,6 +4561,192 @@ namespace NetGuard.Server
             return outList.ToArray();
         }
 
+        // 勾选下发只组合 scope; 内容与受众保持解耦。plan 始终是输入的深拷贝,
+        // 冲突/非法输入不会产生任何服务器状态变更。
+        private const int MaxSelectionDevices = 1000;
+        private const int MaxSelectionExactTokens = 5000;
+        private const int MaxSelectionRules = 64;
+
+        private sealed class SelectionScopeRule
+        {
+            public string Id;
+            public string Name;
+            public string Scope;
+            public string[] ScopeArr;
+            public string FlatJson;
+        }
+
+        private sealed class SelectionScopeConflict
+        {
+            public string DeviceId;
+            public string RuleId;
+        }
+
+        private sealed class SelectionScopeTheft
+        {
+            public string RuleId;
+            public int Count;
+        }
+
+        private sealed class SelectionScopePlan
+        {
+            public string Error;
+            public string PolicyId;
+            public int OriginalRuleCount;
+            public int TargetIndex = -1;
+            public int Count;
+            public int ScopeCount;
+            public List<string> DeviceIds = new List<string>();
+            public List<string> InvalidDeviceIds = new List<string>();
+            public List<SelectionScopeRule> Rules = new List<SelectionScopeRule>();
+            public List<SelectionScopeConflict> Conflicts = new List<SelectionScopeConflict>();
+            public List<SelectionScopeTheft> Stolen = new List<SelectionScopeTheft>();
+        }
+
+        private static SelectionScopeRule CloneSelectionScopeRule(SelectionScopeRule source)
+        {
+            SelectionScopeRule clone = new SelectionScopeRule();
+            clone.Id = source.Id;
+            clone.Name = source.Name;
+            clone.Scope = source.Scope ?? "";
+            clone.ScopeArr = source.ScopeArr == null ? ParseScope(clone.Scope) : (string[])source.ScopeArr.Clone();
+            clone.FlatJson = source.FlatJson;
+            return clone;
+        }
+
+        private static void StoreSelectionScope(SelectionScopeRule rule, List<string> tokens)
+        {
+            rule.ScopeArr = tokens.ToArray();
+            rule.Scope = string.Join("\n", rule.ScopeArr);
+        }
+
+        private static int SelectionExactTokenCount(SelectionScopeRule rule)
+        {
+            int count = 0;
+            if (rule.ScopeArr == null) return 0;
+            for (int i = 0; i < rule.ScopeArr.Length; i++)
+                if (rule.ScopeArr[i].IndexOf(':') < 0) count++;
+            return count;
+        }
+
+        private static bool TryNormalizeSelectionDeviceId(string raw, out string normalized)
+        {
+            normalized = raw == null ? "" : raw.Trim().ToLowerInvariant();
+            if (normalized.Length == 0 || normalized.Length > 128) return false;
+            for (int i = 0; i < normalized.Length; i++)
+            {
+                char c = normalized[i];
+                if (c == ',' || c == ';' || c == '\n' || c == '\r' || c == '|' || c == ':' ||
+                    c == ' ' || char.IsWhiteSpace(c)) return false;
+            }
+            return true;
+        }
+
+        private static SelectionScopePlan ComposeSelectionScopes(List<SelectionScopeRule> rules,
+            string policyId, IList<string> requestedIds, string mode, bool steal,
+            string newPolicyName, string newPolicyFlat)
+        {
+            SelectionScopePlan plan = new SelectionScopePlan();
+            if (mode != "assign" && mode != "unassign") { plan.Error = "invalid_mode"; return plan; }
+            plan.PolicyId = mode == "assign" ? (policyId ?? "") : "";
+            plan.OriginalRuleCount = rules == null ? 0 : rules.Count;
+            if (plan.OriginalRuleCount > MaxSelectionRules || requestedIds == null ||
+                requestedIds.Count == 0 || requestedIds.Count > MaxSelectionDevices)
+            {
+                plan.Error = requestedIds != null && requestedIds.Count > MaxSelectionDevices
+                    ? "selection_too_large" : (plan.OriginalRuleCount > MaxSelectionRules ? "selection_too_large" : "invalid_device_id");
+                return plan;
+            }
+            for (int i = 0; i < requestedIds.Count; i++)
+            {
+                string id;
+                if (!TryNormalizeSelectionDeviceId(requestedIds[i], out id))
+                {
+                    plan.InvalidDeviceIds.Add(requestedIds[i] ?? "");
+                    continue;
+                }
+                if (!plan.DeviceIds.Contains(id)) plan.DeviceIds.Add(id);
+            }
+            plan.Count = plan.DeviceIds.Count;
+            if (plan.InvalidDeviceIds.Count > 0 || plan.DeviceIds.Count == 0)
+            {
+                plan.Error = "invalid_device_id";
+                return plan;
+            }
+            for (int i = 0; i < plan.OriginalRuleCount; i++) plan.Rules.Add(CloneSelectionScopeRule(rules[i]));
+
+            if (mode == "assign")
+            {
+                for (int i = 0; i < plan.Rules.Count; i++)
+                {
+                    if (string.Equals(plan.Rules[i].Id, policyId, StringComparison.OrdinalIgnoreCase))
+                    { plan.TargetIndex = i; break; }
+                }
+                if (plan.TargetIndex < 0)
+                {
+                    if (newPolicyFlat == null) { plan.Error = "policy_not_found"; return plan; }
+                    if (plan.OriginalRuleCount >= MaxSelectionRules) { plan.Error = "selection_too_large"; return plan; }
+                    SelectionScopeRule created = new SelectionScopeRule();
+                    created.Id = policyId;
+                    created.Name = string.IsNullOrEmpty(newPolicyName) ? policyId : newPolicyName;
+                    created.Scope = "";
+                    created.ScopeArr = new string[0];
+                    created.FlatJson = newPolicyFlat;
+                    plan.TargetIndex = plan.Rules.Count;
+                    plan.Rules.Add(created);
+                }
+                SelectionScopeRule target = plan.Rules[plan.TargetIndex];
+                List<string> merged = new List<string>(target.ScopeArr ?? new string[0]);
+                for (int i = 0; i < plan.DeviceIds.Count; i++)
+                    if (!merged.Contains(plan.DeviceIds[i])) merged.Add(plan.DeviceIds[i]);
+                StoreSelectionScope(target, merged);
+                if (SelectionExactTokenCount(target) > MaxSelectionExactTokens)
+                { plan.Error = "selection_too_large"; return plan; }
+
+                for (int r = 0; r < plan.Rules.Count; r++)
+                {
+                    if (r == plan.TargetIndex) continue;
+                    SelectionScopeRule other = plan.Rules[r];
+                    List<string> kept = new List<string>();
+                    int removed = 0;
+                    for (int t = 0; t < other.ScopeArr.Length; t++)
+                    {
+                        string token = other.ScopeArr[t];
+                        if (!plan.DeviceIds.Contains(token)) { kept.Add(token); continue; }
+                        removed++;
+                        if (!steal) plan.Conflicts.Add(new SelectionScopeConflict { DeviceId = token, RuleId = other.Id });
+                    }
+                    if (steal && removed > 0)
+                    {
+                        StoreSelectionScope(other, kept);
+                        plan.Stolen.Add(new SelectionScopeTheft { RuleId = other.Id, Count = removed });
+                    }
+                }
+                if (plan.Conflicts.Count > 0) { plan.Error = "conflict"; return plan; }
+                plan.ScopeCount = target.ScopeArr.Length;
+                return plan;
+            }
+
+            // unassign 只移除精确 deviceId; dept:/ip:/host: 等默认受众原样保留。
+            for (int r = 0; r < plan.Rules.Count; r++)
+            {
+                SelectionScopeRule rule = plan.Rules[r];
+                List<string> kept = new List<string>();
+                int removed = 0;
+                for (int t = 0; t < rule.ScopeArr.Length; t++)
+                {
+                    if (plan.DeviceIds.Contains(rule.ScopeArr[t])) { removed++; continue; }
+                    kept.Add(rule.ScopeArr[t]);
+                }
+                if (removed > 0)
+                {
+                    StoreSelectionScope(rule, kept);
+                    plan.Stolen.Add(new SelectionScopeTheft { RuleId = rule.Id, Count = removed });
+                }
+            }
+            return plan;
+        }
+
         // 心跳身份匹配: deviceIds 优先, 其次 username, 最后 ip
         // v2.21: 新增"前缀/网段"匹配 —— 令牌形如 ip:175.16. / ip:175.16.* / host:PC-BM- /
         //        host:PC-BM-* , 用于把"某部门整段 IP / 整批机器名"一次纳入一条策略。
@@ -5234,6 +5434,180 @@ namespace NetGuard.Server
             }
             sb.Append(']');
             return sb.ToString();
+        }
+
+        private static string FindSelectionUiPolicy(string policyId, out string policyName)
+        {
+            policyName = null;
+            List<string> policies = SplitTopLevelJsonObjects(_uiPoliciesJson);
+            for (int i = 0; i < policies.Count; i++)
+            {
+                if (!string.Equals(ExtractJsonString(policies[i], "id"), policyId, StringComparison.OrdinalIgnoreCase)) continue;
+                policyName = ExtractJsonString(policies[i], "name");
+                return policies[i];
+            }
+            return null;
+        }
+
+        private static string SelectionDispatchErrorJson(SelectionScopePlan plan, out int status)
+        {
+            status = plan.Error == "conflict" ? 409 : 400;
+            StringBuilder json = new StringBuilder();
+            json.Append("{\"success\":false,\"error\":\"").Append(JsonEscape(plan.Error)).Append("\"");
+            if (plan.Error == "conflict")
+            {
+                json.Append(",\"conflicts\":[");
+                for (int i = 0; i < plan.Conflicts.Count; i++)
+                {
+                    if (i > 0) json.Append(',');
+                    json.Append("{\"deviceId\":\"").Append(JsonEscape(plan.Conflicts[i].DeviceId))
+                        .Append("\",\"ruleId\":\"").Append(JsonEscape(plan.Conflicts[i].RuleId)).Append("\"}");
+                }
+                json.Append(']');
+            }
+            else if (plan.Error == "invalid_device_id")
+            {
+                json.Append(",\"invalidDeviceIds\":[");
+                for (int i = 0; i < plan.InvalidDeviceIds.Count; i++)
+                {
+                    if (i > 0) json.Append(',');
+                    json.Append('"').Append(JsonEscape(plan.InvalidDeviceIds[i])).Append('"');
+                }
+                json.Append(']');
+            }
+            json.Append('}');
+            return json.ToString();
+        }
+
+        private static string SelectionTheftsJson(SelectionScopePlan plan)
+        {
+            StringBuilder json = new StringBuilder("[");
+            for (int i = 0; i < plan.Stolen.Count; i++)
+            {
+                if (i > 0) json.Append(',');
+                json.Append("{\"ruleId\":\"").Append(JsonEscape(plan.Stolen[i].RuleId))
+                    .Append("\",\"count\":").Append(plan.Stolen[i].Count).Append('}');
+            }
+            return json.Append(']').ToString();
+        }
+
+        // 单次勾选批处理: 先在 configLock -> targetedLock 下算出完整计划,
+        // 再就地替换 ScopeArr/Scope 并只提交一次 rev/持久化/发布。
+        private static string HandleTargetedDispatch(string body, string admin, out int status)
+        {
+            status = 400;
+            if (!IsValidJsonObject(body)) return "{\"success\":false,\"error\":\"invalid_json\"}";
+            string mode = (ExtractJsonVal(body, "mode") ?? "").Trim().ToLowerInvariant();
+            if (mode != "assign" && mode != "unassign") return "{\"success\":false,\"error\":\"invalid_mode\"}";
+            string policyId = ExtractJsonString(body, "policyId").Trim();
+            if (mode == "assign" && policyId.Length == 0) return "{\"success\":false,\"error\":\"policy_not_found\"}";
+            List<string> requested = ParseHeartbeatV1Devices(ExtractRawJsonArray(body, "deviceIds"));
+            bool steal = ExtractJsonBool(body, "steal");
+            SelectionScopePlan plan = null;
+            TargetedPolicy historyTarget = null;
+            string historyEffective = null;
+            string historyHash = null;
+            int rev = 0;
+            string historyScope = null;
+
+            lock (_configLock)
+            {
+                string policyJson = null;
+                string policyName = null;
+                if (mode == "assign")
+                {
+                    lock (_uiPoliciesLock) { policyJson = FindSelectionUiPolicy(policyId, out policyName); }
+                    if (policyJson == null) return "{\"success\":false,\"error\":\"policy_not_found\"}";
+                }
+                string current = _currentConfigJson;
+                lock (_targetedLock)
+                {
+                    List<SelectionScopeRule> source = new List<SelectionScopeRule>(_targetedPolicies.Count);
+                    for (int i = 0; i < _targetedPolicies.Count; i++)
+                    {
+                        TargetedPolicy tp = _targetedPolicies[i];
+                        source.Add(new SelectionScopeRule {
+                            Id = tp.Id, Name = tp.Name, Scope = tp.Scope, ScopeArr = tp.ScopeArr, FlatJson = tp.FlatJson
+                        });
+                    }
+                    string newFlat = mode == "assign"
+                        ? BuildTargetedOverrideFromPolicy(policyJson, current, "{}") : null;
+                    plan = ComposeSelectionScopes(source, policyId, requested, mode, steal, policyName, newFlat);
+                    if (plan.Error != null) return SelectionDispatchErrorJson(plan, out status);
+
+                    List<TargetedPolicy> affected = new List<TargetedPolicy>();
+                    for (int i = 0; i < plan.OriginalRuleCount; i++)
+                    {
+                        TargetedPolicy tp = _targetedPolicies[i];
+                        bool isTarget = i == plan.TargetIndex;
+                        bool changed = !string.Equals(tp.Scope ?? "", plan.Rules[i].Scope ?? "", StringComparison.Ordinal);
+                        if (!isTarget && !changed) continue;
+                        // 不重排 List, 不重投影 FlatJson; ScopeArr 引用替换对锁外心跳读者是原子的。
+                        tp.ScopeArr = plan.Rules[i].ScopeArr;
+                        tp.Scope = plan.Rules[i].Scope;
+                        affected.Add(tp);
+                        if (isTarget) historyTarget = tp;
+                    }
+                    if (plan.TargetIndex == plan.OriginalRuleCount)
+                    {
+                        SelectionScopeRule created = plan.Rules[plan.TargetIndex];
+                        TargetedPolicy tp = new TargetedPolicy();
+                        tp.Id = created.Id;
+                        tp.Name = created.Name;
+                        tp.Scope = created.Scope;
+                        tp.ScopeArr = created.ScopeArr;
+                        tp.FlatJson = created.FlatJson;
+                        // 新建时复制 List 再追加, 已持有旧快照的心跳遍历不会遭遇集合修改。
+                        List<TargetedPolicy> expanded = new List<TargetedPolicy>(_targetedPolicies);
+                        expanded.Add(tp);
+                        _targetedPolicies = expanded;
+                        affected.Add(tp);
+                        historyTarget = tp;
+                    }
+
+                    _policyRev++;
+                    rev = _policyRev;
+                    _policyHash = ComputePolicyHash(current);
+                    _policyUpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    for (int i = 0; i < affected.Count; i++)
+                    {
+                        TargetedPolicy tp = affected[i];
+                        string effective = BuildEffectiveFlat(tp.FlatJson, current);
+                        string hash = ComputePolicyHash(effective);
+                        tp.Rev = rev;
+                        tp.Hash = hash;
+                        tp.UpdatedAt = _policyUpdatedAt;
+                        SetTargetedEffectiveBytes(tp, effective, rev, hash);
+                        if (object.ReferenceEquals(tp, historyTarget)) { historyEffective = effective; historyHash = hash; }
+                    }
+                    if (historyTarget != null) historyScope = historyTarget.Scope;
+                    else historyScope = "unassign:" + string.Join("\n", plan.DeviceIds.ToArray());
+                    // 锁内一次性快照落盘, 防止 DELETE 在计算与保存之间穿插出半批状态。
+                    SaveTargetedPolicies();
+                }
+                SavePolicyState();
+                RebuildResponseCache();
+            }
+            BumpPolicyDataVersion();
+            BumpRegistryDataVersion();
+
+            string historyName = historyTarget == null ? "勾选取消定向 " + plan.Count + " 台"
+                : (historyTarget.Name ?? historyTarget.Id) + " · 勾选 " + plan.Count + " 台";
+            if (historyEffective == null)
+            {
+                historyEffective = _currentConfigJson;
+                historyHash = ComputePolicyHash(historyEffective);
+            }
+            AppendPolicyHistory("targeted", policyId, historyName, historyScope, rev, historyHash, historyEffective, admin);
+            WatchV1PublishPolicyMutation(WatchV1MutationKind.TargetedUpsert, "policy/targeted/dispatch", policyId);
+            NgInfo("POLICY", "勾选式跨部门定向范围已更新", new string[] {
+                "policyId=" + policyId, "mode=" + mode, "count=" + plan.Count,
+                "affectedRules=" + plan.Stolen.Count, "rev=" + rev, "operator=" + admin });
+
+            status = 200;
+            return "{\"success\":true,\"policyId\":\"" + JsonEscape(policyId) +
+                "\",\"count\":" + plan.Count + ",\"scopeCount\":" + plan.ScopeCount +
+                ",\"rev\":" + rev + ",\"stolen\":" + SelectionTheftsJson(plan) + "}";
         }
 
         #region Console Policy Persistence (UI 双存储: 终端扁平配置 + 控制台策略原件)
