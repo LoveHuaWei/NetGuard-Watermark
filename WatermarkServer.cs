@@ -4637,7 +4637,7 @@ namespace NetGuard.Server
             {
                 char c = normalized[i];
                 if (c == ',' || c == ';' || c == '\n' || c == '\r' || c == '|' || c == ':' ||
-                    c == ' ' || char.IsWhiteSpace(c)) return false;
+                    c == ' ' || c == '\\' || char.IsWhiteSpace(c) || char.IsControl(c)) return false;
             }
             return true;
         }
@@ -5491,6 +5491,95 @@ namespace NetGuard.Server
             return json.Append(']').ToString();
         }
 
+        // 勾选下发的 deviceIds 只接受"每个元素均为 JSON 字符串"的数组。canary 批次用的
+        // ParseHeartbeatV1Devices 只扫引号对: 对象键会变成精确令牌、\uXXXX 会留下假 id、
+        // 数字元素静默消失且会虚增 <=1000 的计数。这里用既有 SkipJson* 原语逐元素严格
+        // 解析并解码转义 (含 \uXXXX), 非字符串元素整批拒绝并在 InvalidDeviceIds 回报。
+        private static bool TryDecodeSelectionJsonString(string literal, out string decoded)
+        {
+            decoded = "";
+            if (string.IsNullOrEmpty(literal) || literal.Length < 2 || literal[0] != '"') return false;
+            StringBuilder sb = new StringBuilder();
+            int i = 1;
+            while (i < literal.Length)
+            {
+                char c = literal[i];
+                if (c == '"') { decoded = sb.ToString(); return true; }
+                if (c != '\\') { sb.Append(c); i++; continue; }
+                if (i + 1 >= literal.Length) return false;
+                char esc = literal[i + 1];
+                if (esc == 'u')
+                {
+                    if (i + 6 > literal.Length) return false;
+                    int code;
+                    if (!int.TryParse(literal.Substring(i + 2, 4),
+                        System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out code)) return false;
+                    sb.Append((char)code);
+                    i += 6;
+                    continue;
+                }
+                if (esc == 'b') sb.Append('\b');
+                else if (esc == 'f') sb.Append('\f');
+                else if (esc == 'n') sb.Append('\n');
+                else if (esc == 'r') sb.Append('\r');
+                else if (esc == 't') sb.Append('\t');
+                else if (esc == '"' || esc == '\\' || esc == '/') sb.Append(esc);
+                else return false;
+                i += 2;
+            }
+            return false;
+        }
+
+        private static List<string> ParseSelectionDeviceIds(string rawArray, out List<string> invalidElements)
+        {
+            List<string> ids = new List<string>();
+            invalidElements = new List<string>();
+            if (string.IsNullOrEmpty(rawArray)) return ids;
+            int pos = 0;
+            SkipJsonWhitespace(rawArray, ref pos);
+            if (pos >= rawArray.Length || rawArray[pos] != '[')
+            { invalidElements.Add("deviceIds"); return ids; }
+            pos++;
+            SkipJsonWhitespace(rawArray, ref pos);
+            bool closed = false;
+            if (pos < rawArray.Length && rawArray[pos] == ']') { pos++; closed = true; }
+            while (!closed && pos < rawArray.Length)
+            {
+                int elementStart = pos;
+                if (rawArray[pos] == '"')
+                {
+                    int strStart = pos;
+                    if (!SkipJsonString(rawArray, ref pos))
+                    { invalidElements.Add("<invalid_string>"); break; }
+                    string decoded;
+                    if (!TryDecodeSelectionJsonString(rawArray.Substring(strStart, pos - strStart), out decoded))
+                    { invalidElements.Add("<invalid_string>"); break; }
+                    ids.Add(decoded);
+                }
+                else
+                {
+                    int end = pos;
+                    if (!SkipJsonValue(rawArray, ref end, 0))
+                    { invalidElements.Add("<invalid_element>"); break; }
+                    string raw = rawArray.Substring(elementStart, end - elementStart);
+                    invalidElements.Add(raw.Length > 128 ? raw.Substring(0, 128) : raw);
+                    pos = end;
+                }
+                SkipJsonWhitespace(rawArray, ref pos);
+                if (pos >= rawArray.Length) { invalidElements.Add("<truncated_array>"); break; }
+                if (rawArray[pos] == ']') { pos++; closed = true; break; }
+                if (rawArray[pos] != ',') { invalidElements.Add("<invalid_array>"); break; }
+                pos++;
+                SkipJsonWhitespace(rawArray, ref pos);
+                if (pos >= rawArray.Length) { invalidElements.Add("<truncated_array>"); break; }
+            }
+            if (!closed && invalidElements.Count == 0) invalidElements.Add("<truncated_array>");
+            SkipJsonWhitespace(rawArray, ref pos);
+            if (pos != rawArray.Length && invalidElements.Count == 0) invalidElements.Add("<trailing_array>");
+            return ids;
+        }
+
         // 单次勾选批处理: 先在 configLock -> targetedLock 下算出完整计划,
         // 再就地替换 ScopeArr/Scope 并只提交一次 rev/持久化/发布。
         private static string HandleTargetedDispatch(string body, string admin, out int status)
@@ -5501,7 +5590,8 @@ namespace NetGuard.Server
             if (mode != "assign" && mode != "unassign") return "{\"success\":false,\"error\":\"invalid_mode\"}";
             string policyId = ExtractJsonString(body, "policyId").Trim();
             if (mode == "assign" && policyId.Length == 0) return "{\"success\":false,\"error\":\"policy_not_found\"}";
-            List<string> requested = ParseHeartbeatV1Devices(ExtractRawJsonArray(body, "deviceIds"));
+            List<string> invalidElements;
+            List<string> requested = ParseSelectionDeviceIds(ExtractRawJsonArray(body, "deviceIds"), out invalidElements);
             bool steal = ExtractJsonBool(body, "steal");
             SelectionScopePlan plan = null;
             TargetedPolicy historyTarget = null;
@@ -5533,9 +5623,13 @@ namespace NetGuard.Server
                     string newFlat = mode == "assign"
                         ? BuildTargetedOverrideFromPolicy(policyJson, current, "{}") : null;
                     plan = ComposeSelectionScopes(source, policyId, requested, mode, steal, policyName, newFlat);
+                    // 非字符串元素/畸形数组不能"消失": 整批按 invalid_device_id 拒绝并回报,
+                    // 之后才走与原实现一致的 normalize/merge/steal/unassign。
+                    for (int i = 0; i < invalidElements.Count; i++)
+                        if (!plan.InvalidDeviceIds.Contains(invalidElements[i])) plan.InvalidDeviceIds.Add(invalidElements[i]);
+                    if (invalidElements.Count > 0) plan.Error = "invalid_device_id";
                     if (plan.Error != null) return SelectionDispatchErrorJson(plan, out status);
 
-                    List<TargetedPolicy> affected = new List<TargetedPolicy>();
                     for (int i = 0; i < plan.OriginalRuleCount; i++)
                     {
                         TargetedPolicy tp = _targetedPolicies[i];
@@ -5545,7 +5639,6 @@ namespace NetGuard.Server
                         // 不重排 List, 不重投影 FlatJson; ScopeArr 引用替换对锁外心跳读者是原子的。
                         tp.ScopeArr = plan.Rules[i].ScopeArr;
                         tp.Scope = plan.Rules[i].Scope;
-                        affected.Add(tp);
                         if (isTarget) historyTarget = tp;
                     }
                     if (plan.TargetIndex == plan.OriginalRuleCount)
@@ -5561,7 +5654,6 @@ namespace NetGuard.Server
                         List<TargetedPolicy> expanded = new List<TargetedPolicy>(_targetedPolicies);
                         expanded.Add(tp);
                         _targetedPolicies = expanded;
-                        affected.Add(tp);
                         historyTarget = tp;
                     }
 
@@ -5569,9 +5661,14 @@ namespace NetGuard.Server
                     rev = _policyRev;
                     _policyHash = ComputePolicyHash(current);
                     _policyUpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                    for (int i = 0; i < affected.Count; i++)
+                    // 聚焦复审修复: 只 bump "scope 字符串发生变化"的规则会让未改 scope 的
+                    // dept:/ip:/host: fallback 赢家持有旧 rev/bytes, 回落设备被
+                    // ExpectedRevOf/PolicySynced 误判为已达标并继续渲染旧水印。
+                    // 一次 _policyRev++ 之后, 对全部 <=64 条规则用各自未改动的 FlatJson
+                    // 重建 Rev/Hash/UpdatedAt/FlatBytes/KvBytes; 不重排列表、不重投影 FlatJson。
+                    for (int i = 0; i < _targetedPolicies.Count; i++)
                     {
-                        TargetedPolicy tp = affected[i];
+                        TargetedPolicy tp = _targetedPolicies[i];
                         string effective = BuildEffectiveFlat(tp.FlatJson, current);
                         string hash = ComputePolicyHash(effective);
                         tp.Rev = rev;

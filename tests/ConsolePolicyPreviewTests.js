@@ -4163,6 +4163,17 @@ function selectionClient(index) {
     return client;
 }
 
+// "checked" is tautological: every row contains this.checked in its inline onclick.
+// Pin the exact rendered attribute on the expected row instead, and count the
+// discriminating " checked>" marker so an always-checked row cannot pass either.
+function fleetRowCheckboxMarker(deviceId, checked) {
+    return "fleetDeviceChecked('" + deviceId + "',this.checked)\"" + (checked ? " checked" : "") + "></td>";
+}
+
+function fleetCheckedRowCount(innerHTML) {
+    return String(innerHTML).split(" checked>").length - 1;
+}
+
 function selectionConsole(clientCount) {
     var c = createConsole();
     c.server.savedPolicies = [selectionPolicy("pol-a", "Alpha"), selectionPolicy("pol-b", "Beta")];
@@ -4196,7 +4207,10 @@ function Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging() {
     c.server.clients[0].hostname = "HOST-REFRESHED";
     c.context.switchTab("fleet");
     assert.ok(String(c.elements.selCount.innerHTML).indexOf("2") >= 0, "refresh dropped cross-page checked state");
-    assert.ok(String(c.elements.fleetTableBody.innerHTML).indexOf("checked") >= 0, "refreshed row did not render its checked state");
+    var refreshedRows = String(c.elements.fleetTableBody.innerHTML);
+    assert.ok(refreshedRows.indexOf(fleetRowCheckboxMarker("PC-100", true)) >= 0,
+        "refreshed checked row did not render its exact checked attribute");
+    assert.strictEqual(fleetCheckedRowCount(refreshedRows), 1, "refreshed page rendered an unexpected number of checked rows");
 
     c.elements.selPolicy.value = "pol-a";
     c.elements.selSteal.checked = true;
@@ -4289,7 +4303,10 @@ function Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds() {
     assert.ok(String(c.elements.selMsg.innerHTML).indexOf("pc-000") >= 0 &&
         String(c.elements.selMsg.innerHTML).indexOf("pol-b") >= 0, "409 response did not expose conflict details");
     assert.ok(String(c.elements.selCount.innerHTML).indexOf("1") >= 0, "409 cleared the checked selection");
-    assert.ok(String(c.elements.fleetTableBody.innerHTML).indexOf("checked") >= 0, "409 unchecked the rendered row");
+    var conflictRows = String(c.elements.fleetTableBody.innerHTML);
+    assert.ok(conflictRows.indexOf(fleetRowCheckboxMarker("PC-000", true)) >= 0,
+        "409 unchecked the rendered row (exact checked attribute is missing)");
+    assert.strictEqual(fleetCheckedRowCount(conflictRows), 1, "409 rendered an unexpected number of checked rows");
 
     delete c.server.failPaths["/api/targeted/dispatch"];
     c.server.dispatchResponse = null;

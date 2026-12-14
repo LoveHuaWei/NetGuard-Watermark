@@ -77,3 +77,69 @@ BROWSER_ORIGIN=http://172.16.91.29:55031 REAL_HTML=console/index.html ISOLATED_T
 - 文档只写交接稿 `task-dispatch-docs.md`，README/使用手册的粘贴由另一智能体执行；订正后的优先级行为与 `ResolveTargetedPolicy` 一致，但**本文档不修改** `README.md` 既有的旧优先级行，需由文档负责人粘贴【C】。
 - 能力边界已在交接稿如实写明：legacy 心跳/`/api/policy` 免认证且身份自报 → 精确选人不是安全边界；无推送、离线终端下次上报生效、`/api/clients/{id}/sync` 只是状态回显；无命名选人集/整批撤销；回滚与 `groupHasTargeted` 子串假阳性的既有局限；一次批量 bump 全局 rev 会让默认终端短暂「滞后」。
 - 未做 `tests/server_smoke.sh` / `tests/ng_watch_load.py` 实机负载（设计 §5 标为"有余力"），本轮以六套 + C# 端点用例 + 真实 Chrome CDP 为验收证据。
+
+---
+
+# 聚焦复审修复轮（`task-dispatch-review-verdict.md` 4 项 must-fix）
+
+基线与范围：worktree `G:\01_project\NetGuard-v2.25-opt\.claude\worktrees\laughing-feynman-b10f0e`，HEAD `74cf6fc`，跟踪树干净。只改 `WatermarkServer.cs`、`tests/TargetedDispatchTests.cs`、`tests/ConsolePolicyPreviewTests.js`，另在本报告追加本节；`console/index.html` 仅做**临时 RED 变异并逐字节还原**（`git hash-object` 前后均 `b8ad46d901fc5e42dce1bc95b1fd4acf5c0fed0b`），未进入提交。未跑 `build_all.bat`、未 merge/push/sign/package、未新增端点/文件/GET。
+
+## 四项修复
+
+1. **P0-1 全规则 rev/bytes（设计 §8 风险 1）**：`HandleTargetedDispatch`（`WatermarkServer.cs:5664-5681`）在**一次** `_policyRev++` 后对 `_targetedPolicies` 的每条（≤64）用各自未改动的 `FlatJson` 走 `BuildEffectiveFlat` + `ComputePolicyHash` + `SetTargetedEffectiveBytes`，并设 `Rev/Hash/UpdatedAt`；删掉 `affected` 列表但保留原 scope 应用循环（不重排、不重投影）。`SaveTargetedPolicies()`、`WatchV1PublishPolicyMutation(TargetedUpsert,"policy/targeted/dispatch",policyId)`、`AppendPolicyHistory` 仍各一次。`ParseScope`/`ResolveTargetedPolicy`/`MatchPolicy`/`BuildWatchDefinitions`/`WatchV1TargetedDefinition`/manifest 校验和/客户端 exe/静态文件集/端点集零改动。
+2. **P0-2 严格 deviceIds 数组**：新增 dispatch-local `TryDecodeSelectionJsonString` + `ParseSelectionDeviceIds`（`WatermarkServer.cs:5494-5582`），用 `SkipJsonString`/`SkipJsonValue`/`SkipJsonWhitespace` 逐元素解析，只接受 JSON 字符串元素并完整 JSON 反转义（含 `\uXXXX`、`\b`/`\f`、`\/`）；非字符串元素/畸形数组记入 `invalidElements` → `plan.InvalidDeviceIds` 并整批 `invalid_device_id`；`TryNormalizeSelectionDeviceId`（:4632）增拒 `\` 与控制字符，残余 `\` 同样由 normalizer 报错并回报；≤1000 上限现在作用于**已解码** ids。`ComposeSelectionScopes` 的 normalize/merge/steal/unassign 语义保持原样。
+3. **P1-3 判别式 checkbox 断言**：`tests/ConsolePolicyPreviewTests.js:4199/4292` 的同义反复 `indexOf("checked")` 换成 `fleetRowCheckboxMarker(deviceId, true)` 精确属性标记 + `fleetCheckedRowCount(...)` 计数（ES5），断言预期行的 ` checked>` 恰出现一次。
+4. **P1-4 发布/落盘守卫与回归用例**：`ResetState` 不再置 `_watchPolicyPublisher = null`，改为在隔离数据根 `watch-policy/` 上 `MigrateFromLegacy` 一个真实可用 `WatchV1Publisher` + `RecordingPublisherObserver`（迁移通知清零）；断言每个成功批次恰好一次 targeted-upsert 生成、409 零发布、`watermark_policies.json` 含新 scope/rev；新增 `UnassignIntoUnchangedFallbackWinnerBumpsEveryRule`（`_deptTags` 让 `PC-B` 回落到未改 scope 的 `dept:finance` 规则 → 全规则 rev/FlatBytes/KvBytes=11，`BuildClientsJson` 在终端追上前 `policySynced:false`/`expectedRev:11`，追上后 true）与 `MalformedDeviceIdsAreRejectedAndDecodedIdsBounded`（对象元素注入、`\u4E2D` 解码、数字元素、残余 `\`、`\u0000`、1000/1001 解码上限）。未加 `CheckAdminToken` 用例（裁判驳回）。
+
+## RED → GREEN 证据
+
+测试先行（未改产品代码）：`dotnet run --project server-dotnet/NetGuardServer.Tests.csproj -- --suite TargetedDispatch`
+```
+FAIL Exception: every rule did not share the single new global rev
+FAIL Exception: an unchanged rule kept a stale Rev: pol-a
+FAIL Exception: object element was accepted as an exact deviceId: {"success":true,"policyId":"pol-a","count":2,"scopeCount":4,"rev":11,"stolen":[]}
+TARGETED_DISPATCH_TESTS=4 FAILURES=3
+```
+对象元素确实把键/值当两个精确令牌注入（`count=2`, `scopeCount=4`）。产品两项修复后：`TARGETED_DISPATCH_TESTS=7 FAILURES=0`（7 个 PASS）。
+
+P1-3 RED：临时把 `console/index.html:5286` 的 `(rowChecked ? " checked" : "")` 换成 `""`（备份于 `fixround-dispatch-mutation/console-index.html.bak`）：
+```
+node tests/ConsolePolicyPreviewTests.js --filter Fleet_CheckboxDispatchCrossDeptPersistsAcrossRefreshAndPaging
+  FAIL ...: refreshed checked row did not render its exact checked attribute
+  CONSOLE_TESTS=0 FAILURES=1
+node tests/ConsolePolicyPreviewTests.js --filter Fleet_DispatchConflictKeepsSelectionAndUnassignUsesExactIds
+  FAIL ...: 409 unchecked the rendered row (exact checked attribute is missing)
+  CONSOLE_TESTS=0 FAILURES=1
+```
+GREEN：逐字节还原（`git hash-object console/index.html` = `b8ad46d...`，与改动前一致）后两个 `--filter` 均 `PASS ...`、`CONSOLE_TESTS=1 FAILURES=0`；全套 73 绿。
+
+变异检查（每次从 `fixround-dispatch-mutation/WatermarkServer.cs.bak` 逐字节还原，收尾 `git hash-object` 均为 `11e24dd054793d2869a4d874d44568b8a124336d`）：
+
+| 变异 | 结果 |
+|------|------|
+| 删掉 dispatch 内 `SaveTargetedPolicies()` | `TARGETED_DISPATCH_TESTS=3 FAILURES=4`（3 个 `FileNotFoundException: ...watermark_policies.json` + 1 个 persist 断言） |
+| 删掉 `WatchV1PublishPolicyMutation(...)` | `TARGETED_DISPATCH_TESTS=3 FAILURES=4`（4 个 "did not publish exactly one targeted-upsert generation"） |
+| 恢复 canary 宽松解析器（`ParseHeartbeatV1Devices`） | `TARGETED_DISPATCH_TESTS=6 FAILURES=1`（对象注入用例红） |
+| 恢复 affected-only rev 循环 | `TARGETED_DISPATCH_TESTS=4 FAILURES=3`（全规则 rev、落盘 rev、fallback rev 三红） |
+
+## 最终工作树逐行套件输出
+
+```
+TARGETED_DISPATCH_TESTS=7 FAILURES=0                                      RC=0   (dotnet run ... -- --suite TargetedDispatch)
+CONSOLE_TESTS=73 FAILURES=0                                              RC=0   (node tests/ConsolePolicyPreviewTests.js)
+BROWSER_TESTS=12 FAILURES=0 UNCAUGHT=0 EXTERNAL=0 UNKNOWN_API=0           RC=0   (node tests/ConsoleWorkspaceBrowserTests.js)
+BROWSER_ORIGIN=http://172.16.91.29:54343 REAL_HTML=console/index.html ISOLATED_TOKEN=true DEFAULT_CREDENTIALS=false
+SETUP_WIZARD_TESTS=105 FAILURES=0 LEFTOVER_DRIVES=0 LEFTOVER_ROOTS=0     RC=0
+WATCH_V1_GUARD_TESTS=78 FAILURES=0                                        RC=0
+WATCH_V1_CLIENT_TESTS=73 FAILURES=0                                       RC=0
+RENDERING_TESTS=74 FAILURES=0                                            RC=0
+SINGLE_FILE_INSTALLER_TESTS=49 FAILURES=0 LEFTOVER_ROOTS=0                RC=0
+EVIDENCE_TESTS=108 FAILURES=0                                            RC=0   (dotnet run --project server-dotnet/NetGuardServer.Tests.csproj)
+```
+cmd 套件形式：`MSYS2_ARG_CONV_EXCL='*' cmd.exe /c 'tests\run_setup_tests.cmd'`（其余四个同形）。另：`.NET 3.5 csc`（`%SystemRoot%\Microsoft.NET\Framework64\v3.5\csc.exe`，`/r:System.dll /r:System.Core.dll`，与 `build_all.bat:429` 同一 6 文件配方，输出到 scratch 目录）`RC=0`；`git diff --check` `RC=0`。原始输出落盘于 `.superpowers/sdd/2026-11-21-win11-wizard-bin-signing/fixround-dispatch-mutation/`（`final-cmd-suites.txt`、`final-verification.txt`、`other-suites.txt`、`cmd-suites-1.txt`、`cmd-suites-2.txt`、`prodcompile.txt`）。
+
+## 关注点
+
+- `RecordingPublisherObserver` 只观察**实际分配 generation** 的发布；定义未变化的批次在 v1 是 no-op（按设计不分配 R），因此 1000-id 边界用例特意包含一个真实精确令牌使定义变化。发布钩子被删时由其它 4 个用例变红钉住。
+- 依台账约束未跑 `build_all.bat` / `build_server_linux.bat` / `tests/server_smoke.sh` / `ng_watch_load.py`，未签名组包；`WatermarkServer.exe` 重新发布与麒麟 net8 发布仍属交付阶段。
+- 修复轮未动 `console/index.html`、`README.md`、`使用手册.md`、`SingleFileInstaller.cs`、`sign_all.cmd`、`build_all.bat`、`ConfigBaked.cs`、`install.cmd` 及任何 Watch/PolicyStyle 文件；`git diff --check` 干净。
