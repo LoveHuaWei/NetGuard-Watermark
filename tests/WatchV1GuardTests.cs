@@ -225,6 +225,14 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Guard_ServerEndpointMigrationAndSelfHeal", "Bundle", Guard_ServerEndpointMigrationAndSelfHeal));
         tests.Add(new TestEntry("Guard_BareHostUsesNonDefaultBakedPort", "Bundle", Guard_BareHostUsesNonDefaultBakedPort));
         tests.Add(new TestEntry("Service_PolicyFailureResetsGateOnlyForTransport", "Bundle", Service_PolicyFailureResetsGateOnlyForTransport));
+        tests.Add(new TestEntry("Overlay_StyleContinuityNonReadyPathsPreserveSecurity", "StyleSnapshot", Overlay_StyleContinuityNonReadyPathsPreserveSecurity));
+        tests.Add(new TestEntry("Overlay_StyleContinuityReadyWireWins", "StyleSnapshot", Overlay_StyleContinuityReadyWireWins));
+        tests.Add(new TestEntry("Overlay_StyleContinuityFirstFrameAndDefaults", "StyleSnapshot", Overlay_StyleContinuityFirstFrameAndDefaults));
+        tests.Add(new TestEntry("Guard_StyleContinuityNonReadyReadyParity", "StyleSnapshot", Guard_StyleContinuityNonReadyReadyParity));
+        tests.Add(new TestEntry("Overlay_StyleContinuityBaselineOnlyAndLegacyRecompose", "StyleSnapshot", Overlay_StyleContinuityBaselineOnlyAndLegacyRecompose));
+        tests.Add(new TestEntry("Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe", "StyleSnapshot", Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe));
+        tests.Add(new TestEntry("Overlay_HeartbeatRealPolicyOutranksStyle", "StyleSnapshot", Overlay_HeartbeatRealPolicyOutranksStyle));
+        tests.Add(new TestEntry("Overlay_FirstFrameOrderingTrustedReadyWins", "StyleSnapshot", Overlay_FirstFrameOrderingTrustedReadyWins));
         tests.Add(new TestEntry("Guard_LocalEventAppliesLatestVerifiedCache", "Bundle", Guard_LocalEventAppliesLatestVerifiedCache));
         tests.Add(new TestEntry("Overlay_HeartbeatCannotOverwriteWatchCache", "Bundle", Overlay_HeartbeatCannotOverwriteWatchCache));
         tests.Add(new TestEntry("Overlay_NonActiveSessionUsesSafeBaseline", "Bundle", Overlay_NonActiveSessionUsesSafeBaseline));
@@ -380,6 +388,20 @@ internal static class WatchV1GuardTests
         return text.ToString();
     }
 
+    private const string StyleTestEndpoint = "127.0.0.1:8888";
+
+    private static string StyleBuildForTest(string kv, string username)
+    {
+        return WatchV1StyleSnapshot.Build(kv, username, 7, HashOf("style-rev-7"), 7, StyleTestEndpoint);
+    }
+
+    private static void ResetStyleSnapshotIo()
+    {
+        WatchV1StyleSnapshot.RawSnapshotReaderOverride = delegate { return null; };
+        WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string ignored) { };
+        GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+    }
+
     private static WatchV1CacheWriter NewWriter(IWatchV1PolicyCacheStore store)
     {
         return new WatchV1CacheWriter(store, LocalPolicyKey(), null);
@@ -482,10 +504,12 @@ internal static class WatchV1GuardTests
         TempDirs.Add(tempDir);
         SetField(typeof(GuardProgram), "_appDir", tempDir);
         SetField(typeof(GuardProgram), "_watchAppliedCacheSeq", -1L);
+        SetField(typeof(GuardProgram), "_lastAppliedStyleBaselineKv", null);
         SetField(typeof(GuardProgram), "_httpPolicyLoopStop", true);
         SetField(typeof(GuardProgram), "_lastHttpPolicyAt", DateTime.MinValue);
         GuardProgram.HttpPolicyUrlOverride = "http://127.254.1.7:8788/api/policy";
         GuardProgram.WatchEventNameOverride = "Local\\NetGuardWatchV1GuardTests_" + Guid.NewGuid().ToString("N");
+        GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
     }
 
     // ======================= overlay form fixture =======================
@@ -511,8 +535,10 @@ internal static class WatchV1GuardTests
     {
         MonitorKey key = new MonitorKey("DISPLAY1", new Rectangle(0, 0, 1280, 800));
         TopologySnapshot topology = TopologySnapshot.Create(new List<MonitorKey>(new MonitorKey[] { key }), 1L);
-        return WatermarkForm.CreateRenderingTestInstance(
+        WatermarkForm form = WatermarkForm.CreateRenderingTestInstance(
             topology, new NullFrameSurfaceFactory(), new NullFramePresenter());
+        form.StyleSnapshotTextOverride = delegate { return ""; };
+        return form;
     }
 
     // ============================== tests ==============================
@@ -2666,6 +2692,305 @@ internal static class WatchV1GuardTests
         SetField(typeof(GuardProgram), "_httpPolicyLoopStop", true);   // stop the test thread
         GuardProgram.WatchCacheStoreOverride = null;
         Console.WriteLine("PASS Guard_WatchModeNeverStartsIndependentPolicyHttp");
+    }
+
+    private static void ExpectOfflineVisualSafeBaseline(WatermarkForm form, string serverIp, string path)
+    {
+        Expect((int)Field(form, "_fontSize") == 9 && (int)Field(form, "_opacity") == 12
+            && (int)Field(form, "_badgeFontSize") == 11,
+            path + " did not apply only the verified visual style");
+        Expect((string)Field(form, "_screenshotPolicy") == "block",
+            path + " did not retain SafeBaseline screenshot block");
+        Expect((int)Field(form, "_appliedRev") == 0 && (string)Field(form, "_appliedHash") == "",
+            path + " falsely adopted a verified policy rev/hash while offline");
+        Expect((string)Field(form, "_empId") == "", path + " leaked a previous user's emp_id");
+        Expect((string)Field(form, "_badgeText") == "泄露必究，拍照留痕",
+            path + " allowed excluded badge_text to replace the SafeBaseline text");
+        Expect((string)Field(form, "_serverIp") == serverIp,
+            path + " allowed an excluded server endpoint to migrate the Overlay");
+    }
+
+    private static void Overlay_StyleContinuityNonReadyPathsPreserveSecurity()
+    {
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\r\nbadge_font_size=11\r\nopacity=12\r\n"
+            + "emp_id=mallory\r\nbadge_text=SECRET\r\nscreenshot_policy=allow\r\npolicy_rev=99\r\n"
+            + "server_endpoint=evil.example:9999\r\n", "bob");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        string serverIp = (string)Field(form, "_serverIp");
+        try
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            MemoryStore store = new MemoryStore();
+            form.WatchCacheStoreOverride = store;
+            form.BundleMode = WatchV1BundleMode.Watch;
+            WritePendingWire(store, Ident("bob", 2, 200, 6));
+            Expect(form.RunWatchCacheTick(), "the identity-pending style continuity tick did not run");
+            ExpectOfflineVisualSafeBaseline(form, serverIp, "identity-pending");
+
+            WriteReadyWire(store, Ident("bob", 2, 200, 6), "pol-bob", 9,
+                "screenshot_policy=allow\nopacity=77\nemp_id=bob\npolicy_rev=9\npolicy_hash=ready-bob\n");
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", true);
+            Expect(form.RunWatchCacheTick(), "the non-active style continuity tick did not run");
+            ExpectOfflineVisualSafeBaseline(form, serverIp, "non-active");
+
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            WriteReadyWire(store, Ident("user-a", 3, 300, 7), "pol-a", 10,
+                "screenshot_policy=allow\nopacity=88\nemp_id=alice\npolicy_rev=10\npolicy_hash=ready-a\n");
+            using (LocalIdentityScope mismatch = new LocalIdentityScope("mallory", 3))
+            {
+                raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n", "mallory");
+                Expect(form.RunWatchCacheTick(), "the identity-mismatch style continuity tick did not run");
+                ExpectOfflineVisualSafeBaseline(form, serverIp, "identity-mismatch");
+            }
+        }
+        finally
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            form.Dispose();
+        }
+        Console.WriteLine("PASS Overlay_StyleContinuityNonReadyPathsPreserveSecurity");
+    }
+
+    private static void Overlay_StyleContinuityReadyWireWins()
+    {
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n", "bob");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        try
+        {
+            SetField(typeof(WatermarkForm), "_uiSessionLocked", false);
+            MemoryStore store = new MemoryStore();
+            WriteReadyWire(store, Ident("bob", 2, 200, 6), "pol-ready", 9,
+                "screenshot_policy=block\nfont_size=23\nbadge_font_size=29\nopacity=77\n"
+                + "emp_id=bob\nbadge_text=READY\npolicy_rev=9\npolicy_hash=ready-hash\n");
+            form.WatchCacheStoreOverride = store;
+            form.BundleMode = WatchV1BundleMode.Watch;
+            Expect(form.RunWatchCacheTick(), "the ready style precedence tick did not run");
+            Expect((int)Field(form, "_fontSize") == 23 && (int)Field(form, "_opacity") == 77
+                && (int)Field(form, "_badgeFontSize") == 29,
+                "the older style snapshot overrode the newer ready wire visuals");
+            Expect((string)Field(form, "_empId") == "bob" && (string)Field(form, "_badgeText") == "READY",
+                "the ready wire identity content was not applied unchanged");
+            Expect((int)Field(form, "_appliedRev") == 9 && (string)Field(form, "_appliedHash") == "ready-hash",
+                "the ready wire rev/hash did not apply unchanged");
+        }
+        finally { form.Dispose(); }
+        Console.WriteLine("PASS Overlay_StyleContinuityReadyWireWins");
+    }
+
+    private static void Overlay_StyleContinuityFirstFrameAndDefaults()
+    {
+        WatermarkForm form = NewOverlayForm();
+        try
+        {
+            Expect(form.StyleSnapshotTextOverride != null && form.StyleSnapshotTextOverride() == "",
+                "CreateRenderingTestInstance did not blank the real HKLM style seam");
+            form.ApplyStyleContinuityBaseline();
+            Expect((int)Field(form, "_fontSize") == 13 && (int)Field(form, "_opacity") == 22
+                && (int)Field(form, "_badgeFontSize") == 17,
+                "an absent snapshot changed today's first-frame defaults");
+            string serverIp = (string)Field(form, "_serverIp");
+            string raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n"
+                + "emp_id=mallory\nserver_endpoint=evil.example:9999\n", "alice");
+            form.StyleSnapshotTextOverride = delegate { return raw; };
+            using (new LocalIdentityScope("alice", 1))
+            {
+                form.ApplyStyleContinuityBaseline();
+                Expect((int)Field(form, "_fontSize") == 9 && (int)Field(form, "_opacity") == 12
+                    && (int)Field(form, "_badgeFontSize") == 11,
+                    "the fresh-form startup seam did not apply the verified visual style");
+            }
+            Expect((int)Field(form, "_appliedRev") == 0 && (string)Field(form, "_empId") == ""
+                && (string)Field(form, "_serverIp") == serverIp,
+                "the first-frame visual seam changed identity/status/endpoint state");
+        }
+        finally { form.Dispose(); }
+        Console.WriteLine("PASS Overlay_StyleContinuityFirstFrameAndDefaults");
+    }
+
+    private static void Guard_StyleContinuityNonReadyReadyParity()
+    {
+        ResetGuardWatchConsumer();
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n", "user-b");
+        int styleReads = 0;
+        GuardProgram.StyleSnapshotTextOverride = delegate { styleReads++; return raw; };
+        MemoryStore store = new MemoryStore();
+        GuardProgram.WatchCacheStoreOverride = store;
+        try
+        {
+            WriteReadyWire(store, Ident("user-a", 3, 100, 5), "pol-a", 7,
+                "screenshot_policy=audit\npolicy_rev=7\npolicy_hash=ready-a\n");
+            GuardProgram.ResolveWatchBundleMode();
+            using (LocalIdentityScope mismatch = new LocalIdentityScope("user-b", 3))
+            {
+                SetField(typeof(GuardProgram), "_screenshotPolicy", "allow");
+                Expect(GuardProgram.RunWatchPolicyTick(), "the Guard mismatched-identity tick did not run");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "Guard non-ready style composition changed the SafeBaseline security state");
+                WritePendingWire(store, Ident("user-a", 3, 100, 5));
+                Expect(GuardProgram.RunWatchPolicyTick(), "the Guard pending style tick did not run");
+                Expect(GuardScreenshotPolicy() == "block",
+                    "Guard pending style composition changed the SafeBaseline security state");
+                Expect(styleReads >= 2, "Guard non-ready paths did not re-read and compose the verified style");
+            }
+            using (LocalIdentityScope match = new LocalIdentityScope("user-a", 3))
+            {
+                int readsBeforeReady = styleReads;
+                WriteReadyWire(store, Ident("user-a", 3, 100, 5), "pol-a2", 9,
+                    "screenshot_policy=watermark\npolicy_rev=9\npolicy_hash=ready-a2\n");
+                Expect(GuardProgram.RunWatchPolicyTick(), "the Guard ready style parity tick did not run");
+                Expect(GuardScreenshotPolicy() == "watermark",
+                    "Guard style continuity changed the ready wire path");
+                Expect(styleReads == readsBeforeReady, "Guard composed style into a real ready KV");
+            }
+        }
+        finally
+        {
+            GuardProgram.WatchCacheStoreOverride = null;
+            GuardProgram.StyleSnapshotTextOverride = delegate { return ""; };
+        }
+        Console.WriteLine("PASS Guard_StyleContinuityNonReadyReadyParity");
+    }
+
+    private static void Overlay_StyleContinuityBaselineOnlyAndLegacyRecompose()
+    {
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n", "alice");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        string signedBaseline = LegacyWire(WatchV1SafeBaseline.KvText);
+        form.HklmPolicyTextOverride = delegate { return signedBaseline; };
+        try
+        {
+            using (new LocalIdentityScope("alice", 1))
+            {
+                form.BundleMode = WatchV1BundleMode.Legacy;
+                Invoke(form, "CheckHklmPolicyUpdate");
+                ExpectOfflineVisualSafeBaseline(form, (string)Field(form, "_serverIp"), "legacy-HKLM-baseline-poll");
+
+                SetField(form, "_fontSize", 13);
+                SetField(form, "_opacity", 22);
+                SetField(form, "_badgeFontSize", 17);
+                Invoke(form, "ApplyHklmPolicyCache");
+                ExpectOfflineVisualSafeBaseline(form, (string)Field(form, "_serverIp"), "legacy-HKLM-startup");
+
+                MemoryStore store = new MemoryStore();
+                store.Save(signedBaseline);
+                form.WatchCacheStoreOverride = store;
+                form.BundleMode = WatchV1BundleMode.Watch;
+                SetField(form, "_lastWatchLegacyText", null);
+                Expect(form.RunWatchCacheTick(), "the Watch legacy-baseline fallback did not apply");
+                ExpectOfflineVisualSafeBaseline(form, (string)Field(form, "_serverIp"), "Watch-legacy-fallback");
+
+                string realPolicy = LegacyWire("font_size=23\nbadge_font_size=29\nopacity=77\n"
+                    + "emp_id=alice\npolicy_rev=8\npolicy_hash=real-hash\n");
+                form.HklmPolicyTextOverride = delegate { return realPolicy; };
+                form.BundleMode = WatchV1BundleMode.Legacy;
+                Invoke(form, "CheckHklmPolicyUpdate");
+                Expect((int)Field(form, "_fontSize") == 23 && (int)Field(form, "_opacity") == 77
+                    && (int)Field(form, "_badgeFontSize") == 29 && (int)Field(form, "_appliedRev") == 8,
+                    "a real trusted legacy KV was incorrectly composed with the offline style");
+            }
+        }
+        finally { form.Dispose(); }
+        Console.WriteLine("PASS Overlay_StyleContinuityBaselineOnlyAndLegacyRecompose");
+    }
+
+    private static void Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe()
+    {
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n", "bob");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        try
+        {
+            MemoryStore store = new MemoryStore();
+            WritePendingWire(store, Ident("bob", 2, 200, 6));
+            form.WatchCacheStoreOverride = store;
+            form.BundleMode = WatchV1BundleMode.Watch;
+            Expect(form.RunWatchCacheTick(), "the first pending style tick did not apply");
+            long cacheSeq = (long)Field(form, "_watchAppliedCacheSeq");
+            raw = StyleBuildForTest("font_size=10\nbadge_font_size=12\nopacity=13\n", "bob");
+            Expect(form.RunWatchCacheTick(), "a style-only change was hidden by cacheSeq dedupe");
+            Expect((long)Field(form, "_watchAppliedCacheSeq") == cacheSeq
+                && (int)Field(form, "_fontSize") == 10 && (int)Field(form, "_opacity") == 13
+                && (int)Field(form, "_badgeFontSize") == 12,
+                "the changed style was not reapplied without changing the Watch cacheSeq");
+            Expect((int)Field(form, "_appliedRev") == 0 && (string)Field(form, "_screenshotPolicy") == "block",
+                "style-only reapplication changed the baseline tuple/security state");
+            Expect(!form.RunWatchCacheTick(), "an unchanged baseline and style bypassed dedupe");
+        }
+        finally { form.Dispose(); }
+        Console.WriteLine("PASS Overlay_StyleOnlyChangeReappliesAcrossCacheSeqDedupe");
+    }
+
+    private static void Overlay_HeartbeatRealPolicyOutranksStyle()
+    {
+        WatermarkForm form = NewOverlayForm();
+        string raw = StyleBuildForTest("font_size=9\nbadge_font_size=11\nopacity=12\n", "alice");
+        form.StyleSnapshotTextOverride = delegate { return raw; };
+        form.HklmPolicyTextOverride = delegate { return ""; };
+        form.BundleMode = WatchV1BundleMode.Legacy;
+        try
+        {
+            using (new LocalIdentityScope("alice", 1))
+            {
+                form.HeartbeatPostOverride = delegate(string json)
+                {
+                    return "{\"policyRev\":9,\"policyHash\":\"real-hash\",\"opacity\":77,"
+                        + "\"fontSize\":23,\"empId\":\"alice\",\"screenshotPolicy\":\"audit\"}";
+                };
+                Expect(form.RunHeartbeatRound(), "the real legacy heartbeat policy round failed");
+                Expect((int)Field(form, "_fontSize") == 23 && (int)Field(form, "_opacity") == 77,
+                    "the offline style overrode a real heartbeat JSON policy");
+                Expect((int)Field(form, "_appliedRev") == 9 && (string)Field(form, "_appliedHash") == "real-hash"
+                    && (string)Field(form, "_screenshotPolicy") == "audit",
+                    "the real heartbeat tuple/security fields did not apply unchanged");
+            }
+        }
+        finally { form.Dispose(); }
+        Console.WriteLine("PASS Overlay_HeartbeatRealPolicyOutranksStyle");
+    }
+
+    private static void Overlay_FirstFrameOrderingTrustedReadyWins()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ng-first-frame-style-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string endpoint = BakedConfig.ServerIp + ":" + BakedConfig.ServerPort.ToString(CultureInfo.InvariantCulture);
+        string raw = WatchV1StyleSnapshot.Build("font_size=9\nbadge_font_size=11\nopacity=12\n",
+            "bob", 9, HashOf("pol-ready"), 9, endpoint);
+        WatermarkForm readyForm = NewOverlayForm();
+        WatermarkForm pendingForm = NewOverlayForm();
+        try
+        {
+            MemoryStore readyStore = new MemoryStore();
+            WriteReadyWire(readyStore, Ident("bob", 2, 200, 6), "pol-ready", 9,
+                "screenshot_policy=block\nfont_size=23\nbadge_font_size=29\nopacity=77\n"
+                + "emp_id=bob\npolicy_rev=9\npolicy_hash=" + HashOf("pol-ready") + "\n");
+            readyForm.WatchCacheStoreOverride = readyStore;
+            readyForm.StyleSnapshotTextOverride = delegate { return raw; };
+            readyForm.ServerEndpointFilePathOverride = Path.Combine(root, "missing-endpoint.txt");
+            Invoke(readyForm, "LoadServerConfig");
+            Expect((int)Field(readyForm, "_fontSize") == 23 && (int)Field(readyForm, "_opacity") == 77
+                && (int)Field(readyForm, "_badgeFontSize") == 29 && (string)Field(readyForm, "_empId") == "bob",
+                "the last startup visual layer overrode the trusted ready first-frame wire");
+
+            MemoryStore pendingStore = new MemoryStore();
+            WritePendingWire(pendingStore, Ident("bob", 2, 200, 6));
+            pendingForm.WatchCacheStoreOverride = pendingStore;
+            pendingForm.StyleSnapshotTextOverride = delegate { return raw; };
+            pendingForm.ServerEndpointFilePathOverride = Path.Combine(root, "missing-endpoint.txt");
+            Invoke(pendingForm, "LoadServerConfig");
+            ExpectOfflineVisualSafeBaseline(pendingForm, BakedConfig.ServerIp, "LoadServerConfig-pending-ordering");
+        }
+        finally
+        {
+            readyForm.Dispose();
+            pendingForm.Dispose();
+            try { Directory.Delete(root, true); } catch { }
+            TempDirs.Remove(root);
+        }
+        Console.WriteLine("PASS Overlay_FirstFrameOrderingTrustedReadyWins");
     }
 
     /// <summary>
@@ -5599,6 +5924,7 @@ internal static class WatchV1GuardTests
             return 2;
         if (root != null)
             Console.WriteLine("Guard test bundle root (informational): " + root);
+        ResetStyleSnapshotIo();   // static style seams never leak into sequential baseline tests
 
         List<TestEntry> tests = RegisteredTests();
         List<TestEntry> selected = new List<TestEntry>();

@@ -100,6 +100,9 @@ namespace NetGuard.Guard
         /// <summary>Task 13: 策略缓存持久层测试缝 (null = 生产 HKLM 单值)。测试永不写 HKLM。</summary>
         internal static IWatchV1PolicyCacheStore WatchCacheStoreOverride = null;
 
+        /// <summary>Offline visual style test seam (null = the signed HKLM PolicyStyle value).</summary>
+        internal static Func<string> StyleSnapshotTextOverride = null;
+
         /// <summary>Task 13: 本机提示事件名测试缝 (null = Global\NetGuardPolicyCacheChanged)。</summary>
         internal static string WatchEventNameOverride = null;
 
@@ -1153,6 +1156,30 @@ namespace NetGuard.Guard
             catch { return false; }
         }
 
+        private static string _lastAppliedStyleBaselineKv = null;
+
+        private static string CurrentStyleEndpoint()
+        {
+            return (_serverIp ?? "") + ":" + _serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string ComposeStyleIfBaseline(string kv)
+        {
+            if (StyleSnapshotTextOverride != null)
+            {
+                string raw;
+                try { raw = StyleSnapshotTextOverride(); } catch { return kv; }
+                return WatchV1StyleSnapshot.ComposeIfBaseline(kv, raw, CurrentStyleEndpoint());
+            }
+            return WatchV1StyleSnapshot.ComposeIfBaseline(kv, CurrentStyleEndpoint());
+        }
+
+        private static void ApplyVerifiedPolicyText(string text)
+        {
+            string composed = ComposeStyleIfBaseline(text);
+            ApplyPolicyKeyValueLines(composed.Replace("\r\n", "\n").Split('\n'));
+        }
+
         /// <summary>
         /// v2.16 从 HKLM\SOFTWARE\NetGuard\PolicyCache (SYSTEM 服务每 30 秒更新的唯一持久层)
         /// 直接装载策略 —— 客户端目录不再存在任何策略文件, 普通用户对 HKLM 只读。
@@ -1163,7 +1190,7 @@ namespace NetGuard.Guard
             {
                 string text = ReadHklmPolicyText();
                 if (text.Length == 0 || !IsPolicyTextTrusted(text)) return;
-                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                ApplyVerifiedPolicyText(text);
             }
             catch { }
         }
@@ -1403,7 +1430,7 @@ namespace NetGuard.Guard
                 if (!string.IsNullOrEmpty(HttpPolicyUrlOverride)) url = HttpPolicyUrlOverride;
                 string kv = HttpPolicyGetOverride == null ? GetPolicyText(url) : HttpPolicyGetOverride(url);
                 if (string.IsNullOrEmpty(kv) || kv.IndexOf("=") < 0) return false;
-                ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
+                ApplyVerifiedPolicyText(kv);
                 _lastHttpPolicyAt = DateTime.Now;
                 return true;
             }
@@ -1498,7 +1525,7 @@ namespace NetGuard.Guard
                     {
                         lastText = text;
                         if (IsPolicyTextTrusted(text))
-                            ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                            ApplyVerifiedPolicyText(text);
                     }
                 }
                 catch { }
@@ -1563,7 +1590,13 @@ namespace NetGuard.Guard
                     if (snapshot.CacheSeq == _watchAppliedCacheSeq
                         && identityMatches == _watchAppliedIdentityMatch)
                     {
-                        return false;   // 204/重复写不重放; 匹配态翻转回来时重新消费
+                        if (snapshot.State == WatchV1CacheState.Ready && identityMatches)
+                            return false;
+                        string recomposed = ComposeStyleIfBaseline(WatchV1SafeBaseline.KvText);
+                        if (recomposed == _lastAppliedStyleBaselineKv) return false;
+                        ApplyPolicyKeyValueLines(recomposed.Replace("\r\n", "\n").Split('\n'));
+                        _lastAppliedStyleBaselineKv = recomposed;
+                        return true;
                     }
                     ApplyWatchSnapshot(snapshot, identityMatches);
                     _watchAppliedCacheSeq = snapshot.CacheSeq;
@@ -1575,7 +1608,7 @@ namespace NetGuard.Guard
                 if (string.IsNullOrEmpty(text) || text == _lastWatchLegacyText) return false;
                 _lastWatchLegacyText = text;
                 if (!IsPolicyTextTrusted(text)) return false;
-                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                ApplyVerifiedPolicyText(text);
                 return true;
             }
             catch
@@ -1594,7 +1627,8 @@ namespace NetGuard.Guard
         private static void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot, bool identityMatches)
         {
             bool ready = snapshot.State == WatchV1CacheState.Ready && identityMatches;
-            string kv = ready ? snapshot.Kv : WatchV1SafeBaseline.KvText;
+            string kv = ready ? snapshot.Kv : ComposeStyleIfBaseline(WatchV1SafeBaseline.KvText);
+            _lastAppliedStyleBaselineKv = ready ? null : kv;
             ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
         }
 

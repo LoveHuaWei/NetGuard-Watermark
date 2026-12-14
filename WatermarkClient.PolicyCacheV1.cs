@@ -258,6 +258,349 @@ public static class WatchV1SafeBaseline
 }
 
 /// <summary>
+/// The LAST VERIFIED Watch-v1 visual style, scoped to ONE normalized user and
+/// ONE current server endpoint. Only the fixed SafeBaseline is composed with
+/// this separate layer; a real ready/legacy/heartbeat policy always wins. The
+/// snapshot value is a single atomic REG_SZ under the existing HKLM NetGuard
+/// key. No identity, security, status, endpoint or policy KV line is re-emitted.
+/// </summary>
+public static class WatchV1StyleSnapshot
+{
+    public const string RegistryValueName = "PolicyStyle";
+    internal static Func<string> RawSnapshotReaderOverride = null;
+    internal static Action<string> RawSnapshotWriterOverride = null;
+
+    private const string HmacDomain = "|NetGuardPolicyStyle|v1";
+    private static readonly object WriteGate = new object();
+
+    // FINAL adversarial-review whitelist. Everything else, including all other
+    // badge_*, every adaptive_* and watermark_refresh_ms, is excluded.
+    private static readonly string[] Keys = new string[]
+    {
+        "opacity", "font_size", "badge_font_size", "is_bold", "color_rgb",
+        "spacing_x", "spacing_y", "angle", "line_spacing", "tile_offset_x",
+        "tile_offset_y", "wm_outline", "wm_outline_width", "wm_outline_alpha",
+        "wm_outline_color_rgb"
+    };
+
+    private sealed class ParsedStyle
+    {
+        internal string Identity;
+        internal long Rev;
+        internal string Hash;
+        internal long HighWater;
+        internal string Endpoint;
+        internal string Lines;
+    }
+
+    public static string Build(string verifiedKv, string username, long effectiveRev,
+        string effectiveHash, long highWaterRev, string endpoint)
+    {
+        string identity = WatchV1ConsumerIdentity.NormalizeUsername(username);
+        string canonicalEndpoint = NormalizeEndpoint(endpoint);
+        if (identity.Length == 0 || effectiveRev < 1 || highWaterRev < effectiveRev
+            || !WatchV1PolicyCacheWire.IsSha256Hash(effectiveHash) || canonicalEndpoint.Length == 0
+            || string.IsNullOrEmpty(verifiedKv)) return "";
+
+        string[] values = new string[Keys.Length];
+        string normalized = verifiedKv.Replace("\r\n", "\n");
+        string[] lines = normalized.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length < 3 || line.StartsWith("#", StringComparison.Ordinal)
+                || line.StartsWith(";", StringComparison.Ordinal)) continue;
+            int equals = line.IndexOf('=');
+            if (equals <= 0) continue;
+            string key = line.Substring(0, equals).Trim().ToLowerInvariant();
+            int index = KeyIndex(key);
+            if (index < 0) continue;                         // Build drops every non-whitelist line.
+            string value = line.Substring(equals + 1).Trim();
+            values[index] = CanonicalValue(index, value);    // Last occurrence wins; invalid last drops it.
+        }
+
+        StringBuilder body = new StringBuilder(256);
+        body.Append("style_version=1\n");
+        body.Append("style_identity=").Append(identity).Append('\n');
+        body.Append("style_rev=").Append(effectiveRev.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("style_hash=").Append(effectiveHash).Append('\n');
+        body.Append("style_high_water=").Append(highWaterRev.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        body.Append("style_endpoint=").Append(canonicalEndpoint).Append('\n');
+        int count = 0;
+        for (int i = 0; i < Keys.Length; i++)
+        {
+            if (values[i] == null) continue;
+            body.Append(Keys[i]).Append('=').Append(values[i]).Append('\n');
+            count++;
+        }
+        if (count == 0) return "";                           // Never replace a good snapshot with metadata only.
+        string text = body.ToString();
+        return text + WatchV1PolicyCacheWire.HmacLinePrefix + WatchV1PolicyCacheWire.HmacHex(StyleHmacKey(), text);
+    }
+
+    public static string ReadVerifiedStyleLines(string currentEndpoint)
+    {
+        return ReadVerifiedStyleLines(ReadRawSnapshot, currentEndpoint);
+    }
+
+    public static string ReadVerifiedStyleLines(Func<string> rawReader, string currentEndpoint)
+    {
+        try
+        {
+            string raw = rawReader == null ? "" : rawReader();
+            ParsedStyle parsed;
+            if (!TryParse(raw, out parsed)) return "";
+            if (!IdentityAndEndpointMatch(parsed, currentEndpoint)) return "";
+            return parsed.Lines;
+        }
+        catch { return ""; }
+    }
+
+    public static bool WriteVerifiedStyle(string verifiedKv, string username, long effectiveRev,
+        string effectiveHash, long highWaterRev, string endpoint)
+    {
+        string candidate = Build(verifiedKv, username, effectiveRev, effectiveHash, highWaterRev, endpoint);
+        if (candidate.Length == 0) return false;
+        ParsedStyle next;
+        if (!TryParse(candidate, out next)) return false;
+        lock (WriteGate)
+        {
+            string currentRaw = ReadRawSnapshot();
+            ParsedStyle current;
+            if (!string.IsNullOrEmpty(currentRaw) && TryParse(currentRaw, out current)
+                && string.Equals(current.Identity, next.Identity, StringComparison.Ordinal)
+                && string.Equals(current.Endpoint, next.Endpoint, StringComparison.Ordinal))
+            {
+                if (next.Rev < current.Rev || next.HighWater < current.HighWater) return false;
+                if (next.Rev == current.Rev && !string.Equals(next.Hash, current.Hash, StringComparison.Ordinal)) return false;
+                if (string.Equals(currentRaw, candidate, StringComparison.Ordinal)) return true;
+            }
+            WriteRawSnapshot(candidate);                     // ONE atomic REG_SZ replacement; repair/dedupe against PolicyStyle itself.
+            return true;
+        }
+    }
+
+    public static bool ClearVerifiedStyle()
+    {
+        lock (WriteGate)
+        {
+            if (string.IsNullOrEmpty(ReadRawSnapshot())) return true;
+            WriteRawSnapshot(null);                          // null is the isolated-store/registry delete sentinel.
+            return true;
+        }
+    }
+
+    public static string ComposeIfBaseline(string kv, string currentEndpoint)
+    {
+        if (!IsExactBaseline(kv)) return kv;
+        string style = ReadVerifiedStyleLines(currentEndpoint);
+        if (style.Length == 0) return kv;
+        return WatchV1SafeBaseline.KvText + style;
+    }
+
+    public static string ComposeIfBaseline(string kv, string rawSnapshot, string currentEndpoint)
+    {
+        if (!IsExactBaseline(kv)) return kv;
+        ParsedStyle parsed;
+        if (!TryParse(rawSnapshot, out parsed) || !IdentityAndEndpointMatch(parsed, currentEndpoint)) return kv;
+        return WatchV1SafeBaseline.KvText + parsed.Lines;
+    }
+
+    private static bool IsExactBaseline(string kv)
+    {
+        if (kv == null) return false;
+        string normalized = kv.Replace("\r\n", "\n");
+        if (normalized.IndexOf('\r') >= 0) return false;
+        if (string.Equals(normalized, WatchV1SafeBaseline.KvText, StringComparison.Ordinal)) return true;
+        int hmac = normalized.LastIndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal);
+        return hmac > 0 && normalized.Substring(0, hmac) == WatchV1SafeBaseline.KvText
+            && normalized.IndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal) == hmac
+            && normalized[normalized.Length - 1] != '\n';
+    }
+
+    private static bool IdentityAndEndpointMatch(ParsedStyle parsed, string currentEndpoint)
+    {
+        string currentIdentity = WatchV1ConsumerIdentity.CurrentUsername();
+        string canonicalEndpoint = NormalizeEndpoint(currentEndpoint);
+        return currentIdentity.Length > 0
+            && string.Equals(parsed.Identity, currentIdentity, StringComparison.Ordinal)
+            && canonicalEndpoint.Length > 0
+            && string.Equals(parsed.Endpoint, canonicalEndpoint, StringComparison.Ordinal);
+    }
+
+    private static bool TryParse(string raw, out ParsedStyle parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrEmpty(raw) || raw.IndexOf('\r') >= 0) return false;
+        int index = raw.LastIndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal);
+        if (index <= 0 || raw.IndexOf(WatchV1PolicyCacheWire.HmacLinePrefix, StringComparison.Ordinal) != index
+            || raw[raw.Length - 1] == '\n' || raw[index - 1] != '\n') return false;
+        string mac = raw.Substring(index + WatchV1PolicyCacheWire.HmacLinePrefix.Length);
+        if (!WatchV1PolicyCacheWire.IsLowerHex64(mac)) return false;
+        string body = raw.Substring(0, index);
+        if (body.Length == 0 || body[body.Length - 1] != '\n'
+            || !string.Equals(WatchV1PolicyCacheWire.HmacHex(StyleHmacKey(), body), mac, StringComparison.Ordinal)) return false;
+        string[] lines = body.Split('\n');
+        if (lines.Length < 8) return false;                  // six metadata + >=1 style + trailing empty
+        if (lines[0] != "style_version=1") return false;
+        const string identityPrefix = "style_identity=";
+        if (!lines[1].StartsWith(identityPrefix, StringComparison.Ordinal)) return false;
+        string identity = lines[1].Substring(identityPrefix.Length);
+        if (identity.Length == 0 || WatchV1ConsumerIdentity.NormalizeUsername(identity) != identity) return false;
+        long rev;
+        if (!TryMetadataDecimal(lines[2], "style_rev=", 1, out rev)) return false;
+        const string hashPrefix = "style_hash=";
+        if (!lines[3].StartsWith(hashPrefix, StringComparison.Ordinal)
+            || !WatchV1PolicyCacheWire.IsSha256Hash(lines[3].Substring(hashPrefix.Length))) return false;
+        long highWater;
+        if (!TryMetadataDecimal(lines[4], "style_high_water=", 1, out highWater) || highWater < rev) return false;
+        const string endpointPrefix = "style_endpoint=";
+        if (!lines[5].StartsWith(endpointPrefix, StringComparison.Ordinal)) return false;
+        string endpoint = lines[5].Substring(endpointPrefix.Length);
+        if (endpoint.Length == 0 || NormalizeEndpoint(endpoint) != endpoint) return false;
+
+        string[] values = new string[Keys.Length];
+        bool[] seen = new bool[Keys.Length];
+        int count = 0;
+        for (int i = 6; i < lines.Length - 1; i++)
+        {
+            string line = lines[i];
+            if (line.Length < 3 || line.StartsWith("watch_", StringComparison.Ordinal)) return false;
+            int equals = line.IndexOf('=');
+            if (equals <= 0 || equals != line.LastIndexOf('=')) return false;
+            string key = line.Substring(0, equals);
+            int keyIndex = KeyIndex(key);                    // exact lowercase: uppercase/unknown keys fail closed
+            if (keyIndex < 0 || seen[keyIndex]) return false;
+            string value = line.Substring(equals + 1);
+            if (value.Length == 0) return false;
+            string canonical = CanonicalValue(keyIndex, value);
+            if (canonical == null) return false;
+            seen[keyIndex] = true;
+            values[keyIndex] = canonical;
+            count++;
+        }
+        if (count == 0) return false;
+        StringBuilder style = new StringBuilder(128);
+        for (int i = 0; i < Keys.Length; i++)
+            if (values[i] != null) style.Append(Keys[i]).Append('=').Append(values[i]).Append('\n');
+        parsed = new ParsedStyle();
+        parsed.Identity = identity;
+        parsed.Rev = rev;
+        parsed.Hash = lines[3].Substring(hashPrefix.Length);
+        parsed.HighWater = highWater;
+        parsed.Endpoint = endpoint;
+        parsed.Lines = style.ToString();
+        return true;
+    }
+
+    private static bool TryMetadataDecimal(string line, string prefix, long minimum, out long value)
+    {
+        value = 0;
+        if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        string text = line.Substring(prefix.Length);
+        if (text.Length == 0 || text.Length > 19 || text.Length > 1 && text[0] == '0') return false;
+        for (int i = 0; i < text.Length; i++) if (text[i] < '0' || text[i] > '9') return false;
+        try { value = long.Parse(text, CultureInfo.InvariantCulture); }
+        catch (OverflowException) { return false; }
+        return value >= minimum;
+    }
+
+    private static int KeyIndex(string key)
+    {
+        for (int i = 0; i < Keys.Length; i++) if (Keys[i] == key) return i;
+        return -1;
+    }
+
+    private static string CanonicalValue(int index, string raw)
+    {
+        if (raw == null) return null;
+        string value = raw.Trim();
+        if (index == 4 || index == 14) return CanonicalRgb(value);
+        if (index == 8)
+        {
+            double decimalNumber;
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out decimalNumber)
+                || double.IsNaN(decimalNumber) || double.IsInfinity(decimalNumber) || decimalNumber < 1.0 || decimalNumber > 2.5) return null;
+            return decimalNumber.ToString(CultureInfo.InvariantCulture);
+        }
+        if (index == 3 || index == 11) return value == "0" || value == "1" ? value : null;
+        int number;
+        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out number)) return null;
+        int minimum;
+        int maximum;
+        switch (index)
+        {
+            case 0:                                          // opacity: bounded, then raised to the visibility floor.
+                if (number < 1 || number > 255) return null;
+                if (number < 8) number = 8;
+                return number.ToString(CultureInfo.InvariantCulture);
+            case 1: case 2: minimum = 8; maximum = 60; break;
+            case 5: minimum = 60; maximum = 800; break;
+            case 6: minimum = 40; maximum = 600; break;
+            case 7: minimum = -45; maximum = 45; break;
+            case 9: case 10: minimum = -2000; maximum = 2000; break;
+            case 12: minimum = 0; maximum = 8; break;
+            case 13: minimum = 0; maximum = 255; break;
+            default: return null;
+        }
+        return number >= minimum && number <= maximum ? number.ToString(CultureInfo.InvariantCulture) : null;
+    }
+
+    private static string CanonicalRgb(string value)
+    {
+        string[] channels = value.Split(',');
+        if (channels.Length != 3) return null;
+        int[] numbers = new int[3];
+        for (int i = 0; i < 3; i++)
+            if (!int.TryParse(channels[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out numbers[i])
+                || numbers[i] < 0 || numbers[i] > 255) return null;
+        return numbers[0].ToString(CultureInfo.InvariantCulture) + ","
+            + numbers[1].ToString(CultureInfo.InvariantCulture) + ","
+            + numbers[2].ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string NormalizeEndpoint(string endpoint)
+    {
+        string host;
+        int port;
+        if (!ServerEndpointOverride.TryParse(endpoint, BakedConfig.ServerPort, out host, out port)) return "";
+        return host.ToLowerInvariant() + ":" + port.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static byte[] StyleHmacKey()
+    {
+        string material = (BakedConfig.UninstallKeyHash ?? "") + HmacDomain;
+        using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+    }
+
+    private static string ReadRawSnapshot()
+    {
+        if (RawSnapshotReaderOverride != null) return RawSnapshotReaderOverride();
+        using (RegistryKey key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard", false))
+        {
+            if (key == null) return "";
+            object raw = key.GetValue(RegistryValueName);
+            return raw as string ?? "";
+        }
+    }
+
+    private static void WriteRawSnapshot(string value)
+    {
+        if (RawSnapshotWriterOverride != null)
+        {
+            RawSnapshotWriterOverride(value);
+            return;
+        }
+        using (RegistryKey key = Registry.LocalMachine.CreateSubKey("SOFTWARE\\NetGuard"))
+        {
+            if (key == null) throw new InvalidOperationException("cannot open HKLM\\SOFTWARE\\NetGuard for PolicyStyle");
+            if (value == null) key.DeleteValue(RegistryValueName, false);
+            else key.SetValue(RegistryValueName, value, RegistryValueKind.String);
+        }
+    }
+}
+
+/// <summary>
 /// Strict host:port parsing and best-effort persistence for policy-driven server migration.
 /// The validated parts are the ONLY values callers may interpolate into transport URLs.
 /// </summary>

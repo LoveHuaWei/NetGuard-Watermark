@@ -2059,6 +2059,7 @@ namespace NetGuard.Watermark
         internal Func<string, string> HeartbeatPostOverride = null;   // json → 响应文本; null=失败
         internal Func<string, bool> AuditPostOverride = null;        // json 数组 → 2xx?
         internal Func<string> HklmPolicyTextOverride = null;          // 测试隔离真实 HKLM；生产为 null
+        internal Func<string> StyleSnapshotTextOverride = null;       // 测试隔离 PolicyStyle；生产为 null
         internal string AuditDirOverride = null;                      // 审计目录覆盖
 
         // ── v3.5 Task 13 (Watch v1): 本地签名缓存消费状态 (spec 8.3/8.4/9.1/10.2) ──
@@ -2276,7 +2277,8 @@ namespace NetGuard.Watermark
             if (presenter == null) throw new ArgumentNullException("presenter");
             return new WatermarkForm(topology, frameFactory, presenter)
             {
-                HklmPolicyTextOverride = delegate { return ""; }
+                HklmPolicyTextOverride = delegate { return ""; },
+                StyleSnapshotTextOverride = delegate { return ""; }
             };
         }
 
@@ -2880,6 +2882,41 @@ namespace NetGuard.Watermark
             t.Start();
         }
 
+        private string _lastAppliedStyleBaselineKv = null;   // separate from every Watch cacheSeq/rev fence
+
+        private string CurrentStyleEndpoint()
+        {
+            return (_serverIp ?? "") + ":" + _serverPort.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string ComposeStyleIfBaseline(string kv)
+        {
+            if (StyleSnapshotTextOverride != null)
+            {
+                string raw;
+                try { raw = StyleSnapshotTextOverride(); } catch { return kv; }
+                return WatchV1StyleSnapshot.ComposeIfBaseline(kv, raw, CurrentStyleEndpoint());
+            }
+            return WatchV1StyleSnapshot.ComposeIfBaseline(kv, CurrentStyleEndpoint());
+        }
+
+        private void ApplyVerifiedPolicyText(string text)
+        {
+            string composed = ComposeStyleIfBaseline(text);
+            ApplyPolicyKeyValueLines(composed.Replace("\r\n", "\n").Split('\n'));
+        }
+
+        internal void ApplyStyleContinuityBaseline()
+        {
+            // A real signed policy (including a ready first-frame wire) always outranks style.
+            if (_appliedRev != 0 || !string.IsNullOrEmpty(_appliedHash)) return;
+            string composed = ComposeStyleIfBaseline(WatchV1SafeBaseline.KvText);
+            if (composed == WatchV1SafeBaseline.KvText || composed == _lastAppliedStyleBaselineKv) return;
+            string canonicalStyleOnly = composed.Substring(WatchV1SafeBaseline.KvText.Length);
+            ApplyPolicyKeyValueLines(canonicalStyleOnly.Split('\n'));
+            _lastAppliedStyleBaselineKv = composed;
+        }
+
         /// <summary>
         /// v2.7 配置装载优先级: server_config.txt (安装基线) → policy_cache.txt (服务端最后一次下发的持久化)。
         /// 彻底修复"服务器端数值没有存入本地、重启后回退默认"的问题。
@@ -2927,6 +2964,9 @@ namespace NetGuard.Watermark
                 _lastHklmPolicyText = ReadHklmPolicyText();
                 ApplyHklmPolicyCache();
             }
+            // Watch cold boot: re-apply ONLY the separate visual layer after startup policy load.
+            // The method is a no-op for a real ready tuple and for an absent/mismatched snapshot.
+            if (_bundleMode == WatchV1BundleMode.Watch) ApplyStyleContinuityBaseline();
         }
 
         /// <summary>
@@ -2971,7 +3011,7 @@ namespace NetGuard.Watermark
                 if (string.IsNullOrEmpty(text) || text == _lastHklmPolicyText) return;
                 _lastHklmPolicyText = text;
                 if (!IsPolicyTextTrusted(text)) return;
-                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                ApplyVerifiedPolicyText(text);
             }
             catch { }
         }
@@ -3021,15 +3061,9 @@ namespace NetGuard.Watermark
         {
             try
             {
-                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\NetGuard"))
-                {
-                    if (k == null) return;
-                    object v = k.GetValue("PolicyCache");
-                    if (v == null) return;
-                    string text = v.ToString();
-                    if (!IsPolicyTextTrusted(text)) return;
-                    ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
-                }
+                string text = HklmPolicyTextOverride == null ? ReadHklmPolicyText() : HklmPolicyTextOverride();
+                if (string.IsNullOrEmpty(text) || !IsPolicyTextTrusted(text)) return;
+                ApplyVerifiedPolicyText(text);
             }
             catch { }
         }
@@ -4616,7 +4650,13 @@ namespace NetGuard.Watermark
                         && interactive == _watchAppliedInteractive
                         && identityMatches == _watchAppliedIdentityMatch)
                     {
-                        return false;   // 204/重复写不重放; 活动态/身份匹配态翻转回来时重新消费
+                        if (snapshot.State == WatchV1CacheState.Ready && interactive && identityMatches)
+                            return false;   // a real ready KV is never composed with style
+                        string recomposed = ComposeStyleIfBaseline(WatchV1SafeBaseline.KvText);
+                        if (recomposed == _lastAppliedStyleBaselineKv) return false;
+                        ApplyPolicyKeyValueLines(recomposed.Replace("\r\n", "\n").Split('\n'));
+                        _lastAppliedStyleBaselineKv = recomposed;
+                        return true;   // style-only repair/change; every Watch fence stays unchanged
                     }
                     ApplyWatchSnapshot(snapshot, interactive, identityMatches);
                     _watchAppliedCacheSeq = snapshot.CacheSeq;
@@ -4629,7 +4669,7 @@ namespace NetGuard.Watermark
                 if (string.IsNullOrEmpty(text) || text == _lastWatchLegacyText) return false;
                 _lastWatchLegacyText = text;
                 if (!IsPolicyTextTrusted(text)) return false;
-                ApplyPolicyKeyValueLines(text.Replace("\r\n", "\n").Split('\n'));
+                ApplyVerifiedPolicyText(text);
                 return true;
             }
             catch
@@ -4649,7 +4689,8 @@ namespace NetGuard.Watermark
         private void ApplyWatchSnapshot(WatchV1CacheSnapshot snapshot, bool interactive, bool identityMatches)
         {
             bool consumeReady = snapshot.State == WatchV1CacheState.Ready && interactive && identityMatches;
-            string kv = consumeReady ? snapshot.Kv : WatchV1SafeBaseline.KvText;
+            string kv = consumeReady ? snapshot.Kv : ComposeStyleIfBaseline(WatchV1SafeBaseline.KvText);
+            _lastAppliedStyleBaselineKv = consumeReady ? null : kv;
             ApplyPolicyKeyValueLines(kv.Replace("\r\n", "\n").Split('\n'));
         }
 

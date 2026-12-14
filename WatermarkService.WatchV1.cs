@@ -1172,6 +1172,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 if (_state != WatchV1SupervisorState.Starting) return;
                 if (_config.ExplicitLegacy)
                 {
+                    ClearStyleSnapshotBestEffort("explicit legacy");
                     _state = WatchV1SupervisorState.Legacy;
                     _log.Info("watch supervisor: explicit legacy mode; the 30 s pull path owns the policy");
                     return;
@@ -1546,6 +1547,8 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             if (_transport == null || _fence == null) return;
             if (_pendingEndpointRebind)
             {
+                // Never carry the old tenant/server's user-scoped style across a rebind.
+                ClearStyleSnapshotBestEffort("rebind");
                 // Task 11: the endpoint-change unlock rides the approval-gated rebind op until it
                 // succeeds - the plain watch would 403 endpoint_forbidden forever (the fence never
                 // expands the endpoint binding at any generation).
@@ -2143,6 +2146,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
             {
                 _log.Alarm("watch revoked SafeBaseline write failed: " + ex.GetType().Name);
             }
+            ClearStyleSnapshotBestEffort("revoke");
             _lastEndpointIp = endpointIp;
             _degraded = false;
             _probeValid = 0;
@@ -2156,6 +2160,7 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
 
         private void EnterLegacy()
         {
+            ClearStyleSnapshotBestEffort("legacy downgrade");
             if (_inFlight != null)
             {
                 _inFlight = null;
@@ -2188,12 +2193,49 @@ public sealed class WatchV1CredentialProvider : IWatchV1CredentialProvider
                 }
                 if (ServiceServerEndpoint.ApplyPolicyKv(response.Kv))
                     _config.UrlBase = ServiceServerEndpoint.CurrentUrlBase();
+                if (result == WatchV1CacheWriteResult.Written)
+                {
+                    // The signed 200 + independently checked hash is the ONLY snapshot source.
+                    // This best-effort layer can never turn an accepted wire write into a failure.
+                    try
+                    {
+                        WatchV1StyleSnapshot.WriteVerifiedStyle(response.Kv, op.Identity.Username,
+                            response.Tuple.EffectiveRev, response.Tuple.EffectiveHash,
+                            response.Tuple.EffectiveRev, CurrentStyleEndpoint());
+                    }
+                    catch (Exception styleEx)
+                    {
+                        try { _log.Info("PolicyStyle write skipped after accepted ready wire: " + styleEx.GetType().Name); } catch { }
+                    }
+                }
                 return true;   // Written, or Unchanged for a true duplicate (same tuple+identity)
             }
             catch (Exception ex)
             {
                 _log.Alarm("watch ready cache write failed: " + ex.GetType().Name);
                 return false;
+            }
+        }
+
+        private string CurrentStyleEndpoint()
+        {
+            try
+            {
+                Uri current = new Uri(_config.UrlBase, UriKind.Absolute);
+                return current.Host + ":" + current.Port.ToString(CultureInfo.InvariantCulture);
+            }
+            catch { return ""; }
+        }
+
+        private void ClearStyleSnapshotBestEffort(string reason)
+        {
+            try
+            {
+                WatchV1StyleSnapshot.ClearVerifiedStyle();
+            }
+            catch (Exception ex)
+            {
+                try { _log.Info("PolicyStyle clear skipped during " + reason + ": " + ex.GetType().Name); } catch { }
             }
         }
 

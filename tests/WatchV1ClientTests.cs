@@ -52,6 +52,15 @@ internal static class WatchV1ClientTests
         tests.Add(new TestEntry("Cache_IdentityPendingContainsNoPreviousUserKv", "PolicyCache", Cache_IdentityPendingContainsNoPreviousUserKv));
         tests.Add(new TestEntry("Cache_RevokedUsesSafeBaseline", "PolicyCache", Cache_RevokedUsesSafeBaseline));
         tests.Add(new TestEntry("Cache_SafeBaselineCarriesAdaptiveDefaults", "PolicyCache", Cache_SafeBaselineCarriesAdaptiveDefaults));
+        tests.Add(new TestEntry("Style_BuildUsesTightWhitelistAndRanges", "StyleSnapshot", Style_BuildUsesTightWhitelistAndRanges));
+        tests.Add(new TestEntry("Style_ClampFloorsAndRejectUnboundedValues", "StyleSnapshot", Style_ClampFloorsAndRejectUnboundedValues));
+        tests.Add(new TestEntry("Style_IdentityAndEndpointMismatchFailClosed", "StyleSnapshot", Style_IdentityAndEndpointMismatchFailClosed));
+        tests.Add(new TestEntry("Style_ExcludedIdentitySecurityStatusKeysCannotBeInjected", "StyleSnapshot", Style_ExcludedIdentitySecurityStatusKeysCannotBeInjected));
+        tests.Add(new TestEntry("Style_ReaderFailsClosedOnAnyMalformedSnapshot", "StyleSnapshot", Style_ReaderFailsClosedOnAnyMalformedSnapshot));
+        tests.Add(new TestEntry("Style_ComposePreservesBaselineAndAppendsOnlyVisuals", "StyleSnapshot", Style_ComposePreservesBaselineAndAppendsOnlyVisuals));
+        tests.Add(new TestEntry("Style_WriteBuildsDedupesAndSkipsInvalid", "StyleSnapshot", Style_WriteBuildsDedupesAndSkipsInvalid));
+        tests.Add(new TestEntry("Supervisor_StyleSnapshotAcceptedWriteSurvivesSnapshotFailure", "StyleSnapshot", Supervisor_StyleSnapshotAcceptedWriteSurvivesSnapshotFailure));
+        tests.Add(new TestEntry("Supervisor_StyleSnapshotFencesRejectUnchangedPendingAndRevoked", "StyleSnapshot", Supervisor_StyleSnapshotFencesRejectUnchangedPendingAndRevoked));
         tests.Add(new TestEntry("Cache_EqualLowerAndMismatchedRevisionRules", "PolicyCache", Cache_EqualLowerAndMismatchedRevisionRules));
         tests.Add(new TestEntry("Cache_TamperedHmacIsIgnored", "PolicyCache", Cache_TamperedHmacIsIgnored));
         tests.Add(new TestEntry("Cache_EventLossRecoveredByTwoSecondPoll", "PolicyCache", Cache_EventLossRecoveredByTwoSecondPoll));
@@ -1176,6 +1185,381 @@ internal static class WatchV1ClientTests
         Console.WriteLine("PASS Cache_SafeBaselineCarriesAdaptiveDefaults");
     }
 
+    private const string StyleTestEndpoint = "127.254.1.7:8788";
+
+    private sealed class StyleUserScope : IDisposable
+    {
+        private readonly Func<string> _previous;
+        internal StyleUserScope(string username)
+        {
+            _previous = WatchV1ConsumerIdentity.UsernameOverride;
+            WatchV1ConsumerIdentity.UsernameOverride = delegate { return username; };
+        }
+        public void Dispose() { WatchV1ConsumerIdentity.UsernameOverride = _previous; }
+    }
+
+    private static string StyleBuildForTest(string kv)
+    {
+        return WatchV1StyleSnapshot.Build(kv, "alice", 7, ShaHex('a'), 7, StyleTestEndpoint);
+    }
+
+    private static string StyleWireForTest(string body)
+    {
+        return StyleWireForTest(body, "alice", 7, ShaHex('a'), 7, StyleTestEndpoint);
+    }
+
+    private static string StyleWireForTest(string body, string username, long rev,
+        string hash, long highWater, string endpoint)
+    {
+        string metadata = "style_version=1\nstyle_identity=" + WatchV1ConsumerIdentity.NormalizeUsername(username)
+            + "\nstyle_rev=" + rev.ToString(CultureInfo.InvariantCulture)
+            + "\nstyle_hash=" + hash
+            + "\nstyle_high_water=" + highWater.ToString(CultureInfo.InvariantCulture)
+            + "\nstyle_endpoint=" + endpoint + "\n";
+        string canonical = metadata + body;
+        if (canonical.Length == 0 || canonical[canonical.Length - 1] != '\n') canonical += "\n";
+        string material = (BakedConfig.UninstallKeyHash ?? "") + "|NetGuardPolicyStyle|v1";
+        byte[] key;
+        using (SHA256 sha = SHA256.Create()) key = sha.ComputeHash(Encoding.UTF8.GetBytes(material));
+        using (HMACSHA256 hmac = new HMACSHA256(key))
+            return canonical + "#hmac=" + Hex(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    private static void ResetStyleSnapshotIo()
+    {
+        WatchV1StyleSnapshot.RawSnapshotReaderOverride = delegate { return null; };
+        WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string ignored) { };
+    }
+
+    private static void Style_BuildUsesTightWhitelistAndRanges()
+    {
+        using (new StyleUserScope("alice"))
+        {
+            string verified = "font_size=9\r\nopacity=12\r\nbadge_font_size=11\r\nspacing_x=801\r\n"
+                + "badge_enabled=0\r\nbadge_text_alpha=0\r\nadaptive_strength=0\r\nwatermark_refresh_ms=1000\r\n"
+                + "watermark_enabled=0\r\nscreenshot_policy=allow\r\nanti_capture=0\r\nshot_vault=off\r\n"
+                + "template=SECRET\r\ndept=SECRET\r\nemp_id=mallory\r\nbadge_text=SECRET\r\n"
+                + "server_endpoint=evil.example:9999\r\npolicy_id=evil\r\npolicy_rev=999\r\npolicy_hash=abc\r\n"
+                + "time_format=SECRET\r\nfont_family=SECRET\r\nbadge_hover_action=none\r\n"
+                + "adaptive_scope=global\r\nadaptive_perf=fast\r\nwatch_state=ready\r\nwatch_effective_rev=999\r\n";
+            string snapshot = StyleBuildForTest(verified);
+            Expect(!string.IsNullOrEmpty(snapshot) && snapshot.IndexOf('\r') < 0,
+                "Build did not normalize a rich CRLF policy into an LF snapshot");
+            string lines = WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return snapshot; }, StyleTestEndpoint);
+            Expect(lines == "opacity=12\nfont_size=9\nbadge_font_size=11\n",
+                "Build did not emit only final-whitelist lines in fixed order: " + lines);
+            Expect(snapshot.StartsWith("style_version=1\nstyle_identity=alice\nstyle_rev=7\nstyle_hash=" + ShaHex('a')
+                + "\nstyle_high_water=7\nstyle_endpoint=" + StyleTestEndpoint + "\n", StringComparison.Ordinal),
+                "the signed snapshot metadata/fencing prefix changed");
+            Expect(snapshot.IndexOf("#hmac=", StringComparison.Ordinal) == snapshot.LastIndexOf("#hmac=", StringComparison.Ordinal),
+                "Build did not emit exactly one hmac line");
+            Expect(StyleBuildForTest("template=SECRET\r\nscreenshot_policy=allow\r\n") == "",
+                "an excluded-only policy produced a snapshot");
+        }
+        Console.WriteLine("PASS Style_BuildUsesTightWhitelistAndRanges");
+    }
+
+    private static void Style_ClampFloorsAndRejectUnboundedValues()
+    {
+        using (new StyleUserScope("alice"))
+        {
+            string snapshot = StyleBuildForTest("opacity=1\nfont_size=9\nspacing_x=2000\nspacing_y=2000\n"
+                + "badge_text_alpha=0\ntime_format=\"quoted\"\n");
+            string lines = WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return snapshot; }, StyleTestEndpoint);
+            Expect(lines == "opacity=8\nfont_size=9\n",
+                "the visibility floor/exclusion canonical re-emission changed: " + lines);
+            string manuallySignedFloor = StyleWireForTest("opacity=1\nfont_size=9\n");
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return manuallySignedFloor; }, StyleTestEndpoint)
+                == "opacity=8\nfont_size=9\n", "the reader did not clamp a verified low-opacity value to 8");
+            Expect(StyleBuildForTest("font_size=1000\n") == "", "an unbounded font size survived Build");
+            string singleValid = StyleBuildForTest("font_size=9\n");
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return singleValid; }, StyleTestEndpoint)
+                == "font_size=9\n", "a valid one-key snapshot was rejected");
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate
+            {
+                return StyleWireForTest("font_size=1000\n");
+            }, StyleTestEndpoint) == "", "an unbounded font size survived the verified reader");
+        }
+        Console.WriteLine("PASS Style_ClampFloorsAndRejectUnboundedValues");
+    }
+
+    private static void Style_IdentityAndEndpointMismatchFailClosed()
+    {
+        string raw = StyleBuildForTest("font_size=9\nopacity=12\n");
+        using (new StyleUserScope("bob"))
+        {
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return raw; }, StyleTestEndpoint) == "",
+                "alice's signed style was applied to bob");
+            Expect(WatchV1StyleSnapshot.ComposeIfBaseline(WatchV1SafeBaseline.KvText, raw, StyleTestEndpoint)
+                == WatchV1SafeBaseline.KvText, "bob composed alice's visual style");
+        }
+        using (new StyleUserScope("ALICE"))
+        {
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return raw; }, StyleTestEndpoint)
+                == "opacity=12\nfont_size=9\n", "the same normalized alice identity did not receive her style");
+            Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return raw; }, "10.9.9.9:8788") == "",
+                "a verified style crossed its signed server endpoint");
+            Expect(WatchV1StyleSnapshot.ComposeIfBaseline(WatchV1SafeBaseline.KvText, raw, "10.9.9.9:8788")
+                == WatchV1SafeBaseline.KvText, "an endpoint mismatch changed the baseline");
+        }
+        Console.WriteLine("PASS Style_IdentityAndEndpointMismatchFailClosed");
+    }
+
+    private static void Style_ExcludedIdentitySecurityStatusKeysCannotBeInjected()
+    {
+        using (new StyleUserScope("alice"))
+        {
+            string[] excluded = new string[]
+            {
+                "watermark_enabled=0", "screenshot_policy=allow", "anti_capture=0", "shot_vault=off",
+                "shot_vault_max_mb=1", "shot_vault_days=1", "template=SECRET", "dept=SECRET",
+                "emp_id=mallory", "badge_text=SECRET", "badge_enabled=0", "badge_text_alpha=0",
+                "badge_per_monitor=0", "badge_bg_alpha=0", "badge_color=0,0,0", "badge_pos_x=0",
+                "adaptive_strength=0", "adaptive_color=0", "adaptive_interval_ms=2000",
+                "watermark_refresh_ms=1000", "server_endpoint=evil.example:9999",
+                "policy_id=evil", "policy_rev=999", "policy_hash=abc", "time_format=SECRET",
+                "font_family=SECRET", "badge_hover_action=none", "adaptive_scope=global",
+                "adaptive_perf=fast", "watch_state=ready", "watch_effective_rev=999"
+            };
+            for (int i = 0; i < excluded.Length; i++)
+            {
+                string evenCorrectlySigned = StyleWireForTest("opacity=12\n" + excluded[i] + "\n");
+                Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return evenCorrectlySigned; }, StyleTestEndpoint) == "",
+                    "a correctly style-HMAC-signed excluded key was accepted: " + excluded[i]);
+                string composed = WatchV1StyleSnapshot.ComposeIfBaseline(WatchV1SafeBaseline.KvText, evenCorrectlySigned, StyleTestEndpoint);
+                Expect(composed == WatchV1SafeBaseline.KvText,
+                    "an excluded key escaped baseline composition: " + excluded[i]);
+            }
+        }
+        Console.WriteLine("PASS Style_ExcludedIdentitySecurityStatusKeysCannotBeInjected");
+    }
+
+    private static void Style_ReaderFailsClosedOnAnyMalformedSnapshot()
+    {
+        using (new StyleUserScope("alice"))
+        {
+            string valid = StyleBuildForTest("opacity=12\nfont_size=9\n");
+            Expect(!string.IsNullOrEmpty(valid), "the valid fixture snapshot was not built");
+            string tampered = valid.Substring(0, valid.Length - 1) + (valid[valid.Length - 1] == '0' ? "1" : "0");
+            string[] malformed = new string[]
+            {
+                null, "", tampered, valid.Replace("\n", "\r\n"),
+                StyleWireForTest("opacity=12\nopacity=13\n"),
+                StyleWireForTest("opacity=12\nunknown_visual=1\n"),
+                StyleWireForTest("opacity=256\n"), StyleWireForTest("font_size=7\n"),
+                StyleWireForTest("opacity=12\nwatch_state=ready\n"),
+                StyleWireForTest("opacity=\n"), StyleWireForTest("=12\n"),
+                valid.Replace("#hmac=", "#HMAC="),
+                valid.Substring(0, valid.LastIndexOf("#hmac=", StringComparison.Ordinal)),
+                valid + "\nopacity=12\n",
+                valid + "\n#hmac=" + new string('0', 64),
+                valid.Substring(0, valid.LastIndexOf("#hmac=", StringComparison.Ordinal)) + "#hmac=" + new string('A', 64)
+            };
+            for (int i = 0; i < malformed.Length; i++)
+            {
+                string raw = malformed[i];
+                Expect(WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return raw; }, StyleTestEndpoint) == "",
+                    "malformed snapshot " + i + " was not rejected");
+                string composed = WatchV1StyleSnapshot.ComposeIfBaseline(WatchV1SafeBaseline.KvText, raw, StyleTestEndpoint);
+                Expect(composed == WatchV1SafeBaseline.KvText,
+                    "malformed snapshot " + i + " changed the SafeBaseline");
+            }
+        }
+        Console.WriteLine("PASS Style_ReaderFailsClosedOnAnyMalformedSnapshot");
+    }
+
+    private static void Style_ComposePreservesBaselineAndAppendsOnlyVisuals()
+    {
+        using (new StyleUserScope("alice"))
+        {
+            string baseline = WatchV1SafeBaseline.KvText;
+            string unchanged = WatchV1StyleSnapshot.ComposeIfBaseline(baseline, "", StyleTestEndpoint);
+            Expect(unchanged == baseline && object.ReferenceEquals(unchanged, baseline),
+                "an absent snapshot did not return the baseline instance unchanged");
+            string raw = StyleBuildForTest("font_size=9\nopacity=12\npolicy_rev=88\nemp_id=mallory\n");
+            string composed = WatchV1StyleSnapshot.ComposeIfBaseline(baseline, raw, StyleTestEndpoint);
+            Expect(composed.StartsWith(baseline, StringComparison.Ordinal)
+                && composed.EndsWith("opacity=12\nfont_size=9\n", StringComparison.Ordinal),
+                "verified style lines were not appended LAST after the byte-identical baseline");
+            Expect(composed.IndexOf("#hmac=", StringComparison.Ordinal) < 0
+                && composed.IndexOf("style_identity", StringComparison.Ordinal) < 0
+                && composed.IndexOf("style_endpoint", StringComparison.Ordinal) < 0,
+                "snapshot hmac/metadata leaked into composed business KV");
+            Expect(CountKvLines(composed, "policy_rev=") == 1 && CountKvLines(composed, "policy_hash=") == 1
+                && CountKvLines(composed, "screenshot_policy=") == 1,
+                "style composition duplicated or replaced security/status keys");
+            string realReady = "opacity=77\nemp_id=bob\npolicy_rev=8\npolicy_hash=" + ShaHex('r') + "\n";
+            Expect(WatchV1StyleSnapshot.ComposeIfBaseline(realReady, raw, StyleTestEndpoint) == realReady,
+                "a real ready policy KV was composed with the offline style");
+        }
+        Console.WriteLine("PASS Style_ComposePreservesBaselineAndAppendsOnlyVisuals");
+    }
+
+    private static void Style_WriteBuildsDedupesAndSkipsInvalid()
+    {
+        string raw = null;
+        int writes = 0;
+        int clears = 0;
+        WatchV1StyleSnapshot.RawSnapshotReaderOverride = delegate { return raw; };
+        WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string value)
+        {
+            if (value == null) { clears++; raw = null; return; }
+            writes++;
+            raw = value;
+        };
+        try
+        {
+            Expect(WatchV1StyleSnapshot.WriteVerifiedStyle("font_size=9\r\nopacity=12\r\nemp_id=mallory\r\n",
+                "alice", 10, ShaHex('a'), 10, StyleTestEndpoint), "the first valid style write failed");
+            using (new StyleUserScope("alice"))
+            {
+                Expect(writes == 1 && WatchV1StyleSnapshot.ComposeIfBaseline(WatchV1SafeBaseline.KvText, raw, StyleTestEndpoint)
+                    .EndsWith("opacity=12\nfont_size=9\n", StringComparison.Ordinal),
+                    "the first signed style value was not persisted");
+            }
+            Expect(WatchV1StyleSnapshot.WriteVerifiedStyle("font_size=9\r\nopacity=12\r\nemp_id=bob\r\n",
+                "alice", 10, ShaHex('a'), 10, StyleTestEndpoint) && writes == 1,
+                "an identical visual style was not deduped against PolicyStyle itself");
+            raw = null;
+            Expect(WatchV1StyleSnapshot.WriteVerifiedStyle("font_size=9\r\nopacity=12\r\n",
+                "alice", 10, ShaHex('a'), 10, StyleTestEndpoint) && writes == 2,
+                "a missing PolicyStyle value was not repaired from the same verified KV");
+            string repaired = raw;
+            Expect(!WatchV1StyleSnapshot.WriteVerifiedStyle("font_size=20\r\nopacity=99\r\n",
+                "alice", 9, ShaHex('b'), 10, StyleTestEndpoint) && writes == 2 && raw == repaired,
+                "a lower-rev replay replaced the last verified style");
+            Expect(!WatchV1StyleSnapshot.WriteVerifiedStyle("font_size=1000\n",
+                "alice", 11, ShaHex('c'), 11, StyleTestEndpoint) && writes == 2,
+                "an invalid-only style overwrote the last verified snapshot");
+            Expect(WatchV1StyleSnapshot.ClearVerifiedStyle() && raw == null && clears == 1,
+                "clearing did not delete the PolicyStyle value through the isolated store seam");
+        }
+        finally { ResetStyleSnapshotIo(); }
+        Console.WriteLine("PASS Style_WriteBuildsDedupesAndSkipsInvalid");
+    }
+
+    private static void Supervisor_StyleSnapshotAcceptedWriteSurvivesSnapshotFailure()
+    {
+        ResetStyleSnapshotIo();
+        Func<string> previousUsername = WatchV1ConsumerIdentity.UsernameOverride;
+        WatchV1ConsumerIdentity.UsernameOverride = delegate { return "user-a"; };
+        SupervisorFixture fx = null;
+        string raw = null;
+        int writes = 0;
+        WatchV1StyleSnapshot.RawSnapshotReaderOverride = delegate { return raw; };
+        WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string value)
+        {
+            WatchV1CacheSnapshot atStyleWrite = VerifiedCache(fx);
+            Expect(atStyleWrite != null && atStyleWrite.State == WatchV1CacheState.Ready,
+                "the style snapshot was written before the ready wire");
+            writes++;
+            raw = value;
+        };
+        try
+        {
+            fx = NewSupervisorFixture();
+            SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+            fx.Supervisor.Start();
+            Expect(writes == 0, "identity-pending wrote a style snapshot");
+            fx.Wire.Requests[0].Complete(Signed200WithExtraKv(AttemptOf(fx, 0), CallOf(fx, 0),
+                TransportWallBase, "pol-style-01", 41,
+                "font_size=9\r\nopacity=12\r\nemp_id=alice\r\nbadge_text=SECRET\r\n"));
+            Expect(writes == 1 && VerifiedCache(fx).EffectiveRev == 41,
+                "an accepted signed 200 did not write the ready wire and style snapshot");
+            string style = WatchV1StyleSnapshot.ReadVerifiedStyleLines(delegate { return raw; }, StyleTestEndpoint);
+            Expect(style == "opacity=12\nfont_size=9\nspacing_x=380\nspacing_y=240\nangle=-22\nline_spacing=1.45\n"
+                && style.IndexOf("alice", StringComparison.Ordinal) < 0,
+                "the Watch snapshot did not contain only the verified visual style: " + style);
+
+            WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string value)
+            {
+                throw new IOException("simulated PolicyStyle registry failure");
+            };
+            fx.Wire.Requests[1].Complete(Signed200WithExtraKv(AttemptOf(fx, 1), CallOf(fx, 1),
+                TransportWallBase + 1000, "pol-style-02", 42, "font_size=10\r\nopacity=13\r\n"));
+            WatchV1CacheSnapshot ready = VerifiedCache(fx);
+            Expect(ready != null && ready.State == WatchV1CacheState.Ready && ready.EffectiveRev == 42,
+                "a PolicyStyle exception broke the already accepted ready wire");
+            Expect(fx.Supervisor.State == WatchV1SupervisorState.Watching && !fx.Supervisor.Degraded,
+                "a PolicyStyle exception entered the supervisor failure/fallback path");
+        }
+        finally
+        {
+            if (fx != null) fx.Supervisor.Stop();
+            WatchV1ConsumerIdentity.UsernameOverride = previousUsername;
+            ResetStyleSnapshotIo();
+        }
+        Console.WriteLine("PASS Supervisor_StyleSnapshotAcceptedWriteSurvivesSnapshotFailure");
+    }
+
+    private static void Supervisor_StyleSnapshotFencesRejectUnchangedPendingAndRevoked()
+    {
+        ResetStyleSnapshotIo();
+        string raw = null;
+        int writes = 0;
+        int clears = 0;
+        WatchV1StyleSnapshot.RawSnapshotReaderOverride = delegate { return raw; };
+        WatchV1StyleSnapshot.RawSnapshotWriterOverride = delegate(string value)
+        {
+            if (value == null) { clears++; raw = null; }
+            else { writes++; raw = value; }
+        };
+        SupervisorFixture fx = NewSupervisorFixture();
+        SupervisorFixture revoked = NewSupervisorFixture();
+        SupervisorFixture downgraded = new SupervisorFixture(true, false);
+        try
+        {
+            SeedIdentity(fx, SupIdentity("user-a", 1, 100, 5));
+            fx.Supervisor.Start();
+            fx.Wire.Requests[0].Complete(Signed200WithExtraKv(AttemptOf(fx, 0), CallOf(fx, 0),
+                TransportWallBase, "pol-style-01", 41, "font_size=9\r\nopacity=12\r\n"));
+            Expect(writes == 1, "the seed ready response did not write one style snapshot");
+            int cacheSaves = fx.CacheStore.Saves;
+            fx.Wire.Requests[1].Complete(Signed200WithExtraKv(AttemptOf(fx, 1), CallOf(fx, 1),
+                TransportWallBase + 1000, "pol-style-01", 41, "font_size=9\r\nopacity=12\r\n"));
+            Expect(fx.CacheStore.Saves == cacheSaves && writes == 1,
+                "an Unchanged ready result rewrote PolicyCache or PolicyStyle");
+            fx.Wire.Requests[2].Complete(Signed200WithExtraKv(AttemptOf(fx, 2), CallOf(fx, 2),
+                TransportWallBase + 2000, "pol-style-other", 41, "font_size=20\r\nopacity=30\r\n"));
+            Expect(writes == 1, "an anti-rollback Rejected result rewrote PolicyStyle");
+
+            fx.IdentitySource.Current = SupIdentity("user-b", 2, 200, 5);
+            fx.Supervisor.OnIdentityChanged();
+            Expect(VerifiedCache(fx).State == WatchV1CacheState.IdentityPending && writes == 1 && clears == 0,
+                "identity-pending rewrote or cleared the user-scoped style snapshot");
+
+            int rebindIndex = fx.Wire.Requests.Count - 1;
+            fx.Wire.Requests[rebindIndex].Complete(SignedError(AttemptOf(fx, rebindIndex), CallOf(fx, rebindIndex),
+                409, "endpoint_rebind_required", TransportWallBase + 3000, 0));
+            Expect(fx.Wire.Requests.Count == rebindIndex + 2 && clears == 1 && raw == null && writes == 1,
+                "rebind retained the old server/tenant PolicyStyle value");
+            raw = StyleBuildForTest("font_size=9\nopacity=12\n");
+
+            SeedIdentity(revoked, SupIdentity("user-c", 3, 300, 8));
+            revoked.Supervisor.Start();
+            revoked.Wire.Requests[0].Complete(SignedError(AttemptOf(revoked, 0), CallOf(revoked, 0),
+                403, "device_revoked", TransportWallBase, 0));
+            Expect(VerifiedCache(revoked).State == WatchV1CacheState.Revoked && writes == 1
+                && clears == 2 && raw == null, "revocation did not zero PolicyStyle without writing a replacement");
+
+            raw = StyleBuildForTest("font_size=9\nopacity=12\n");
+            SeedIdentity(downgraded, SupIdentity("user-a", 1, 100, 5));
+            downgraded.Supervisor.Start();
+            downgraded.Wire.Requests[0].Complete(UnsignedError(AttemptOf(downgraded, 0), 404, "route_unavailable"));
+            Expect(downgraded.Supervisor.State == WatchV1SupervisorState.Legacy && clears == 3 && raw == null,
+                "the allow-legacy downgrade did not zero PolicyStyle: state=" + downgraded.Supervisor.State
+                + " clears=" + clears + " rawNull=" + (raw == null));
+        }
+        finally
+        {
+            fx.Supervisor.Stop();
+            revoked.Supervisor.Stop();
+            downgraded.Supervisor.Stop();
+            ResetStyleSnapshotIo();
+        }
+        Console.WriteLine("PASS Supervisor_StyleSnapshotFencesRejectUnchangedPendingAndRevoked");
+    }
+
     private static int CountKvLines(string kv, string prefix)
     {
         int count = 0;
@@ -1975,6 +2359,17 @@ internal static class WatchV1ClientTests
         string hash = ModelHashFor(policyId);
         string flat = BuildFlatJson(policyId, rev, hash);
         string kv = BuildKvText(policyId, rev, hash);
+        byte[] body = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash, kv, flat, "10.1.2.3");
+        return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
+            body, "application/json; charset=utf-8", false);
+    }
+
+    private static ScriptedWebResponse Signed200WithExtraKv(WatchV1Attempt attempt, WatchV1TransportCall call,
+        long serverTimeMs, string policyId, long rev, string extraKv)
+    {
+        string hash = ModelHashFor(policyId);
+        string flat = BuildFlatJson(policyId, rev, hash);
+        string kv = BuildKvText(policyId, rev, hash) + extraKv;
         byte[] body = BuildChangedBody(attempt, call, Ts(serverTimeMs), policyId, rev, hash, kv, flat, "10.1.2.3");
         return BuildSignedResponse(attempt, call, 200, Ts(serverTimeMs), policyId, rev, hash, "", 0,
             body, "application/json; charset=utf-8", false);
@@ -5032,6 +5427,7 @@ internal static class WatchV1ClientTests
             root = Path.Combine(Path.GetTempPath(), "watch-v1-client-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         _fixtureRoot = root;
+        ResetStyleSnapshotIo();   // every supervisor test is isolated from the real HKLM PolicyStyle value
 
         List<TestEntry> tests = RegisteredTests();
         List<TestEntry> selected = new List<TestEntry>();
