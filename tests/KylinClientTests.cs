@@ -3151,6 +3151,153 @@ internal static class KylinClientTests
             "baseline adaptive color settings differ from the Windows safe baseline");
     }
 
+    private static void Kylin_TilePlannerCoversOutputOnGrid()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        spec.AdaptiveColor = false;
+        KylinX11Output output = new KylinX11Output { Name = "HDMI-1", Width = 800, Height = 600 };
+        KylinPageIdentity page = new KylinPageIdentity { Username = "alice", Dept = "研发一组", Ip = "10.0.0.8" };
+        KylinVisualFrame frame = KylinTilePlanner.Plan(spec, output, page,
+            new DateTime(2026, 12, 15, 9, 7, 0),
+            delegate(KylinRect rect) { throw new Exception("non-adaptive planning sampled luminance"); });
+
+        const int minimumColumns = 3; // ceil((800 + 100) / 380)
+        const int minimumRows = 3;    // ceil((600 - 40) / 240)
+        Expect(frame.Commands.Count >= minimumColumns * minimumRows,
+            "the tile grid did not cover the output including the negative-offset leading column");
+        Expect(frame.Commands.Count == 9, "the exact 800x600 baseline grid did not contain nine commands");
+        int[] expectedX = new int[] { -100, 280, 660, -100, 280, 660, -100, 280, 660 };
+        int[] expectedY = new int[] { 40, 40, 40, 280, 280, 280, 520, 520, 520 };
+        for (int i = 0; i < frame.Commands.Count; i++)
+        {
+            Expect(frame.Commands[i].X == expectedX[i] && frame.Commands[i].Y == expectedY[i],
+                "row-major tile coordinates or spacing differ at command " + i);
+            Expect(frame.Commands[i].R == 120 && frame.Commands[i].G == 120 && frame.Commands[i].B == 120,
+                "non-adaptive planning did not preserve the configured color at command " + i);
+            Expect(frame.Commands[i].Alpha == 22 && frame.Commands[i].AngleDegrees == -22
+                && frame.Commands[i].FontSize == 13 && !frame.Commands[i].Bold,
+                "visual style fields were not forwarded at command " + i);
+        }
+        Expect(frame.Commands[0].X < 0 && frame.Commands[1].X - frame.Commands[0].X == 380,
+            "the negative first column was clipped or the horizontal step changed");
+        Expect(frame.Commands[0].Y == 40 && frame.Commands[3].Y - frame.Commands[0].Y == 240,
+            "the first row or vertical step differs from the pinned grid");
+    }
+
+    private static void Kylin_TilePlannerSubstitutesPlaceholders()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        spec.Template = "u={username};d={dept};i={ip};t={time};unknown={unknown}";
+        spec.TimeFormat = "yyyy-MM-dd HH:mm:ss";
+        spec.FontFamily = "Noto Sans CJK SC";
+        spec.AdaptiveColor = false;
+        spec.TileOffsetX = 0;
+        spec.TileOffsetY = 0;
+        KylinPageIdentity page = new KylinPageIdentity { Username = "alice", Dept = "研发一组", Ip = "10.20.30.40" };
+        KylinVisualFrame frame = KylinTilePlanner.Plan(spec,
+            new KylinX11Output { Width = 100, Height = 100 }, page,
+            new DateTime(2026, 12, 15, 9, 7, 5), null);
+
+        Expect(frame.Commands.Count == 1, "the single-tile placeholder fixture produced the wrong command count");
+        Expect(frame.Commands[0].Text == "u=alice;d=研发一组;i=10.20.30.40;t=2026-12-15 09:07:05;unknown={unknown}",
+            "known placeholders, invariant fixed time, or unknown-placeholder preservation differs");
+        Expect(frame.Commands[0].FontFamily == "Noto Sans CJK SC",
+            "the configured font family was not passed through verbatim");
+    }
+
+    private static void Kylin_TilePlannerAdaptiveColorBuckets()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        spec.TileOffsetX = 0;
+        spec.TileOffsetY = 0;
+        spec.SpacingX = 100;
+        spec.SpacingY = 100;
+        spec.ColorR = 10;
+        spec.ColorG = 20;
+        spec.ColorB = 30;
+        spec.Outline = true;
+        spec.OutlineWidth = 4;
+        spec.OutlineAlpha = 200;
+        spec.OutlineR = 4;
+        spec.OutlineG = 5;
+        spec.OutlineB = 6;
+        FakeX11Screen screen = new FakeX11Screen();
+        screen.Connect(":0", "/home/alice/.Xauthority");
+        screen.LuminanceQueue.Enqueue(60);
+        screen.LuminanceQueue.Enqueue(200);
+
+        KylinVisualFrame frame = KylinTilePlanner.Plan(spec,
+            new KylinX11Output { Width = 200, Height = 100 },
+            new KylinPageIdentity { Username = "alice", Dept = "研发一组", Ip = "10.0.0.8" },
+            new DateTime(2026, 12, 15, 9, 7, 0), screen.SampleLuminance);
+
+        Expect(frame.Commands.Count == 2 && screen.LuminanceQueue.Count == 0,
+            "adaptive planning did not sample exactly once per tile");
+        Expect(frame.Commands[0].R == 255 && frame.Commands[0].G == 255 && frame.Commands[0].B == 255,
+            "luminance below 128 did not select white text");
+        Expect(frame.Commands[1].R == 10 && frame.Commands[1].G == 20 && frame.Commands[1].B == 30,
+            "luminance at or above 128 did not select the configured color");
+        for (int i = 0; i < frame.Commands.Count; i++)
+        {
+            Expect(frame.Commands[i].OutlineWidth == 4 && frame.Commands[i].OutlineAlpha == 200
+                && frame.Commands[i].OutlineR == 4 && frame.Commands[i].OutlineG == 5 && frame.Commands[i].OutlineB == 6,
+                "adaptive color did not preserve the configured outline at command " + i);
+        }
+        screen.Dispose();
+    }
+
+    private static void Kylin_TilePlannerEmptyIdentityUsesDash()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        spec.Template = "{username}";
+        spec.AdaptiveColor = false;
+        spec.TileOffsetX = 0;
+        spec.TileOffsetY = 0;
+        KylinVisualFrame frame = KylinTilePlanner.Plan(spec,
+            new KylinX11Output { Width = 100, Height = 100 },
+            new KylinPageIdentity { Username = null, Dept = "研发一组", Ip = "10.0.0.8" },
+            new DateTime(2026, 12, 15, 9, 7, 0), null);
+
+        Expect(frame.Commands.Count == 1 && frame.Commands[0].Text == "-",
+            "a null identity value did not become the dash placeholder");
+    }
+
+    private static void Kylin_TilePlannerGoldenBaselineCommandSequence()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        KylinPageIdentity page = new KylinPageIdentity { Username = "alice", Dept = "核心业务研发部", Ip = "10.20.30.40" };
+        FakeX11Screen screen = new FakeX11Screen();
+        screen.Connect(":0", "/home/alice/.Xauthority");
+        int[] luminance = new int[] { 60, 200, 60, 200, 60, 200, 60, 200, 60 };
+        for (int i = 0; i < luminance.Length; i++) screen.LuminanceQueue.Enqueue(luminance[i]);
+
+        KylinVisualFrame frame = KylinTilePlanner.Plan(spec,
+            new KylinX11Output { Name = "LVDS-1", Width = 800, Height = 600 }, page,
+            new DateTime(2026, 12, 15, 9, 7, 0), screen.SampleLuminance);
+
+        const string expectedText = "alice | 核心业务研发部 | 10.20.30.40 | 2026-12-15 09:07";
+        int[] expectedX = new int[] { -100, 280, 660, -100, 280, 660, -100, 280, 660 };
+        int[] expectedY = new int[] { 40, 40, 40, 280, 280, 280, 520, 520, 520 };
+        int[] expectedRgb = new int[] { 255, 120, 255, 120, 255, 120, 255, 120, 255 };
+        Expect(frame.Commands.Count == 9, "the baseline golden command count changed");
+        for (int i = 0; i < frame.Commands.Count; i++)
+        {
+            KylinDrawCommand command = frame.Commands[i];
+            Expect(command.X == expectedX[i] && command.Y == expectedY[i],
+                "the baseline golden coordinates changed at command " + i);
+            Expect(command.Text == expectedText, "the baseline golden text changed at command " + i);
+            Expect(command.R == expectedRgb[i] && command.G == expectedRgb[i] && command.B == expectedRgb[i],
+                "the baseline golden adaptive color changed at command " + i);
+            Expect(command.FontFamily == "", "the baseline golden font fallback changed at command " + i);
+            Expect(command.Alpha == 22 && command.FontSize == 13 && !command.Bold
+                && command.AngleDegrees == -22 && command.OutlineWidth == 0 && command.OutlineAlpha == 0
+                && command.OutlineR == 0 && command.OutlineG == 0 && command.OutlineB == 0,
+                "the baseline golden style fields changed at command " + i);
+        }
+        Expect(screen.LuminanceQueue.Count == 0, "the baseline golden did not consume one sample per command");
+        screen.Dispose();
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -3192,6 +3339,11 @@ internal static class KylinClientTests
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),
+            new TestEntry("Kylin_TilePlannerCoversOutputOnGrid", Kylin_TilePlannerCoversOutputOnGrid),
+            new TestEntry("Kylin_TilePlannerSubstitutesPlaceholders", Kylin_TilePlannerSubstitutesPlaceholders),
+            new TestEntry("Kylin_TilePlannerAdaptiveColorBuckets", Kylin_TilePlannerAdaptiveColorBuckets),
+            new TestEntry("Kylin_TilePlannerEmptyIdentityUsesDash", Kylin_TilePlannerEmptyIdentityUsesDash),
+            new TestEntry("Kylin_TilePlannerGoldenBaselineCommandSequence", Kylin_TilePlannerGoldenBaselineCommandSequence),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
