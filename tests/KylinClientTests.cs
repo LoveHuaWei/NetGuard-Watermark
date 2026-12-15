@@ -285,10 +285,23 @@ internal static class KylinClientTests
 
     private const string WatchTestSecretHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
+    private sealed class LoginReadBarrier : IDisposable
+    {
+        internal readonly ManualResetEventSlim Entered = new ManualResetEventSlim(false);
+        internal readonly ManualResetEventSlim Release = new ManualResetEventSlim(false);
+
+        public void Dispose()
+        {
+            Entered.Dispose();
+            Release.Dispose();
+        }
+    }
+
     private sealed class FakeLoginSessionSource : ILoginSessionSource
     {
         private readonly object _gate = new object();
         private readonly Queue<KylinLoginSession> _reads = new Queue<KylinLoginSession>();
+        private LoginReadBarrier _nextBarrier;
         internal int ReadCount;
 
         internal FakeLoginSessionSource(params KylinLoginSession[] reads)
@@ -296,8 +309,30 @@ internal static class KylinClientTests
             for (int i = 0; i < reads.Length; i++) _reads.Enqueue(reads[i]);
         }
 
+        internal LoginReadBarrier BlockNextRead()
+        {
+            lock (_gate)
+            {
+                Expect(_nextBarrier == null, "a login read barrier is already armed");
+                _nextBarrier = new LoginReadBarrier();
+                return _nextBarrier;
+            }
+        }
+
         public KylinLoginSession ReadActiveSession()
         {
+            LoginReadBarrier barrier;
+            lock (_gate)
+            {
+                barrier = _nextBarrier;
+                _nextBarrier = null;
+            }
+            if (barrier != null)
+            {
+                barrier.Entered.Set();
+                if (!barrier.Release.Wait(5000))
+                    throw new TimeoutException("timed out waiting to release the gated login read");
+            }
             lock (_gate)
             {
                 ReadCount++;
@@ -4802,9 +4837,10 @@ internal static class KylinClientTests
             FakeClipboard clipboard = new FakeClipboard { HasImage = true };
             KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
                 () => now, () => new byte[] { 0xab, 0xcd });
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 100));
             KylinWatermarkDaemon daemon = DaemonForTest(store,
                 new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
-                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                sessions, new FakeLoginPageResolver(),
                 new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
                 capture, vault, clipboard, () => now);
             WithDaemonTiming(() =>
@@ -4814,11 +4850,19 @@ internal static class KylinClientTests
                 {
                     run.WaitUntil(() => VaultFiles(store).Length == 1,
                         "the audit-policy fixture did not capture its first image");
-                    now = now.AddSeconds(31);
-                    store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=allow\n");
-                    int raised = screen.RaiseCount;
-                    run.WaitUntil(() => screen.RaiseCount >= raised + 4,
-                        "the daemon did not tick after the live allow-policy change");
+                    using (LoginReadBarrier barrier = sessions.BlockNextRead())
+                    {
+                        Expect(barrier.Entered.Wait(5000),
+                            "the daemon did not reach the gated login read after the first capture");
+                        // The previous tick is complete and the next tick is blocked before
+                        // ResolvePolicyLocked. Both writes happen-before Release.Set().
+                        now = now.AddSeconds(31);
+                        store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=allow\n");
+                        int raised = screen.RaiseCount;
+                        barrier.Release.Set();
+                        run.WaitUntil(() => screen.RaiseCount >= raised + 4,
+                            "the daemon did not tick after the live allow-policy change");
+                    }
                 }
             });
             Expect(capture.CallCount == 1 && VaultFiles(store).Length == 1,
