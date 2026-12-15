@@ -142,7 +142,8 @@ fi
 
 # Copy first, then verify and install only the staged bytes.
 if ! cp "$SCRIPT_DIR/NetGuardKylinClient" "$SCRIPT_DIR/netguard-watermark.service" \
-    "$SCRIPT_DIR/netguard-kylin-client.service" "$SCRIPT_DIR/payload.sha256" "$STAGE/"; then
+    "$SCRIPT_DIR/netguard-kylin-client.service" "$SCRIPT_DIR/kylin-install.sh" \
+    "$SCRIPT_DIR/kylin-uninstall.sh" "$SCRIPT_DIR/payload.sha256" "$STAGE/"; then
     printf '%s\n' '[ERROR] payload or payload.sha256 is missing' >&2
     exit 11
 fi
