@@ -9,10 +9,17 @@ namespace NetGuard.Kylin
 {
     public sealed class KylinX11ScreenFactory : IX11ScreenFactory
     {
+        internal IX11Screen Current { get; private set; }
+
         public IX11Screen Create()
         {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return null;
-            return new KylinX11Screen();
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                Current = null;
+                return null;
+            }
+            Current = new KylinX11Screen();
+            return Current;
         }
     }
 

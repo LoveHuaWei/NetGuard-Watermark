@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -222,6 +223,38 @@ internal static class KylinClientTests
         return true;
     }
 
+    private static int ReadBigEndianInt32(byte[] bytes, int offset)
+    {
+        return (bytes[offset] << 24) | (bytes[offset + 1] << 16)
+            | (bytes[offset + 2] << 8) | bytes[offset + 3];
+    }
+
+    private static uint Adler32(byte[] bytes)
+    {
+        const uint Mod = 65521;
+        uint a = 1;
+        uint b = 0;
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            a = (a + bytes[i]) % Mod;
+            b = (b + a) % Mod;
+        }
+        return (b << 16) | a;
+    }
+
+    private static string VaultPath(KylinPolicyStore store, string relative)
+    {
+        return Path.Combine(store.MachineDataRoot,
+            (relative ?? "").Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    private static string[] VaultFiles(KylinPolicyStore store)
+    {
+        string root = Path.Combine(store.MachineDataRoot, "vault");
+        return Directory.Exists(root)
+            ? Directory.GetFiles(root, "*.ngs", SearchOption.AllDirectories) : new string[0];
+    }
+
     private static bool IsWithin(string candidate, string parent)
     {
         string fullCandidate = Path.GetFullPath(candidate);
@@ -348,6 +381,52 @@ internal static class KylinClientTests
         }
     }
 
+    private sealed class FakeClipboard : IX11Clipboard
+    {
+        private readonly object _gate = new object();
+        private readonly Queue<bool> _reads;
+        internal bool HasImage;
+        private int _callCount;
+
+        internal FakeClipboard(params bool[] reads)
+        {
+            _reads = new Queue<bool>(reads ?? new bool[0]);
+        }
+
+        internal int CallCount { get { lock (_gate) return _callCount; } }
+
+        public bool TryHasImageTarget()
+        {
+            lock (_gate)
+            {
+                _callCount++;
+                return _reads.Count == 0 ? HasImage : _reads.Dequeue();
+            }
+        }
+    }
+
+    private sealed class RecordingCaptureEngine : ICaptureEngine
+    {
+        private readonly ICaptureEngine _inner;
+        private int _callCount;
+        internal byte[] LastPng;
+
+        internal RecordingCaptureEngine(ICaptureEngine inner)
+        {
+            _inner = inner;
+        }
+
+        internal int CallCount { get { return Volatile.Read(ref _callCount); } }
+
+        public byte[] CapturePng()
+        {
+            byte[] png = _inner.CapturePng();
+            LastPng = png;
+            Interlocked.Increment(ref _callCount);
+            return png;
+        }
+    }
+
     private sealed class FakeLoginPageResolver : ILoginPageResolver
     {
         internal KylinLoginPage Result = new KylinLoginPage
@@ -429,11 +508,14 @@ internal static class KylinClientTests
     private static KylinWatermarkDaemon DaemonForTest(KylinPolicyStore store,
         IServerEndpointSource endpoint, IKylinWatchTransportFactory transports,
         ILoginSessionSource sessions, ILoginPageResolver pages, IX11ScreenFactory screens,
-        Action<string> log, IKylinIdentityStore identities)
+        Action<string> log, IKylinIdentityStore identities, ICaptureEngine capture = null,
+        KylinEvidenceVault vault = null, IX11Clipboard clipboard = null,
+        Func<DateTime> clock = null, Func<string> evidenceKeyHash = null)
     {
         return new KylinWatermarkDaemon(store, endpoint, transports, sessions, pages, screens,
-            () => "pc-001", () => new DateTime(2026, 12, 15, 9, 7, 0), log, identities,
-            new KylinPolicyGenerationStore(store, new FakePosixPermissions()));
+            () => "pc-001", clock ?? (() => new DateTime(2026, 12, 15, 9, 7, 0)), log, identities,
+            new KylinPolicyGenerationStore(store, new FakePosixPermissions()),
+            capture, vault, clipboard, evidenceKeyHash);
     }
 
     private static FakeX11Screen DaemonScreen()
@@ -3528,6 +3610,8 @@ internal static class KylinClientTests
             "BitsPerPixel:48", "RedMask:56", "GreenMask:64", "BlueMask:72", "Obdata:80",
             "CreateImage:88", "DestroyImage:96", "GetPixel:104", "PutPixel:112",
             "SubImage:120", "AddPixel:128");
+        ExpectNativeLayout<KylinX11Screen.XEvent>(192,
+            "Type:0", "Owner:32", "Requestor:40", "Selection:48", "Target:56", "Property:64");
         ExpectNativeLayout<KylinX11Screen.XErrorEvent>(40,
             "Type:0", "Display:8", "ResourceId:16", "Serial:24", "ErrorCode:32",
             "RequestCode:33", "MinorCode:34");
@@ -4456,6 +4540,383 @@ internal static class KylinClientTests
             "capture SHA-256 output diverged from the managed lowercase hexadecimal hash");
     }
 
+    private static void Kylin_PngEncodeRoundTripsPixelsThroughDeflate()
+    {
+        byte[] bgra = new byte[]
+        {
+            3, 2, 1, 255, 30, 20, 10, 128,
+            60, 50, 40, 0, 90, 80, 70, 255
+        };
+        byte[] png = KylinPng.Encode(2, 2, bgra, 8);
+        byte[] signature = new byte[] { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
+        for (int i = 0; i < signature.Length; i++)
+            Expect(png[i] == signature[i], "the PNG signature differs at byte " + i);
+
+        byte[] idat = null;
+        bool sawIend = false;
+        int offset = 8;
+        while (offset < png.Length)
+        {
+            int length = ReadBigEndianInt32(png, offset);
+            string type = Encoding.ASCII.GetString(png, offset + 4, 4);
+            Expect(length >= 0 && offset + 12 + length <= png.Length, "a PNG chunk exceeds the encoded buffer");
+            if (type == "IHDR")
+            {
+                Expect(length == 13, "IHDR does not contain exactly 13 bytes");
+                Expect(ReadBigEndianInt32(png, offset + 8) == 2
+                    && ReadBigEndianInt32(png, offset + 12) == 2, "IHDR width/height mismatch");
+                Expect(png[offset + 16] == 8 && png[offset + 17] == 2
+                    && png[offset + 18] == 0 && png[offset + 19] == 0 && png[offset + 20] == 0,
+                    "IHDR is not 8-bit truecolor RGB with standard compression/filter/interlace");
+            }
+            else if (type == "IDAT")
+            {
+                idat = new byte[length];
+                Array.Copy(png, offset + 8, idat, 0, length);
+            }
+            else if (type == "IEND") sawIend = true;
+            offset += 12 + length;
+        }
+        Expect(idat != null && idat.Length > 6 && sawIend, "PNG IDAT or IEND is missing");
+
+        byte[] expected = new byte[]
+        {
+            0, 1, 2, 3, 10, 20, 30,
+            0, 40, 50, 60, 70, 80, 90
+        };
+        byte[] actual;
+        using (MemoryStream compressed = new MemoryStream(idat, 2, idat.Length - 6, false))
+        using (DeflateStream deflate = new DeflateStream(compressed, CompressionMode.Decompress))
+        using (MemoryStream raw = new MemoryStream())
+        {
+            deflate.CopyTo(raw);
+            actual = raw.ToArray();
+        }
+        Expect(SameBytes(actual, expected), "Deflate-decoded filter/RGB rows do not match the BGRA source pixels");
+        uint expectedAdler = Adler32(expected);
+        uint actualAdler = ((uint)idat[idat.Length - 4] << 24)
+            | ((uint)idat[idat.Length - 3] << 16)
+            | ((uint)idat[idat.Length - 2] << 8) | idat[idat.Length - 1];
+        Expect(actualAdler == expectedAdler, "the zlib Adler-32 trailer does not match the uncompressed scanlines");
+    }
+
+    private static void Kylin_VaultWritesNgsEnvelopeAtDatePath()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            FakePosixPermissions permissions = new FakePosixPermissions();
+            DateTime now = new DateTime(2026, 1, 2, 3, 4, 5);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, permissions,
+                () => now, () => new byte[] { 0xab, 0xcd });
+            byte[] png = new byte[] { 0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4 };
+            byte[] key = EvidenceCrypto.DeriveKey("Kylin vault path test key");
+            string relative = vault.Store(png, key, now);
+            Expect(relative == "vault\\2026\\01\\02\\NG_20260102_030405_abcd.ngs",
+                "the vault relative path is not lowercase vault\\yyyy\\MM\\dd with an invariant timestamp: " + relative);
+            string fullPath = VaultPath(store, relative);
+            Expect(File.Exists(fullPath), "Store did not create the dated .ngs file");
+            byte[] envelope = File.ReadAllBytes(fullPath);
+            Expect(Encoding.ASCII.GetString(envelope, 0, 5) == "NGSV1", "the vault file lacks the NGSV1 magic");
+            string error;
+            byte[] decrypted = EvidenceCrypto.Decrypt(envelope, key, out error);
+            Expect(decrypted != null && error == "" && SameBytes(decrypted, png),
+                "the NGSV1 envelope did not decrypt and gunzip to the original PNG: " + error);
+            Expect(permissions.Requests.Exists(request => request.Path == fullPath && request.Mode == 384),
+                "the vault file did not receive POSIX mode 0600");
+        }
+    }
+
+    private static void Kylin_VaultPruneByDaysThenQuota()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime now = new DateTime(2026, 1, 5, 0, 0, 0);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            byte[] key = EvidenceCrypto.DeriveKey("Kylin vault prune test key");
+            byte[] payload = new byte[600000];
+            new Random(12345).NextBytes(payload);
+            string[] paths = new string[4];
+            for (int i = 0; i < paths.Length; i++)
+            {
+                DateTime written = new DateTime(2026, 1, i + 1, 0, 0, 0);
+                paths[i] = VaultPath(store, vault.Store(payload, key, written));
+                File.SetLastWriteTime(paths[i], written);
+            }
+
+            vault.Prune(new KylinEvidencePolicy { VaultDays = 2, VaultMaxMb = 512 });
+            Expect(!File.Exists(paths[0]) && !File.Exists(paths[1])
+                && File.Exists(paths[2]) && File.Exists(paths[3]),
+                "retention-days pruning did not delete exactly the files older than the cutoff");
+
+            vault.Prune(new KylinEvidencePolicy { VaultDays = 0, VaultMaxMb = 1 });
+            Expect(!File.Exists(paths[2]) && File.Exists(paths[3]),
+                "quota pruning did not delete the oldest remaining date directory first");
+            Expect(!Directory.Exists(Path.GetDirectoryName(paths[2])),
+                "quota pruning left the emptied oldest date directory behind");
+            long remaining = 0;
+            string[] files = VaultFiles(store);
+            for (int i = 0; i < files.Length; i++) remaining += new FileInfo(files[i]).Length;
+            Expect(remaining <= 1024L * 1024L, "quota pruning left more than 1 MB in the vault");
+        }
+    }
+
+    private static void Kylin_DaemonCapturePipelineWritesVaultEntry()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=audit\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            byte[] bgra = new byte[]
+            {
+                3, 2, 1, 255, 30, 20, 10, 255,
+                60, 50, 40, 255, 90, 80, 70, 255
+            };
+            screen.CaptureFrame = new KylinCaptureFrame { Width = 2, Height = 2, Stride = 8, Bgra = bgra };
+            KylinX11Capture capture = new KylinX11Capture(screen);
+            FakeClipboard clipboard = new FakeClipboard(false, true);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now);
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() => VaultFiles(store).Length == 1 && clipboard.CallCount >= 2,
+                        "the false-to-true clipboard edge did not produce one end-to-end vault entry");
+                }
+            });
+            string[] files = VaultFiles(store);
+            Expect(files.Length == 1, "the daemon pipeline did not leave exactly one .ngs file");
+            byte[] expectedPng = KylinPng.Encode(2, 2, bgra, 8);
+            string error;
+            byte[] decrypted = EvidenceCrypto.Decrypt(File.ReadAllBytes(files[0]), KylinEvidenceKeys.VaultKey(), out error);
+            Expect(decrypted != null && SameBytes(decrypted, expectedPng),
+                "the daemon vault entry did not decrypt to the capture engine's PNG: " + error);
+
+            FieldInfo triggerField = typeof(KylinWatermarkDaemon).GetField("_captureTrigger",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Expect(triggerField != null, "the daemon did not retain its capture trigger");
+            object trigger = triggerField.GetValue(daemon);
+            FieldInfo lastSha = trigger.GetType().GetField("_lastSha", BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo pending = trigger.GetType().GetField("_pending", BindingFlags.Instance | BindingFlags.NonPublic);
+            Expect(lastSha != null && (string)lastSha.GetValue(trigger) == KylinCaptureSha.Sha256Hex(expectedPng),
+                "the trigger SHA does not correspond to the vaulted PNG");
+            Expect(pending != null && ((Queue<string>)pending.GetValue(trigger)).Count == 0,
+                "the daemon stored the capture without draining its trigger queue");
+        }
+    }
+
+    private static void Kylin_DaemonAllowPolicySkipsCaptureAndVault()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=allow\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.CaptureFrame = new KylinCaptureFrame
+            {
+                Width = 1, Height = 1, Stride = 4, Bgra = new byte[] { 3, 2, 1, 255 }
+            };
+            RecordingCaptureEngine capture = new RecordingCaptureEngine(new KylinX11Capture(screen));
+            FakeClipboard clipboard = new FakeClipboard { HasImage = true };
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now);
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                    run.WaitUntil(() => screen.RaiseCount >= 4, "the allow-policy daemon did not complete several ticks");
+            });
+            Expect(capture.CallCount == 0 && clipboard.CallCount == 0 && VaultFiles(store).Length == 0,
+                "screenshot_policy=allow did not produce zero clipboard probes, captures and vault entries");
+        }
+    }
+
+    private static void Kylin_DaemonVaultOffSkipsCaptureAndVault()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=audit\nshot_vault=off\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.CaptureFrame = new KylinCaptureFrame
+            {
+                Width = 1, Height = 1, Stride = 4, Bgra = new byte[] { 3, 2, 1, 255 }
+            };
+            RecordingCaptureEngine capture = new RecordingCaptureEngine(new KylinX11Capture(screen));
+            FakeClipboard clipboard = new FakeClipboard { HasImage = true };
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now);
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                    run.WaitUntil(() => screen.RaiseCount >= 4, "the vault-off daemon did not complete several ticks");
+            });
+            Expect(capture.CallCount == 0 && clipboard.CallCount == 0 && VaultFiles(store).Length == 0,
+                "shot_vault=off did not disable clipboard probing, capture and vault writes");
+        }
+    }
+
+    private static void Kylin_DaemonPolicyChangesGateCaptureEveryTick()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=audit\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.CaptureFrame = new KylinCaptureFrame
+            {
+                Width = 1, Height = 1, Stride = 4, Bgra = new byte[] { 3, 2, 1, 255 }
+            };
+            RecordingCaptureEngine capture = new RecordingCaptureEngine(new KylinX11Capture(screen));
+            FakeClipboard clipboard = new FakeClipboard { HasImage = true };
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now);
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() => VaultFiles(store).Length == 1,
+                        "the audit-policy fixture did not capture its first image");
+                    now = now.AddSeconds(31);
+                    store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=allow\n");
+                    int raised = screen.RaiseCount;
+                    run.WaitUntil(() => screen.RaiseCount >= raised + 4,
+                        "the daemon did not tick after the live allow-policy change");
+                }
+            });
+            Expect(capture.CallCount == 1 && VaultFiles(store).Length == 1,
+                "a policy changed to allow between redraws still permitted a throttled capture on a later tick");
+        }
+    }
+
+    private static void Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=audit\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.CaptureFrame = new KylinCaptureFrame
+            {
+                Width = 1, Height = 1, Stride = 4, Bgra = new byte[] { 3, 2, 1, 255 }
+            };
+            RecordingCaptureEngine capture = new RecordingCaptureEngine(new KylinX11Capture(screen));
+            FakeClipboard clipboard = new FakeClipboard { HasImage = true };
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            List<string> logs = new List<string>();
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { lock (logs) logs.Add(line); }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now, () => "");
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() =>
+                    {
+                        lock (logs) return logs.Exists(line => line.IndexOf("evidence-key-missing", StringComparison.Ordinal) >= 0)
+                            && screen.RaiseCount >= 3;
+                    }, "an empty baked hash did not emit evidence-key-missing through the daemon pipeline");
+                }
+            });
+            Expect(capture.CallCount == 0 && clipboard.CallCount == 0 && VaultFiles(store).Length == 0,
+                "an empty baked evidence hash did not disable the complete capture pipeline");
+        }
+    }
+
+    private static void Kylin_DaemonCapturePrecheckUsesPresenceEdgeAndThirtySeconds()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "screenshot_policy=audit\n");
+            DateTime now = new DateTime(2026, 12, 15, 9, 7, 0);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.CaptureFrame = new KylinCaptureFrame
+            {
+                Width = 1, Height = 1, Stride = 4, Bgra = new byte[] { 3, 2, 1, 255 }
+            };
+            RecordingCaptureEngine capture = new RecordingCaptureEngine(new KylinX11Capture(screen));
+            FakeClipboard clipboard = new FakeClipboard { HasImage = true };
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore(),
+                capture, vault, clipboard, () => now);
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() => capture.CallCount == 1, "the initial image presence did not capture");
+                    int probes = clipboard.CallCount;
+                    run.WaitUntil(() => clipboard.CallCount >= probes + 2, "the continuous-image throttle did not poll");
+                    Expect(capture.CallCount == 1, "a continuous image bypassed the 30-second capture pre-check");
+
+                    now = now.AddSeconds(29);
+                    probes = clipboard.CallCount;
+                    run.WaitUntil(() => clipboard.CallCount >= probes + 2, "the 29-second throttle case did not poll");
+                    Expect(capture.CallCount == 1, "a continuous image captured before 30 seconds elapsed");
+                    now = now.AddSeconds(1);
+                    run.WaitUntil(() => capture.CallCount == 2, "a continuous image did not capture at exactly 30 seconds");
+
+                    clipboard.HasImage = false;
+                    probes = clipboard.CallCount;
+                    run.WaitUntil(() => clipboard.CallCount >= probes + 2, "the image-disappearance edge was not observed");
+                    clipboard.HasImage = true;
+                    run.WaitUntil(() => capture.CallCount == 3,
+                        "a false-to-true image-presence edge did not bypass the time throttle");
+                }
+            });
+        }
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -4515,6 +4976,15 @@ internal static class KylinClientTests
             new TestEntry("Kylin_CaptureTriggerDifferentShaCapturesImmediately", Kylin_CaptureTriggerDifferentShaCapturesImmediately),
             new TestEntry("Kylin_CaptureTriggerQueueCapsAtFour", Kylin_CaptureTriggerQueueCapsAtFour),
             new TestEntry("Kylin_CaptureShaMatchesManagedSha256", Kylin_CaptureShaMatchesManagedSha256),
+            new TestEntry("Kylin_PngEncodeRoundTripsPixelsThroughDeflate", Kylin_PngEncodeRoundTripsPixelsThroughDeflate),
+            new TestEntry("Kylin_VaultWritesNgsEnvelopeAtDatePath", Kylin_VaultWritesNgsEnvelopeAtDatePath),
+            new TestEntry("Kylin_VaultPruneByDaysThenQuota", Kylin_VaultPruneByDaysThenQuota),
+            new TestEntry("Kylin_DaemonCapturePipelineWritesVaultEntry", Kylin_DaemonCapturePipelineWritesVaultEntry),
+            new TestEntry("Kylin_DaemonAllowPolicySkipsCaptureAndVault", Kylin_DaemonAllowPolicySkipsCaptureAndVault),
+            new TestEntry("Kylin_DaemonVaultOffSkipsCaptureAndVault", Kylin_DaemonVaultOffSkipsCaptureAndVault),
+            new TestEntry("Kylin_DaemonPolicyChangesGateCaptureEveryTick", Kylin_DaemonPolicyChangesGateCaptureEveryTick),
+            new TestEntry("Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd", Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd),
+            new TestEntry("Kylin_DaemonCapturePrecheckUsesPresenceEdgeAndThirtySeconds", Kylin_DaemonCapturePrecheckUsesPresenceEdgeAndThirtySeconds),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),

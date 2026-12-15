@@ -62,13 +62,24 @@ namespace NetGuard.Kylin
         private string _offlinePolicy;
         private KylinEvidencePolicy _evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
         private bool _identityRequiresBaseline;
+        private readonly ICaptureEngine _capture;
+        private readonly KylinEvidenceVault _vault;
+        private readonly IX11Clipboard _clipboard;
+        private readonly Func<string> _evidenceKeyHash;
+        private KylinCaptureTrigger _captureTrigger;
+        private string _captureTriggerPolicy;
+        private bool _hadImageTarget;
+        private DateTime _lastCaptureAt = DateTime.MinValue;
+        private DateTime _lastPruneAt = DateTime.MinValue;
 
         public KylinWatermarkDaemon(KylinPolicyStore store, IServerEndpointSource endpoint,
             IKylinWatchTransportFactory transports, ILoginSessionSource sessions, ILoginPageResolver pages,
             IX11ScreenFactory screens, Func<string> hostnameProvider, Func<DateTime> clock,
-            Action<string> log)
+            Action<string> log, ICaptureEngine capture = null, KylinEvidenceVault vault = null,
+            IX11Clipboard clipboard = null)
             : this(store, endpoint, transports, sessions, pages, screens, hostnameProvider, clock, log,
-                new KylinIdentityFileStore(store), new KylinPolicyGenerationStore(store))
+                new KylinIdentityFileStore(store), new KylinPolicyGenerationStore(store),
+                capture, vault, clipboard, null)
         {
         }
 
@@ -76,7 +87,9 @@ namespace NetGuard.Kylin
         internal KylinWatermarkDaemon(KylinPolicyStore store, IServerEndpointSource endpoint,
             IKylinWatchTransportFactory transports, ILoginSessionSource sessions, ILoginPageResolver pages,
             IX11ScreenFactory screens, Func<string> hostnameProvider, Func<DateTime> clock,
-            Action<string> log, IKylinIdentityStore identityStore, KylinPolicyGenerationStore generations)
+            Action<string> log, IKylinIdentityStore identityStore, KylinPolicyGenerationStore generations,
+            ICaptureEngine capture = null, KylinEvidenceVault vault = null,
+            IX11Clipboard clipboard = null, Func<string> evidenceKeyHash = null)
         {
             _store = store ?? throw new ArgumentNullException("store");
             _endpoint = endpoint ?? throw new ArgumentNullException("endpoint");
@@ -89,6 +102,10 @@ namespace NetGuard.Kylin
             _log = log ?? throw new ArgumentNullException("log");
             _identityStore = identityStore ?? throw new ArgumentNullException("identityStore");
             _generations = generations ?? throw new ArgumentNullException("generations");
+            _capture = capture;
+            _vault = vault;
+            _clipboard = clipboard;
+            _evidenceKeyHash = evidenceKeyHash ?? (() => KylinBakedConfig.UninstallKeyHash);
             _credentials = new KylinCredentialProvider(store);
             _recordingSessions = new RecordingSessionSource(sessions);
             _replaySessions = new ReplaySessionSource(_recordingSessions);
@@ -294,6 +311,7 @@ namespace NetGuard.Kylin
                 _nextRedrawAt = NowMs() + Math.Max(1, DefaultRedrawMs);
                 _forceRedraw = false;
             }
+            CaptureEvidenceLocked();
             UpdateWatchLocked();
         }
 
@@ -301,48 +319,16 @@ namespace NetGuard.Kylin
         {
             if (_screen == null || !_screen.IsConnected || _connection == null
                 || _activeSession == null || _activePage == null) return false;
-            string policy;
-            try { policy = _store.LoadPolicy(); }
-            catch { policy = KylinPolicyStore.SafeBaseline; }
+            string policy = ResolvePolicyLocked();
             bool resolvedIdentity = _activeIdentity != null && _activeIdentity.Resolved
                 && _activeIdentity.Provisioned;
-            if (!resolvedIdentity)
-            {
-                _identityRequiresBaseline = true;
-                _offlinePolicy = null;
-                policy = KylinPolicyStore.SafeBaseline;
-            }
-            else if (_identityRequiresBaseline)
-            {
-                policy = KylinPolicyStore.SafeBaseline;
-            }
-            else if (policy == KylinPolicyStore.SafeBaseline && _offlinePolicy != null)
-            {
-                // BeginWatch may replace an unowned durable cache before networking.
-                // Keep the already displayed cold-start policy through offline retries.
-                policy = _offlinePolicy;
-            }
-            if (resolvedIdentity && !_identityRequiresBaseline && policy != KylinPolicyStore.SafeBaseline)
-                _offlinePolicy = policy;
-            KylinEvidencePolicy evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
-            KylinVisualSpec spec = null;
-            if (policy != KylinPolicyStore.SafeBaseline)
-            {
-                IDictionary<string, string> kv;
-                if (KylinVisualSpec.TryParseKvLines(policy, out kv))
-                {
-                    evidencePolicy = KylinEvidencePolicy.FromKv(kv);
-                    if (!KylinVisualSpec.TryFromKv(kv, out spec)) spec = null;
-                }
-            }
-            if (spec == null)
-            {
-                spec = KylinVisualSpec.BaselineDefaults();
-                evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
-            }
-            _evidencePolicy = evidencePolicy;
-            if (!EvidenceCaptureEnabled(_evidencePolicy, KylinBakedConfig.UninstallKeyHash)
-                && string.IsNullOrEmpty(KylinBakedConfig.UninstallKeyHash))
+            KylinVisualSpec spec;
+            _evidencePolicy = ResolveEvidencePolicy(policy, out spec);
+            string evidenceKeyHash;
+            try { evidenceKeyHash = _evidenceKeyHash(); }
+            catch { evidenceKeyHash = null; }
+            if (!EvidenceCaptureEnabled(_evidencePolicy, evidenceKeyHash)
+                && string.IsNullOrEmpty(evidenceKeyHash))
                 LogDegraded("evidence-key-missing");
             string username = resolvedIdentity && !string.IsNullOrEmpty(_activeIdentity.Username)
                 ? _activeIdentity.Username : _activeSession.Username;
@@ -387,6 +373,116 @@ namespace NetGuard.Kylin
                 if (!EnsureScreenConnectedLocked()) return false;
             }
             return true;
+        }
+
+        private string ResolvePolicyLocked()
+        {
+            string policy;
+            try { policy = _store.LoadPolicy(); }
+            catch { policy = KylinPolicyStore.SafeBaseline; }
+            bool resolvedIdentity = _activeIdentity != null && _activeIdentity.Resolved
+                && _activeIdentity.Provisioned;
+            if (!resolvedIdentity)
+            {
+                _identityRequiresBaseline = true;
+                _offlinePolicy = null;
+                policy = KylinPolicyStore.SafeBaseline;
+            }
+            else if (_identityRequiresBaseline)
+            {
+                policy = KylinPolicyStore.SafeBaseline;
+            }
+            else if (policy == KylinPolicyStore.SafeBaseline && _offlinePolicy != null)
+            {
+                // BeginWatch may replace an unowned durable cache before networking.
+                // Keep the already displayed cold-start policy through offline retries.
+                policy = _offlinePolicy;
+            }
+            if (resolvedIdentity && !_identityRequiresBaseline && policy != KylinPolicyStore.SafeBaseline)
+                _offlinePolicy = policy;
+            return policy;
+        }
+
+        private static KylinEvidencePolicy ResolveEvidencePolicy(string policy, out KylinVisualSpec spec)
+        {
+            KylinEvidencePolicy evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
+            spec = null;
+            if (policy != KylinPolicyStore.SafeBaseline)
+            {
+                IDictionary<string, string> kv;
+                if (KylinVisualSpec.TryParseKvLines(policy, out kv))
+                {
+                    evidencePolicy = KylinEvidencePolicy.FromKv(kv);
+                    if (!KylinVisualSpec.TryFromKv(kv, out spec)) spec = null;
+                }
+            }
+            if (spec == null)
+            {
+                spec = KylinVisualSpec.BaselineDefaults();
+                evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
+            }
+            return evidencePolicy;
+        }
+
+        /// <summary>Runs only on the daemon-loop thread; KylinCaptureTrigger is not thread-safe.</summary>
+        private void CaptureEvidenceLocked()
+        {
+            if (_capture == null || _vault == null || _clipboard == null) return;
+            KylinVisualSpec ignored;
+            KylinEvidencePolicy policy = ResolveEvidencePolicy(ResolvePolicyLocked(), out ignored);
+            _evidencePolicy = policy;
+            string evidenceKeyHash;
+            try { evidenceKeyHash = _evidenceKeyHash(); }
+            catch { evidenceKeyHash = null; }
+            if (!policy.VaultOn || !EvidenceCaptureEnabled(policy, evidenceKeyHash))
+            {
+                _hadImageTarget = false;
+                if (string.IsNullOrEmpty(evidenceKeyHash)) LogDegraded("evidence-key-missing");
+                return;
+            }
+
+            if (_captureTrigger == null || _captureTriggerPolicy != policy.ScreenshotPolicy)
+            {
+                _captureTrigger = new KylinCaptureTrigger(policy.ScreenshotPolicy);
+                _captureTriggerPolicy = policy.ScreenshotPolicy;
+            }
+            DateTime now;
+            try { now = _clock(); }
+            catch { now = DateTime.Now; }
+            if ((now - _lastPruneAt).TotalMinutes >= 5)
+            {
+                try { _vault.Prune(policy); }
+                catch { }
+                _lastPruneAt = now;
+            }
+
+            bool hasImage;
+            try { hasImage = _clipboard.TryHasImageTarget(); }
+            catch { hasImage = false; }
+            if (!hasImage)
+            {
+                _hadImageTarget = false;
+                return;
+            }
+            bool presenceEdge = !_hadImageTarget;
+            _hadImageTarget = true;
+            if (!presenceEdge && (now - _lastCaptureAt).TotalSeconds < 30) return;
+
+            byte[] png;
+            try { png = _capture.CapturePng(); }
+            catch { png = null; }
+            if (png == null || png.Length == 0) return;
+            _lastCaptureAt = now;
+            string imageSha = KylinCaptureSha.Sha256Hex(png);
+            if (!_captureTrigger.ShouldCapture(true, imageSha, now)) return;
+            try { _vault.Store(png, KylinEvidenceKeys.VaultKey(), now); }
+            catch { return; }
+
+            string dequeued;
+            _captureTrigger.TryDequeue(out dequeued);
+            try { _vault.Prune(policy); }
+            catch { }
+            _lastPruneAt = now;
         }
 
         private bool EnsureScreenConnectedLocked()

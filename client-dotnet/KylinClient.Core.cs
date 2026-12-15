@@ -52,12 +52,17 @@ namespace NetGuard.Kylin
                     try
                     {
                         KylinPolicyStore store = KylinWatermarkDaemon.CreateDefaultStore();
+                        KylinX11ScreenFactory screens = new KylinX11ScreenFactory();
+                        KylinEvidenceVault vault = new KylinEvidenceVault(store,
+                            new NativePosixPermissions(), () => DateTime.Now, null);
                         KylinWatermarkDaemon daemon = new KylinWatermarkDaemon(store,
                             new KylinServerEndpointFileSource(store),
                             new KylinApmTransportFactory(new KylinWatchTimeStore(store)),
                             new LogindSessionSource(), new KylinLoginPageResolver(),
-                            new KylinX11ScreenFactory(), () => Environment.MachineName,
-                            () => DateTime.Now, error.WriteLine);
+                            screens, () => Environment.MachineName,
+                            () => DateTime.Now, error.WriteLine,
+                            new KylinX11Capture(() => screens.Current), vault,
+                            new KylinX11ClipboardForwarder(() => screens.Current));
                         return daemon.Run(cancellation.Token);
                     }
                     finally
