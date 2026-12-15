@@ -3037,6 +3037,14 @@ internal static class KylinClientTests
         Expect(!screen.IsConnected, "disposing the X11 fake left it connected");
     }
 
+    private static void Kylin_X11FactoryIsNullOffLinux()
+    {
+        if (!System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
+            System.Runtime.InteropServices.OSPlatform.Windows)) return;
+        Expect(new KylinX11ScreenFactory().Create() == null,
+            "the off-Linux X11 factory must return null; on Linux this assertion must be inverted during real-machine acceptance");
+    }
+
     private static void Kylin_KvLinesParseDuplicatesLastWins()
     {
         IDictionary<string, string> kv;
@@ -3336,6 +3344,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_DocsDoNotClaimWdaOrX11Complete", Kylin_DocsDoNotClaimWdaOrX11Complete),
             new TestEntry("Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace", Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace),
             new TestEntry("Kylin_X11FakeRecordsFramesAndConnectArgs", Kylin_X11FakeRecordsFramesAndConnectArgs),
+            new TestEntry("Kylin_X11FactoryIsNullOffLinux", Kylin_X11FactoryIsNullOffLinux),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),
