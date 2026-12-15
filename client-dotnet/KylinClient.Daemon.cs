@@ -354,6 +354,7 @@ namespace NetGuard.Kylin
                 _nextReconnectAt = NowMs() + NextReconnectBackoff();
                 return false;
             }
+            bool drawn = false;
             for (int i = 0; i < outputs.Count; i++)
             {
                 KylinX11Output output = outputs[i];
@@ -375,7 +376,9 @@ namespace NetGuard.Kylin
                 }
                 catch { }
                 if (!EnsureScreenConnectedLocked()) return false;
+                drawn = true;
             }
+            if (drawn) LogActiveLocked(policy, username);
             return true;
         }
 
@@ -765,6 +768,21 @@ namespace NetGuard.Kylin
             }
             if (string.IsNullOrEmpty(reason) && session != null) reason = session.FailureReason;
             return string.IsNullOrEmpty(reason) ? "x11-connect-failed" : reason;
+        }
+
+        private void LogActiveLocked(string policy, string username)
+        {
+            IDictionary<string, string> kv;
+            if (!KylinVisualSpec.TryParseKvLines(policy, out kv)) return;
+            string policyId;
+            string rev;
+            if (!kv.TryGetValue("effective_policy_id", out policyId) || string.IsNullOrEmpty(policyId)
+                || !kv.TryGetValue("effective_rev", out rev) || string.IsNullOrEmpty(rev)) return;
+            try
+            {
+                _log("NG-KYLIN daemon active user=" + username + " policy=" + policyId + " rev=" + rev);
+            }
+            catch { }
         }
 
         private void LogDegraded(string reason)

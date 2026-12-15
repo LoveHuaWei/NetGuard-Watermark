@@ -81,12 +81,61 @@ namespace NetGuard.Kylin
             get { lock (_gate) return _failureReason; }
         }
 
+        internal static string ProbeLibraries()
+        {
+            if (!OperatingSystem.IsLinux()) return "n/a-linux-only";
+            return ProbeLibraries(TryLoadLibrary, NativeLibrary.Free);
+        }
+
+        internal static string ProbeLibraries(Func<string, IntPtr> load, Action<IntPtr> free)
+        {
+            if (load == null) throw new ArgumentNullException("load");
+            if (free == null) throw new ArgumentNullException("free");
+            string[] libraries = new string[]
+            {
+                LibX11, LibXext, LibXrandr, LibXrender, LibXft, LibFontconfig
+            };
+            List<IntPtr> handles = new List<IntPtr>();
+            try
+            {
+                for (int i = 0; i < libraries.Length; i++)
+                {
+                    IntPtr handle = load(libraries[i]);
+                    if (handle == IntPtr.Zero) return "missing:" + libraries[i];
+                    handles.Add(handle);
+                }
+                return "loaded";
+            }
+            finally
+            {
+                for (int i = 0; i < handles.Count; i++)
+                {
+                    try { free(handles[i]); } catch { }
+                }
+            }
+        }
+
+        private static IntPtr TryLoadLibrary(string name)
+        {
+            try
+            {
+                IntPtr handle;
+                return NativeLibrary.TryLoad(name, out handle) ? handle : IntPtr.Zero;
+            }
+            catch (DllNotFoundException) { return IntPtr.Zero; }
+            catch (EntryPointNotFoundException) { return IntPtr.Zero; }
+            catch (BadImageFormatException) { return IntPtr.Zero; }
+        }
+
         public KylinX11Session Connect(string displayName, string xauthorityPath)
         {
             lock (_gate)
             {
                 if (_disposed) return FailConnect("disposed");
                 CloseNative();
+                string libraryStatus = ProbeLibraries();
+                if (libraryStatus.StartsWith("missing:", StringComparison.Ordinal))
+                    return FailConnect("x11-libs-missing");
                 try
                 {
                     if (!string.IsNullOrEmpty(xauthorityPath))
@@ -106,9 +155,9 @@ namespace NetGuard.Kylin
                         Environment.SetEnvironmentVariable("XAUTHORITY", xauthorityPath);
                     _display = XOpenDisplay(string.IsNullOrEmpty(displayName) ? null : displayName);
                 }
-                catch (DllNotFoundException) { return FailConnect("x11-unavailable"); }
-                catch (EntryPointNotFoundException) { return FailConnect("x11-unavailable"); }
-                catch (BadImageFormatException) { return FailConnect("x11-unavailable"); }
+                catch (DllNotFoundException) { return FailConnect("x11-libs-missing"); }
+                catch (EntryPointNotFoundException) { return FailConnect("x11-libs-missing"); }
+                catch (BadImageFormatException) { return FailConnect("x11-libs-missing"); }
                 catch (Exception) { return FailConnect("display-open-failed"); }
                 finally
                 {
@@ -149,6 +198,9 @@ namespace NetGuard.Kylin
                         Outputs = _outputs.ToArray()
                     };
                 }
+                catch (DllNotFoundException) { return FailConnect("x11-libs-missing"); }
+                catch (EntryPointNotFoundException) { return FailConnect("x11-libs-missing"); }
+                catch (BadImageFormatException) { return FailConnect("x11-libs-missing"); }
                 catch (Exception)
                 {
                     return FailConnect("x11-connect-failed");

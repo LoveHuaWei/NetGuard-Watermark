@@ -85,7 +85,7 @@ namespace NetGuard.Kylin
                     supported = capabilities.Supported,
                     degraded = capabilities.Degraded,
                     reason = capabilities.Reason,
-                    x11Libraries = OperatingSystem.IsLinux() ? "not_run" : "n/a-linux-only",
+                    x11Libraries = KylinX11Screen.ProbeLibraries(),
                     evidenceKey = string.IsNullOrWhiteSpace(KylinBakedConfig.UninstallKeyHash) ? "missing" : "baked",
                     credential = ProbeCredentialStatus(),
                     daemon = "available"

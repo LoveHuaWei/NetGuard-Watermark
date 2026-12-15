@@ -349,6 +349,7 @@ internal static class KylinClientTests
         internal KylinCaptureFrame CaptureFrame;
         internal string DisplayName;
         internal string XauthorityPath;
+        internal string ConnectFailureReason;
         internal int RaiseCount;
         internal int DisposeCount;
 
@@ -359,6 +360,17 @@ internal static class KylinClientTests
         {
             DisplayName = displayName;
             XauthorityPath = xauthorityPath;
+            if (!string.IsNullOrEmpty(ConnectFailureReason))
+            {
+                IsConnected = false;
+                FailureReason = ConnectFailureReason;
+                return new KylinX11Session
+                {
+                    Connected = false,
+                    FailureReason = ConnectFailureReason,
+                    Outputs = new KylinX11Output[0]
+                };
+            }
             IsConnected = true;
             FailureReason = "";
             return new KylinX11Session
@@ -4413,6 +4425,113 @@ internal static class KylinClientTests
         }
     }
 
+    private static void ExpectDaemonDegradedSentinel(string reason, KylinLoginSession session,
+        FakeLoginPageResolver pages, IX11Screen screen, bool provisioned, string evidenceKeyHash)
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            if (provisioned)
+            {
+                SaveWatchTestCredential(store);
+                store.SavePolicy(CanonicalPolicyText());
+            }
+            List<string> logs = new List<string>();
+            string expected = "NG-KYLIN daemon degraded " + reason;
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(RepeatedSessions(session, 40)), pages,
+                    new FakeX11ScreenFactory(screen), line => { lock (logs) logs.Add(line); },
+                    new MemoryIdentityStore(), null, null, null, null, () => evidenceKeyHash)))
+                {
+                    run.WaitUntil(() =>
+                    {
+                        lock (logs) return logs.Contains(expected);
+                    }, "the daemon did not emit the exact degraded sentinel for " + reason);
+                }
+            });
+            lock (logs)
+                Expect(logs.Contains(expected), "degraded log text differed for " + reason);
+        }
+    }
+
+    private static void Kylin_DaemonEmitsDegradedSentinels()
+    {
+        ExpectDaemonDegradedSentinel("endpoint-missing", LoginSession("7", 1000, 1001),
+            new FakeLoginPageResolver(), DaemonScreen(), true, "baked");
+        ExpectDaemonDegradedSentinel("multi-graphical-session",
+            new KylinLoginSession { HasActiveSession = false, NoActiveReason = "multi-graphical-session" },
+            new FakeLoginPageResolver(), DaemonScreen(), false, "baked");
+        ExpectDaemonDegradedSentinel("wayland-session",
+            new KylinLoginSession { HasActiveSession = false, NoActiveReason = "wayland-session" },
+            new FakeLoginPageResolver(), DaemonScreen(), false, "baked");
+        FakeLoginPageResolver unresolved = new FakeLoginPageResolver();
+        unresolved.Result.Resolved = false;
+        ExpectDaemonDegradedSentinel("xauth-unreadable", LoginSession("7", 1000, 1001),
+            unresolved, DaemonScreen(), false, "baked");
+        FakeX11Screen displayFailure = DaemonScreen();
+        displayFailure.ConnectFailureReason = "display-open-failed";
+        ExpectDaemonDegradedSentinel("display-open-failed", LoginSession("7", 1000, 1001),
+            new FakeLoginPageResolver(), displayFailure, false, "baked");
+
+        if (!OperatingSystem.IsLinux())
+        {
+            // With no xauth file to open, the real Windows DllNotFound path must not be
+            // mislabeled x11-unavailable. Linux uses the deterministic fake below.
+            FakeLoginPageResolver noXauthority = new FakeLoginPageResolver();
+            noXauthority.Result.XauthorityPath = "";
+            ExpectDaemonDegradedSentinel("x11-libs-missing", LoginSession("7", 1000, 1001),
+                noXauthority, new KylinX11Screen(), false, "baked");
+        }
+        else
+        {
+            FakeX11Screen libraryFailure = DaemonScreen();
+            libraryFailure.ConnectFailureReason = "x11-libs-missing";
+            ExpectDaemonDegradedSentinel("x11-libs-missing", LoginSession("7", 1000, 1001),
+                new FakeLoginPageResolver(), libraryFailure, false, "baked");
+        }
+
+        FakeX11Screen fontFailure = DaemonScreen();
+        fontFailure.ConnectFailureReason = "font-missing";
+        ExpectDaemonDegradedSentinel("font-missing", LoginSession("7", 1000, 1001),
+            new FakeLoginPageResolver(), fontFailure, false, "baked");
+        ExpectDaemonDegradedSentinel("evidence-key-missing", LoginSession("7", 1000, 1001),
+            new FakeLoginPageResolver(), DaemonScreen(), false, "");
+    }
+
+    private static void Kylin_DaemonEmitsActiveSentinelWithPolicyRev()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            List<string> logs = new List<string>();
+            const string expected = "NG-KYLIN daemon active user=alice policy=pol-default-01 rev=41";
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource("kylin.test:8888"), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                    new FakeX11ScreenFactory(screen), line => { lock (logs) logs.Add(line); },
+                    new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() =>
+                    {
+                        lock (logs) return logs.Contains(expected);
+                    }, "a successful policy draw did not emit its active policy/rev sentinel");
+                }
+            });
+            lock (logs)
+                Expect(logs.Contains(expected), "the active sentinel username, policy id or rev differed");
+        }
+    }
+
     private static void Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel()
     {
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -4505,6 +4624,59 @@ internal static class KylinClientTests
             Expect(screen.DisposeCount == 0,
                 "the fatal X11 I/O callback attempted an impossible managed reconnect/teardown");
         }
+    }
+
+    private static void Kylin_X11LibraryProbeReportsMissingAndClosesHandles()
+    {
+        MethodInfo parameterless = typeof(KylinX11Screen).GetMethod("ProbeLibraries",
+            BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        MethodInfo injected = typeof(KylinX11Screen).GetMethod("ProbeLibraries",
+            BindingFlags.Static | BindingFlags.NonPublic, null,
+            new Type[] { typeof(Func<string, IntPtr>), typeof(Action<IntPtr>) }, null);
+        Expect(parameterless != null && injected != null,
+            "the real six-library probe or its deterministic loader seam is missing");
+
+        if (!OperatingSystem.IsLinux())
+            Expect((string)parameterless.Invoke(null, null) == "n/a-linux-only",
+                "the X11 library probe did not remain Linux-only off Linux");
+
+        string[] expectedLibraries = new string[]
+        {
+            "libX11.so.6", "libXext.so.6", "libXrandr.so.2",
+            "libXrender.so.1", "libXft.so.2", "libfontconfig.so.1"
+        };
+        List<string> attempts = new List<string>();
+        List<IntPtr> freed = new List<IntPtr>();
+        Func<string, IntPtr> loadAll = delegate(string name)
+        {
+            attempts.Add(name);
+            return new IntPtr(attempts.Count);
+        };
+        Action<IntPtr> free = delegate(IntPtr handle) { freed.Add(handle); };
+        string status = (string)injected.Invoke(null, new object[] { loadAll, free });
+        Expect(status == "loaded", "six successfully loaded libraries did not report loaded: " + status);
+        Expect(attempts.Count == expectedLibraries.Length && freed.Count == expectedLibraries.Length,
+            "the successful probe did not load and close exactly six libraries");
+        for (int i = 0; i < expectedLibraries.Length; i++)
+        {
+            Expect(attempts[i] == expectedLibraries[i], "library probe order/name differed at index " + i);
+            Expect(freed[i] == new IntPtr(i + 1), "a successful library handle was not closed at index " + i);
+        }
+
+        attempts.Clear();
+        freed.Clear();
+        Func<string, IntPtr> missingXrandr = delegate(string name)
+        {
+            attempts.Add(name);
+            return name == "libXrandr.so.2" ? IntPtr.Zero : new IntPtr(attempts.Count);
+        };
+        status = (string)injected.Invoke(null, new object[] { missingXrandr, free });
+        Expect(status == "missing:libXrandr.so.2",
+            "a missing library did not produce its exact missing:<name> status: " + status);
+        Expect(attempts.Count == 3 && freed.Count == 2,
+            "a missing library did not stop the probe or leaked earlier handles");
+        Expect(freed[0] == new IntPtr(1) && freed[1] == new IntPtr(2),
+            "the failure path did not close both handles opened before the missing library");
     }
 
     private static void Kylin_CaptureTriggerAllowNeverFires()
@@ -5294,6 +5466,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_X11FailureReasonSurvivesDisconnectAndDispose", Kylin_X11FailureReasonSurvivesDisconnectAndDispose),
             new TestEntry("Kylin_X11NativeErrorAndCompositorWiring", Kylin_X11NativeErrorAndCompositorWiring),
             new TestEntry("Kylin_X11NativeFrameOutputTargeting", Kylin_X11NativeFrameOutputTargeting),
+            new TestEntry("Kylin_X11LibraryProbeReportsMissingAndClosesHandles", Kylin_X11LibraryProbeReportsMissingAndClosesHandles),
             new TestEntry("Kylin_CaptureTriggerAllowNeverFires", Kylin_CaptureTriggerAllowNeverFires),
             new TestEntry("Kylin_CaptureTriggerSameShaSuppressedWithinThirtySeconds", Kylin_CaptureTriggerSameShaSuppressedWithinThirtySeconds),
             new TestEntry("Kylin_CaptureTriggerDifferentShaCapturesImmediately", Kylin_CaptureTriggerDifferentShaCapturesImmediately),
@@ -5338,6 +5511,8 @@ internal static class KylinClientTests
             new TestEntry("Kylin_DaemonSessionSwitchRedrawsWithNewIdentity", Kylin_DaemonSessionSwitchRedrawsWithNewIdentity),
             new TestEntry("Kylin_DaemonFramesCarryOutputName", Kylin_DaemonFramesCarryOutputName),
             new TestEntry("Kylin_DaemonSessionGoneClosesScreen", Kylin_DaemonSessionGoneClosesScreen),
+            new TestEntry("Kylin_DaemonEmitsDegradedSentinels", Kylin_DaemonEmitsDegradedSentinels),
+            new TestEntry("Kylin_DaemonEmitsActiveSentinelWithPolicyRev", Kylin_DaemonEmitsActiveSentinelWithPolicyRev),
             new TestEntry("Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel", Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel),
             new TestEntry("Kylin_DaemonRaisesPeriodically", Kylin_DaemonRaisesPeriodically),
             new TestEntry("Kylin_DaemonIoErrorHandlerRecordsAndReturns", Kylin_DaemonIoErrorHandlerRecordsAndReturns),

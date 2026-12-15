@@ -192,3 +192,169 @@ journalctl -u netguard-watermark.service -b --since '-5 min' --no-pager
 - [ ] **状态：not_run（2403）。** 在银河麒麟 V10 SP1 2403 ARM64 上逐项完成 M1-00 至 M1-12，回填命令输出、日志和实拍证据位置。
 
 预期输出：两个版本各自全部通过，任何共享代码测试均不得代替另一版本实测；若某版本失败，记录具体项、根因和修复后的复验提交。只有两项均回填通过，才可宣称 M1 真机验收完成。
+
+## M2：证据、导出上传与能力真话（2303 / 2403）
+
+本章节所有结果均为 **not_run**。先在 M1 已通过的同版本验收机上执行，再分别闭环 2303 与 2403；Windows fake seam、共享密钥 golden 和静态检查只能作为前置回归，不能回填下列真机结果。所有策略变更均通过既有控制台/Watch 链路下发并记录 `effective_policy_id/effective_rev`，不得为验收修改服务端协议或控制台设备健康列。
+
+### M2-00 前置证据链与六库自检
+
+- [ ] **状态：not_run。** 确认当前构建、活动 X11 会话、带外凭据和 root 保管库；记录六库探测的真实结果。
+
+```bash
+export NG_BIN=/opt/netguard/client/NetGuardKylinClient
+export NG_VAULT=/var/lib/netguard/vault
+"$NG_BIN" --self-check
+systemctl status netguard-watermark.service --no-pager
+loginctl list-sessions --no-legend
+find "$NG_VAULT" -maxdepth 4 -type f -name '*.ngs' -printf '%p %s bytes\n' 2>/dev/null | sort
+```
+
+预期输出：自检仍为固定顺序的 11 字段 JSON，`wdaEffective=false`、`credential="provisioned"`、交付构建 `evidenceKey="baked"`；Linux 的 `x11Libraries` 在六库均可加载时为 `loaded`，任一缺失时逐项如实为 `missing:libX11.so.6`、`missing:libXext.so.6`、`missing:libXrandr.so.2`、`missing:libXrender.so.1`、`missing:libXft.so.2` 或 `missing:libfontconfig.so.1`。正常验收前置要求 `loaded`；缺失项必须记录并判对应能力失败，不得再写成 `not_run` 或虚构加载成功。
+
+### M2-01 剪贴板位图触发截图且画面含水印
+
+- [ ] **状态：not_run。** 下发 `screenshot_policy=audit`、`shot_vault=on`、`shot_auto_sync=off`，复制一张带唯一标记的测试图片，等待守护检测并生成一条证据。
+
+```bash
+grep -E '^(effective_policy_id|effective_rev)=' /var/lib/netguard/policy.cache
+journalctl -u netguard-watermark.service -b --since '-10 min' --no-pager
+find "$NG_VAULT" -type f -name '*.ngs' -printf '%T@ %p %s bytes\n' | sort -n
+```
+
+预期输出：只在剪贴板出现位图后产生新的 `vault/yyyy/MM/dd/NG_*.ngs`，文件为 root-only，非 `allow` 的 block/audit/watermark 均不伪装 WDA 拦截。按 M2-02 导出该文件后，PNG 中同时可见测试图片唯一标记和当前平铺水印；这是 X11 root 捕获包含 override-redirect 水印的证据，不表示“禁止截屏”。无定时截图，未复制位图时不得凭等待凭空新增证据。
+
+### M2-02 默认导出落调用者用户目录
+
+- [ ] **状态：not_run。** 以 root 执行读取保管库的显式导出操作，但把 HOME 指到实际调用用户；不得放宽 `/var/lib/netguard` 或 `.ngs` 的 ACL。
+
+```bash
+export NG_USER=<实际调用用户>
+export NG_HOME=$(getent passwd "$NG_USER" | cut -d: -f6)
+export NG_EXPORT="$NG_HOME/Desktop/NetGuard取证_$(date +%Y%m%d)"
+test -n "$NG_HOME" && test -d "$NG_HOME"
+HOME="$NG_HOME" "$NG_BIN" --export-evidence
+find "$NG_EXPORT" -maxdepth 4 -type f -path '*/????/??/??/*.png' -printf '%p %s bytes\n' | sort
+# 仅将本次明文导出物交给调用用户；不 chown/chmod 保管库：
+chown -R "$NG_USER":"$NG_USER" "$NG_EXPORT"
+```
+
+预期输出：命令返回 0，明文 PNG 位于 `<调用用户HOME>/Desktop/NetGuard取证_yyyyMMdd/yyyy/MM/dd/`，保持日期结构并可由该用户打开；输出不是 `/root/Desktop`、systemprofile 或安装目录。空保管库返回 21、全部解密失败返回 22 的边界另行记录。导出是显式操作，验收后按现场明文处置要求清理测试导出物。
+
+### M2-03 现有 Windows 工具可解密同一麒麟证据
+
+- [ ] **状态：not_run。** 将 M2-01 的原始 `.ngs` 通过受控通道复制到 Windows 验收目录，使用现有 `WatermarkGuard.exe`，不为麒麟另写解密器。
+
+```cmd
+rem 在既有 Windows 工具目录执行；两个目录均为本次验收副本：
+WatermarkGuard.exe /exportshots "C:\NetGuard-M2\kylin-input" "C:\NetGuard-M2\windows-output"
+certutil -hashfile "C:\NetGuard-M2\windows-output\<yyyy\MM\dd\same-name.png>" SHA256
+```
+
+预期输出：现有工具成功解出 PNG，年月日结构和文件名与麒麟 M2-02 导出一致；Windows 输出与麒麟 `sha256sum` 的同相对路径 PNG 哈希相同，图像内容与水印也相同。不得只验证 NGSV1 magic 或文件非空；若同一构建密钥不一致、GZip/AES/PNG 任一环节不兼容，本项失败。
+
+### M2-04 shot_auto_sync 上传且服务端可解
+
+- [ ] **状态：not_run。** 确认测试设备已通过 Watch 注册，下发 `shot_auto_sync=on`，复制另一张唯一标记图片；记录首拍 300..3600 秒抖动和后续调度所要求的真实等待时间。
+
+```bash
+date --iso-8601=seconds
+journalctl -u netguard-watermark.service -b --since '-90 min' --no-pager | grep 'NG-KYLIN forensic sync'
+find "$NG_VAULT" -type f \( -name '*.ngs' -o -name '*.sent' \) -printf '%T@ %p\n' | sort -n
+# 服务端既有日志中核对同一 device/shotId 的 EVIDENCE 自动截图同步记录。
+```
+
+预期输出：客户端向既有 `/api/forensic/sync` 上传原始 NGSV1 密文，服务端返回成功后，对应 `.ngs.sent` 内容为 UTC ISO 时间；服务端既有证据目录出现该 device/shotId 的可打开 PNG，唯一标记和水印清晰，SHA/路径元数据对应上传密文。失败响应不得生成 `.sent`，后续成功重试才可生成。不得新增服务端字段、修改解密材料或以本机导出代替服务端解密验收。
+
+### M2-05 screenshot_policy=allow 零新增证据
+
+- [ ] **状态：not_run。** 在专用测试时段记录保管库清单，下发 `screenshot_policy=allow`，连续复制多张不同测试图片并等待多个守护周期。
+
+```bash
+before=$(mktemp); after=$(mktemp)
+find "$NG_VAULT" -type f -name '*.ngs' | sort >"$before"
+# 复制多张不同图片并等待至少 60 秒后：
+find "$NG_VAULT" -type f -name '*.ngs' | sort >"$after"
+diff -u "$before" "$after"
+journalctl -u netguard-watermark.service -b --since '-10 min' --no-pager
+rm -f "$before" "$after"
+```
+
+预期输出：前后 `.ngs` 清单逐字一致，新增文件数、捕获数和上传数均为零；不得把 `block` 的“照常取证”误套到 `allow`。测试结束恢复本轮所需策略，并再次核对 active 哨兵的 policy/rev。
+
+### M2-06 SafeBaseline 强制策略与身份围栏
+
+- [ ] **状态：not_run。** 先下发一个可识别的非基线策略（含 `screenshot_policy=allow`、`shot_vault=off`），再通过既有控制台吊销测试身份或制造已定义的身份未定状态；不得直接删凭据或伪造通过。
+
+```bash
+journalctl -u netguard-watermark.service -b --since '-15 min' --no-pager
+grep -E '^(effective_policy_id|effective_rev)=' /var/lib/netguard/policy.cache 2>/dev/null || true
+find "$NG_VAULT" -type f -name '*.ngs' -printf '%T@ %p\n' | sort -n
+```
+
+预期输出：身份未定/吊销期间显示内置基线水印而非先前的非基线模板；SafeBaseline 取证策略强制为 `screenshot_policy=block`、`shot_vault=on`、512 MB、90 天，所以前一下发的 allow/off 不得禁用基线取证。复制新位图所得 PNG 应含基线水印；身份恢复并收到新的有效策略后才退出强制基线。保留默认值可由回归测试佐证，但真机仍须记录上述强制行为，且不得在共享证据库为验证保留期而删除历史证据。
+
+### M2-07 剪贴板监控无拦截声明
+
+- [ ] **状态：not_run。** 在同一活动会话分别从文本编辑器、图片查看器复制内容，并粘贴到另一个普通应用；同时观察守护日志和 M2-01 证据。
+
+预期输出：复制/粘贴内容、顺序和目标应用行为与未运行守护时一致，用户可正常粘贴；守护只读取 TARGETS 来判断是否存在 `image/*`，不成为 CLIPBOARD owner，不清空、替换、阻断或拦截剪贴板。M2 仅声明“位图监控触发取证”，不得写成剪贴板管控或防复制；阶段 3 拦截能力不在本次验收范围。
+
+### M2-08 能力真话两通道与日志哨兵
+
+- [ ] **状态：not_run。** 在可控验收环境逐项注入降级条件，核对 `--self-check` JSON 与 journal；无法安全注入的项保留 not_run，不得用 fake 结果回填。
+
+```bash
+"$NG_BIN" --self-check
+journalctl -u netguard-watermark.service -b --no-pager | grep -E 'NG-KYLIN daemon (active|degraded)'
+grep -E '^(effective_policy_id|effective_rev)=' /var/lib/netguard/policy.cache
+```
+
+预期输出：正常绘制后逐字出现 `NG-KYLIN daemon active user=<username> policy=<effective_policy_id> rev=<effective_rev>`，用户名和 policy/rev 与当前会话、缓存 KV 一致。各故障使用以下精确行首和原因，不合并、不改名：
+
+```text
+NG-KYLIN daemon degraded endpoint-missing
+NG-KYLIN daemon degraded multi-graphical-session
+NG-KYLIN daemon degraded wayland-session
+NG-KYLIN daemon degraded xauth-unreadable
+NG-KYLIN daemon degraded display-open-failed
+NG-KYLIN daemon degraded x11-libs-missing
+NG-KYLIN daemon degraded font-missing
+NG-KYLIN daemon degraded evidence-key-missing
+```
+
+endpoint 缺失用备份/恢复 `server.conf` 的受控步骤验证；多图形会话、Wayland、xauth/display 故障用专用测试会话验证；缺库和字体链全败用隔离验收构建/环境验证，不删除宿主机系统库或字体；缺钥哨兵只使用专用缺钥验收构建，交付构建仍须 `evidenceKey="baked"`。自检任何场景均 `wdaEffective=false`，block 不宣称防截屏生效。能力通道仅为“自检 JSON + 守护日志”两通道；Watch 载荷无 degraded 字段，控制台设备健康列不新增字段、看不到能力列。手册限制声明归 T17，本项不得提前宣称手册或第三通道已完成。
+
+### M2-09 Prune 不清理 .sent 的现状核验
+
+- [ ] **状态：not_run。** 仅对本轮已上传的测试证据执行保留期夹具，记录 T13 复审指出的现状；不得在含历史证据的共享保管库操作。
+
+```bash
+target=<本轮已上传且有.sent的测试NGS绝对路径>
+test -f "$target" && test -f "$target.sent"
+touch -d '91 days ago' "$target"
+# 在 shot_vault_days=90、vault=on、非 allow 下触发下一次取证/Prune 后：
+test ! -e "$target" && test -f "$target.sent"
+find "$(dirname "$target")" -maxdepth 1 -type f -printf '%f\n' | sort
+```
+
+预期输出：当前实现 Prune 只枚举 `*.ngs`，超期 `.ngs` 被删除后相邻 `.sent` 仍保留，日期目录也可能因此非空；`.sent` 不参与配额字节统计，也不会被 Prune 清理。这是需要如实记录的现状/后续清理边界，不得写成“上传标记随证据自动清理”或“孤儿标记已修复”。
+
+### M2-10 _gate 内同步上传的真机性能观察
+
+- [ ] **状态：not_run。** 在低性能 ARM64 验收机上分别测量正常网络、服务端拒绝和网络黑洞；记录时间戳、CPU、水印置顶及会话切换响应。
+
+```bash
+date --iso-8601=seconds
+journalctl -u netguard-watermark.service -b --since '-30 min' --no-pager
+systemctl show netguard-watermark.service -p MainPID -p CPUUsageNSec
+```
+
+预期输出：如实记录 `SyncForensicEvidenceLocked` 在守护 `_gate` 内调用同步 `SyncTick` 所造成的等待；单个 HTTP 请求当前 Timeout/ReadWriteTimeout 均为 30000 ms，网络黑洞时可能阻塞同 gate 的守护与看护工作。记录实际阻塞秒数、水印 raise/切换延迟、重连和恢复情况，并附性能结论；不得把单元 fake 的即时返回写成“真机无阻塞”，也不得在未测量时宣称满足性能预算。
+
+### M2-11 2303 与 2403 分别闭环
+
+- [ ] **状态：not_run（2303）。** 在银河麒麟 V10 SP1 2303 ARM64 上逐项完成 M2-00 至 M2-10，回填命令输出、服务端证据位置、Windows 解密哈希和性能记录。
+- [ ] **状态：not_run（2403）。** 在银河麒麟 V10 SP1 2403 ARM64 上逐项完成 M2-00 至 M2-10，回填命令输出、服务端证据位置、Windows 解密哈希和性能记录。
+
+预期输出：两个版本分别通过各自适用项；故障注入或性能观察无法执行的项目继续标 not_run 并说明阻塞，不以另一版本或 Windows 回归替代。任何截图无水印、Windows/服务端不能解密、allow 新增证据、SafeBaseline 未强制或哨兵文本不符均判失败并修复后复验。只有两项均完成回填，才可宣称 M2 真机验收完成。
