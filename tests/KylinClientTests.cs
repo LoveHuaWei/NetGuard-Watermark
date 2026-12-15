@@ -5377,9 +5377,10 @@ internal static class KylinClientTests
             store.SavePolicy(CanonicalPolicyText() + "shot_auto_sync=on\n");
             KylinLoginSession alice = LoginSession("7", 1000, 1001);
             FakeX11Screen screen = DaemonScreen();
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 100));
             KylinWatermarkDaemon daemon = DaemonForTest(store,
                 new FakeServerEndpointSource("kylin.test:8888"), new ScriptedWatchTransportFactory(),
-                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                sessions, new FakeLoginPageResolver(),
                 new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore());
             FieldInfo uploaderField = typeof(KylinWatermarkDaemon).GetField("_forensicUploader",
                 BindingFlags.Instance | BindingFlags.NonPublic);
@@ -5404,9 +5405,17 @@ internal static class KylinClientTests
                     Expect((string)deviceField.GetValue(daemon) == "PC-001"
                         && (string)urlField.GetValue(daemon) == "http://kylin.test:8888",
                         "the daemon uploader is not bound to credential.DeviceId and the configured endpoint");
-                    store.SavePolicy(CanonicalPolicyText() + "shot_auto_sync=off\n");
-                    run.WaitUntil(() => uploaderField.GetValue(daemon) == null,
-                        "turning shot_auto_sync off did not disable the live daemon uploader");
+                    using (LoginReadBarrier barrier = sessions.BlockNextRead())
+                    {
+                        Expect(barrier.Entered.Wait(5000),
+                            "the daemon did not reach the gated login read after auto-sync was enabled");
+                        // The previous tick is complete and the next tick is blocked before
+                        // ResolvePolicyLocked. The policy replacement happens-before Release.Set().
+                        store.SavePolicy(CanonicalPolicyText() + "shot_auto_sync=off\n");
+                        barrier.Release.Set();
+                        run.WaitUntil(() => uploaderField.GetValue(daemon) == null,
+                            "turning shot_auto_sync off did not disable the live daemon uploader");
+                    }
                 }
             });
         }
