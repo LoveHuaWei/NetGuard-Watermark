@@ -26,9 +26,12 @@ namespace NetGuard.Kylin
         KylinX11Session Connect(string displayName, string xauthorityPath);
         void Present(KylinVisualFrame frame);   // 每输出一个 override-redirect 窗口；先清后画
         void Raise();                           // 置顶 tick（守护周期调用）
+        // rect 使用 root 窗口坐标；planner 的输出局部 rect 必须先由调用方加 output.X/Y。
         int SampleLuminance(KylinRect rect);    // 0..255；未连接时抛 InvalidOperationException
         KylinCaptureFrame CaptureFullScreen();  // root 窗口 BGRA 全屏帧（含水印 override-redirect 窗口）；未连接时抛
         bool IsConnected { get; }
+        // 最近一次失败原因；成功 Connect/Present 清空，断连与 Dispose 后保留到调用方读取。
+        string FailureReason { get; }
     }
     public interface IX11ScreenFactory { IX11Screen Create(); }
 }

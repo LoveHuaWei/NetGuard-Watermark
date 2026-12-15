@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -156,6 +158,36 @@ internal static class KylinClientTests
         if (!condition) throw new Exception(message);
     }
 
+    private static void ExpectNativeLayout<T>(int expectedSize, params string[] expectedOffsets) where T : struct
+    {
+        for (int i = 0; i < expectedOffsets.Length; i++)
+        {
+            string[] parts = expectedOffsets[i].Split(':');
+            int actual = Marshal.OffsetOf<T>(parts[0]).ToInt32();
+            int expected = int.Parse(parts[1], CultureInfo.InvariantCulture);
+            Expect(actual == expected, typeof(T).Name + "." + parts[0]
+                + " offset was " + actual + " instead of LP64 offset " + expected);
+        }
+        Expect(Marshal.SizeOf<T>() == expectedSize,
+            typeof(T).Name + " size was " + Marshal.SizeOf<T>() + " instead of LP64 size " + expectedSize);
+    }
+
+    private static void ExpectNativeFieldType<T>(string fieldName, Type expectedType) where T : struct
+    {
+        FieldInfo field = typeof(T).GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Expect(field != null && field.FieldType == expectedType,
+            typeof(T).Name + "." + fieldName + " must be " + expectedType.Name);
+    }
+
+    private static void ExpectNativeImport(Type declaringType, string methodName, string library)
+    {
+        MethodInfo method = declaringType.GetMethod(methodName, BindingFlags.Static | BindingFlags.NonPublic);
+        Expect(method != null, declaringType.Name + " is missing native import " + methodName);
+        DllImportAttribute import = method.GetCustomAttribute<DllImportAttribute>();
+        Expect(import != null && import.Value == library,
+            methodName + " must import " + library);
+    }
+
     private static T ExpectThrows<T>(Action body, string message) where T : Exception
     {
         try { body(); }
@@ -251,12 +283,14 @@ internal static class KylinClientTests
         internal int RaiseCount;
 
         public bool IsConnected { get; private set; }
+        public string FailureReason { get; private set; } = "";
 
         public KylinX11Session Connect(string displayName, string xauthorityPath)
         {
             DisplayName = displayName;
             XauthorityPath = xauthorityPath;
             IsConnected = true;
+            FailureReason = "";
             return new KylinX11Session
             {
                 Connected = true,
@@ -3045,6 +3079,97 @@ internal static class KylinClientTests
             "the off-Linux X11 factory must return null; on Linux this assertion must be inverted during real-machine acceptance");
     }
 
+    private static void Kylin_X11NativeStructLayoutsMatchLP64()
+    {
+        Expect(IntPtr.Size == 8, "the LP64 native layout pins require the win-x64 test runtime");
+        ExpectNativeLayout<KylinX11Screen.XrrOutputInfo>(96,
+            "Timestamp:0", "Crtc:8", "Name:16", "NameLen:24", "MmWidth:32", "MmHeight:40",
+            "Connection:48", "SubpixelOrder:50", "Ncrtc:52", "Crtcs:56", "Nclone:64",
+            "Clones:72", "Nmode:80", "Npreferred:84", "Modes:88");
+        ExpectNativeFieldType<KylinX11Screen.XrrOutputInfo>("Connection", typeof(ushort));
+        ExpectNativeFieldType<KylinX11Screen.XrrOutputInfo>("SubpixelOrder", typeof(ushort));
+        ExpectNativeFieldType<KylinX11Screen.XrrOutputInfo>("NameLen", typeof(int));
+
+        ExpectNativeLayout<KylinX11Screen.XrrCrtcInfo>(64,
+            "Timestamp:0", "X:8", "Y:12", "Width:16", "Height:20", "Mode:24",
+            "Rotation:32", "OutputCount:36", "Outputs:40", "Rotations:48", "Possible:56");
+        ExpectNativeFieldType<KylinX11Screen.XrrCrtcInfo>("Rotation", typeof(ushort));
+        ExpectNativeFieldType<KylinX11Screen.XrrCrtcInfo>("Rotations", typeof(ushort));
+
+        ExpectNativeLayout<KylinX11Screen.XrrScreenResources>(80,
+            "Timestamp:0", "ConfigTimestamp:8", "CrtcCount:16", "Crtcs:24", "OutputCount:32",
+            "Outputs:40", "ModeCount:48", "Modes:56", "MinWidth:64", "MinHeight:68",
+            "MaxWidth:72", "MaxHeight:76");
+        ExpectNativeLayout<KylinX11Screen.XSetWindowAttributes>(112,
+            "BackgroundPixmap:0", "BackgroundPixel:8", "BorderPixmap:16", "BorderPixel:24",
+            "BitGravity:32", "WinGravity:36", "BackingStore:40", "BackingPlanes:48",
+            "BackingPixel:56", "SaveUnder:64", "EventMask:72", "DoNotPropagateMask:80",
+            "OverrideRedirect:88", "Colormap:96", "Cursor:104");
+        ExpectNativeLayout<KylinX11Screen.XVisualInfo>(64,
+            "Visual:0", "VisualId:8", "Screen:16", "Depth:20", "Class:24", "RedMask:32",
+            "GreenMask:40", "BlueMask:48", "ColormapSize:56", "BitsPerRgb:60");
+        ExpectNativeLayout<KylinX11Screen.XImage>(136,
+            "Width:0", "Height:4", "XOffset:8", "Format:12", "Data:16", "ByteOrder:24",
+            "BitmapUnit:28", "BitmapBitOrder:32", "BitmapPad:36", "Depth:40", "BytesPerLine:44",
+            "BitsPerPixel:48", "RedMask:56", "GreenMask:64", "BlueMask:72", "Obdata:80",
+            "CreateImage:88", "DestroyImage:96", "GetPixel:104", "PutPixel:112",
+            "SubImage:120", "AddPixel:128");
+        ExpectNativeLayout<KylinX11Screen.XErrorEvent>(40,
+            "Type:0", "Display:8", "ResourceId:16", "Serial:24", "ErrorCode:32",
+            "RequestCode:33", "MinorCode:34");
+        ExpectNativeLayout<KylinX11Screen.XRenderColor>(8, "Red:0", "Green:2", "Blue:4", "Alpha:6");
+        ExpectNativeLayout<KylinX11Screen.XftColor>(16, "Pixel:0", "Color:8");
+        ExpectNativeLayout<KylinX11Screen.XTransform>(36,
+            "M00:0", "M01:4", "M02:8", "M10:12", "M11:16", "M12:20",
+            "M20:24", "M21:28", "M22:32");
+        ExpectNativeLayout<KylinX11Screen.XGlyphInfo>(12,
+            "Width:0", "Height:2", "X:4", "Y:6", "XOff:8", "YOff:10");
+        ExpectNativeLayout<KylinX11Screen.XRectangle>(8, "X:0", "Y:2", "Width:4", "Height:6");
+    }
+
+    private static void Kylin_X11FailureReasonSurvivesDisconnectAndDispose()
+    {
+        KylinX11Screen screen = new KylinX11Screen();
+        Expect(screen.FailureReason == "", "a new X11 screen did not start with an empty failure reason");
+        string missingXauthority = Path.Combine(Path.GetTempPath(), "NetGuardKylinTests",
+            Guid.NewGuid().ToString("N"), "missing-Xauthority");
+        KylinX11Session session = screen.Connect(":0", missingXauthority);
+        Expect(!session.Connected && session.FailureReason == "xauth-unreadable",
+            "the missing Xauthority fixture did not produce the expected connection failure");
+        Expect(screen.FailureReason == "xauth-unreadable",
+            "the connection failure was not readable from the screen");
+        screen.Present(null);
+        Expect(screen.FailureReason == "xauth-unreadable",
+            "an unconnected Present cleared the last failure before the daemon could read it");
+        screen.Dispose();
+        Expect(screen.FailureReason == "xauth-unreadable",
+            "Dispose erased the last X11 failure reason");
+    }
+
+    private static void Kylin_X11NativeErrorAndCompositorWiring()
+    {
+        Type type = typeof(KylinX11Screen);
+        ExpectNativeImport(type, "XSetErrorHandler", "libX11.so.6");
+        ExpectNativeImport(type, "XGetSelectionOwner", "libX11.so.6");
+        ExpectNativeImport(type, "XInternAtom", "libX11.so.6");
+        ExpectNativeImport(type, "XDestroyImage", "libX11.so.6");
+        FieldInfo dispatcher = type.GetField("ErrorDispatcher", BindingFlags.Static | BindingFlags.NonPublic);
+        Expect(dispatcher != null && dispatcher.IsInitOnly && typeof(Delegate).IsAssignableFrom(dispatcher.FieldType),
+            "the Xlib error delegate must be pinned in a static readonly field");
+        Expect(dispatcher.GetValue(null) != null, "the pinned Xlib error delegate was not initialized");
+
+        KylinX11Screen screen = new KylinX11Screen();
+        object error = new KylinX11Screen.XErrorEvent { ErrorCode = 9, Serial = 456 };
+        MethodInfo record = type.GetMethod("RecordXError", BindingFlags.Instance | BindingFlags.NonPublic);
+        Expect(record != null, "the per-display Xlib error recorder is missing");
+        record.Invoke(screen, new object[] { error });
+        Expect(screen.FailureReason == "x11-error-9-serial-456",
+            "the Xlib error code and serial were not surfaced through FailureReason: " + screen.FailureReason);
+        screen.Dispose();
+        Expect(screen.FailureReason == "x11-error-9-serial-456",
+            "closing an errored display erased its protocol failure");
+    }
+
     private static void Kylin_KvLinesParseDuplicatesLastWins()
     {
         IDictionary<string, string> kv;
@@ -3345,6 +3470,9 @@ internal static class KylinClientTests
             new TestEntry("Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace", Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace),
             new TestEntry("Kylin_X11FakeRecordsFramesAndConnectArgs", Kylin_X11FakeRecordsFramesAndConnectArgs),
             new TestEntry("Kylin_X11FactoryIsNullOffLinux", Kylin_X11FactoryIsNullOffLinux),
+            new TestEntry("Kylin_X11NativeStructLayoutsMatchLP64", Kylin_X11NativeStructLayoutsMatchLP64),
+            new TestEntry("Kylin_X11FailureReasonSurvivesDisconnectAndDispose", Kylin_X11FailureReasonSurvivesDisconnectAndDispose),
+            new TestEntry("Kylin_X11NativeErrorAndCompositorWiring", Kylin_X11NativeErrorAndCompositorWiring),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),

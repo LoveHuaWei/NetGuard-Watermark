@@ -39,6 +39,12 @@ namespace NetGuard.Kylin
         private const long CwOverrideRedirect = 1L << 9;
         private const long CwColormap = 1L << 13;
 
+        private static readonly object ErrorGate = new object();
+        private static readonly Dictionary<IntPtr, KylinX11Screen> ErrorScreens =
+            new Dictionary<IntPtr, KylinX11Screen>();
+        private static readonly XErrorHandler ErrorDispatcher = DispatchXError;
+        private static bool _errorHandlerInstalled;
+
         private readonly object _gate = new object();
         private readonly List<WindowState> _windows = new List<WindowState>();
         private List<KylinX11Output> _outputs = new List<KylinX11Output>();
@@ -50,11 +56,18 @@ namespace NetGuard.Kylin
         private int _screenHeight;
         private bool _connected;
         private bool _disposed;
+        private bool _protocolError;
+        private string _windowFailureReason;
         private string _failureReason = "";
 
         public bool IsConnected
         {
             get { lock (_gate) return _connected && _display != IntPtr.Zero; }
+        }
+
+        public string FailureReason
+        {
+            get { lock (_gate) return _failureReason; }
         }
 
         public KylinX11Session Connect(string displayName, string xauthorityPath)
@@ -63,7 +76,6 @@ namespace NetGuard.Kylin
             {
                 if (_disposed) return FailConnect("disposed");
                 CloseNative();
-                _failureReason = "";
                 try
                 {
                     if (!string.IsNullOrEmpty(xauthorityPath))
@@ -95,6 +107,7 @@ namespace NetGuard.Kylin
                 if (_display == IntPtr.Zero) return FailConnect("display-open-failed");
                 try
                 {
+                    InstallErrorHandler();
                     _screen = XDefaultScreenOfDisplay(_display);
                     _screenNumber = XDefaultScreen(_display);
                     _root = XRootWindowOfScreen(_screen);
@@ -112,8 +125,11 @@ namespace NetGuard.Kylin
                     List<KylinX11Output> outputs = ReadOutputs();
                     if (outputs == null) return FailConnect("outputs-unavailable");
                     if (outputs.Count == 0) return FailConnect("outputs-missing");
+                    XSync(_display, 0);
+                    if (_protocolError) return FailConnect(_failureReason);
                     _outputs = outputs;
                     _connected = true;
+                    _protocolError = false;
                     _failureReason = "";
                     return new KylinX11Session
                     {
@@ -134,6 +150,11 @@ namespace NetGuard.Kylin
             lock (_gate)
             {
                 if (!IsConnected) return;
+                if (_protocolError)
+                {
+                    FailPresent(_failureReason);
+                    return;
+                }
                 Dictionary<string, IntPtr> fonts = new Dictionary<string, IntPtr>(StringComparer.Ordinal);
                 string failure = null;
                 try
@@ -141,7 +162,7 @@ namespace NetGuard.Kylin
                     List<KylinX11Output> outputs = ReadOutputs();
                     if (outputs == null) failure = "outputs-unavailable";
                     else if (!PrepareFonts(frame, fonts)) failure = FontMissing;
-                    else if (!EnsureWindows(outputs)) failure = "window-create-failed";
+                    else if (!EnsureWindows(outputs)) failure = _windowFailureReason ?? "window-create-failed";
                     else
                     {
                         for (int i = 0; i < _windows.Count; i++)
@@ -154,9 +175,13 @@ namespace NetGuard.Kylin
                         }
                         if (failure == null)
                         {
-                            _outputs = outputs;
-                            _failureReason = "";
                             XSync(_display, 0);
+                            if (_protocolError) failure = _failureReason;
+                            else
+                            {
+                                _outputs = outputs;
+                                _failureReason = "";
+                            }
                         }
                     }
                 }
@@ -185,11 +210,16 @@ namespace NetGuard.Kylin
                 {
                     for (int i = 0; i < _windows.Count; i++) XRaiseWindow(_display, _windows[i].Window);
                     XFlush(_display);
+                    XSync(_display, 0);
+                    if (_protocolError) FailPresent(_failureReason);
                 }
                 catch (Exception) { FailPresent("raise-failed"); }
             }
         }
 
+        // Coordinate contract: rect is in root-window coordinates. KylinTilePlanner emits
+        // output-local rectangles, so the daemon must add output.X/output.Y before calling.
+        // A translated rectangle that still crosses the root edge is clipped, never shifted.
         public int SampleLuminance(KylinRect rect)
         {
             lock (_gate)
@@ -259,6 +289,43 @@ namespace NetGuard.Kylin
             CloseNative();
         }
 
+        private void InstallErrorHandler()
+        {
+            lock (ErrorGate)
+            {
+                ErrorScreens[_display] = this;
+                if (!_errorHandlerInstalled)
+                {
+                    XSetErrorHandler(ErrorDispatcher);
+                    _errorHandlerInstalled = true;
+                }
+            }
+        }
+
+        private static int DispatchXError(IntPtr display, ref XErrorEvent error)
+        {
+            try
+            {
+                KylinX11Screen screen;
+                lock (ErrorGate) ErrorScreens.TryGetValue(display, out screen);
+                if (screen != null) screen.RecordXError(error);
+            }
+            catch { }
+            // Never allow an unmanaged callback exception or Xlib's default exit path
+            // to terminate the daemon. The next XSync boundary surfaces FailureReason.
+            return 0;
+        }
+
+        private void RecordXError(XErrorEvent error)
+        {
+            lock (_gate)
+            {
+                _protocolError = true;
+                _failureReason = "x11-error-" + error.ErrorCode.ToString(CultureInfo.InvariantCulture)
+                    + "-serial-" + error.Serial.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
         private void CloseNative()
         {
             _connected = false;
@@ -269,11 +336,17 @@ namespace NetGuard.Kylin
                     try { DestroyWindow(_windows[i]); } catch { }
                 }
                 try { XCloseDisplay(_display); } catch { }
+                finally
+                {
+                    lock (ErrorGate) ErrorScreens.Remove(_display);
+                }
             }
             _windows.Clear();
             _display = IntPtr.Zero;
             _screen = IntPtr.Zero;
             _root = 0;
+            _protocolError = false;
+            _windowFailureReason = null;
             _outputs = new List<KylinX11Output>();
         }
 
@@ -329,6 +402,7 @@ namespace NetGuard.Kylin
 
         private bool EnsureWindows(List<KylinX11Output> outputs)
         {
+            _windowFailureReason = null;
             for (int i = _windows.Count - 1; i >= 0; i--)
             {
                 WindowState state = _windows[i];
@@ -366,13 +440,23 @@ namespace NetGuard.Kylin
                 && left.Width == right.Width && left.Height == right.Height;
         }
 
+        private bool HasCompositor()
+        {
+            // EWMH compositor ownership is a selection, not a root-window property.
+            // _NET_WM_CM_S<n> is screen-specific; no owner means depth-24 fallback.
+            ulong atom = XInternAtom(_display, "_NET_WM_CM_S"
+                + _screenNumber.ToString(CultureInfo.InvariantCulture), 1);
+            return atom != 0 && XGetSelectionOwner(_display, atom) != 0;
+        }
+
         private WindowState CreateWindow(KylinX11Output output)
         {
             WindowState state = new WindowState { Output = output, Display = _display };
             try
             {
-                XVisualInfo visualInfo;
-                bool argb = XMatchVisualInfo(_display, _screenNumber, 32, TrueColor, out visualInfo) != 0
+                XVisualInfo visualInfo = new XVisualInfo();
+                bool argb = HasCompositor()
+                    && XMatchVisualInfo(_display, _screenNumber, 32, TrueColor, out visualInfo) != 0
                     && visualInfo.Visual != IntPtr.Zero;
                 state.IsArgb = argb;
                 if (argb)
@@ -380,6 +464,11 @@ namespace NetGuard.Kylin
                     state.Visual = visualInfo.Visual;
                     state.Colormap = XCreateColormap(_display, _root, state.Visual, AllocNone);
                     state.OwnsColormap = state.Colormap != 0;
+                    if (!state.OwnsColormap)
+                    {
+                        _windowFailureReason = "colormap-create-failed";
+                        return null;
+                    }
                     XSetWindowAttributes attributes = new XSetWindowAttributes
                     {
                         BackgroundPixel = 0,
@@ -397,6 +486,11 @@ namespace NetGuard.Kylin
                     // Depth-24 fallback: an opaque override-redirect window is clipped
                     // to text bounds below; no compositor or ARGB visual is required.
                     state.Visual = XDefaultVisualOfScreen(_screen);
+                    if (state.Visual == IntPtr.Zero || XDefaultDepthOfScreen(_screen) < 24)
+                    {
+                        _windowFailureReason = "visual-unavailable";
+                        return null;
+                    }
                     state.Colormap = XDefaultColormapOfScreen(_screen);
                     state.Window = XCreateSimpleWindow(_display, _root, output.X, output.Y,
                         (uint)output.Width, (uint)output.Height, 0, 0, 0);
@@ -405,12 +499,14 @@ namespace NetGuard.Kylin
                 }
                 if (state.Window == 0 || state.Visual == IntPtr.Zero)
                 {
+                    _windowFailureReason = "window-create-failed";
                     DestroyWindow(state);
                     return null;
                 }
                 state.Draw = XftDrawCreate(_display, state.Window, state.Visual, state.Colormap);
                 if (state.Draw == IntPtr.Zero)
                 {
+                    _windowFailureReason = "xft-draw-create-failed";
                     DestroyWindow(state);
                     return null;
                 }
@@ -422,7 +518,8 @@ namespace NetGuard.Kylin
             }
             catch (Exception)
             {
-                DestroyWindow(state);
+                if (_windowFailureReason == null) _windowFailureReason = "window-create-failed";
+                try { DestroyWindow(state); } catch { }
                 return null;
             }
         }
@@ -661,27 +758,44 @@ namespace NetGuard.Kylin
         private KylinCaptureFrame CaptureRect(int x, int y, int width, int height)
         {
             IntPtr imagePointer = IntPtr.Zero;
+            KylinCaptureFrame frame = null;
+            string failure = null;
             try
             {
                 XSync(_display, 0);
-                imagePointer = XGetImage(_display, _root, x, y, (uint)width, (uint)height,
-                    ulong.MaxValue, ZPixmap);
-                if (imagePointer == IntPtr.Zero) return null;
-                XImage image = Marshal.PtrToStructure<XImage>(imagePointer);
-                return ConvertImage(image);
-            }
-            catch (Exception)
-            {
-                FailPresent("capture-failed");
-                return null;
-            }
-            finally
-            {
-                if (imagePointer != IntPtr.Zero)
+                if (_protocolError) failure = _failureReason;
+                else
                 {
-                    try { XDestroyImage(imagePointer); } catch { }
+                    imagePointer = XGetImage(_display, _root, x, y, (uint)width, (uint)height,
+                        ulong.MaxValue, ZPixmap);
+                    if (_protocolError) failure = _failureReason;
+                    else if (imagePointer == IntPtr.Zero) failure = "capture-failed";
+                    else
+                    {
+                        XImage image = Marshal.PtrToStructure<XImage>(imagePointer);
+                        frame = ConvertImage(image);
+                        if (frame == null) failure = "capture-convert-failed";
+                    }
                 }
             }
+            catch (Exception) { failure = "capture-failed"; }
+
+            if (imagePointer != IntPtr.Zero)
+            {
+                // Every successful XGetImage result reaches this single cleanup exactly
+                // once, including conversion and protocol-error paths. Clear first so
+                // a destruction failure can never cause a second attempt.
+                IntPtr destroy = imagePointer;
+                imagePointer = IntPtr.Zero;
+                try { XDestroyImage(destroy); }
+                catch (Exception) { failure = "capture-destroy-failed"; }
+            }
+            if (failure != null)
+            {
+                FailPresent(failure);
+                return null;
+            }
+            return frame;
         }
 
         private static KylinCaptureFrame ConvertImage(XImage image)
@@ -806,7 +920,7 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XSetWindowAttributes
+        internal struct XSetWindowAttributes
         {
             internal ulong BackgroundPixmap;
             internal ulong BackgroundPixel;
@@ -826,7 +940,7 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XVisualInfo
+        internal struct XVisualInfo
         {
             internal IntPtr Visual;
             internal ulong VisualId;
@@ -841,7 +955,7 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XrrScreenResources
+        internal struct XrrScreenResources
         {
             internal ulong Timestamp;
             internal ulong ConfigTimestamp;
@@ -858,26 +972,27 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XrrOutputInfo
+        internal struct XrrOutputInfo
         {
             internal ulong Timestamp;
             internal ulong Crtc;
             internal IntPtr Name;
+            internal int NameLen;
             internal ulong MmWidth;
             internal ulong MmHeight;
-            internal int Connection;
-            internal int SubpixelOrder;
-            internal int CrtcCount;
+            internal ushort Connection;
+            internal ushort SubpixelOrder;
+            internal int Ncrtc;
             internal IntPtr Crtcs;
-            internal int CloneCount;
+            internal int Nclone;
             internal IntPtr Clones;
-            internal int ModeCount;
+            internal int Nmode;
+            internal int Npreferred;
             internal IntPtr Modes;
-            internal int PreferredCount;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XrrCrtcInfo
+        internal struct XrrCrtcInfo
         {
             internal ulong Timestamp;
             internal int X;
@@ -885,15 +1000,15 @@ namespace NetGuard.Kylin
             internal uint Width;
             internal uint Height;
             internal ulong Mode;
-            internal int Rotation;
+            internal ushort Rotation;
             internal int OutputCount;
             internal IntPtr Outputs;
-            internal int Rotations;
+            internal ushort Rotations;
             internal IntPtr Possible;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XImage
+        internal struct XImage
         {
             internal int Width;
             internal int Height;
@@ -911,10 +1026,31 @@ namespace NetGuard.Kylin
             internal ulong GreenMask;
             internal ulong BlueMask;
             internal IntPtr Obdata;
+            internal IntPtr CreateImage;
+            internal IntPtr DestroyImage;
+            internal IntPtr GetPixel;
+            internal IntPtr PutPixel;
+            internal IntPtr SubImage;
+            internal IntPtr AddPixel;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XRenderColor
+        internal struct XErrorEvent
+        {
+            internal int Type;
+            internal IntPtr Display;
+            internal ulong ResourceId;
+            internal ulong Serial;
+            internal byte ErrorCode;
+            internal byte RequestCode;
+            internal byte MinorCode;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int XErrorHandler(IntPtr display, ref XErrorEvent error);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct XRenderColor
         {
             internal ushort Red;
             internal ushort Green;
@@ -923,14 +1059,14 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XftColor
+        internal struct XftColor
         {
             internal ulong Pixel;
             internal XRenderColor Color;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XTransform
+        internal struct XTransform
         {
             internal int M00, M01, M02;
             internal int M10, M11, M12;
@@ -938,7 +1074,7 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XGlyphInfo
+        internal struct XGlyphInfo
         {
             internal ushort Width;
             internal ushort Height;
@@ -949,7 +1085,7 @@ namespace NetGuard.Kylin
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct XRectangle
+        internal struct XRectangle
         {
             internal short X;
             internal short Y;
@@ -966,12 +1102,17 @@ namespace NetGuard.Kylin
 
         [DllImport(LibX11)] private static extern IntPtr XOpenDisplay([MarshalAs(UnmanagedType.LPStr)] string displayName);
         [DllImport(LibX11)] private static extern int XCloseDisplay(IntPtr display);
+        [DllImport(LibX11)] private static extern IntPtr XSetErrorHandler(XErrorHandler handler);
+        [DllImport(LibX11)] private static extern ulong XInternAtom(IntPtr display,
+            [MarshalAs(UnmanagedType.LPStr)] string atomName, int onlyIfExists);
+        [DllImport(LibX11)] private static extern ulong XGetSelectionOwner(IntPtr display, ulong atom);
         [DllImport(LibX11)] private static extern IntPtr XDefaultScreenOfDisplay(IntPtr display);
         [DllImport(LibX11)] private static extern int XDefaultScreen(IntPtr display);
         [DllImport(LibX11)] private static extern ulong XRootWindowOfScreen(IntPtr screen);
         [DllImport(LibX11)] private static extern int XWidthOfScreen(IntPtr screen);
         [DllImport(LibX11)] private static extern int XHeightOfScreen(IntPtr screen);
         [DllImport(LibX11)] private static extern IntPtr XDefaultVisualOfScreen(IntPtr screen);
+        [DllImport(LibX11)] private static extern int XDefaultDepthOfScreen(IntPtr screen);
         [DllImport(LibX11)] private static extern ulong XDefaultColormapOfScreen(IntPtr screen);
         [DllImport(LibX11)] private static extern ulong XCreateSimpleWindow(IntPtr display, ulong parent, int x, int y,
             uint width, uint height, uint borderWidth, ulong border, ulong background);
@@ -993,6 +1134,9 @@ namespace NetGuard.Kylin
         [DllImport(LibX11)] private static extern int XFlush(IntPtr display);
         [DllImport(LibX11)] private static extern IntPtr XGetImage(IntPtr display, ulong drawable, int x, int y,
             uint width, uint height, ulong planeMask, int format);
+        // Consumer Xutil.h exposes XDestroyImage as a function-pointer macro, while
+        // libX11 itself builds ImUtil.c with XUTIL_DEFINE_FUNCTIONS and exports the
+        // extern function. P/Invoke therefore resolves this real libX11.so.6 symbol.
         [DllImport(LibX11)] private static extern int XDestroyImage(IntPtr image);
 
         [DllImport(LibXext)] private static extern void XShapeCombineRectangles(IntPtr display, ulong window,
