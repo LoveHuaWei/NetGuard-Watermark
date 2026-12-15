@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using NetGuard.Guard;
 using NetGuard.Kylin;
 
 /// <summary>
@@ -2670,6 +2671,42 @@ internal static class KylinClientTests
             "the Kylin baked uninstall hash does not match MD5(default password ASCII + CRLF)");
     }
 
+    private static void Kylin_EvidenceKeyMaterialMatchesWindowsDomain()
+    {
+        Expect(KylinEvidenceKeys.VaultKeyMaterial()
+                == "4785507d686d918efb022c81796ea945|NetGuardScreenVault|v1",
+            "the Kylin evidence key material does not match the Windows ScreenVault domain");
+        byte[] key = KylinEvidenceKeys.VaultKey();
+        Expect(key.Length == 32, "the Kylin evidence key is not 32 bytes");
+
+        byte[] plain = Encoding.UTF8.GetBytes("Kylin evidence key round-trip fixture");
+        byte[] encrypted = EvidenceCrypto.Encrypt(plain, key, new byte[16]);
+        string error;
+        byte[] decrypted = EvidenceCrypto.Decrypt(encrypted, key, out error);
+        Expect(error == "" && SameBytes(decrypted, plain),
+            "the Kylin evidence key did not round-trip the legacy evidence envelope: " + error);
+    }
+
+    private static void Kylin_BuildScriptBakesKylinBakedSource()
+    {
+        string script = File.ReadAllText(
+            Path.Combine(FindRepoRoot(), "build_client_kylin.bat"), Encoding.ASCII);
+        string[] required = new string[]
+        {
+            "NG_UNINSTALL_PWD", "ng_kylin_pwd.txt", "certutil -hashfile",
+            "4785507d686d918efb022c81796ea945", "KylinClient.Baked.cs", "AUTO-GENERATED"
+        };
+        for (int i = 0; i < required.Length; i++)
+            Expect(script.IndexOf(required[i], StringComparison.Ordinal) >= 0,
+                "the Kylin build script bake segment is missing: " + required[i]);
+
+        int sdkStep = script.IndexOf("echo [1/5]", StringComparison.Ordinal);
+        int passwordInput = script.IndexOf("set /p \"CFG_UPWD=", StringComparison.Ordinal);
+        int restoreStep = script.IndexOf("echo [2/5]", StringComparison.Ordinal);
+        Expect(sdkStep >= 0 && passwordInput > sdkStep && restoreStep > passwordInput,
+            "the Kylin bake segment is not between the SDK probe and the first restore/publish step");
+    }
+
     private static void Kylin_M1AcceptanceChecklistCoversRealMachineRisks()
     {
         string path = Path.Combine(FindRepoRoot(), "docs", "superpowers", "plans",
@@ -4243,6 +4280,8 @@ internal static class KylinClientTests
             new TestEntry("Kylin_SelfCheckCredentialProbeUnknownWithoutHome", Kylin_SelfCheckCredentialProbeUnknownWithoutHome),
             new TestEntry("Kylin_WatermarkUnitContract", Kylin_WatermarkUnitContract),
             new TestEntry("Kylin_BakedConstantIsDefaultHash", Kylin_BakedConstantIsDefaultHash),
+            new TestEntry("Kylin_EvidenceKeyMaterialMatchesWindowsDomain", Kylin_EvidenceKeyMaterialMatchesWindowsDomain),
+            new TestEntry("Kylin_BuildScriptBakesKylinBakedSource", Kylin_BuildScriptBakesKylinBakedSource),
             new TestEntry("Kylin_M1AcceptanceChecklistCoversRealMachineRisks", Kylin_M1AcceptanceChecklistCoversRealMachineRisks),
             new TestEntry("Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets", Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets),
             new TestEntry("Kylin_BuildUsesExistingOfflineDotnetAndCache", Kylin_BuildUsesExistingOfflineDotnetAndCache),
