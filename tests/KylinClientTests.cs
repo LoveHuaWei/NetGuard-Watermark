@@ -4388,6 +4388,74 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_CaptureTriggerAllowNeverFires()
+    {
+        KylinCaptureTrigger trigger = new KylinCaptureTrigger("allow");
+        DateTime now = new DateTime(2026, 12, 15, 10, 0, 0);
+        Expect(!trigger.ShouldCapture(true, "sha-a", now),
+            "allow policy captured a clipboard image");
+        Expect(!trigger.ShouldCapture(true, "sha-b", now.AddSeconds(31)),
+            "allow policy captured a different clipboard image");
+        string ignored;
+        Expect(!trigger.TryDequeue(out ignored),
+            "allow policy queued capture work");
+    }
+
+    private static void Kylin_CaptureTriggerSameShaSuppressedWithinThirtySeconds()
+    {
+        KylinCaptureTrigger trigger = new KylinCaptureTrigger("audit");
+        DateTime now = new DateTime(2026, 12, 15, 10, 0, 0);
+        Expect(trigger.ShouldCapture(true, "sha-a", now),
+            "the first clipboard image did not trigger capture");
+        Expect(!trigger.ShouldCapture(true, "sha-a", now.AddSeconds(29)),
+            "the same image SHA was not suppressed inside the 30-second window");
+        Expect(trigger.ShouldCapture(true, "sha-a", now.AddSeconds(31)),
+            "the same image SHA remained suppressed after the 30-second window");
+    }
+
+    private static void Kylin_CaptureTriggerDifferentShaCapturesImmediately()
+    {
+        KylinCaptureTrigger trigger = new KylinCaptureTrigger("block");
+        DateTime now = new DateTime(2026, 12, 15, 10, 0, 0);
+        Expect(trigger.ShouldCapture(true, "sha-a", now),
+            "the first clipboard image did not trigger capture");
+        Expect(trigger.ShouldCapture(true, "sha-b", now),
+            "a different image SHA was incorrectly throttled");
+    }
+
+    private static void Kylin_CaptureTriggerQueueCapsAtFour()
+    {
+        KylinCaptureTrigger trigger = new KylinCaptureTrigger("watermark");
+        DateTime now = new DateTime(2026, 12, 15, 10, 0, 0);
+        for (int i = 1; i <= 5; i++)
+        {
+            Expect(trigger.ShouldCapture(true, "sha-" + i.ToString(CultureInfo.InvariantCulture), now),
+                "a unique clipboard image did not enter the capture queue");
+        }
+
+        List<string> dequeued = new List<string>();
+        string imageSha;
+        while (trigger.TryDequeue(out imageSha)) dequeued.Add(imageSha);
+        Expect(dequeued.Count == 4, "the capture queue did not retain exactly four entries");
+        Expect(dequeued[0] == "sha-2" && dequeued[1] == "sha-3"
+            && dequeued[2] == "sha-4" && dequeued[3] == "sha-5",
+            "the capture queue did not drop its oldest entry first");
+        Expect(!trigger.TryDequeue(out imageSha), "the drained capture queue still contained work");
+    }
+
+    private static void Kylin_CaptureShaMatchesManagedSha256()
+    {
+        byte[] png = Encoding.UTF8.GetBytes("NetGuard-Kylin-Clipboard-v1");
+        byte[] hash;
+        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+        {
+            hash = sha.ComputeHash(png);
+        }
+        string expected = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+        Expect(KylinCaptureSha.Sha256Hex(png) == expected,
+            "capture SHA-256 output diverged from the managed lowercase hexadecimal hash");
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -4442,6 +4510,11 @@ internal static class KylinClientTests
             new TestEntry("Kylin_X11FailureReasonSurvivesDisconnectAndDispose", Kylin_X11FailureReasonSurvivesDisconnectAndDispose),
             new TestEntry("Kylin_X11NativeErrorAndCompositorWiring", Kylin_X11NativeErrorAndCompositorWiring),
             new TestEntry("Kylin_X11NativeFrameOutputTargeting", Kylin_X11NativeFrameOutputTargeting),
+            new TestEntry("Kylin_CaptureTriggerAllowNeverFires", Kylin_CaptureTriggerAllowNeverFires),
+            new TestEntry("Kylin_CaptureTriggerSameShaSuppressedWithinThirtySeconds", Kylin_CaptureTriggerSameShaSuppressedWithinThirtySeconds),
+            new TestEntry("Kylin_CaptureTriggerDifferentShaCapturesImmediately", Kylin_CaptureTriggerDifferentShaCapturesImmediately),
+            new TestEntry("Kylin_CaptureTriggerQueueCapsAtFour", Kylin_CaptureTriggerQueueCapsAtFour),
+            new TestEntry("Kylin_CaptureShaMatchesManagedSha256", Kylin_CaptureShaMatchesManagedSha256),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),

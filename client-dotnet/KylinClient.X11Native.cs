@@ -16,7 +16,7 @@ namespace NetGuard.Kylin
         }
     }
 
-    internal sealed class KylinX11Screen : IX11Screen
+    internal sealed class KylinX11Screen : IX11Screen, IX11Clipboard
     {
         private const string FontMissing = "font-missing";
         private const string DefaultCjkFamily = "Noto Sans CJK SC";
@@ -34,6 +34,9 @@ namespace NetGuard.Kylin
         private const int FcResultMatch = 0;
         private const int FcWeightRegular = 80;
         private const int FcWeightBold = 200;
+        private const int SelectionNotify = 31;
+        private const int ClipboardPollTimeoutMs = 100;
+        private const ulong XaAtom = 4;
         private const long CwBackPixel = 1L << 1;
         private const long CwBorderPixel = 1L << 3;
         private const long CwOverrideRedirect = 1L << 9;
@@ -51,6 +54,7 @@ namespace NetGuard.Kylin
         private IntPtr _display;
         private IntPtr _screen;
         private ulong _root;
+        private ulong _clipboardWindow;
         private int _screenNumber;
         private int _screenWidth;
         private int _screenHeight;
@@ -268,6 +272,105 @@ namespace NetGuard.Kylin
             }
         }
 
+        public bool TryHasImageTarget()
+        {
+            lock (_gate)
+            {
+                if (!IsConnected || _protocolError) return false;
+                IntPtr targetsData = IntPtr.Zero;
+                try
+                {
+                    ulong clipboard = XInternAtom(_display, "CLIPBOARD", 1);
+                    ulong targets = XInternAtom(_display, "TARGETS", 1);
+                    if (clipboard == 0 || targets == 0 || XGetSelectionOwner(_display, clipboard) == 0)
+                        return false;
+                    if (_clipboardWindow == 0)
+                    {
+                        // An unmapped one-pixel window is sufficient as the SelectionNotify
+                        // requestor. It is never shown and never becomes selection owner.
+                        _clipboardWindow = XCreateSimpleWindow(_display, _root, 0, 0, 1, 1, 0, 0, 0);
+                        if (_clipboardWindow == 0) return false;
+                    }
+                    ulong property = XInternAtom(_display, "_NETGUARD_CLIPBOARD_TARGETS", 0);
+                    if (property == 0) return false;
+
+                    // Discard only stale SelectionNotify events for our private requestor;
+                    // unrelated watermark/application events remain in the X queue.
+                    XEvent selectionEvent;
+                    while (XCheckTypedWindowEvent(_display, _clipboardWindow, SelectionNotify,
+                        out selectionEvent) != 0) { }
+                    XDeleteProperty(_display, _clipboardWindow, property);
+                    if (XConvertSelection(_display, clipboard, targets, property, _clipboardWindow, 0) == 0)
+                        return false;
+                    XSync(_display, 0);
+                    if (_protocolError) return false;
+
+                    bool notified = false;
+                    for (int waited = 0; waited < ClipboardPollTimeoutMs; waited++)
+                    {
+                        if (XCheckTypedWindowEvent(_display, _clipboardWindow, SelectionNotify,
+                            out selectionEvent) != 0)
+                        {
+                            notified = true;
+                            break;
+                        }
+                        if (_protocolError) return false;
+                        System.Threading.Thread.Sleep(1);
+                    }
+                    if (!notified || _protocolError || selectionEvent.Requestor != _clipboardWindow
+                        || selectionEvent.Selection != clipboard || selectionEvent.Target != targets
+                        || selectionEvent.Property == 0) return false;
+
+                    ulong actualType;
+                    int actualFormat;
+                    ulong itemCount;
+                    ulong bytesAfter;
+                    // Bound TARGETS to 1024 32-bit quantities. A partial/oversized reply
+                    // is ignored rather than allocating or reading beyond this request.
+                    if (XGetWindowProperty(_display, _clipboardWindow, property, 0, 1024, 1, XaAtom,
+                        out actualType, out actualFormat, out itemCount, out bytesAfter,
+                        out targetsData) != 0 || _protocolError) return false;
+                    if (actualType != XaAtom || actualFormat != 32 || bytesAfter != 0
+                        || targetsData == IntPtr.Zero) return false;
+
+                    // Xlib represents format-32 properties as unsigned long arrays on LP64.
+                    for (ulong i = 0; i < itemCount; i++)
+                    {
+                        if (i > int.MaxValue / 8) return false;
+                        ulong atom = (ulong)Marshal.ReadInt64(targetsData, checked((int)i * 8));
+                        if (atom == 0) continue;
+                        IntPtr namePointer = XGetAtomName(_display, atom);
+                        if (namePointer == IntPtr.Zero)
+                        {
+                            if (_protocolError) return false;
+                            continue;
+                        }
+                        try
+                        {
+                            string name = Marshal.PtrToStringAnsi(namePointer);
+                            if (_protocolError) return false;
+                            if (name != null && name.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                        finally
+                        {
+                            XFree(namePointer);
+                        }
+                        if (_protocolError) return false;
+                    }
+                    return !_protocolError;
+                }
+                catch (Exception) { return false; }
+                finally
+                {
+                    if (targetsData != IntPtr.Zero)
+                    {
+                        try { XFree(targetsData); } catch { }
+                    }
+                }
+            }
+        }
+
         public void Dispose()
         {
             lock (_gate)
@@ -342,6 +445,10 @@ namespace NetGuard.Kylin
                 {
                     try { DestroyWindow(_windows[i]); } catch { }
                 }
+                if (_clipboardWindow != 0)
+                {
+                    try { XDestroyWindow(_display, _clipboardWindow); } catch { }
+                }
                 try { XCloseDisplay(_display); } catch { }
                 finally
                 {
@@ -349,6 +456,7 @@ namespace NetGuard.Kylin
                 }
             }
             _windows.Clear();
+            _clipboardWindow = 0;
             _display = IntPtr.Zero;
             _screen = IntPtr.Zero;
             _root = 0;
@@ -1041,6 +1149,19 @@ namespace NetGuard.Kylin
             internal IntPtr AddPixel;
         }
 
+        [StructLayout(LayoutKind.Explicit, Size = 192)]
+        internal struct XEvent
+        {
+            // XEvent is a 24-long union on LP64. These offsets project its
+            // XSelectionEvent member; the full union size is retained for XNextEvent-style APIs.
+            [FieldOffset(0)] internal int Type;
+            [FieldOffset(32)] internal ulong Owner;
+            [FieldOffset(40)] internal ulong Requestor;
+            [FieldOffset(48)] internal ulong Selection;
+            [FieldOffset(56)] internal ulong Target;
+            [FieldOffset(64)] internal ulong Property;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct XErrorEvent
         {
@@ -1113,6 +1234,17 @@ namespace NetGuard.Kylin
         [DllImport(LibX11)] private static extern ulong XInternAtom(IntPtr display,
             [MarshalAs(UnmanagedType.LPStr)] string atomName, int onlyIfExists);
         [DllImport(LibX11)] private static extern ulong XGetSelectionOwner(IntPtr display, ulong atom);
+        [DllImport(LibX11)] private static extern int XConvertSelection(IntPtr display, ulong selection,
+            ulong target, ulong property, ulong requestor, ulong time);
+        [DllImport(LibX11)] private static extern int XCheckTypedWindowEvent(IntPtr display, ulong window,
+            int eventType, out XEvent eventReturn);
+        [DllImport(LibX11)] private static extern int XGetWindowProperty(IntPtr display, ulong window,
+            ulong property, long longOffset, long longLength, int delete, ulong requestedType,
+            out ulong actualType, out int actualFormat, out ulong itemCount, out ulong bytesAfter,
+            out IntPtr propertyData);
+        [DllImport(LibX11)] private static extern int XDeleteProperty(IntPtr display, ulong window, ulong property);
+        [DllImport(LibX11)] private static extern IntPtr XGetAtomName(IntPtr display, ulong atom);
+        [DllImport(LibX11)] private static extern int XFree(IntPtr data);
         [DllImport(LibX11)] private static extern IntPtr XDefaultScreenOfDisplay(IntPtr display);
         [DllImport(LibX11)] private static extern int XDefaultScreen(IntPtr display);
         [DllImport(LibX11)] private static extern ulong XRootWindowOfScreen(IntPtr screen);
