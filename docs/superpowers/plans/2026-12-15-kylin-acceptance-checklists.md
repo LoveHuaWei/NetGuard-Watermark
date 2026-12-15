@@ -24,7 +24,7 @@ test -f "$NG_STAGE/netguard-watermark.service"
 systemctl show netguard-watermark.service -p Type -p Restart -p RestartSec
 ```
 
-预期输出：自检是依次含 `OS, arch, displayServer, wdaEffective, supported, degraded, reason, x11Libraries, evidenceKey, credential, daemon` 的 11 字段 JSON；`wdaEffective=false`、`evidenceKey="baked"`、带外凭据存在时 `credential="provisioned"`、`daemon="available"`。本里程碑 Linux 的 `x11Libraries="not_run"` 仅表示六库探测尚未验收，不得写成加载成功。单元显示 `Type=simple`、`Restart=always`、`RestartSec=5`。
+预期输出：自检是依次含 `OS, arch, displayServer, wdaEffective, supported, degraded, reason, x11Libraries, evidenceKey, credential, daemon` 的 11 字段 JSON；`wdaEffective=false`、`evidenceKey="baked"`、带外凭据存在时 `credential="provisioned"`、`daemon="available"`。当前 Linux 的 `x11Libraries` 由六库探测产生：六库均可加载时为 `loaded`，首个缺失时为 `missing:<soname>`，非 Linux 为 `n/a-linux-only`，不得再写死 `not_run`；真机探测与渲染验收前本项状态仍为 **not_run**，不得预先写成加载成功。单元显示 `Type=simple`、`Restart=always`、`RestartSec=5`。
 
 ### M1-00 root xauth 连接放行（最大实机假设，首先执行）
 

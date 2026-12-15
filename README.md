@@ -610,9 +610,9 @@ v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\scree
 - 也可以用环境变量显式指路：`set NG_DOTNET=D:\dotnet\dotnet.exe` + `set NG_NUGET_PACKAGES=D:\nuget-cache`。
 - 脚本为纯 ASCII（英文注释），任何 Windows 代码页下双击即可运行；每步有进度、全部退出路径 pause。
 
-## 十八、银河麒麟 V10 无界面客户端基础（阶段 0/1，v3.0）
+## 十八、银河麒麟 V10 客户端（阶段 0/1 基础 + 阶段 2 水印与批推）
 
-阶段 0/1 交付的是**无界面原生客户端核心**：`client-dotnet/`（.NET 8，与 Windows .NET 3.5 交付线共享 `WatchV1Protocol.cs`/`EvidenceCrypto.cs` 源码）提供能力自检（`--self-check`/`--version`）、机器级策略/凭据存储、logind 会话身份、Watch v1 客户端网络栈与可离线发布的自包含包。**这不是完整 X11 水印客户端**——设计文档见 `docs/superpowers/specs/2026-11-18-kylin-client-adaptation-design.md`。
+阶段 0/1 交付的是**无界面原生客户端核心**：`client-dotnet/`（.NET 8，与 Windows .NET 3.5 交付线共享 `WatchV1Protocol.cs`/`EvidenceCrypto.cs` 源码）提供能力自检（`--self-check`/`--version`）、机器级策略/凭据存储、logind 会话身份、Watch v1 客户端网络栈与可离线发布的自包含包。**阶段 0/1 核心本身不是完整 X11 水印客户端，无 X11 可见水印**；阶段 2 新增独立水印守护、事件取证与批推交付，但真机验收完成前不得据此宣称水印已经生效。设计文档见 `docs/superpowers/specs/2026-11-18-kylin-client-adaptation-design.md` 与 `docs/superpowers/specs/2026-12-15-kylin-watermark-daemon-and-batch-push-design.md`。
 
 ### 18.1 构建（build_client_kylin.bat，仅产出 client-dotnet\publish）
 
@@ -621,21 +621,99 @@ v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\scree
 - `client-dotnet\publish\win-x64\NetGuardKylinClient.exe` + `netguard-kylin-client.service`（自包含单文件，本机冒烟）；
 - `client-dotnet\publish\linux-arm64\NetGuardKylinClient` + `netguard-kylin-client.service`（自包含单文件，发往麒麟；ARM64 ELF 二进制在 Windows 上不得执行）。
 
-不写 `release\`——Windows .NET 3.5 客户端交付物不受影响。
+不写 `release\`——Windows .NET 3.5 客户端交付物不受影响。`publish` 仍保持上述两个 RID 各两文件的契约；阶段 2 水印单元、安装脚本和推送包只经 `kylin/bundle/` 交付。
 
-### 18.2 systemd（templates/netguard-kylin-client.service）
+### 18.2 systemd（既有 oneshot + 独立水印常驻单元）
 
-oneshot 自检单元，匹配当前真实能力：核心只有 `--self-check`/`--version`，没有长期 Watch/水印 daemon，**不伪造** simple/Restart 常驻服务。硬化：`NoNewPrivileges=true`、`ProtectSystem=strict`、`ReadOnlyPaths=/etc/netguard`、`ReadWritePaths=/var/lib/netguard`（仅此一处可写）、`ProtectHome=true`（不放开 /home，凭据文件经本单元不可写）。Linux 单文件宿主启动前需要解包本机运行库，因此单元显式设置 `Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract`；该目录位于唯一可写机器数据根之下并受 `UMask=0077` 限制，避免默认 `/root/.net` 被 `ProtectHome=true` 阻断。真实 systemd 在麒麟实机上的执行、解包与验证为 not_run。
+`templates/netguard-kylin-client.service` 仍是 **oneshot 自检单元**，匹配阶段 0/1 核心自身只有 `--self-check`/`--version`、没有长期 Watch/水印 daemon 的边界，**不伪造** simple/Restart 常驻服务。硬化：`NoNewPrivileges=true`、`ProtectSystem=strict`、`ReadOnlyPaths=/etc/netguard`、`ReadWritePaths=/var/lib/netguard`（仅此一处可写）、`ProtectHome=true`（不放开 /home，凭据文件经本单元不可写）。Linux 单文件宿主启动前需要解包本机运行库，因此单元显式设置 `Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract`；该目录位于唯一可写机器数据根之下并受 `UMask=0077` 限制，避免默认 `/root/.net` 被 `ProtectHome=true` 阻断。
 
-### 18.3 能力边界（诚实说明，not_run 清单）
+阶段 2 另交付 `templates/netguard-watermark.service`，执行 `/opt/netguard/client/NetGuardKylinClient --daemon`，为 root、`Type=simple`、`Restart=always`、`RestartSec=5`；为读取活动会话 xauth 而使用 `ProtectHome=read-only`，并固定 `HOME=/root` 与同一 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract`。两个单元职责独立，安装器会执行 `daemon-reload` 和一次 `enable --now`。真实 systemd 在麒麟实机上的执行、解包、重启与验收仍为 not_run。
 
-- 当前 Kylin 客户端**无 X11 可见水印**（阶段 2 独立计划交付），**无完整剪贴板管控**（阶段 3）；
+### 18.3 基础能力边界（诚实说明，not_run 清单）
+
+- **阶段 0/1 核心无 X11 可见水印；阶段 2 新增水印守护，生效以 M1 真机验收为准**；**无完整剪贴板管控**（阶段 3），当前剪贴板位图监视只触发取证，不拦截复制或剪贴板；
 - Windows WDA 在 Linux 不存在：`wdaEffective=false`，无等效能力，不得把任何后续水印/管控宣传为等效 WDA；
 - Wayland 会话明确降级（wayland-degraded），未知显示服务器报 display-server-degraded；
 - 龙芯 LoongArch64 与 MIPS64 无官方 .NET 8 运行时，不支持；
 - win-x64 包只证明 Windows 开发机本机行为（--self-check/--version 冒烟）；linux-arm64 包在 Windows 上仅做 ELF/大小/内容静态核验，不执行；
-- 所有麒麟实机项（systemd、loginctl、/etc 权限、X11 现场、字体、剪贴板 IM、性能）not_run；
+- 所有麒麟实机项（systemd、loginctl、/etc 权限、X11 现场、字体、剪贴板 IM、性能、真实批推与规模、长期稳定性）not_run；
 - 机器布局：/etc/netguard（配置与 device.credential，root 所有）与 /var/lib/netguard（policy.cache、identity-v1.json、policy-generation-v1.json、watch-time-v1.txt 机器数据，root 所有）保持 root 所有、普通用户不可写；用户暂存在 HOME 下 .local/share/netguard。发布包绝不包含 device.credential、任何运行时状态文件或测试哨兵。
+
+### 18.4 阶段 2 水印、取证与能力真话
+
+水印守护由 root 连接活动 UKUI/X11 会话，按策略绘制多输出平铺水印，并通过 logind 身份围栏、缓存策略、看护重建和 systemd 重启维持运行。Linux 自检的 `x11Libraries` 已接入六库真实探测：全部可加载时为 `loaded`，首个缺失时为 `missing:<soname>`，非 Linux 为 `n/a-linux-only`；这不是真机 X11 渲染已经通过的证明。自检仍固定输出 11 字段，`wdaEffective=false`；`credential` 为 `provisioned`/`missing`/`unknown`，其中 `unknown` 表示 HOME 与 UserProfile 均不可解析、无法判定凭据环境。
+
+取证是剪贴板出现位图时的事件驱动捕获，不是定时截图，也不拦截复制。X11 root 捕获默认包含水印 override-redirect 窗口，因此取证口径要求**水印必在截屏**；这是 X11 捕获机制的事实，不表示阻止截屏，更不是 Windows WDA。`screenshot_policy=allow` 不取证，block/audit/watermark 均照常按各自策略取证；密文写入 `/var/lib/netguard/vault`，显式 `--export-evidence` 默认导出到调用者用户目录，自动上传沿用既有 `/api/forensic/sync`。该口径是否达成只以 M2 真机清单通过为准。
+
+能力真话只有**两通道 + 手册声明**：① `--self-check` JSON（含 `credential`、`x11Libraries`、`degraded`、`reason` 等字段）；② 守护日志哨兵 `NG-KYLIN daemon degraded <reason>` 与成功绘制后的 `NG-KYLIN daemon active user= policy= rev=`。控制台设备健康列不新增字段，控制台看不到能力列；Watch 心跳无 `degraded` 字段，协议零改动，不得把心跳或设备健康列当作能力验收证据。
+
+当前实现边界也须保留：Prune 只枚举 `*.ngs`，不会清理相邻 `.sent`，`.sent` 不计入配额字节，可能遗留孤儿标记和非空日期目录；自动上传在守护 `_gate` 内同步执行，单个 HTTP 请求超时为 30 秒，网络黑洞时可能阻塞同一 gate 的守护与看护工作。真机阻塞时长与性能影响尚未测量，继续按 M2 清单验收。
+
+### 18.5 麒麟推送包：构建与交付物
+
+先完成 18.1 的 linux-arm64 发布，再在仓库根目录运行：
+
+```bash
+bash build_kylin_bundle.sh
+```
+
+组包器默认读取 `client-dotnet/publish/linux-arm64` 与 `templates`，只在 `kylin/bundle/` 生成以下四个文件：
+
+| 文件 | 用途 |
+|---|---|
+| `NetGuardKylinClientSetup.run` | 单文件薄外层：解开内嵌 tar → 按包内 `payload.sha256` 校验 → 调用唯一安装引擎 `kylin-install.sh --silent` → 透传退出码 |
+| `kylin-client-payload.tar.gz` | 含客户端、两个 unit、`kylin-install.sh`、`kylin-uninstall.sh` 和包内 `payload.sha256` |
+| `payload.sha256` | 外置副本；包内同一清单逐文件覆盖除自身外的五个 payload 文件 |
+| `SHA256SUMS` | 覆盖 `.run`、tar.gz、外置 `payload.sha256` 三个交付文件，推送前校验 |
+
+`.run` 与 tar.gz 使用同一安装引擎，不存在第二套安装语义。生产布局固定为 `/opt/netguard/client/NetGuardKylinClient`、`/etc/systemd/system/` 下两个 unit；`--server host:port` 写入 root 0644 的 `/etc/netguard/server.conf`。`--dest` 只接受默认值 `/opt/netguard/client`，其他值按用法错误退出。
+
+### 18.6 推送命令与凭据带外核验
+
+在仓库根目录、具有 ssh/scp 的管理机上执行（将 `<host>`、`<ip>` 替换为实际值）：
+
+```bash
+(cd kylin/bundle && sha256sum -c SHA256SUMS)
+scp kylin/bundle/NetGuardKylinClientSetup.run root@<host>:
+ssh root@<host> 'sh NetGuardKylinClientSetup.run --silent --server <ip>:8888'
+ssh root@<host> '/opt/netguard/client/NetGuardKylinClient --self-check'
+```
+
+成功时安装器输出 `[RESULT] SUCCESS rc=0`；失败按下一节退出码处置，不得只看 ssh 已连接或文件已复制。需要卸载时，从解包目录以 root 执行 `sh kylin-uninstall.sh`，其退出码为 `0/10/13`；卸载只移除程序与两个 unit，保留 `/etc/netguard/device.credential`、`/etc/netguard/server.conf` 和 `/var/lib/netguard` 数据。
+
+**凭据是安装完成后的另一次 root-only 带外下发步骤。** 安装脚本与 `.run` 绝不生成、嵌入或回显凭据，交付包也不得携带 `device.credential`。管理员按既有受控流程下发非空 `/etc/netguard/device.credential` 后，再次运行：
+
+```bash
+/opt/netguard/client/NetGuardKylinClient --self-check
+```
+
+必须核验 JSON 中 **`credential=="provisioned"`**；`missing` 表示未 provisioning，`unknown` 表示环境不可判定，都不能当作已下发。不要拿 `evidenceKey=="baked"` 代替凭据核验——后者是编译期常量，恒真，只证明烘焙状态，不能证明凭据存在。
+
+### 18.7 install.sh 退出码表
+
+`.run` 原样透传安装器退出码；哈希不匹配时同样在 `11` 停止，不能继续安装。
+
+| 退出码 | 含义 |
+|---:|---|
+| 0 | 安装成功：哈希通过、布局落位、两个单元已启用，本次新鲜自检含固定 11 字段且 `"supported":true` |
+| 1 | 用法错误：参数缺失/非法、`--server` 格式非法，或 `--dest` 不是 `/opt/netguard/client` |
+| 10 | 非 root 执行 |
+| 11 | payload 或 manifest 缺失、哈希校验失败 |
+| 12 | 暂存、备份、目录创建或文件落位失败 |
+| 13 | `systemctl daemon-reload` 或 `enable --now` 失败；脚本进入逆序回滚路径 |
+| 14 | 本次新鲜自检门失败（执行失败、末行非 JSON、字段缺失或 `supported` 非 true）；脚本进入逆序回滚路径 |
+| 15 | 交互安装被手动取消，或确认输入遇到 EOF |
+
+回滚目标不含凭据与 `/var/lib/netguard`；上表不替代真实故障注入、信号中断和回滚结果验收。
+
+### 18.8 验收四口径与真实环境边界
+
+- **批推成功口径 = 字节已校验 + root 布局就位 + 单元已启用 + 本次新鲜自检证据**。它只证明安装门通过，不等于水印可见。
+- **水印生效口径 = M1 真机清单通过（含手机实拍）**。2303/2403 的 root xauth、可见/置顶/锁屏/换用户/多屏/重启与手机实拍均须逐项回填；截图放大可见不能代替肉眼和手机实拍可读性。
+- **防杀口径 = 普通用户 kill 失败实测**。只验证普通用户不能杀死 root 守护，不宣称防 root。
+- **取证口径 = M2 清单通过**。截图含水印、Windows/服务端解密、用户目录导出、auto_sync、allow 零新增、SafeBaseline、能力哨兵与性能项均须实测。
+
+在上述口径通过前，任何文档不得宣称生效。真实二次推送幂等、真实幂等卸载、安装/卸载信号安全、不同麒麟 tar 品种的 mode/hash 断言、真实批量规模和长期稳定性仍为 not_run；Git Bash 沙箱里的哈希、mode 和 stub 断言只证明脚本回归，不代替这些真机项目。
 
 ## 十九、代码签名（sign_all.cmd）
 
