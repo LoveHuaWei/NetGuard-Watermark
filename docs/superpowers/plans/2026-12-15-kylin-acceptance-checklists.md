@@ -391,16 +391,13 @@ test "$rc" -eq 0
 ssh root@<host> 'stat -c "%a %U:%G %n" /opt/netguard/client/NetGuardKylinClient /etc/systemd/system/netguard-watermark.service /etc/systemd/system/netguard-kylin-client.service /etc/netguard/server.conf; systemctl is-enabled netguard-watermark.service netguard-kylin-client.service; systemctl is-active netguard-watermark.service'
 ```
 
-预期输出：安装器第二次逐文件校验依次显示以下五行，随后才出现成功哨兵，`INSTALL_RC=0`：
+预期输出：`.run` 外层与安装器的两次 payload 逐文件校验均静默执行，不打印任何逐文件 `: OK` 行；正确静默安装的控制台只有以下一行成功哨兵，且 `INSTALL_RC=0`：
 
 ```text
-NetGuardKylinClient: OK
-netguard-kylin-client.service: OK
-netguard-watermark.service: OK
-kylin-install.sh: OK
-kylin-uninstall.sh: OK
 [RESULT] SUCCESS rc=0
 ```
+
+payload 被篡改时校验静默但失败如实：`.run` 外层打印 `payload sha256 mismatch` 并以退出码 11 停止（见本节退出码表第 11 行与后文损坏包用例），不得因校验不打印逐文件 OK 行而误判通过。
 
 `[RESULT] SUCCESS rc=0` 只在本次新建暂存捕获中的 `--self-check` 末行通过固定 11 字段和 `"supported":true` 成功后打印；该暂存 JSON 会随暂存目录清理，须保存本项控制台日志，不能拿旧 journal 冒充本次新鲜自检。二进制为 root 0755，两个 unit 和 `server.conf` 为 root 0644；`server.conf` 仅一行 `<服务器IP>:8888`。两个 `is-enabled` 均为 `enabled`，水印单元 `is-active` 为 `active`；oneshot 自检单元只要求 enabled，不要求常驻 active。布局只能是 `/opt/netguard/client/NetGuardKylinClient`，`--dest` 不接受其他生产路径。
 
