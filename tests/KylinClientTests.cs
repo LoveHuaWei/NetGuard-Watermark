@@ -3037,6 +3037,120 @@ internal static class KylinClientTests
         Expect(!screen.IsConnected, "disposing the X11 fake left it connected");
     }
 
+    private static void Kylin_KvLinesParseDuplicatesLastWins()
+    {
+        IDictionary<string, string> kv;
+        bool parsed = KylinVisualSpec.TryParseKvLines(
+            " Key =first\nwithout-equals\nKey=second=with=equals\nkey=lower\n", out kv);
+        Expect(parsed, "valid KV lines were rejected");
+        Expect(kv.Count == 2, "KV parsing did not preserve Ordinal key distinction");
+        Expect(kv["Key"] == "second=with=equals",
+            "a duplicate key did not use its last value or was not split at the first equals sign");
+        Expect(kv["key"] == "lower" && !kv.ContainsKey("KEY"),
+            "KV keys were not trimmed or were not compared with Ordinal semantics");
+
+        IDictionary<string, string> empty;
+        Expect(KylinVisualSpec.TryParseKvLines("", out empty) && empty.Count == 0,
+            "empty KV text did not produce an empty dictionary");
+    }
+
+    private static void Kylin_VisualSpecParsesWhitelistedKeysWithClamps()
+    {
+        IDictionary<string, string> kv = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "template", "user={username}" },
+            { "dept", "研发一组" },
+            { "time_format", "HH:mm:ss" },
+            { "font_family", "Noto Sans CJK SC" },
+            { "opacity", "33" },
+            { "font_size", "17" },
+            { "badge_font_size", "21" },
+            { "is_bold", "1" },
+            { "color_rgb", "1,2,3" },
+            { "spacing_x", "120" },
+            { "spacing_y", "90" },
+            { "angle", "-30" },
+            { "line_spacing", "1.25" },
+            { "tile_offset_x", "-20" },
+            { "tile_offset_y", "30" },
+            { "wm_outline", "1" },
+            { "wm_outline_width", "4" },
+            { "wm_outline_alpha", "200" },
+            { "wm_outline_color_rgb", "4,5,6" },
+            { "adaptive_color", "0" },
+            { "adaptive_strength", "37" }
+        };
+        KylinVisualSpec spec;
+        Expect(KylinVisualSpec.TryFromKv(kv, out spec), "a valid visual spec was rejected");
+        Expect(spec.Template == "user={username}" && spec.Dept == "研发一组",
+            "template or department was not parsed");
+        Expect(spec.TimeFormat == "HH:mm:ss" && spec.FontFamily == "Noto Sans CJK SC",
+            "time format or font family was not parsed");
+        Expect(spec.Opacity == 33 && spec.FontSize == 17 && spec.Bold,
+            "opacity, font size, or bold was not parsed; badge_font_size must have no destination");
+        Expect(spec.ColorR == 1 && spec.ColorG == 2 && spec.ColorB == 3,
+            "color_rgb channels were not parsed");
+        Expect(spec.SpacingX == 120 && spec.SpacingY == 90 && spec.Angle == -30,
+            "spacing or angle was not parsed");
+        Expect(spec.TileOffsetX == -20 && spec.TileOffsetY == 30 && spec.LineSpacing == 1.25,
+            "tile offsets or line spacing were not parsed");
+        Expect(spec.Outline && spec.OutlineWidth == 4 && spec.OutlineAlpha == 200,
+            "outline enable, width, or alpha was not parsed");
+        Expect(spec.OutlineR == 4 && spec.OutlineG == 5 && spec.OutlineB == 6,
+            "wm_outline_color_rgb channels were not parsed");
+        Expect(!spec.AdaptiveColor && spec.AdaptiveStrength == 37,
+            "adaptive color settings were not parsed for storage");
+
+        IDictionary<string, string> overrides;
+        Expect(KylinVisualSpec.TryParseKvLines(
+            "opacity=3\n" +
+            "spacing_x=900\n" +
+            "angle=90\n" +
+            "line_spacing=3.0\n" +
+            "color_rgb=1,2\n" +
+            "wm_outline=2\n" +
+            "unknown_key=99\n" +
+            "watch_opacity=200\n" +
+            "watch_state=ready\n", out overrides), "override KV text was rejected");
+        Expect(KylinVisualSpec.TryFromKv(overrides, out spec), "visual overrides were rejected");
+        Expect(spec.Opacity == 8, "a valid low opacity was not raised to the visibility floor");
+        Expect(spec.SpacingX == 380 && spec.Angle == -22 && spec.LineSpacing == 1.45,
+            "out-of-range spacing, angle, or line spacing did not fall back to baseline");
+        Expect(spec.ColorR == 120 && spec.ColorG == 120 && spec.ColorB == 120 && !spec.Outline,
+            "malformed RGB or boolean values did not fall back to baseline");
+        Expect(spec.Template == "{username} | {dept} | {ip} | {time}" && spec.FontSize == 13,
+            "unknown or watch_-prefixed keys changed the visual baseline");
+
+        KylinVisualSpec nullSpec = new KylinVisualSpec();
+        Expect(!KylinVisualSpec.TryFromKv(null, out nullSpec),
+            "a null KV dictionary was accepted");
+    }
+
+    private static void Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline()
+    {
+        KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
+        Expect(spec.Template == "{username} | {dept} | {ip} | {time}",
+            "baseline template differs from the Windows safe baseline");
+        Expect(spec.Dept == "核心业务研发部" && spec.TimeFormat == "yyyy-MM-dd HH:mm",
+            "baseline department or time format differs from the Windows safe baseline");
+        Expect(spec.FontFamily == "", "baseline font family must select the implementation default chain");
+        Expect(spec.Opacity == 22 && spec.FontSize == 13 && !spec.Bold,
+            "baseline opacity, font size, or bold flag differs from the Windows safe baseline");
+        Expect(spec.ColorR == 120 && spec.ColorG == 120 && spec.ColorB == 120,
+            "baseline watermark RGB differs from the Windows safe baseline");
+        Expect(spec.SpacingX == 380 && spec.SpacingY == 240 && spec.Angle == -22,
+            "baseline spacing or angle differs from the Windows safe baseline");
+        Expect(spec.TileOffsetX == -100 && spec.TileOffsetY == 40,
+            "baseline tile offsets differ from the Windows safe baseline");
+        Expect(spec.LineSpacing == 1.45, "baseline line spacing differs from the Windows safe baseline");
+        Expect(!spec.Outline && spec.OutlineWidth == 0 && spec.OutlineAlpha == 0,
+            "baseline outline flag, width, or alpha differs from the Windows safe baseline");
+        Expect(spec.OutlineR == 0 && spec.OutlineG == 0 && spec.OutlineB == 0,
+            "empty baseline outline RGB must map to zero channels");
+        Expect(spec.AdaptiveColor && spec.AdaptiveStrength == 80,
+            "baseline adaptive color settings differ from the Windows safe baseline");
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -3075,6 +3189,9 @@ internal static class KylinClientTests
             new TestEntry("Kylin_DocsDoNotClaimWdaOrX11Complete", Kylin_DocsDoNotClaimWdaOrX11Complete),
             new TestEntry("Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace", Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace),
             new TestEntry("Kylin_X11FakeRecordsFramesAndConnectArgs", Kylin_X11FakeRecordsFramesAndConnectArgs),
+            new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
+            new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
+            new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)

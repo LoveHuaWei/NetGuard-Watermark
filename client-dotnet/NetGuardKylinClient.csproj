@@ -22,6 +22,7 @@
     <Compile Include="KylinClient.Logind.cs" />
     <Compile Include="KylinClient.Watch.cs" />
     <Compile Include="KylinClient.X11.cs" />
+    <Compile Include="KylinClient.VisualSpec.cs" />
     <Compile Include="..\EvidenceCrypto.cs" Link="EvidenceCrypto.cs" />
     <Compile Include="..\WatchV1Protocol.cs" Link="WatchV1Protocol.cs" />
   </ItemGroup>
