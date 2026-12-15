@@ -147,3 +147,10 @@ templates/
 6. 证据五项裁定（触发/策略键/密钥/落盘/导出上传，§5.2）——依据 builder 复核 + 三个只读事实核查探针（`.superpowers/sdd/2026-11-21-win11-wizard-bin-signing/kylin-design-factcheck.md`），用户审批时可否决。
 7. 会话过滤与身份围栏纯函数裁定（§5.1 会话选择条）——依据同上。
 8. 能力真话三通道、控制台设备健康列不动（§5.2）——"服务端零改动"设计目标的直接推论，用户审批时可否决。
+
+## 10. 实施期修订记录
+
+- **2026-12-15（计划对抗复审后，依本设计"实施时以仓库现状为准"条款作出）**：
+  1. 能力真话通道（裁定 8/§5.2）由"三处"修订为"两通道 + 手册声明"：已核查仓库现状——client-dotnet 无任何审计/错误上报代码（仅 audit loginuid 读取，`KylinClient.Identity.cs:195`/`KylinClient.Logind.cs:163`），"既有审计通道"对麒麟客户端不存在；通道定为 `--self-check` JSON（含 `credential` 字段）+ 守护日志哨兵，手册明确"控制台设备健康列不新增字段、控制台看不到能力列"。
+  2. G4 的"心跳上报 degraded 及原因"半边在零协议改动下不可达：watch 心跳载荷现状为策略 KV 文本（`KylinClient.Watch.cs:680` 起），无 degraded 字段；如实降级为"自检 + 日志 + 手册声明"，心跳侧能力状态仅通过 applied tuple（rev/hash）的新鲜度间接体现。
+  3. publish 2 文件契约（裁定 5/§3）确认零改动：`netguard-watermark.service` 等一切新产物只经 `kylin/bundle/` 交付，不进 `client-dotnet/publish/`，契约测试一字不动。
