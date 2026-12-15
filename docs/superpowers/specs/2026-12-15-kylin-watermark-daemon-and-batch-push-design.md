@@ -150,7 +150,11 @@ templates/
 
 ## 10. 实施期修订记录
 
+- **2026-12-15（T8 fix round 1 控制器裁定）**：`--self-check` 的 `credential` 字段语法由双值（provisioned/missing）扩展为三值：HOME+UserProfile 双空的病态环境下如实报告 `unknown`（环境不可判定），自检对该场景永不抛出——oneshot 单元一字不可动且不注入 HOME，T15 安装成功门消费新鲜自检输出，诚实降级优于崩溃（设计诚实性原则）。正常路径 provisioned/missing 字节不变。
 - **2026-12-15（计划对抗复审后，依本设计"实施时以仓库现状为准"条款作出）**：
   1. 能力真话通道（裁定 8/§5.2）由"三处"修订为"两通道 + 手册声明"：已核查仓库现状——client-dotnet 无任何审计/错误上报代码（仅 audit loginuid 读取，`KylinClient.Identity.cs:195`/`KylinClient.Logind.cs:163`），"既有审计通道"对麒麟客户端不存在；通道定为 `--self-check` JSON（含 `credential` 字段）+ 守护日志哨兵，手册明确"控制台设备健康列不新增字段、控制台看不到能力列"。
   2. G4 的"心跳上报 degraded 及原因"半边在零协议改动下不可达：watch 心跳载荷现状为策略 KV 文本（`KylinClient.Watch.cs:680` 起），无 degraded 字段；如实降级为"自检 + 日志 + 手册声明"，心跳侧能力状态仅通过 applied tuple（rev/hash）的新鲜度间接体现。
   3. publish 2 文件契约（裁定 5/§3）确认零改动：`netguard-watermark.service` 等一切新产物只经 `kylin/bundle/` 交付，不进 `client-dotnet/publish/`，契约测试一字不动。
+- **2026-12-15（终审修复波，C1/I1 语义裁定）**：
+  1. 水印旋转改为**源侧、每瓦片锚定**合成：终审认定把 `XRenderSetPictureTransform` 施于 Xft 目标画面违反 renderproto（transform 仅对 source/mask 操作数有定义语义，且"maps from destination pixel geometry back to the source pixel geometry"，已对 cgit.freedesktop.org 的 renderproto.txt 与 pixman/cairo 矩阵约定核验）。§7"transform 实现留给实现者"落实为：角度非 0 的瓦片先离屏栅格化，再以每瓦片 `translate·rotate·translate-back`（锚 = 瓦片自身 (X,Y)）的源变换合成到无变换的目标画面；depth-24 形状用同一锚定 RotatedBounds 保持一致。**语义变化**：旋转锚点由"窗口原点"（旧代码若被协议容忍时的实际行为，与 depth-24 TextBounds 一致）改为"每瓦片自身位置"，瓦片保持在计划格点附近旋转，不再整体绕屏角旋转；角度仍钳制 -45..45；0° 走原直绘路径。真机（M1-01/M1-07）仍为 not_run 验收项。
+  2. I1 依 F11 裁定收口：不做 XRandR 事件监听；守护每轮重绘先经 `IX11Screen.TryReadOutputs` 重读输出并重排瓦片，Present 每次按当前 XRandR 真值重建窗口并刷新全屏尺寸缓存——输出/分辨率变化的生效延迟上限=重绘节拍（DefaultRedrawMs 或下一次 watch 响应），读不到输出时沿用 Connect 快照兜底。

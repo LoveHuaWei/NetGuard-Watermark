@@ -643,7 +643,7 @@ v2.28/v2.29 的 `.ngs` 曾存于安装目录（暂存 `<安装目录>\data\scree
 
 水印守护由 root 连接活动 UKUI/X11 会话，按策略绘制多输出平铺水印，并通过 logind 身份围栏、缓存策略、看护重建和 systemd 重启维持运行。Linux 自检的 `x11Libraries` 已接入六库真实探测：全部可加载时为 `loaded`，首个缺失时为 `missing:<soname>`，非 Linux 为 `n/a-linux-only`；这不是真机 X11 渲染已经通过的证明。自检仍固定输出 11 字段，`wdaEffective=false`；`credential` 为 `provisioned`/`missing`/`unknown`，其中 `unknown` 表示 HOME 与 UserProfile 均不可解析、无法判定凭据环境。
 
-取证是剪贴板出现位图时的事件驱动捕获，不是定时截图，也不拦截复制。X11 root 捕获默认包含水印 override-redirect 窗口，因此取证口径要求**水印必在截屏**；这是 X11 捕获机制的事实，不表示阻止截屏，更不是 Windows WDA。`screenshot_policy=allow` 不取证，block/audit/watermark 均照常按各自策略取证；密文写入 `/var/lib/netguard/vault`，显式 `--export-evidence` 默认导出到调用者用户目录，自动上传沿用既有 `/api/forensic/sync`。该口径是否达成只以 M2 真机清单通过为准。
+取证是剪贴板出现位图时的事件驱动捕获，不是定时截图，也不拦截复制。X11 root 捕获默认包含水印 override-redirect 窗口，因此取证口径要求**水印必在截屏**；这是 X11 捕获机制的事实，不表示阻止截屏，更不是 Windows WDA。`screenshot_policy=allow` 不取证，block/audit/watermark 均照常按各自策略取证；密文写入 `/var/lib/netguard/vault`，显式 `--export-evidence` 默认导出到调用者用户目录，自动上传沿用既有 `/api/forensic/sync`；若环境设置了 `NG_INSTALL_ROOT`，导出来自该重定向根（与同环境下守护读取一致）。该口径是否达成只以 M2 真机清单通过为准。
 
 能力真话只有**两通道 + 手册声明**：① `--self-check` JSON（含 `credential`、`x11Libraries`、`degraded`、`reason` 等字段）；② 守护日志哨兵 `NG-KYLIN daemon degraded <reason>` 与成功绘制后的 `NG-KYLIN daemon active user= policy= rev=`。控制台设备健康列不新增字段，控制台看不到能力列；Watch 心跳无 `degraded` 字段，协议零改动，不得把心跳或设备健康列当作能力验收证据。
 
@@ -679,7 +679,7 @@ ssh root@<host> 'sh NetGuardKylinClientSetup.run --silent --server <ip>:8888'
 ssh root@<host> '/opt/netguard/client/NetGuardKylinClient --self-check'
 ```
 
-成功时安装器输出 `[RESULT] SUCCESS rc=0`；失败按下一节退出码处置，不得只看 ssh 已连接或文件已复制。需要卸载时，从解包目录以 root 执行 `sh kylin-uninstall.sh`，其退出码为 `0/10/13`；卸载只移除程序与两个 unit，保留 `/etc/netguard/device.credential`、`/etc/netguard/server.conf` 和 `/var/lib/netguard` 数据。
+成功时安装器输出 `[RESULT] SUCCESS rc=0`；失败按下一节退出码处置，不得只看 ssh 已连接或文件已复制。需要卸载时，先把交付目录中的 `kylin-client-payload.tar.gz` 推到目标机（`.run` 外层退出即删除自己的解包目录，`/opt` 也不安装卸载脚本，卸载脚本只随包内 tar 分发）：`scp kylin/bundle/kylin-client-payload.tar.gz root@<host>:`，随后以 root 在目标机执行 `tar -xzf kylin-client-payload.tar.gz kylin-uninstall.sh && sh kylin-uninstall.sh`，其退出码为 `0/10/13`；卸载只移除程序与两个 unit，保留 `/etc/netguard/device.credential`、`/etc/netguard/server.conf` 和 `/var/lib/netguard` 数据。
 
 **凭据是安装完成后的另一次 root-only 带外下发步骤。** 安装脚本与 `.run` 绝不生成、嵌入或回显凭据，交付包也不得携带 `device.credential`。管理员按既有受控流程下发非空 `/etc/netguard/device.credential` 后，再次运行：
 

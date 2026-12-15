@@ -80,7 +80,11 @@ namespace NetGuard.Kylin
                         LastMessage = "skipped " + relative + ": " + ex.Message;
                         continue;
                     }
-                    if (length > MaxCiphertextBytes) continue;
+                    if (length > MaxCiphertextBytes)
+                    {
+                        LastMessage = "skipped oversize " + relative + " (" + length + " bytes)";
+                        continue;
+                    }
                     if (length < MinimumNgsBytes)
                     {
                         LastMessage = "skipped truncated " + relative;
@@ -94,7 +98,12 @@ namespace NetGuard.Kylin
                         LastMessage = "skipped unreadable " + relative + ": " + ex.Message;
                         continue;
                     }
-                    if (ciphertext.LongLength > MaxCiphertextBytes) continue;
+                    if (ciphertext.LongLength > MaxCiphertextBytes)
+                    {
+                        LastMessage = "skipped oversize " + relative
+                            + " (" + ciphertext.LongLength + " bytes)";
+                        continue;
+                    }
                     if (ciphertext.Length < MinimumNgsBytes)
                     {
                         LastMessage = "skipped truncated " + relative;

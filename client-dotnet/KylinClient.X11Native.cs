@@ -43,6 +43,8 @@ namespace NetGuard.Kylin
         private const int FcWeightBold = 200;
         private const int SelectionNotify = 31;
         private const int ClipboardPollTimeoutMs = 100;
+        private const int PictOpOver = 3;
+        private const string RenderFilterGood = "good";
         private const ulong XaAtom = 4;
         private const long CwBackPixel = 1L << 1;
         private const long CwBorderPixel = 1L << 3;
@@ -224,27 +226,38 @@ namespace NetGuard.Kylin
                 {
                     List<KylinX11Output> outputs = ReadOutputs();
                     if (outputs == null) failure = "outputs-unavailable";
-                    else if (!PrepareFonts(frame, fonts)) failure = FontMissing;
-                    else if (!EnsureWindows(outputs)) failure = _windowFailureReason ?? "window-create-failed";
                     else
                     {
-                        for (int i = 0; i < _windows.Count; i++)
+                        // F11 ruling (plan Task 4): no XRandR event listening. Present
+                        // re-reads outputs and rebuilds windows on every call, so the root
+                        // dimensions cached for CaptureFullScreen/SampleLuminance also
+                        // follow resolution changes at the redraw cadence; an out-of-bounds
+                        // sample degrades via the protocol-error path into the existing
+                        // reconnect handling.
+                        _screenWidth = XWidthOfScreen(_screen);
+                        _screenHeight = XHeightOfScreen(_screen);
+                        if (!PrepareFonts(frame, fonts)) failure = FontMissing;
+                        else if (!EnsureWindows(outputs)) failure = _windowFailureReason ?? "window-create-failed";
+                        else
                         {
-                            if (!ShouldDrawOutput(frame, _windows[i].Output)) continue;
-                            if (!DrawWindow(_windows[i], frame, fonts))
+                            for (int i = 0; i < _windows.Count; i++)
                             {
-                                failure = "draw-failed";
-                                break;
+                                if (!ShouldDrawOutput(frame, _windows[i].Output)) continue;
+                                if (!DrawWindow(_windows[i], frame, fonts))
+                                {
+                                    failure = "draw-failed";
+                                    break;
+                                }
                             }
-                        }
-                        if (failure == null)
-                        {
-                            XSync(_display, 0);
-                            if (_protocolError) failure = _failureReason;
-                            else
+                            if (failure == null)
                             {
-                                _outputs = outputs;
-                                _failureReason = "";
+                                XSync(_display, 0);
+                                if (_protocolError) failure = _failureReason;
+                                else
+                                {
+                                    _outputs = outputs;
+                                    _failureReason = "";
+                                }
                             }
                         }
                     }
@@ -524,6 +537,20 @@ namespace NetGuard.Kylin
             _outputs = new List<KylinX11Output>();
         }
 
+        public KylinX11Output[] TryReadOutputs()
+        {
+            lock (_gate)
+            {
+                if (!IsConnected) return null;
+                try
+                {
+                    List<KylinX11Output> outputs = ReadOutputs();
+                    return outputs == null ? null : outputs.ToArray();
+                }
+                catch (Exception) { return null; }
+            }
+        }
+
         private List<KylinX11Output> ReadOutputs()
         {
             IntPtr resourcesPointer = IntPtr.Zero;
@@ -633,6 +660,7 @@ namespace NetGuard.Kylin
                     && XMatchVisualInfo(_display, _screenNumber, 32, TrueColor, out visualInfo) != 0
                     && visualInfo.Visual != IntPtr.Zero;
                 state.IsArgb = argb;
+                state.Depth = argb ? 32 : XDefaultDepthOfScreen(_screen);
                 if (argb)
                 {
                     state.Visual = visualInfo.Visual;
@@ -825,12 +853,82 @@ namespace NetGuard.Kylin
 
         private bool DrawCommand(WindowState state, KylinDrawCommand command, IntPtr font)
         {
-            ulong picture = XftDrawPicture(state.Draw);
-            if (picture == 0) return false;
-            XTransform transform = Rotation(command.AngleDegrees);
-            XRenderSetPictureTransform(_display, picture, ref transform);
+            // Per renderproto.txt (§SetPictureTransform, fetched from
+            // cgit.freedesktop.org/xorg/proto/xorgproto): a picture transform only has
+            // defined semantics when the picture is used as the SOURCE or MASK operand,
+            // and it "maps from destination pixel geometry back to the source pixel
+            // geometry". XftDrawStringUtf8 composites INTO the Xft draw picture, so that
+            // destination picture must stay transform-free. Angle 0 keeps the direct Xft
+            // path; rotated tiles go through a per-tile offscreen source picture.
+            if (command.AngleDegrees == 0) return DrawCommandUnrotated(state, command, font);
+            return DrawCommandRotated(state, command, font);
+        }
+
+        private bool DrawCommandUnrotated(WindowState state, KylinDrawCommand command, IntPtr font)
+        {
             byte[] utf8 = Encoding.UTF8.GetBytes(command.Text);
-            int baseline = command.Y + FontSize(command);
+            return DrawTileText(state, state.Draw, command, font, utf8,
+                command.X, command.Y + FontSize(command));
+        }
+
+        private bool DrawCommandRotated(WindowState state, KylinDrawCommand command, IntPtr font)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(command.Text);
+            XGlyphInfo extents;
+            XftTextExtentsUtf8(_display, font, utf8, utf8.Length, out extents);
+            KylinTileSourceLayout layout;
+            if (!TryTileSourceLayout(command, extents, out layout)) return false;
+            // Same box TextBounds uses for the depth-24 shape, so the composite region
+            // and the shaped window stay consistent for the same command.
+            XRectangle bounds = TextBounds(command, font);
+            ulong pixmap = XCreatePixmap(_display, state.Window, (uint)layout.Width,
+                (uint)layout.Height, (uint)state.Depth);
+            if (pixmap == 0) return false;
+            bool drawn = false;
+            ulong picture = 0;
+            try
+            {
+                if (!ClearPixmap(pixmap, layout.Width, layout.Height)) return false;
+                IntPtr draw = XftDrawCreate(_display, pixmap, state.Visual, state.Colormap);
+                if (draw == IntPtr.Zero) return false;
+                try
+                {
+                    if (!DrawTileText(state, draw, command, font, utf8,
+                        layout.PenX, layout.PenY + FontSize(command))) return false;
+                }
+                finally { XftDrawDestroy(draw); }
+                picture = CreateTilePicture(state, pixmap);
+                if (picture == 0) return false;
+                XRenderSetPictureFilter(_display, picture, RenderFilterGood, IntPtr.Zero, 0);
+                // Source-side per-tile anchor: the text is rasterized unrotated in the
+                // pixmap, and this source transform rotates it about the tile's own
+                // (command.X, command.Y) position while compositing. The destination
+                // (Xft draw) picture receives no transform.
+                XTransform transform = RotationTransform(command.AngleDegrees, command.X, command.Y,
+                    layout.PenX, layout.PenY, bounds.X, bounds.Y);
+                XRenderSetPictureTransform(_display, picture, ref transform);
+                ulong destination = XftDrawPicture(state.Draw);
+                if (destination == 0) return false;
+                // Pixels sampled outside the pixmap are transparent (repeat None), so the
+                // composite only lands where the rotated tile actually is.
+                XRenderComposite(_display, PictOpOver, picture, 0, destination,
+                    0, 0, 0, 0, bounds.X, bounds.Y, (uint)bounds.Width, (uint)bounds.Height);
+                drawn = true;
+            }
+            finally
+            {
+                if (picture != 0)
+                {
+                    try { XRenderFreePicture(_display, picture); } catch { }
+                }
+                try { XFreePixmap(_display, pixmap); } catch { }
+            }
+            return drawn;
+        }
+
+        private bool DrawTileText(WindowState state, IntPtr draw, KylinDrawCommand command,
+            IntPtr font, byte[] utf8, int originX, int baseline)
+        {
             int outline = Math.Max(0, Math.Min(32, command.OutlineWidth));
             if (outline > 0 && command.OutlineAlpha > 0)
             {
@@ -844,8 +942,8 @@ namespace NetGuard.Kylin
                         for (int dx = -1; dx <= 1; dx++)
                         {
                             if (dx == 0 && dy == 0) continue;
-                            XftDrawStringUtf8(state.Draw, ref outlineColor, font,
-                                command.X + dx * outline, baseline + dy * outline, utf8, utf8.Length);
+                            XftDrawStringUtf8(draw, ref outlineColor, font,
+                                originX + dx * outline, baseline + dy * outline, utf8, utf8.Length);
                         }
                     }
                 }
@@ -856,10 +954,38 @@ namespace NetGuard.Kylin
             if (!AllocColor(state, command.R, command.G, command.B, command.Alpha, out color)) return false;
             try
             {
-                XftDrawStringUtf8(state.Draw, ref color, font, command.X, baseline, utf8, utf8.Length);
+                XftDrawStringUtf8(draw, ref color, font, originX, baseline, utf8, utf8.Length);
             }
             finally { XftColorFree(_display, state.Visual, state.Colormap, ref color); }
             return true;
+        }
+
+        // XGCValues defaults foreground to 0, which is transparent for the ARGB tile
+        // pixmap and matches the black window background of the depth-24 fallback.
+        private bool ClearPixmap(ulong pixmap, int width, int height)
+        {
+            IntPtr gc = IntPtr.Zero;
+            try
+            {
+                gc = XCreateGC(_display, pixmap, 0, IntPtr.Zero);
+                if (gc == IntPtr.Zero) return false;
+                XFillRectangle(_display, pixmap, gc, 0, 0, (uint)width, (uint)height);
+                return !_protocolError;
+            }
+            finally
+            {
+                if (gc != IntPtr.Zero)
+                {
+                    try { XFreeGC(_display, gc); } catch { }
+                }
+            }
+        }
+
+        private ulong CreateTilePicture(WindowState state, ulong pixmap)
+        {
+            IntPtr format = XRenderFindVisualFormat(_display, state.Visual);
+            if (format == IntPtr.Zero) return 0;
+            return XRenderCreatePicture(_display, pixmap, format, 0, IntPtr.Zero);
         }
 
         private XRectangle TextBounds(KylinDrawCommand command, IntPtr font)
@@ -873,16 +999,21 @@ namespace NetGuard.Kylin
             int height = Math.Max(1, extents.Height + 2 * size + 2 * outline);
             int left = command.X - size - outline;
             int top = command.Y - size - outline;
-            return RotatedBounds(left, top, width, height, command.AngleDegrees);
+            // The tile rotates about its own anchor (command.X, command.Y), matching the
+            // source-side RotationTransform; the depth-24 window shape must cover the
+            // same rotated box the composite paints.
+            return RotatedBounds(left, top, width, height, command.AngleDegrees,
+                command.X, command.Y);
         }
 
-        private static XRectangle RotatedBounds(int x, int y, int width, int height, int angle)
+        internal static XRectangle RotatedBounds(int x, int y, int width, int height, int angle,
+            int anchorX, int anchorY)
         {
             double radians = angle * Math.PI / 180.0;
             double cos = Math.Cos(radians);
             double sin = Math.Sin(radians);
-            int[] xs = new int[] { x, x + width, x + width, x };
-            int[] ys = new int[] { y, y, y + height, y + height };
+            int[] xs = new int[] { x - anchorX, x + width - anchorX, x + width - anchorX, x - anchorX };
+            int[] ys = new int[] { y - anchorY, y - anchorY, y + height - anchorY, y + height - anchorY };
             double minX = double.MaxValue, minY = double.MaxValue;
             double maxX = double.MinValue, maxY = double.MinValue;
             for (int i = 0; i < 4; i++)
@@ -892,8 +1023,8 @@ namespace NetGuard.Kylin
                 minX = Math.Min(minX, rx); maxX = Math.Max(maxX, rx);
                 minY = Math.Min(minY, ry); maxY = Math.Max(maxY, ry);
             }
-            return MakeRectangle((int)Math.Floor(minX), (int)Math.Floor(minY),
-                (int)Math.Ceiling(maxX), (int)Math.Ceiling(maxY));
+            return MakeRectangle(anchorX + (int)Math.Floor(minX), anchorY + (int)Math.Floor(minY),
+                anchorX + (int)Math.Ceiling(maxX), anchorY + (int)Math.Ceiling(maxY));
         }
 
         private static XRectangle MakeRectangle(int left, int top, int right, int bottom)
@@ -1026,14 +1157,76 @@ namespace NetGuard.Kylin
             return (byte)((value * 255UL + mask / 2UL) / mask);
         }
 
-        private static XTransform Rotation(int angle)
+        // Offscreen geometry for one rotated tile. The pixmap pads the ink box with the
+        // same size+outline margin TextBounds uses, so every glyph (and the outline
+        // offsets) stay inside the rasterized area.
+        internal sealed class KylinTileSourceLayout
         {
-            double radians = Math.Max(-45, Math.Min(45, angle)) * Math.PI / 180.0;
+            internal int Width;
+            internal int Height;
+            internal int Pad;
+            internal int PenX;
+            internal int PenY;
+        }
+
+        // XCreatePixmap dimensions are CARD16 and the daemon renders hundreds of tiles
+        // per redraw; caps keep a pathological policy from asking the server for an
+        // absurd offscreen allocation. Exceeding them degrades honestly via draw-failed.
+        private const int MaxTileSourceEdge = 16383;
+        private const long MaxTileSourcePixels = 1L << 23;
+
+        internal static bool TryTileSourceLayout(KylinDrawCommand command, XGlyphInfo extents,
+            out KylinTileSourceLayout layout)
+        {
+            layout = null;
+            if (command == null || string.IsNullOrEmpty(command.Text)) return false;
+            int size = FontSize(command);
+            int outline = Math.Max(0, Math.Min(32, command.OutlineWidth));
+            int pad = size + outline;
+            long width = Math.Max(0, (int)extents.XOff) + 2L * pad;
+            long height = Math.Max(0, (int)extents.Height) + 2L * pad;
+            if (width < 1 || height < 1) return false;
+            if (width > MaxTileSourceEdge || height > MaxTileSourceEdge) return false;
+            if (width * height > MaxTileSourcePixels) return false;
+            layout = new KylinTileSourceLayout
+            {
+                Width = (int)width,
+                Height = (int)height,
+                Pad = pad,
+                PenX = pad,
+                PenY = pad
+            };
+            return true;
+        }
+
+        // Source transform for one rotated tile, in renderproto semantics: it maps
+        // destination pixel geometry back to the source pixmap. A pixmap point p is
+        // shown at destination anchor + R(angle)·(p − pen), so the text rasterized at
+        // the pen appears rotated about the tile's own anchor position. Render reads
+        // the matrix as tx = m00·x + m01·y + m02 (column vector, 16.16 fixed point),
+        // with the composite's source rectangle origin left at (0,0). Verified against
+        // renderproto.txt §SetPictureTransform/§Source and Mask Transformations and the
+        // pixman/cairo matrix conventions (xorgproto renderproto.txt, pixman-image.c
+        // compute_image_info, cairo-matrix.c _cairo_matrix_to_pixman_matrix).
+        internal static XTransform RotationTransform(int angleDegrees, int anchorX, int anchorY,
+            int sourcePenX, int sourcePenY, int destBoxX, int destBoxY)
+        {
+            double radians = Math.Max(-45, Math.Min(45, angleDegrees)) * Math.PI / 180.0;
+            double cos = Math.Cos(radians);
+            double sin = Math.Sin(radians);
+            double relX = destBoxX - anchorX;
+            double relY = destBoxY - anchorY;
             return new XTransform
             {
-                M00 = ToFixed(Math.Cos(radians)), M01 = ToFixed(-Math.Sin(radians)), M02 = 0,
-                M10 = ToFixed(Math.Sin(radians)), M11 = ToFixed(Math.Cos(radians)), M12 = 0,
-                M20 = 0, M21 = 0, M22 = ToFixed(1.0)
+                M00 = ToFixed(cos),
+                M01 = ToFixed(sin),
+                M02 = ToFixed(sourcePenX + cos * relX + sin * relY),
+                M10 = ToFixed(-sin),
+                M11 = ToFixed(cos),
+                M12 = ToFixed(sourcePenY - sin * relX + cos * relY),
+                M20 = 0,
+                M21 = 0,
+                M22 = ToFixed(1.0)
             };
         }
 
@@ -1085,6 +1278,7 @@ namespace NetGuard.Kylin
             internal ulong Colormap;
             internal bool OwnsColormap;
             internal bool IsArgb;
+            internal int Depth;
             internal IntPtr Display;
 
             internal WindowState()
@@ -1326,6 +1520,14 @@ namespace NetGuard.Kylin
         [DllImport(LibX11)] private static extern int XMapWindow(IntPtr display, ulong window);
         [DllImport(LibX11)] private static extern int XRaiseWindow(IntPtr display, ulong window);
         [DllImport(LibX11)] private static extern int XDestroyWindow(IntPtr display, ulong window);
+        [DllImport(LibX11)] private static extern ulong XCreatePixmap(IntPtr display, ulong drawable,
+            uint width, uint height, uint depth);
+        [DllImport(LibX11)] private static extern int XFreePixmap(IntPtr display, ulong pixmap);
+        [DllImport(LibX11)] private static extern IntPtr XCreateGC(IntPtr display, ulong drawable,
+            ulong valueMask, IntPtr values);
+        [DllImport(LibX11)] private static extern int XFreeGC(IntPtr display, IntPtr gc);
+        [DllImport(LibX11)] private static extern int XFillRectangle(IntPtr display, ulong drawable,
+            IntPtr gc, int x, int y, uint width, uint height);
         [DllImport(LibX11)] private static extern int XClearArea(IntPtr display, ulong window, int x, int y,
             uint width, uint height, int exposures);
         [DllImport(LibX11)] private static extern int XSync(IntPtr display, int discard);
@@ -1350,6 +1552,16 @@ namespace NetGuard.Kylin
 
         [DllImport(LibXrender)] private static extern void XRenderSetPictureTransform(IntPtr display,
             ulong picture, ref XTransform transform);
+        [DllImport(LibXrender)] private static extern IntPtr XRenderFindVisualFormat(IntPtr display,
+            IntPtr visual);
+        [DllImport(LibXrender)] private static extern ulong XRenderCreatePicture(IntPtr display,
+            ulong drawable, IntPtr format, ulong valueMask, IntPtr attributes);
+        [DllImport(LibXrender)] private static extern int XRenderFreePicture(IntPtr display, ulong picture);
+        [DllImport(LibXrender)] private static extern int XRenderSetPictureFilter(IntPtr display,
+            ulong picture, [MarshalAs(UnmanagedType.LPStr)] string filter, IntPtr parameters, int count);
+        [DllImport(LibXrender)] private static extern void XRenderComposite(IntPtr display, int op,
+            ulong source, ulong mask, ulong destination, int sourceX, int sourceY, int maskX, int maskY,
+            int destinationX, int destinationY, uint width, uint height);
 
         [DllImport(LibXft)] private static extern IntPtr XftDrawCreate(IntPtr display, ulong drawable,
             IntPtr visual, ulong colormap);

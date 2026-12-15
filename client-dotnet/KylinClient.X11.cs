@@ -29,6 +29,10 @@ namespace NetGuard.Kylin
     public interface IX11Screen : IDisposable
     {
         KylinX11Session Connect(string displayName, string xauthorityPath);
+        // 只读枚举当前 XRandR 输出集；守护每轮重绘先读它再规划瓦片，输出/分辨率变化
+        // 在下一轮重绘生效（计划 Task 4 裁定 F11：不做 XRandR 事件监听，延迟上限=重绘节拍）。
+        // null/空 = 当前连接读不到输出（瞬时失败或已断开），调用方沿用 Connect 快照兜底。
+        KylinX11Output[] TryReadOutputs();
         void Present(KylinVisualFrame frame);   // 每输出一个 override-redirect 窗口；先清后画
         void Raise();                           // 置顶 tick（守护周期调用）
         // rect 使用 root 窗口坐标；planner 的输出局部 rect 必须先由调用方加 output.X/Y。

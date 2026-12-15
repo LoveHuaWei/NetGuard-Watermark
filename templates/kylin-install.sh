@@ -147,7 +147,7 @@ if ! cp "$SCRIPT_DIR/NetGuardKylinClient" "$SCRIPT_DIR/netguard-watermark.servic
     printf '%s\n' '[ERROR] payload or payload.sha256 is missing' >&2
     exit 11
 fi
-if ! (cd "$STAGE" && sha256sum -c payload.sha256); then
+if ! (cd "$STAGE" && sha256sum -c payload.sha256 >/dev/null 2>&1); then
     printf '%s\n' '[ERROR] payload hash verification failed' >&2
     exit 11
 fi

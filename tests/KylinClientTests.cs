@@ -346,6 +346,9 @@ internal static class KylinClientTests
         internal readonly List<KylinVisualFrame> Frames = new List<KylinVisualFrame>();
         internal readonly Queue<int> LuminanceQueue = new Queue<int>();
         internal KylinX11Output[] ConnectOutputs = new KylinX11Output[0];
+        // Null default = "no fresh read available"; the daemon then plans from the
+        // Connect snapshot. Set to simulate an XRandR geometry change between ticks.
+        internal KylinX11Output[] ReadOutputs;
         internal KylinCaptureFrame CaptureFrame;
         internal string DisplayName;
         internal string XauthorityPath;
@@ -379,6 +382,11 @@ internal static class KylinClientTests
                 FailureReason = "",
                 Outputs = ConnectOutputs
             };
+        }
+
+        public KylinX11Output[] TryReadOutputs()
+        {
+            return ReadOutputs;
         }
 
         public void Present(KylinVisualFrame frame)
@@ -3904,6 +3912,183 @@ internal static class KylinClientTests
             "the configured font family was not passed through verbatim");
     }
 
+    private static void Kylin_X11RotationSourceTransformAnchorsEachTile()
+    {
+        // The XTransform must be a renderproto SOURCE transform mapping destination
+        // pixel geometry back to the source pixmap (renderproto.txt §SetPictureTransform:
+        // "The transform maps from destination pixel geometry back to the source pixel
+        // geometry"), with the tile's own (X, Y) as the rotation anchor. The test applies
+        // each pinned matrix with double math, mirroring the server's fixed-point
+        // sampling within one pixel. Coordinates passed to the sampler are relative to
+        // the destination composite box origin, matching XRenderComposite semantics.
+        Func<XTransformShim, double, double, double[]> apply = delegate(XTransformShim t, double x, double y)
+        {
+            return new double[]
+            {
+                t.M00 / 65536.0 * x + t.M01 / 65536.0 * y + t.M02 / 65536.0,
+                t.M10 / 65536.0 * x + t.M11 / 65536.0 * y + t.M12 / 65536.0
+            };
+        };
+
+        // Identity angle: the anchor samples the pen, everything else translates 1:1.
+        XTransformShim zero = Shim(KylinX11Screen.RotationTransform(0, 5, 7, 2, 1, 0, 0));
+        Expect(zero.M00 == 65536 && zero.M01 == 0 && zero.M02 == -196608
+            && zero.M10 == 0 && zero.M11 == 65536 && zero.M12 == -393216
+            && zero.M20 == 0 && zero.M21 == 0 && zero.M22 == 65536,
+            "the angle-0 source transform is not the anchor-to-pen translation");
+        double[] sampled = apply(zero, 5, 7);
+        Expect(Math.Abs(sampled[0] - 2) < 1e-6 && Math.Abs(sampled[1] - 1) < 1e-6,
+            "the angle-0 transform does not map the anchor onto the pen");
+
+        // The draw-command contract pins angles to -45..45; RotationTransform must clamp
+        // the same way. The 45-degree matrix is pinned slot-by-slot against the same
+        // fixed-point rounding, with the geometry identities checked below.
+        XTransformShim clamped = Shim(KylinX11Screen.RotationTransform(90, 100, 50, 8, 6, 90, 40));
+        XTransformShim quarter = Shim(KylinX11Screen.RotationTransform(45, 100, 50, 8, 6, 90, 40));
+        Expect(clamped.M00 == quarter.M00 && clamped.M01 == quarter.M01 && clamped.M02 == quarter.M02
+            && clamped.M10 == quarter.M10 && clamped.M11 == quarter.M11 && clamped.M12 == quarter.M12
+            && clamped.M20 == quarter.M20 && clamped.M21 == quarter.M21 && clamped.M22 == quarter.M22,
+            "RotationTransform did not clamp the angle to the -45..45 contract");
+        double radians45 = 45 * Math.PI / 180.0;
+        double cos45 = Math.Cos(radians45);
+        double sin45 = Math.Sin(radians45);
+        Func<double, int> fixedPin = delegate(double value)
+        {
+            return (int)Math.Round(value * 65536.0, MidpointRounding.AwayFromZero);
+        };
+        Expect(quarter.M00 == fixedPin(cos45) && quarter.M01 == fixedPin(sin45)
+            && quarter.M10 == fixedPin(-sin45) && quarter.M11 == fixedPin(cos45)
+            && quarter.M20 == 0 && quarter.M21 == 0 && quarter.M22 == 65536,
+            "the 45-degree source transform does not hold cos/sin in the rotation slots");
+        Expect(quarter.M02 == fixedPin(8 + cos45 * (90 - 100) + sin45 * (40 - 50))
+            && quarter.M12 == fixedPin(6 - sin45 * (90 - 100) + cos45 * (40 - 50)),
+            "the 45-degree source transform translation does not compose anchor and pen offsets");
+        sampled = apply(quarter, 10, 10);
+        Expect(Math.Abs(sampled[0] - 8) < 1e-3 && Math.Abs(sampled[1] - 6) < 1e-3,
+            "the 45-degree transform does not map the anchor onto the pen");
+        sampled = apply(quarter, 10 + 2 * cos45, 10 + 2 * sin45);
+        Expect(Math.Abs(sampled[0] - 10) < 1e-3 && Math.Abs(sampled[1] - 6) < 1e-3,
+            "the 45-degree transform does not rotate source-right onto destination-down");
+
+        // Baseline -22 degrees with the actual product flow: the composite box comes from
+        // the anchored RotatedBounds of the unrotated tile box, and the anchor still
+        // samples the pen.
+        int pad = 46;
+        int boxWidth = 400;
+        int boxHeight = 60;
+        KylinX11Screen.XRectangle bounds = KylinX11Screen.RotatedBounds(200 - pad, 100 - pad,
+            boxWidth, boxHeight, -22, 200, 100);
+        XTransformShim baseline = Shim(KylinX11Screen.RotationTransform(-22, 200, 100,
+            10, 10, bounds.X, bounds.Y));
+        Expect(baseline.M20 == 0 && baseline.M21 == 0 && baseline.M22 == 65536,
+            "the -22-degree transform is not an affine renderproto source transform");
+        double linear = (baseline.M00 / 65536.0) * (baseline.M00 / 65536.0)
+            + (baseline.M01 / 65536.0) * (baseline.M01 / 65536.0);
+        Expect(Math.Abs(linear - 1.0) < 1e-4,
+            "the -22-degree transform linear part is not a pure rotation");
+        sampled = apply(baseline, 200 - bounds.X, 100 - bounds.Y);
+        Expect(Math.Abs(sampled[0] - 10) < 1e-3 && Math.Abs(sampled[1] - 10) < 1e-3,
+            "the -22-degree transform does not map the anchor onto the pen");
+        // The destination box is the bounding box of the rotated tile, so every pixmap
+        // corner must land inside it; the box corners themselves may sample outside the
+        // pixmap (transparent margin) and that is correct repeat-None behavior.
+        int[] px = new int[] { -pad, boxWidth - pad, boxWidth - pad, -pad };
+        int[] py = new int[] { -pad, -pad, boxHeight - pad, boxHeight - pad };
+        for (int i = 0; i < 4; i++)
+        {
+            double dx = 200 + px[i] * Math.Cos(-22 * Math.PI / 180.0) - py[i] * Math.Sin(-22 * Math.PI / 180.0);
+            double dy = 100 + px[i] * Math.Sin(-22 * Math.PI / 180.0) + py[i] * Math.Cos(-22 * Math.PI / 180.0);
+            Expect(dx >= bounds.X - 1 && dx <= bounds.X + bounds.Width + 1
+                && dy >= bounds.Y - 1 && dy <= bounds.Y + bounds.Height + 1,
+                "pixmap corner " + i + " landed outside the destination composite box");
+        }
+
+        // The anchored RotatedBounds must equal the bounding box of the rotated pixmap
+        // corners, so the depth-24 shape covers exactly what the composite paints.
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+        double radians = -22 * Math.PI / 180.0;
+        double cos = Math.Cos(radians);
+        double sin = Math.Sin(radians);
+        for (int i = 0; i < 4; i++)
+        {
+            double rx = px[i] * cos - py[i] * sin;
+            double ry = px[i] * sin + py[i] * cos;
+            minX = Math.Min(minX, rx); maxX = Math.Max(maxX, rx);
+            minY = Math.Min(minY, ry); maxY = Math.Max(maxY, ry);
+        }
+        Expect(Math.Abs(bounds.X - (200 + Math.Floor(minX))) <= 1
+            && Math.Abs(bounds.Y - (100 + Math.Floor(minY))) <= 1
+            && Math.Abs(bounds.X + bounds.Width - (200 + Math.Ceiling(maxX))) <= 1
+            && Math.Abs(bounds.Y + bounds.Height - (100 + Math.Ceiling(maxY))) <= 1,
+            "the anchored rotated bounds do not match the rotated pixmap box");
+
+        // Angle 0 keeps the unrotated box unchanged regardless of the anchor.
+        KylinX11Screen.XRectangle straight = KylinX11Screen.RotatedBounds(10, 20, 30, 40, 0, 7, 9);
+        Expect(straight.X == 10 && straight.Y == 20 && straight.Width == 30 && straight.Height == 40,
+            "an angle-0 anchored rotated bounds changed the unrotated box");
+    }
+
+    private static XTransformShim Shim(KylinX11Screen.XTransform transform)
+    {
+        return new XTransformShim
+        {
+            M00 = transform.M00, M01 = transform.M01, M02 = transform.M02,
+            M10 = transform.M10, M11 = transform.M11, M12 = transform.M12,
+            M20 = transform.M20, M21 = transform.M21, M22 = transform.M22
+        };
+    }
+
+    internal sealed class XTransformShim
+    {
+        internal int M00, M01, M02;
+        internal int M10, M11, M12;
+        internal int M20, M21, M22;
+    }
+
+    private static void Kylin_X11TileSourceLayoutPadsInkBox()
+    {
+        KylinDrawCommand command = new KylinDrawCommand
+        {
+            Text = "NetGuard 麒麟",
+            FontSize = 13,
+            OutlineWidth = 4
+        };
+        KylinX11Screen.XGlyphInfo extents = new KylinX11Screen.XGlyphInfo
+        {
+            Width = 80, Height = 17, X = 1, Y = 13, XOff = 100, YOff = 0
+        };
+        KylinX11Screen.KylinTileSourceLayout layout;
+        Expect(KylinX11Screen.TryTileSourceLayout(command, extents, out layout),
+            "a normal tile source layout was rejected");
+        Expect(layout.Pad == 17 && layout.PenX == 17 && layout.PenY == 17,
+            "the tile source layout pen is not padded by size+outline");
+        Expect(layout.Width == 100 + 2 * 17 && layout.Height == 17 + 2 * 17,
+            "the tile source layout does not pad the ink box with the TextBounds margin");
+        // Ink top = pen + size - extents.Y must stay inside the pixmap.
+        Expect(layout.PenY + 13 - extents.Y >= 0 && layout.PenY + 13 - extents.Y + extents.Height <= layout.Height,
+            "the tile source layout cannot contain the rasterized ink");
+
+        KylinX11Screen.XGlyphInfo blank = new KylinX11Screen.XGlyphInfo();
+        KylinX11Screen.KylinTileSourceLayout blankLayout;
+        Expect(KylinX11Screen.TryTileSourceLayout(command, blank, out blankLayout),
+            "a zero-extent ink box did not produce a padded blank tile");
+        Expect(blankLayout.Width == 2 * blankLayout.Pad && blankLayout.Height == 2 * blankLayout.Pad
+            && blankLayout.PenX == blankLayout.Pad && blankLayout.PenY == blankLayout.Pad,
+            "the blank tile layout did not stay inside its padding");
+        KylinX11Screen.KylinTileSourceLayout rejected;
+        command.Text = "";
+        Expect(!KylinX11Screen.TryTileSourceLayout(command, blank, out rejected)
+            && rejected == null,
+            "an empty tile text did not fail closed");
+        command.OutlineWidth = 99;
+        Expect(!KylinX11Screen.TryTileSourceLayout(command, new KylinX11Screen.XGlyphInfo
+        {
+            Width = 0, Height = 0, XOff = 32767, YOff = 0, X = 0, Y = 0
+        }, out rejected),
+            "an oversized tile pixmap request did not fail closed");
+    }
+
     private static void Kylin_TilePlannerAdaptiveColorBuckets()
     {
         KylinVisualSpec spec = KylinVisualSpec.BaselineDefaults();
@@ -4185,11 +4370,16 @@ internal static class KylinClientTests
             Expect(screen.Frames[0].Commands.Count > 0
                 && screen.Frames[0].Commands[0].Text.IndexOf(" | ", StringComparison.Ordinal) >= 0,
                 "the daemon did not use BaselineDefaults for its baseline frame");
-            FieldInfo field = typeof(KylinWatermarkDaemon).GetField("_evidencePolicy",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            Expect(field != null, "the daemon did not retain its resolved evidence policy");
-            ExpectEvidencePolicy(field.GetValue(daemon) as KylinEvidencePolicy,
-                "block", true, 512, 90, true, false, "daemon SafeBaseline policy");
+            // The resolved policy is consumed per tick as a local (the dead _evidencePolicy
+            // field was removed in the final fix wave), so the forced-baseline resolution
+            // is pinned on the resolver: SafeBaseline text must always resolve to
+            // SafeBaselineForced regardless of what the durable policy file contains.
+            MethodInfo resolve = typeof(KylinWatermarkDaemon).GetMethod("ResolveEvidencePolicy",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Expect(resolve != null, "the daemon has no evidence policy resolution");
+            object[] resolveArgs = new object[] { KylinPolicyStore.SafeBaseline, null };
+            KylinEvidencePolicy forced = resolve.Invoke(null, resolveArgs) as KylinEvidencePolicy;
+            ExpectEvidencePolicy(forced, "block", true, 512, 90, true, false, "daemon SafeBaseline policy");
         }
     }
 
@@ -5042,6 +5232,68 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_DaemonReplansTilesAfterOutputGeometryChange()
+    {
+        // F11 ruling bound: no XRandR event listening; the daemon re-reads the output set
+        // every redraw, so a resolution change is picked up at the redraw cadence instead
+        // of persisting a stale connect-time plan forever.
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 100));
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                sessions, new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore());
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 1,
+                        "the daemon did not draw its first frame on the connect snapshot");
+                    Expect(screen.Frames[0].OutputName == "LVDS-1",
+                        "the first frame was not routed to the connect snapshot output");
+                    Expect(FrameFits(screen.Frames[0], 800, 600),
+                        "the first plan did not fit the connect-time 800x600 output");
+                    using (LoginReadBarrier barrier = sessions.BlockNextRead())
+                    {
+                        Expect(barrier.Entered.Wait(5000),
+                            "the daemon did not reach the gated login read before the geometry change");
+                        screen.ReadOutputs = new KylinX11Output[]
+                        {
+                            new KylinX11Output { Name = "LVDS-1", X = 0, Y = 0, Width = 1280, Height = 1024 }
+                        };
+                        barrier.Release.Set();
+                        run.WaitUntil(() =>
+                        {
+                            for (int i = screen.Frames.Count - 1; i >= 0; i--)
+                            {
+                                if (FrameFits(screen.Frames[i], 1280, 1024)
+                                    && !FrameFits(screen.Frames[i], 800, 600))
+                                    return true;
+                            }
+                            return false;
+                        }, "the daemon did not replan tiles for the new 1280x1024 geometry");
+                    }
+                }
+            });
+        }
+    }
+
+    private static bool FrameFits(KylinVisualFrame frame, int width, int height)
+    {
+        if (frame == null || frame.Commands == null || frame.Commands.Count == 0) return false;
+        for (int i = 0; i < frame.Commands.Count; i++)
+        {
+            if (frame.Commands[i].X >= width || frame.Commands[i].Y >= height) return false;
+        }
+        return true;
+    }
+
     private static void Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd()
     {
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -5187,6 +5439,37 @@ internal static class KylinClientTests
             now = now.AddMinutes(46);
             uploader.SyncTick();
             Expect(postCount == 1, "a sent file or an oversized fake was uploaded on a later tick");
+        }
+    }
+
+    private static void Kylin_ForensicSyncSurfacesOversizeSkipDiagnostic()
+    {
+        // An oversized ciphertext is never auto-synced; the skip must surface through the
+        // LastMessage channel instead of staying silent (high-resolution devices).
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            string vaultRoot = Path.Combine(store.MachineDataRoot, "vault");
+            Directory.CreateDirectory(vaultRoot);
+            string oversized = Path.Combine(vaultRoot, "NG_20260102_030406_aaaa.ngs");
+            using (FileStream stream = File.Create(oversized)) stream.SetLength(8L * 1024 * 1024 + 1);
+
+            DateTime now = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            int postCount = 0;
+            KylinForensicUploader uploader = new KylinForensicUploader(store,
+                new KylinCredential { DeviceId = "PC-001" }, "http://kylin.test:8888",
+                delegate { postCount++; return "{\"success\":true}"; }, () => now);
+            uploader.SyncTick();
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+
+            Expect(postCount == 0, "an oversized ciphertext was uploaded");
+            Expect(!File.Exists(oversized + ".sent"), "an oversized ciphertext received a .sent marker");
+            string message = uploader.LastMessage ?? "";
+            Expect(message.IndexOf("oversize", StringComparison.OrdinalIgnoreCase) >= 0
+                && message.IndexOf("NG_20260102_030406_aaaa.ngs", StringComparison.Ordinal) >= 0
+                && message.IndexOf("8388609", StringComparison.Ordinal) >= 0,
+                "the oversize skip did not surface its path and byte length: " + message);
         }
     }
 
@@ -5486,6 +5769,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_VaultPruneByDaysThenQuota", Kylin_VaultPruneByDaysThenQuota),
             new TestEntry("Kylin_ForensicSyncUploadsCiphertextShaAndMarksSent", Kylin_ForensicSyncUploadsCiphertextShaAndMarksSent),
             new TestEntry("Kylin_ForensicSyncFailsClosedWithoutEndpoint", Kylin_ForensicSyncFailsClosedWithoutEndpoint),
+            new TestEntry("Kylin_ForensicSyncSurfacesOversizeSkipDiagnostic", Kylin_ForensicSyncSurfacesOversizeSkipDiagnostic),
             new TestEntry("Kylin_ForensicSyncSkipsTruncatedCiphertext", Kylin_ForensicSyncSkipsTruncatedCiphertext),
             new TestEntry("Kylin_ForensicSyncRejectedResponseDoesNotMarkSent", Kylin_ForensicSyncRejectedResponseDoesNotMarkSent),
             new TestEntry("Kylin_ExportEvidenceDecryptsToDateStructure", Kylin_ExportEvidenceDecryptsToDateStructure),
@@ -5496,6 +5780,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_DaemonAllowPolicySkipsCaptureAndVault", Kylin_DaemonAllowPolicySkipsCaptureAndVault),
             new TestEntry("Kylin_DaemonVaultOffSkipsCaptureAndVault", Kylin_DaemonVaultOffSkipsCaptureAndVault),
             new TestEntry("Kylin_DaemonPolicyChangesGateCaptureEveryTick", Kylin_DaemonPolicyChangesGateCaptureEveryTick),
+            new TestEntry("Kylin_DaemonReplansTilesAfterOutputGeometryChange", Kylin_DaemonReplansTilesAfterOutputGeometryChange),
             new TestEntry("Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd", Kylin_DaemonMissingEvidenceKeyDisablesPipelineEndToEnd),
             new TestEntry("Kylin_DaemonCapturePrecheckUsesPresenceEdgeAndThirtySeconds", Kylin_DaemonCapturePrecheckUsesPresenceEdgeAndThirtySeconds),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
@@ -5508,6 +5793,8 @@ internal static class KylinClientTests
             new TestEntry("Kylin_TilePlannerCoversOutputOnGrid", Kylin_TilePlannerCoversOutputOnGrid),
             new TestEntry("Kylin_TilePlannerSubstitutesPlaceholders", Kylin_TilePlannerSubstitutesPlaceholders),
             new TestEntry("Kylin_TilePlannerAdaptiveColorBuckets", Kylin_TilePlannerAdaptiveColorBuckets),
+            new TestEntry("Kylin_X11RotationSourceTransformAnchorsEachTile", Kylin_X11RotationSourceTransformAnchorsEachTile),
+            new TestEntry("Kylin_X11TileSourceLayoutPadsInkBox", Kylin_X11TileSourceLayoutPadsInkBox),
             new TestEntry("Kylin_TilePlannerEmptyIdentityUsesDash", Kylin_TilePlannerEmptyIdentityUsesDash),
             new TestEntry("Kylin_TilePlannerGoldenBaselineCommandSequence", Kylin_TilePlannerGoldenBaselineCommandSequence),
             new TestEntry("Kylin_ServerEndpointParsesHostPortOnly", Kylin_ServerEndpointParsesHostPortOnly),

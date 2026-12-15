@@ -60,7 +60,6 @@ namespace NetGuard.Kylin
         private bool _forceRedraw = true;
         private string _lastDegraded = "";
         private string _offlinePolicy;
-        private KylinEvidencePolicy _evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
         private bool _identityRequiresBaseline;
         private readonly ICaptureEngine _capture;
         private readonly KylinEvidenceVault _vault;
@@ -308,30 +307,32 @@ namespace NetGuard.Kylin
             }
 
             long now = NowMs();
+            // One policy read per tick feeds redraw, capture gating and auto-sync alike,
+            // so all three consumers see the same per-tick policy value.
+            string policy = ResolvePolicyLocked();
             if (_forceRedraw || now >= _nextRedrawAt)
             {
-                if (!RedrawLocked()) return;
+                if (!RedrawLocked(policy)) return;
                 _nextRedrawAt = NowMs() + Math.Max(1, DefaultRedrawMs);
                 _forceRedraw = false;
             }
-            CaptureEvidenceLocked();
-            SyncForensicEvidenceLocked(credential);
+            CaptureEvidenceLocked(policy);
+            SyncForensicEvidenceLocked(policy, credential);
             UpdateWatchLocked();
         }
 
-        private bool RedrawLocked()
+        private bool RedrawLocked(string policy)
         {
             if (_screen == null || !_screen.IsConnected || _connection == null
                 || _activeSession == null || _activePage == null) return false;
-            string policy = ResolvePolicyLocked();
             bool resolvedIdentity = _activeIdentity != null && _activeIdentity.Resolved
                 && _activeIdentity.Provisioned;
             KylinVisualSpec spec;
-            _evidencePolicy = ResolveEvidencePolicy(policy, out spec);
+            KylinEvidencePolicy evidencePolicy = ResolveEvidencePolicy(policy, out spec);
             string evidenceKeyHash;
             try { evidenceKeyHash = _evidenceKeyHash(); }
             catch { evidenceKeyHash = null; }
-            if (!EvidenceCaptureEnabled(_evidencePolicy, evidenceKeyHash)
+            if (!EvidenceCaptureEnabled(evidencePolicy, evidenceKeyHash)
                 && string.IsNullOrEmpty(evidenceKeyHash))
                 LogDegraded("evidence-key-missing");
             string username = resolvedIdentity && !string.IsNullOrEmpty(_activeIdentity.Username)
@@ -346,7 +347,16 @@ namespace NetGuard.Kylin
             try { now = _clock(); }
             catch { now = DateTime.Now; }
 
-            IReadOnlyList<KylinX11Output> outputs = _connection.Outputs;
+            // F11 ruling (plan Task 4): no XRandR event listening. Every redraw re-reads
+            // the output set and re-plans, so resolution/output changes take effect at the
+            // redraw cadence (DefaultRedrawMs, or each watch response). A failed read falls
+            // back to the Connect snapshot, which keeps the pre-existing behavior.
+            KylinX11Output[] freshOutputs = null;
+            try { freshOutputs = _screen.TryReadOutputs(); }
+            catch { freshOutputs = null; }
+            IReadOnlyList<KylinX11Output> outputs =
+                freshOutputs != null && freshOutputs.Length > 0
+                    ? freshOutputs : _connection.Outputs;
             if (outputs == null || outputs.Count == 0)
             {
                 LogDegraded("outputs-missing");
@@ -432,33 +442,32 @@ namespace NetGuard.Kylin
         }
 
         /// <summary>Runs only on the daemon-loop thread; KylinCaptureTrigger is not thread-safe.</summary>
-        private void CaptureEvidenceLocked()
+        private void CaptureEvidenceLocked(string policy)
         {
             if (_capture == null || _vault == null || _clipboard == null) return;
             KylinVisualSpec ignored;
-            KylinEvidencePolicy policy = ResolveEvidencePolicy(ResolvePolicyLocked(), out ignored);
-            _evidencePolicy = policy;
+            KylinEvidencePolicy evidencePolicy = ResolveEvidencePolicy(policy, out ignored);
             string evidenceKeyHash;
             try { evidenceKeyHash = _evidenceKeyHash(); }
             catch { evidenceKeyHash = null; }
-            if (!policy.VaultOn || !EvidenceCaptureEnabled(policy, evidenceKeyHash))
+            if (!evidencePolicy.VaultOn || !EvidenceCaptureEnabled(evidencePolicy, evidenceKeyHash))
             {
                 _hadImageTarget = false;
                 if (string.IsNullOrEmpty(evidenceKeyHash)) LogDegraded("evidence-key-missing");
                 return;
             }
 
-            if (_captureTrigger == null || _captureTriggerPolicy != policy.ScreenshotPolicy)
+            if (_captureTrigger == null || _captureTriggerPolicy != evidencePolicy.ScreenshotPolicy)
             {
-                _captureTrigger = new KylinCaptureTrigger(policy.ScreenshotPolicy);
-                _captureTriggerPolicy = policy.ScreenshotPolicy;
+                _captureTrigger = new KylinCaptureTrigger(evidencePolicy.ScreenshotPolicy);
+                _captureTriggerPolicy = evidencePolicy.ScreenshotPolicy;
             }
             DateTime now;
             try { now = _clock(); }
             catch { now = DateTime.Now; }
             if ((now - _lastPruneAt).TotalMinutes >= 5)
             {
-                try { _vault.Prune(policy); }
+                try { _vault.Prune(evidencePolicy); }
                 catch { }
                 _lastPruneAt = now;
             }
@@ -487,17 +496,16 @@ namespace NetGuard.Kylin
 
             string dequeued;
             _captureTrigger.TryDequeue(out dequeued);
-            try { _vault.Prune(policy); }
+            try { _vault.Prune(evidencePolicy); }
             catch { }
             _lastPruneAt = now;
         }
 
-        private void SyncForensicEvidenceLocked(KylinCredential credential)
+        private void SyncForensicEvidenceLocked(string policy, KylinCredential credential)
         {
             KylinVisualSpec ignored;
-            KylinEvidencePolicy policy = ResolveEvidencePolicy(ResolvePolicyLocked(), out ignored);
-            _evidencePolicy = policy;
-            if (!policy.AutoSyncOn || credential == null || string.IsNullOrWhiteSpace(credential.DeviceId))
+            KylinEvidencePolicy evidencePolicy = ResolveEvidencePolicy(policy, out ignored);
+            if (!evidencePolicy.AutoSyncOn || credential == null || string.IsNullOrWhiteSpace(credential.DeviceId))
             {
                 _forensicUploader = null;
                 _forensicSyncDevice = null;
@@ -628,7 +636,7 @@ namespace NetGuard.Kylin
                 if (completion.Kind != WatchV1CompletionKind.Aborted
                     && _activeSession != null && _activePage != null && _screen != null)
                 {
-                    if (RedrawLocked())
+                    if (RedrawLocked(ResolvePolicyLocked()))
                     {
                         _nextRedrawAt = NowMs() + Math.Max(1, DefaultRedrawMs);
                         _forceRedraw = false;

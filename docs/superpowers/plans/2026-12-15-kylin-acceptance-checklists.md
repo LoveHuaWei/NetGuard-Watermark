@@ -48,7 +48,7 @@ journalctl -u netguard-watermark.service -b --no-pager
 /opt/netguard/client/NetGuardKylinClient --self-check
 ```
 
-预期输出：桌面可见完整平铺水印；日志出现实际用户的 `NG-KYLIN daemon active user=<username> policy=<policy_id> rev=<rev>`，不是把 `supported/degraded` 自检当成已绘制证据。系统截图中也能看到水印。
+预期输出：桌面可见完整平铺水印；旋转瓦片绕各自计划位置旋转，无整屏绕角落旋转造成的大片未覆盖；日志出现实际用户的 `NG-KYLIN daemon active user=<username> policy=<policy_id> rev=<rev>`，不是把 `supported/degraded` 自检当成已绘制证据。系统截图中也能看到水印。
 
 ### M1-02 置顶与看护重建
 
@@ -120,7 +120,7 @@ xrandr --query
 journalctl -u netguard-watermark.service -b --since '-10 min' --no-pager
 ```
 
-预期输出：每个活动输出都有几何正确的平铺水印，不只在字典序首个输出；分辨率和输出变化后无错位、漏屏、静默空窗或旧窗口堆积。输出名/热插拔竞态若可复现，记录 `xrandr` 前后输出和日志，判失败而不是豁免。
+预期输出：每个活动输出都有几何正确的平铺水印，不只在字典序首个输出；分辨率和输出变化后无错位、漏屏、静默空窗或旧窗口堆积（变化在一个重绘节拍内生效——默认 ≤60 秒或下一次 watch 响应，即 F11 裁定的延迟上限；节拍内的旧几何不判失败，超过节拍仍错位才判失败）。输出名/热插拔竞态若可复现，记录 `xrandr` 前后输出和日志，判失败而不是豁免。
 
 ### M1-08 离线冷启动显示缓存策略
 
