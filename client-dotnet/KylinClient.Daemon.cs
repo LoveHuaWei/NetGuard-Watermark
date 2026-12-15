@@ -71,6 +71,9 @@ namespace NetGuard.Kylin
         private bool _hadImageTarget;
         private DateTime _lastCaptureAt = DateTime.MinValue;
         private DateTime _lastPruneAt = DateTime.MinValue;
+        private KylinForensicUploader _forensicUploader;
+        private string _forensicSyncDevice;
+        private string _forensicSyncUrlBase;
 
         public KylinWatermarkDaemon(KylinPolicyStore store, IServerEndpointSource endpoint,
             IKylinWatchTransportFactory transports, ILoginSessionSource sessions, ILoginPageResolver pages,
@@ -312,6 +315,7 @@ namespace NetGuard.Kylin
                 _forceRedraw = false;
             }
             CaptureEvidenceLocked();
+            SyncForensicEvidenceLocked(credential);
             UpdateWatchLocked();
         }
 
@@ -483,6 +487,50 @@ namespace NetGuard.Kylin
             try { _vault.Prune(policy); }
             catch { }
             _lastPruneAt = now;
+        }
+
+        private void SyncForensicEvidenceLocked(KylinCredential credential)
+        {
+            KylinVisualSpec ignored;
+            KylinEvidencePolicy policy = ResolveEvidencePolicy(ResolvePolicyLocked(), out ignored);
+            _evidencePolicy = policy;
+            if (!policy.AutoSyncOn || credential == null || string.IsNullOrWhiteSpace(credential.DeviceId))
+            {
+                _forensicUploader = null;
+                _forensicSyncDevice = null;
+                _forensicSyncUrlBase = null;
+                return;
+            }
+
+            string endpoint;
+            try { endpoint = _endpoint.TryRead(); }
+            catch { endpoint = null; }
+            string urlBase = KylinEndpointUrl.ToUrlBase(endpoint);
+            if (string.IsNullOrWhiteSpace(urlBase))
+            {
+                _forensicUploader = null;
+                _forensicSyncDevice = null;
+                _forensicSyncUrlBase = null;
+                return;
+            }
+            if (_forensicUploader == null || _forensicSyncDevice != credential.DeviceId
+                || _forensicSyncUrlBase != urlBase)
+            {
+                _forensicUploader = new KylinForensicUploader(_store, credential, urlBase,
+                    KylinHttpOctetPost.Post, _clock);
+                _forensicSyncDevice = credential.DeviceId;
+                _forensicSyncUrlBase = urlBase;
+            }
+            try { _forensicUploader.SyncTick(); }
+            catch (Exception ex)
+            {
+                try { _log("NG-KYLIN forensic sync failed: " + ex.Message); } catch { }
+                return;
+            }
+            if (!string.IsNullOrEmpty(_forensicUploader.LastMessage))
+            {
+                try { _log("NG-KYLIN forensic sync " + _forensicUploader.LastMessage); } catch { }
+            }
         }
 
         private bool EnsureScreenConnectedLocked()

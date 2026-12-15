@@ -4917,6 +4917,285 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_ForensicSyncUploadsCiphertextShaAndMarksSent()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime storedAt = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => storedAt, () => new byte[] { 0xab, 0xcd });
+            byte[] png = new byte[] { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3 };
+            string relative = vault.Store(png, KylinEvidenceKeys.VaultKey(), storedAt);
+            string fullPath = VaultPath(store, relative);
+            byte[] ciphertext = File.ReadAllBytes(fullPath);
+            string oversized = Path.Combine(Path.GetDirectoryName(fullPath), "NG_20260102_030406_abcd.ngs");
+            using (FileStream stream = File.Create(oversized)) stream.SetLength(8L * 1024 * 1024 + 1);
+
+            DateTime now = storedAt;
+            int postCount = 0;
+            string observedUrl = null;
+            byte[] observedBody = null;
+            KylinCredential credential = new KylinCredential { DeviceId = "PC-001" };
+            KylinForensicUploader uploader = new KylinForensicUploader(store, credential,
+                "http://kylin.test:8888", (url, body) =>
+                {
+                    postCount++;
+                    observedUrl = url;
+                    observedBody = body;
+                    return "{\"success\":true,\"id\":\"x\"}";
+                }, () => now);
+
+            uploader.SyncTick();
+            Expect(postCount == 0, "the first auto-sync tick did not honor the initial jitter delay");
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+
+            byte[] hash;
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                hash = sha.ComputeHash(ciphertext);
+            string expectedSha = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+            string expectedUrl = "http://kylin.test:8888/api/forensic/sync?device=PC-001&path="
+                + Uri.EscapeDataString(relative) + "&sha256=" + expectedSha;
+            Expect(postCount == 1, "a due auto-sync tick did not upload exactly one vault file");
+            Expect(observedUrl == expectedUrl, "the upload URL/query differs from the ciphertext contract: " + observedUrl);
+            Expect(SameBytes(observedBody, ciphertext), "the upload body is not the original ciphertext byte stream");
+            Expect(File.Exists(fullPath + ".sent"), "a successful response did not create the adjacent .sent marker");
+            string marker = File.ReadAllText(fullPath + ".sent");
+            DateTimeOffset markerTime;
+            Expect(DateTimeOffset.TryParse(marker, CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind, out markerTime) && markerTime.Offset == TimeSpan.Zero,
+                "the .sent marker is not a round-trip UTC timestamp: " + marker);
+            Expect(!File.Exists(oversized + ".sent"), "the oversized fake received a success marker");
+
+            now = now.AddMinutes(46);
+            uploader.SyncTick();
+            Expect(postCount == 1, "a sent file or an oversized fake was uploaded on a later tick");
+        }
+    }
+
+    private static void Kylin_ForensicSyncFailsClosedWithoutEndpoint()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime now = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            string fullPath = VaultPath(store, vault.Store(new byte[] { 1, 2, 3 },
+                KylinEvidenceKeys.VaultKey(), now));
+            int postCount = 0;
+            KylinForensicUploader uploader = new KylinForensicUploader(store,
+                new KylinCredential { DeviceId = "PC-001" }, null,
+                (url, body) => { postCount++; return "{\"success\":true}"; }, () => now);
+            uploader.SyncTick();
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+            Expect(postCount == 0 && !File.Exists(fullPath + ".sent"),
+                "a null endpoint performed an upload or wrote a success marker");
+        }
+    }
+
+    private static void Kylin_ExportEvidenceDecryptsToDateStructure()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => DateTime.Now, () => new byte[] { 0xab, 0xcd });
+            byte[] firstPng = new byte[] { 0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4 };
+            byte[] secondPng = new byte[] { 0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6, 5 };
+            DateTime firstDate = new DateTime(2026, 1, 2, 3, 4, 5);
+            DateTime secondDate = new DateTime(2026, 2, 3, 4, 5, 6);
+            string firstRelative = vault.Store(firstPng, KylinEvidenceKeys.VaultKey(), firstDate);
+            string secondRelative = vault.Store(secondPng, KylinEvidenceKeys.VaultKey(), secondDate);
+            string outDir = Path.Combine(isolated.TempRoot, "exported-evidence");
+            StringWriter output = new StringWriter();
+            StringWriter error = new StringWriter();
+
+            int exit = KylinClientCore.Run(new string[] { "--export-evidence", outDir }, output, error);
+            Expect(exit == 0, "exporting two valid evidence files returned " + exit + ": " + error);
+            string firstOutput = Path.Combine(outDir, firstRelative.Substring("vault\\".Length)
+                .Replace('\\', Path.DirectorySeparatorChar));
+            string secondOutput = Path.Combine(outDir, secondRelative.Substring("vault\\".Length)
+                .Replace('\\', Path.DirectorySeparatorChar));
+            firstOutput = Path.ChangeExtension(firstOutput, ".png");
+            secondOutput = Path.ChangeExtension(secondOutput, ".png");
+            Expect(File.Exists(firstOutput) && File.Exists(secondOutput),
+                "export did not preserve both yyyy/MM/dd directory structures");
+            Expect(SameBytes(File.ReadAllBytes(firstOutput), firstPng)
+                && SameBytes(File.ReadAllBytes(secondOutput), secondPng),
+                "an exported PNG differs from its original plaintext bytes");
+            Expect(Directory.GetFiles(outDir, "*.png", SearchOption.AllDirectories).Length == 2,
+                "export produced an unexpected number of PNG files");
+        }
+    }
+
+    private static void Kylin_ExportEvidenceExitCodes()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            StringWriter output = new StringWriter();
+            StringWriter error = new StringWriter();
+            int exit = KylinClientCore.Run(new string[]
+            {
+                "--export-evidence", Path.Combine(isolated.TempRoot, "empty-export")
+            }, output, error);
+            Expect(exit == 21, "a missing/empty vault returned " + exit + " instead of 21");
+
+            string badDirectory = Path.Combine(store.MachineDataRoot, "vault", "2026", "01", "02");
+            Directory.CreateDirectory(badDirectory);
+            File.WriteAllBytes(Path.Combine(badDirectory, "NG_bad.ngs"), Encoding.ASCII.GetBytes("NGSV1-short"));
+            output = new StringWriter();
+            error = new StringWriter();
+            exit = KylinClientCore.Run(new string[]
+            {
+                "--export-evidence", Path.Combine(isolated.TempRoot, "bad-export")
+            }, output, error);
+            Expect(exit == 22, "an entirely undecryptable vault returned " + exit + " instead of 22");
+            Expect(error.ToString().IndexOf("NG_bad.ngs", StringComparison.Ordinal) >= 0,
+                "the decrypt failure was not surfaced with its evidence filename");
+        }
+    }
+
+    private static void Kylin_ForensicSyncSkipsTruncatedCiphertext()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime now = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            string validPath = VaultPath(store, vault.Store(new byte[] { 1, 2, 3, 4 },
+                KylinEvidenceKeys.VaultKey(), now));
+            byte[] validCiphertext = File.ReadAllBytes(validPath);
+            string truncatedPath = Path.Combine(Path.GetDirectoryName(validPath), "NG_20260102_000000_0000.ngs");
+            File.WriteAllBytes(truncatedPath, Encoding.ASCII.GetBytes("NGSV1-short"));
+            int postCount = 0;
+            byte[] uploaded = null;
+            KylinForensicUploader uploader = new KylinForensicUploader(store,
+                new KylinCredential { DeviceId = "PC-001" }, "http://kylin.test:8888",
+                (url, body) => { postCount++; uploaded = body; return "{\"success\":true}"; }, () => now);
+            uploader.SyncTick();
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+            Expect(postCount == 1 && SameBytes(uploaded, validCiphertext),
+                "a truncated vault entry blocked or replaced the next valid ciphertext upload");
+            Expect(!File.Exists(truncatedPath + ".sent") && File.Exists(validPath + ".sent"),
+                "truncated input received a marker or the valid upload was not marked");
+            Expect((uploader.LastMessage ?? "").IndexOf("truncated", StringComparison.OrdinalIgnoreCase) >= 0,
+                "the truncated input was skipped without an honest diagnostic note");
+        }
+    }
+
+    private static void Kylin_ForensicSyncRejectedResponseDoesNotMarkSent()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime now = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => now, () => new byte[] { 0xab, 0xcd });
+            string fullPath = VaultPath(store, vault.Store(new byte[] { 1, 2, 3, 4 },
+                KylinEvidenceKeys.VaultKey(), now));
+            int postCount = 0;
+            KylinForensicUploader uploader = new KylinForensicUploader(store,
+                new KylinCredential { DeviceId = "PC-001" }, "http://kylin.test:8888",
+                (url, body) =>
+                {
+                    postCount++;
+                    return postCount == 1 ? "{\"success\":false,\"error\":\"reject\"}"
+                        : "{\"success\":true,\"id\":\"retry\"}";
+                }, () => now);
+            uploader.SyncTick();
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+            Expect(postCount == 1 && !File.Exists(fullPath + ".sent"),
+                "a rejected upload was marked sent");
+            Expect((uploader.LastMessage ?? "").IndexOf("rejected", StringComparison.OrdinalIgnoreCase) >= 0,
+                "a rejected upload did not surface a diagnostic note");
+            now = now.AddSeconds(3601);
+            uploader.SyncTick();
+            Expect(postCount == 2 && File.Exists(fullPath + ".sent"),
+                "a rejected file was not retried or its later success was not marked");
+        }
+    }
+
+    private static void Kylin_ExportEvidenceDefaultsToCallerDesktop()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            DateTime storedAt = new DateTime(2026, 1, 2, 3, 4, 5);
+            KylinEvidenceVault vault = new KylinEvidenceVault(store, new FakePosixPermissions(),
+                () => storedAt, () => new byte[] { 0xab, 0xcd });
+            byte[] png = new byte[] { 0x89, 0x50, 0x4e, 0x47, 4, 3, 2, 1 };
+            string relative = vault.Store(png, KylinEvidenceKeys.VaultKey(), storedAt);
+            StringWriter output = new StringWriter();
+            StringWriter error = new StringWriter();
+            string before = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            int exit = KylinClientCore.Run(new string[] { "--export-evidence" }, output, error);
+            string after = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            Expect(exit == 0, "default-directory export returned " + exit + ": " + error);
+            string expectedName = Path.ChangeExtension(Path.GetFileName(relative), ".png");
+            string expectedRelativeDirectory = relative.Substring("vault\\".Length,
+                relative.LastIndexOf('\\') - "vault\\".Length).Replace('\\', Path.DirectorySeparatorChar);
+            string firstCandidate = Path.Combine(isolated.Home, "Desktop", "NetGuard取证_" + before,
+                expectedRelativeDirectory, expectedName);
+            string secondCandidate = Path.Combine(isolated.Home, "Desktop", "NetGuard取证_" + after,
+                expectedRelativeDirectory, expectedName);
+            string exported = File.Exists(firstCandidate) ? firstCandidate : secondCandidate;
+            Expect(File.Exists(exported), "default export did not use <HOME>/Desktop/NetGuard取证_yyyyMMdd");
+            Expect(SameBytes(File.ReadAllBytes(exported), png),
+                "default-directory export did not preserve the plaintext PNG bytes");
+        }
+    }
+
+    private static void Kylin_DaemonAutoSyncPolicyGateBuildsDeviceBoundUploader()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText() + "shot_auto_sync=on\n");
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource("kylin.test:8888"), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(RepeatedSessions(alice, 100)), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore());
+            FieldInfo uploaderField = typeof(KylinWatermarkDaemon).GetField("_forensicUploader",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo deviceField = typeof(KylinWatermarkDaemon).GetField("_forensicSyncDevice",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo urlField = typeof(KylinWatermarkDaemon).GetField("_forensicSyncUrlBase",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Expect(uploaderField != null && deviceField != null && urlField != null,
+                "the daemon has no auto-sync uploader state");
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() =>
+                    {
+                        object uploader = uploaderField.GetValue(daemon);
+                        if (uploader == null) return false;
+                        FieldInfo next = typeof(KylinForensicUploader).GetField("_nextSyncAt",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        return next != null && (DateTime)next.GetValue(uploader) != DateTime.MinValue;
+                    }, "shot_auto_sync=on did not construct and tick the daemon uploader");
+                    Expect((string)deviceField.GetValue(daemon) == "PC-001"
+                        && (string)urlField.GetValue(daemon) == "http://kylin.test:8888",
+                        "the daemon uploader is not bound to credential.DeviceId and the configured endpoint");
+                    store.SavePolicy(CanonicalPolicyText() + "shot_auto_sync=off\n");
+                    run.WaitUntil(() => uploaderField.GetValue(daemon) == null,
+                        "turning shot_auto_sync off did not disable the live daemon uploader");
+                }
+            });
+        }
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -4979,6 +5258,14 @@ internal static class KylinClientTests
             new TestEntry("Kylin_PngEncodeRoundTripsPixelsThroughDeflate", Kylin_PngEncodeRoundTripsPixelsThroughDeflate),
             new TestEntry("Kylin_VaultWritesNgsEnvelopeAtDatePath", Kylin_VaultWritesNgsEnvelopeAtDatePath),
             new TestEntry("Kylin_VaultPruneByDaysThenQuota", Kylin_VaultPruneByDaysThenQuota),
+            new TestEntry("Kylin_ForensicSyncUploadsCiphertextShaAndMarksSent", Kylin_ForensicSyncUploadsCiphertextShaAndMarksSent),
+            new TestEntry("Kylin_ForensicSyncFailsClosedWithoutEndpoint", Kylin_ForensicSyncFailsClosedWithoutEndpoint),
+            new TestEntry("Kylin_ForensicSyncSkipsTruncatedCiphertext", Kylin_ForensicSyncSkipsTruncatedCiphertext),
+            new TestEntry("Kylin_ForensicSyncRejectedResponseDoesNotMarkSent", Kylin_ForensicSyncRejectedResponseDoesNotMarkSent),
+            new TestEntry("Kylin_ExportEvidenceDecryptsToDateStructure", Kylin_ExportEvidenceDecryptsToDateStructure),
+            new TestEntry("Kylin_ExportEvidenceExitCodes", Kylin_ExportEvidenceExitCodes),
+            new TestEntry("Kylin_ExportEvidenceDefaultsToCallerDesktop", Kylin_ExportEvidenceDefaultsToCallerDesktop),
+            new TestEntry("Kylin_DaemonAutoSyncPolicyGateBuildsDeviceBoundUploader", Kylin_DaemonAutoSyncPolicyGateBuildsDeviceBoundUploader),
             new TestEntry("Kylin_DaemonCapturePipelineWritesVaultEntry", Kylin_DaemonCapturePipelineWritesVaultEntry),
             new TestEntry("Kylin_DaemonAllowPolicySkipsCaptureAndVault", Kylin_DaemonAllowPolicySkipsCaptureAndVault),
             new TestEntry("Kylin_DaemonVaultOffSkipsCaptureAndVault", Kylin_DaemonVaultOffSkipsCaptureAndVault),
