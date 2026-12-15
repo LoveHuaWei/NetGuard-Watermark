@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="KylinClient.Core.cs" Link="KylinClient.Core.cs" />
+    <Compile Include="KylinClient.Baked.cs" Link="KylinClient.Baked.cs" />
     <Compile Include="KylinClient.PolicyStore.cs" Link="KylinClient.PolicyStore.cs" />
     <Compile Include="KylinClient.Capabilities.cs" Link="KylinClient.Capabilities.cs" />
     <Compile Include="KylinClient.Identity.cs" Link="KylinClient.Identity.cs" />

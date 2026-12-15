@@ -2507,6 +2507,28 @@ internal static class KylinClientTests
         }
     }
 
+    private static readonly string[] ExpectedSelfCheckFields = new string[]
+    {
+        "OS", "arch", "displayServer", "wdaEffective", "supported", "degraded", "reason",
+        "x11Libraries", "evidenceKey", "credential", "daemon"
+    };
+
+    private static void ExpectSelfCheckFields(JsonElement root, string description)
+    {
+        Expect(root.ValueKind == JsonValueKind.Object, description + " did not emit one JSON object");
+        HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
+        int index = 0;
+        foreach (JsonProperty property in root.EnumerateObject())
+        {
+            Expect(fields.Add(property.Name), description + " emitted a duplicate JSON field: " + property.Name);
+            Expect(index < ExpectedSelfCheckFields.Length && property.Name == ExpectedSelfCheckFields[index],
+                description + " emitted fields outside the pinned 11-field order at index " + index);
+            index++;
+        }
+        Expect(index == ExpectedSelfCheckFields.Length && fields.Count == ExpectedSelfCheckFields.Length,
+            description + " did not emit exactly the eleven capability fields in their pinned order");
+    }
+
     private static void Kylin_SelfCheckOutputsCapabilityTruth()
     {
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -2525,14 +2547,7 @@ internal static class KylinClientTests
             using (JsonDocument document = JsonDocument.Parse(json))
             {
                 JsonElement root = document.RootElement;
-                Expect(root.ValueKind == JsonValueKind.Object, "self-check did not emit one JSON object");
-                HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
-                foreach (JsonProperty property in root.EnumerateObject())
-                    Expect(fields.Add(property.Name), "self-check emitted a duplicate JSON field: " + property.Name);
-                Expect(fields.Count == 7 && fields.SetEquals(new string[]
-                {
-                    "OS", "arch", "displayServer", "wdaEffective", "supported", "degraded", "reason"
-                }), "self-check did not emit exactly the seven capability fields");
+                ExpectSelfCheckFields(root, "self-check");
                 Expect(root.GetProperty("OS").GetString() == expected.OS, "self-check OS differed from Probe");
                 Expect(root.GetProperty("arch").GetString() == expected.Arch, "self-check arch differed from Probe");
                 Expect(root.GetProperty("displayServer").GetString() == "x11"
@@ -2546,16 +2561,103 @@ internal static class KylinClientTests
                     "self-check degraded differed from Probe");
                 Expect(root.GetProperty("reason").GetString() == expected.Reason,
                     "self-check reason differed from Probe");
+                if (!OperatingSystem.IsLinux())
+                    Expect(root.GetProperty("x11Libraries").GetString() == "n/a-linux-only",
+                        "self-check did not mark X11 library probing as Linux-only off Linux");
+                Expect(root.GetProperty("evidenceKey").GetString() == "baked",
+                    "self-check did not report the compiled evidence key");
+                Expect(root.GetProperty("credential").GetString() == "provisioned",
+                    "self-check did not report the isolated provisioned credential");
+                Expect(root.GetProperty("daemon").GetString() == "available",
+                    "self-check did not report daemon capability availability");
             }
             Expect(json.IndexOf(CredentialSentinel, StringComparison.Ordinal) < 0
                 && error.ToString().IndexOf(CredentialSentinel, StringComparison.Ordinal) < 0,
                 "self-check emitted credential material on stdout or stderr");
+
+            File.Delete(store.CredentialPath);
+            output.GetStringBuilder().Clear();
+            error.GetStringBuilder().Clear();
+            exit = KylinClientCore.Run(new string[] { "--self-check" }, output, error);
+            Expect(exit == 0 && error.ToString().Length == 0, "--self-check failed without a credential");
+            using (JsonDocument document = JsonDocument.Parse(output.ToString()))
+            {
+                ExpectSelfCheckFields(document.RootElement, "credential-less self-check");
+                Expect(document.RootElement.GetProperty("credential").GetString() == "missing",
+                    "self-check did not report the isolated missing credential");
+            }
 
             output.GetStringBuilder().Clear();
             exit = KylinClientCore.Run(new string[] { "--version" }, output, error);
             Expect(exit == 0 && output.ToString().IndexOf("NetGuardKylinClient", StringComparison.Ordinal) >= 0,
                 "--version did not identify the native client");
         }
+    }
+
+    private static void Kylin_WatermarkUnitContract()
+    {
+        string path = Path.Combine(FindRepoRoot(), "templates", "netguard-watermark.service");
+        Expect(File.Exists(path), "templates/netguard-watermark.service is missing");
+        byte[] bytes = File.ReadAllBytes(path);
+        for (int i = 0; i < bytes.Length; i++)
+            Expect(bytes[i] != 0x0D, "the watermark systemd template must use LF, not CRLF");
+
+        Dictionary<string, List<string>> directives =
+            ParseSystemdDirectives(File.ReadAllText(path, Encoding.UTF8));
+        ExpectSingleSystemdDirective(directives, "Type", "simple");
+        ExpectSingleSystemdDirective(directives, "Restart", "always");
+        ExpectSingleSystemdDirective(directives, "RestartSec", "5");
+        ExpectSingleSystemdDirective(directives, "ExecStart",
+            "/opt/netguard/client/NetGuardKylinClient --daemon");
+        ExpectSingleSystemdDirective(directives, "NoNewPrivileges", "true");
+        ExpectSingleSystemdDirective(directives, "ProtectSystem", "strict");
+        ExpectSingleSystemdDirective(directives, "ProtectHome", "read-only");
+        ExpectSingleSystemdDirective(directives, "ReadOnlyPaths", "/etc/netguard");
+        ExpectSingleSystemdDirective(directives, "ReadWritePaths", "/var/lib/netguard");
+        ExpectSingleSystemdDirective(directives, "SyslogIdentifier", "netguard-watermark");
+        ExpectSingleSystemdDirective(directives, "WantedBy", "multi-user.target");
+        ExpectSingleSystemdDirectiveValue(directives, "Environment", "HOME=/root");
+        ExpectSingleSystemdDirectiveValue(directives, "Environment",
+            "DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract");
+        Expect(!directives.ContainsKey("PrivateTmp"),
+            "the watermark unit must reach the session X11 socket without PrivateTmp");
+    }
+
+    private static void ExpectSingleSystemdDirectiveValue(
+        Dictionary<string, List<string>> directives, string key, string expectedValue)
+    {
+        List<string> values;
+        Expect(directives.TryGetValue(key, out values), "the watermark unit is missing " + key);
+        int count = 0;
+        for (int i = 0; i < values.Count; i++)
+            if (values[i] == expectedValue) count++;
+        Expect(count == 1, "the watermark unit must contain exactly " + key + "=" + expectedValue);
+    }
+
+    private static void Kylin_BakedConstantIsDefaultHash()
+    {
+        Expect(KylinBakedConfig.UninstallKeyHash == "4785507d686d918efb022c81796ea945",
+            "the Kylin baked uninstall hash does not match MD5(default password ASCII + CRLF)");
+    }
+
+    private static void Kylin_M1AcceptanceChecklistCoversRealMachineRisks()
+    {
+        string path = Path.Combine(FindRepoRoot(), "docs", "superpowers", "plans",
+            "2026-12-15-kylin-acceptance-checklists.md");
+        Expect(File.Exists(path), "the M1 real-machine acceptance checklist is missing");
+        string text = File.ReadAllText(path, Encoding.UTF8);
+        string[] required = new string[]
+        {
+            "## M1", "root xauth", "水印可见", "置顶", "锁屏", "换用户", "登出清理",
+            "重启自启", "多屏", "离线冷启动", "缓存策略", "普通用户", "2303", "2403",
+            "手机实拍", "HOME", "not_run", "预期输出"
+        };
+        for (int i = 0; i < required.Length; i++)
+            Expect(text.IndexOf(required[i], StringComparison.Ordinal) >= 0,
+                "the M1 acceptance checklist is missing: " + required[i]);
+        Expect(text.IndexOf("root xauth", StringComparison.Ordinal)
+            < text.IndexOf("水印可见", StringComparison.Ordinal),
+            "the largest real-machine assumption (root xauth) must be the first M1 acceptance item");
     }
 
     private static string FindRepoRoot()
@@ -2974,26 +3076,29 @@ internal static class KylinClientTests
                 Expect(binaryBytes[0] == (byte)'M' && binaryBytes[1] == (byte)'Z',
                     "the win-x64 binary is not a PE image");
                 // Real execution of the packaged win-x64 client, not script text.
-                string selfCheck = RunClientExe(binary, "--self-check");
+                string selfCheck;
+                using (IsolatedInstall isolated = new IsolatedInstall())
+                {
+                    selfCheck = RunClientExe(binary, "--self-check");
+                }
                 using (JsonDocument document = JsonDocument.Parse(selfCheck))
                 {
                     JsonElement root = document.RootElement;
-                    Expect(root.ValueKind == JsonValueKind.Object,
-                        "the packaged --self-check did not emit one JSON object");
-                    HashSet<string> fields = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (JsonProperty property in root.EnumerateObject())
-                        Expect(fields.Add(property.Name),
-                            "the packaged --self-check emitted a duplicate field: " + property.Name);
-                    Expect(fields.SetEquals(new string[]
-                    {
-                        "OS", "arch", "displayServer", "wdaEffective", "supported", "degraded", "reason"
-                    }), "the packaged --self-check did not emit exactly the seven capability fields");
+                    ExpectSelfCheckFields(root, "the packaged --self-check");
                     Expect(root.GetProperty("OS").GetString() == "windows",
                         "the win-x64 package smoke did not report OS=windows");
                     Expect(root.GetProperty("arch").GetString() == "x64",
                         "the win-x64 package smoke did not report arch=x64");
                     Expect(!root.GetProperty("wdaEffective").GetBoolean(),
                         "the win-x64 package smoke did not report wdaEffective=false");
+                    Expect(root.GetProperty("x11Libraries").GetString() == "n/a-linux-only",
+                        "the win-x64 package smoke did not mark X11 probing Linux-only");
+                    Expect(root.GetProperty("evidenceKey").GetString() == "baked",
+                        "the win-x64 package smoke did not report the baked evidence key");
+                    Expect(root.GetProperty("credential").GetString() == "missing",
+                        "the win-x64 package smoke did not report the isolated missing credential");
+                    Expect(root.GetProperty("daemon").GetString() == "available",
+                        "the win-x64 package smoke did not report daemon availability");
                 }
                 string version = RunClientExe(binary, "--version");
                 Expect(version.IndexOf("NetGuardKylinClient", StringComparison.Ordinal) >= 0,
@@ -4105,6 +4210,9 @@ internal static class KylinClientTests
             new TestEntry("Kylin_WatchSingleInFlightConcurrentBeginRace", Kylin_WatchSingleInFlightConcurrentBeginRace),
             new TestEntry("Kylin_WatchCredentialFailuresPrintNoSecrets", Kylin_WatchCredentialFailuresPrintNoSecrets),
             new TestEntry("Kylin_SelfCheckOutputsCapabilityTruth", Kylin_SelfCheckOutputsCapabilityTruth),
+            new TestEntry("Kylin_WatermarkUnitContract", Kylin_WatermarkUnitContract),
+            new TestEntry("Kylin_BakedConstantIsDefaultHash", Kylin_BakedConstantIsDefaultHash),
+            new TestEntry("Kylin_M1AcceptanceChecklistCoversRealMachineRisks", Kylin_M1AcceptanceChecklistCoversRealMachineRisks),
             new TestEntry("Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets", Kylin_PackageContainsExpectedBinarySystemdAndNoSecrets),
             new TestEntry("Kylin_BuildUsesExistingOfflineDotnetAndCache", Kylin_BuildUsesExistingOfflineDotnetAndCache),
             new TestEntry("Kylin_DocsDoNotClaimWdaOrX11Complete", Kylin_DocsDoNotClaimWdaOrX11Complete),

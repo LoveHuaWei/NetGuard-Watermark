@@ -47,6 +47,7 @@ namespace NetGuard.Kylin
             if (args != null && args.Length == 1 && args[0] == "--self-check")
             {
                 KylinCapabilities capabilities = KylinCapabilities.Probe();
+                KylinPolicyStore store = new KylinPolicyStore(new NativePosixPermissions());
                 output.WriteLine(JsonSerializer.Serialize(new
                 {
                     OS = capabilities.OS,
@@ -55,7 +56,11 @@ namespace NetGuard.Kylin
                     wdaEffective = capabilities.WdaEffective,
                     supported = capabilities.Supported,
                     degraded = capabilities.Degraded,
-                    reason = capabilities.Reason
+                    reason = capabilities.Reason,
+                    x11Libraries = OperatingSystem.IsLinux() ? "not_run" : "n/a-linux-only",
+                    evidenceKey = string.IsNullOrWhiteSpace(KylinBakedConfig.UninstallKeyHash) ? "missing" : "baked",
+                    credential = store.HasProvisionedCredential ? "provisioned" : "missing",
+                    daemon = "available"
                 }));
                 return 0;
             }

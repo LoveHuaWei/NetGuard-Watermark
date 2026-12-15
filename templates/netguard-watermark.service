@@ -1,0 +1,32 @@
+[Unit]
+Description=NetGuard Kylin watermark daemon (phase 2)
+# Real long-running root daemon: draws the policy-driven X11 overlay for the
+# active graphical session and keeps the Watch v1 loop alive. Intentionally
+# Type=simple with Restart=always. The phase 0/1 oneshot self-check unit
+# (netguard-kylin-client.service) stays untouched.
+
+[Service]
+Type=simple
+ExecStart=/opt/netguard/client/NetGuardKylinClient --daemon
+Restart=always
+RestartSec=5
+# The daemon's policy store resolves the per-user root from HOME (a missing
+# HOME throws); system services do not get one injected - pin it to root's.
+Environment=HOME=/root
+NoNewPrivileges=true
+ProtectSystem=strict
+# read-only /home so the daemon can read the session user's Xauthority cookie.
+ProtectHome=read-only
+# No PrivateTmp: the daemon must reach the session X11 socket /tmp/.X11-unix.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+ReadOnlyPaths=/etc/netguard
+ReadWritePaths=/var/lib/netguard
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/netguard/bundle-extract
+UMask=0077
+SyslogIdentifier=netguard-watermark
+
+[Install]
+WantedBy=multi-user.target
