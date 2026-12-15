@@ -1093,7 +1093,7 @@ internal static class KylinClientTests
             new FakeLogindProcess(LogindOutput("malformed\n")), new FakeLoginUidReader(1001)));
         failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
-                LogindOutput("Name=alice\nState=active\nLeader=4321\n")),
+                LogindOutput("Name=alice\nState=active\nLeader=4321\nType=tty\nClass=user\nSeat=seat0\nDisplay=\n")),
             new FakeLoginUidReader(1001)));
         failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
@@ -1101,11 +1101,11 @@ internal static class KylinClientTests
             new FakeLoginUidReader(1001)));
         failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
-                LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\n")),
+                LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\nType=x11\nClass=user\nSeat=seat0\nDisplay=:0\n")),
             new FakeLoginUidReader(1001) { Success = false }));
         failures.Add(() => new LogindSessionSource(
             new FakeLogindProcess(LogindOutput("7 1000 alice seat0 tty1\n"),
-                LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\n")),
+                LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\nType=x11\nClass=user\nSeat=seat0\nDisplay=:0\n")),
             new FakeLoginUidReader(uint.MaxValue)));
 
         for (int i = 0; i < failures.Count; i++)
@@ -1157,11 +1157,128 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_LogindPrefersGraphicalOverLexicographic()
+    {
+        FakeLogindProcess process = new FakeLogindProcess(
+            LogindOutput("10 1000 ttyuser seat0 tty10\n7 1000 alice seat0 tty7\n"),
+            LogindOutput("Name=ttyuser\nState=active\nActive=yes\nLeader=4310\nType=tty\nClass=user\nSeat=seat0\nDisplay=\n"),
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4307\nType=x11\nClass=user\nSeat=seat0\nDisplay=:0\n"));
+        FakeLoginUidReader loginuids = new FakeLoginUidReader(1001);
+        KylinLoginSession resolved = new LogindSessionSource(process, loginuids).ReadActiveSession();
+        Expect(resolved != null && resolved.HasActiveSession && resolved.SessionId == "7"
+            && resolved.Username == "alice" && resolved.LeaderPid == 4307
+            && resolved.SessionType == "x11" && resolved.Seat == "seat0" && resolved.Display == ":0"
+            && resolved.NoActiveReason == "",
+            "the sole active x11 user session did not beat the lexicographically smaller tty session");
+        Expect(loginuids.ProcessIds.Count == 1 && loginuids.ProcessIds[0] == 4307,
+            "loginuid was read for a non-graphical or lexicographically selected session");
+    }
+
+    private static void Kylin_LogindOnlyNonGraphicalReturnsParsedNoActiveSession()
+    {
+        FakeLogindProcess process = new FakeLogindProcess(
+            LogindOutput("10 1000 alice seat0 tty10\n11 1001 bob ssh\n"),
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4310\nType=tty\nClass=user\nSeat=seat0\nDisplay=\n"),
+            LogindOutput("Name=bob\nState=active\nActive=yes\nLeader=4311\nType=tty\nClass=user\nSeat=\nDisplay=\n"));
+        FakeLoginUidReader loginuids = new FakeLoginUidReader(1001);
+        KylinLoginSession resolved = new LogindSessionSource(process, loginuids).ReadActiveSession();
+        Expect(resolved != null && !resolved.HasActiveSession && resolved.NoActiveReason == ""
+            && resolved.SessionType == "" && resolved.Seat == "" && resolved.Display == "",
+            "active tty/ssh-only sessions did not produce a parsed no-active-session result");
+        Expect(loginuids.ProcessIds.Count == 0,
+            "a non-graphical-only enumeration unexpectedly read a loginuid");
+    }
+
+    private static void Kylin_LogindTwoGraphicalSessionsDegraded()
+    {
+        FakeLogindProcess process = new FakeLogindProcess(
+            LogindOutput("10 1000 alice seat0 tty10\n7 1000 alice seat0 tty7\n"),
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4310\nType=x11\nClass=user\nSeat=seat0\nDisplay=:10\n"),
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4307\nType=x11\nClass=user\nSeat=seat0\nDisplay=:0\n"));
+        FakeLoginUidReader loginuids = new FakeLoginUidReader(1001);
+        KylinLoginSession resolved = new LogindSessionSource(process, loginuids).ReadActiveSession();
+        Expect(resolved != null && !resolved.HasActiveSession
+            && resolved.NoActiveReason == "multi-graphical-session",
+            "concurrent graphical sessions did not degrade with the exact multi-graphical-session reason");
+        Expect(loginuids.ProcessIds.Count == 0,
+            "concurrent graphical sessions were resolved by enumeration or session-id order");
+    }
+
+    private static void Kylin_LogindWaylandOnlyDegraded()
+    {
+        FakeLogindProcess process = new FakeLogindProcess(
+            LogindOutput("7 1000 alice seat0 tty7\n"),
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4307\nType=wayland\nClass=user\nSeat=seat0\nDisplay=\n"));
+        FakeLoginUidReader loginuids = new FakeLoginUidReader(1001);
+        KylinLoginSession resolved = new LogindSessionSource(process, loginuids).ReadActiveSession();
+        Expect(resolved != null && !resolved.HasActiveSession
+            && resolved.NoActiveReason == "wayland-session",
+            "an active wayland-only session set did not degrade with the exact wayland-session reason");
+        Expect(loginuids.ProcessIds.Count == 0,
+            "a wayland-only enumeration unexpectedly read a loginuid");
+    }
+
+    private static void Kylin_LoginPageResolverReadsProcEnvironFallbackXauthority()
+    {
+        KylinLoginSession session = LoginSession("7", 1000, 1001);
+        session.SessionType = "x11";
+        session.Display = ":session-property-is-not-the-environ-source";
+
+        int environPid = 0;
+        int unexpectedHomeCalls = 0;
+        KylinLoginPageResolver direct = new KylinLoginPageResolver(
+            pid =>
+            {
+                environPid = pid;
+                return Encoding.UTF8.GetBytes("DISPLAY=:7\0XAUTHORITY=/run/user/1000/xauth\0LANG=C\0");
+            },
+            uid =>
+            {
+                unexpectedHomeCalls++;
+                return "/home/unexpected";
+            });
+        KylinLoginPage directPage = direct.Resolve(session);
+        Expect(directPage.Resolved && directPage.Display == ":7"
+            && directPage.XauthorityPath == "/run/user/1000/xauth" && directPage.FailureReason == ""
+            && environPid == 4321 && unexpectedHomeCalls == 0,
+            "the resolver did not use the selected leader's DISPLAY/XAUTHORITY environ values");
+
+        uint fallbackUid = 0;
+        KylinLoginPageResolver fallback = new KylinLoginPageResolver(
+            pid => Encoding.UTF8.GetBytes("DISPLAY=:8\0LANG=C\0"),
+            uid =>
+            {
+                fallbackUid = uid;
+                return "/home/alice";
+            });
+        KylinLoginPage fallbackPage = fallback.Resolve(session);
+        Expect(fallbackPage.Resolved && fallbackPage.Display == ":8"
+            && fallbackPage.XauthorityPath == "/home/alice/.Xauthority"
+            && fallbackPage.FailureReason == "" && fallbackUid == 1000,
+            "a missing XAUTHORITY environ value did not fall back to the selected uid's home directory");
+
+        KylinLoginPageResolver homeFailure = new KylinLoginPageResolver(
+            pid => Encoding.UTF8.GetBytes("DISPLAY=:9\0"),
+            uid => { throw new IOException("passwd lookup failed"); });
+        KylinLoginPage failedPage = homeFailure.Resolve(session);
+        Expect(!failedPage.Resolved && failedPage.FailureReason.Length != 0
+            && failedPage.Display == "" && failedPage.XauthorityPath == "",
+            "a failed XAUTHORITY environ lookup and home fallback was not a clean resolver failure");
+
+        KylinLoginPageResolver environFailure = new KylinLoginPageResolver(
+            pid => { throw new IOException("environ unreadable"); },
+            uid => "/home/alice");
+        KylinLoginPage unreadablePage = environFailure.Resolve(session);
+        Expect(!unreadablePage.Resolved && unreadablePage.FailureReason.Length != 0
+            && unreadablePage.Display == "" && unreadablePage.XauthorityPath == "",
+            "an unreadable leader environ was not a clean resolver failure");
+    }
+
     private static void Kylin_LoginUidIsNotWtsLuid()
     {
         FakeLogindProcess process = new FakeLogindProcess(
             LogindOutput("7 1000 alice seat0 tty1\n"),
-            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\n"));
+            LogindOutput("Name=alice\nState=active\nActive=yes\nLeader=4321\nType=x11\nClass=user\nSeat=seat0\nDisplay=:0\n"));
         FakeLoginUidReader loginuids = new FakeLoginUidReader(1001);
         LogindSessionSource logind = new LogindSessionSource(process, loginuids);
         KylinLoginSession resolved = logind.ReadActiveSession();
@@ -2082,7 +2199,7 @@ internal static class KylinClientTests
         scripted[0] = LogindOutput(BuildCapListing(64));
         for (int i = 0; i < 64; i++)
             scripted[i + 1] = LogindOutput("Name=user" + i.ToString(CultureInfo.InvariantCulture)
-                + "\nState=closing\nActive=no\nLeader=4321\n");
+                + "\nState=closing\nActive=no\nLeader=4321\nType=tty\nClass=user\nSeat=seat0\nDisplay=\n");
         FakeLogindProcess atCapProcess = new FakeLogindProcess(scripted);
         LogindSessionSource atCapSource = new LogindSessionSource(atCapProcess, new FakeLoginUidReader(1001));
         KylinLoginSession resolved = atCapSource.ReadActiveSession();
@@ -3447,6 +3564,11 @@ internal static class KylinClientTests
             new TestEntry("Kylin_PolicyStoreFailurePreservesCredential", Kylin_PolicyStoreFailurePreservesCredential),
             new TestEntry("Kylin_WindowsReplaceFailurePreservesCredential", Kylin_WindowsReplaceFailurePreservesCredential),
             new TestEntry("Kylin_LogindUnresolvedDoesNotAdvanceGeneration", Kylin_LogindUnresolvedDoesNotAdvanceGeneration),
+            new TestEntry("Kylin_LogindPrefersGraphicalOverLexicographic", Kylin_LogindPrefersGraphicalOverLexicographic),
+            new TestEntry("Kylin_LogindOnlyNonGraphicalReturnsParsedNoActiveSession", Kylin_LogindOnlyNonGraphicalReturnsParsedNoActiveSession),
+            new TestEntry("Kylin_LogindTwoGraphicalSessionsDegraded", Kylin_LogindTwoGraphicalSessionsDegraded),
+            new TestEntry("Kylin_LogindWaylandOnlyDegraded", Kylin_LogindWaylandOnlyDegraded),
+            new TestEntry("Kylin_LoginPageResolverReadsProcEnvironFallbackXauthority", Kylin_LoginPageResolverReadsProcEnvironFallbackXauthority),
             new TestEntry("Kylin_LoginUidIsNotWtsLuid", Kylin_LoginUidIsNotWtsLuid),
             new TestEntry("Kylin_WatchRequiresProvisionedCredentialAndValidIdentity", Kylin_WatchRequiresProvisionedCredentialAndValidIdentity),
             new TestEntry("Kylin_WatchCanonicalRequestMatchesExistingProtocol", Kylin_WatchCanonicalRequestMatchesExistingProtocol),

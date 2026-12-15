@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -15,6 +16,10 @@ namespace NetGuard.Kylin
         {
             SessionId = "";
             Username = "";
+            SessionType = "";
+            Seat = "";
+            Display = "";
+            NoActiveReason = "";
         }
 
         public static KylinLoginSession NoActiveSession
@@ -28,6 +33,10 @@ namespace NetGuard.Kylin
         public string Username { get; set; }
         public int LeaderPid { get; set; }
         public uint LoginUid { get; set; }
+        public string SessionType { get; set; }
+        public string Seat { get; set; }
+        public string Display { get; set; }
+        public string NoActiveReason { get; set; }
     }
 
     /// <summary>Returns null for every unresolved read, never for a fabricated logout.</summary>
@@ -167,11 +176,145 @@ namespace NetGuard.Kylin
         }
     }
 
+    public sealed class KylinLoginPage
+    {
+        public KylinLoginPage()
+        {
+            Display = "";
+            XauthorityPath = "";
+            FailureReason = "";
+        }
+
+        public bool Resolved;
+        public string Display;
+        public string XauthorityPath;
+        public string FailureReason;
+    }
+
+    public interface ILoginPageResolver
+    {
+        KylinLoginPage Resolve(KylinLoginSession session);
+    }
+
+    /// <summary>Resolves the selected graphical leader's X11 display and credentials.</summary>
+    public sealed class KylinLoginPageResolver : ILoginPageResolver
+    {
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+        private static readonly object PasswdGate = new object();
+        private readonly Func<int, byte[]> _environReader;
+        private readonly Func<uint, string> _homeProvider;
+
+        public KylinLoginPageResolver(Func<int, byte[]> environReader = null,
+            Func<uint, string> homeProvider = null)
+        {
+            _environReader = environReader ?? ReadProcEnviron;
+            _homeProvider = homeProvider ?? ReadHomeDirectory;
+        }
+
+        public KylinLoginPage Resolve(KylinLoginSession session)
+        {
+            if (session == null || !session.HasActiveSession || session.LeaderPid <= 0)
+                return Failure("session-not-active");
+
+            byte[] environ;
+            try { environ = _environReader(session.LeaderPid); }
+            catch { return Failure("environ-read-failed"); }
+            Dictionary<string, string> variables;
+            if (!TryEnviron(environ, out variables)) return Failure("environ-malformed");
+            string display;
+            if (!variables.TryGetValue("DISPLAY", out display) || display.Length == 0)
+                return Failure("display-missing");
+
+            string xauthority;
+            if (!variables.TryGetValue("XAUTHORITY", out xauthority) || xauthority.Length == 0)
+            {
+                string home;
+                try { home = _homeProvider(session.Uid); }
+                catch { return Failure("home-lookup-failed"); }
+                if (string.IsNullOrEmpty(home)) return Failure("home-directory-missing");
+                xauthority = home + "/.Xauthority";
+            }
+
+            return new KylinLoginPage
+            {
+                Resolved = true,
+                Display = display,
+                XauthorityPath = xauthority,
+                FailureReason = ""
+            };
+        }
+
+        private static KylinLoginPage Failure(string reason)
+        {
+            return new KylinLoginPage { Resolved = false, FailureReason = reason };
+        }
+
+        private static bool TryEnviron(byte[] environ, out Dictionary<string, string> variables)
+        {
+            variables = null;
+            if (environ == null) return false;
+            string text;
+            try { text = StrictUtf8.GetString(environ); }
+            catch (DecoderFallbackException) { return false; }
+            variables = new Dictionary<string, string>(StringComparer.Ordinal);
+            string[] entries = text.Split(new char[] { '\0' }, StringSplitOptions.None);
+            for (int i = 0; i < entries.Length; i++)
+            {
+                if (entries[i].Length == 0) continue;
+                int equals = entries[i].IndexOf('=');
+                if (equals <= 0 || !variables.TryAdd(entries[i].Substring(0, equals),
+                    entries[i].Substring(equals + 1))) return false;
+            }
+            return true;
+        }
+
+        private static byte[] ReadProcEnviron(int leaderPid)
+        {
+            if (!OperatingSystem.IsLinux())
+                throw new PlatformNotSupportedException("procfs environ is available only on Linux");
+            if (leaderPid <= 0) throw new ArgumentOutOfRangeException("leaderPid");
+            string path = Path.Combine("/proc", leaderPid.ToString(CultureInfo.InvariantCulture), "environ");
+            return File.ReadAllBytes(path);
+        }
+
+        private static string ReadHomeDirectory(uint uid)
+        {
+            if (!OperatingSystem.IsLinux())
+                throw new PlatformNotSupportedException("getpwuid is available only on Linux");
+            // getpwuid returns storage owned by libc; copy the path while serialized.
+            lock (PasswdGate)
+            {
+                IntPtr record = GetPwUid(uid);
+                if (record == IntPtr.Zero) throw new IOException("getpwuid returned no passwd record");
+                PasswdNative passwd = Marshal.PtrToStructure<PasswdNative>(record);
+                if (passwd.Directory == IntPtr.Zero) throw new IOException("getpwuid returned no home directory");
+                string home = Marshal.PtrToStringUTF8(passwd.Directory);
+                if (string.IsNullOrEmpty(home)) throw new IOException("getpwuid returned an empty home directory");
+                return home;
+            }
+        }
+
+        [DllImport("libc", EntryPoint = "getpwuid")]
+        private static extern IntPtr GetPwUid(uint uid);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PasswdNative
+        {
+            public IntPtr Name;
+            public IntPtr Password;
+            public uint Uid;
+            public uint Gid;
+            public IntPtr Gecos;
+            public IntPtr Directory;
+            public IntPtr Shell;
+        }
+    }
+
     /// <summary>
     /// Resolves logind through list-sessions/show-session and the selected leader's
     /// loginuid. Any timeout, nonzero exit, malformed/missing field, duplicate or
-    /// read failure is unresolved. Only a successful empty/inactive enumeration is
-    /// a resolved no-active-user state.
+    /// read failure is unresolved. A fully parsed enumeration without exactly one
+    /// active x11 user session returns a resolved no-active state with NoActiveReason.
     /// </summary>
     public sealed class LogindSessionSource : ILoginSessionSource
     {
@@ -216,6 +359,7 @@ namespace NetGuard.Kylin
             List<SessionCandidate> candidates = new List<SessionCandidate>();
             HashSet<string> enumerated = new HashSet<string>(StringComparer.Ordinal);
             bool sawEntry = false;
+            bool sawActiveWayland = false;
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].Trim();
@@ -230,7 +374,8 @@ namespace NetGuard.Kylin
                 LogindProcessResult shown = _process.Run("loginctl", new string[]
                 {
                     "show-session", sessionId,
-                    "--property=Name", "--property=State", "--property=Active", "--property=Leader"
+                    "--property=Name", "--property=State", "--property=Active", "--property=Leader",
+                    "--property=Type", "--property=Class", "--property=Seat", "--property=Display"
                 }, _timeoutMs);
                 if (!Succeeded(shown) || shown.StandardOutput == null) return null;
                 Dictionary<string, string> properties;
@@ -239,32 +384,55 @@ namespace NetGuard.Kylin
                 string state;
                 string active;
                 string leaderText;
+                string type;
+                string sessionClass;
+                string seat;
+                string display;
                 if (!properties.TryGetValue("Name", out name)
                     || !properties.TryGetValue("State", out state)
                     || !properties.TryGetValue("Active", out active)
-                    || !properties.TryGetValue("Leader", out leaderText))
+                    || !properties.TryGetValue("Leader", out leaderText)
+                    || !properties.TryGetValue("Type", out type)
+                    || !properties.TryGetValue("Class", out sessionClass)
+                    || !properties.TryGetValue("Seat", out seat)
+                    || !properties.TryGetValue("Display", out display))
                     return null;
                 int leader;
                 if (name.Length == 0 || !string.Equals(name, columns[2], StringComparison.Ordinal)
-                    || (active != "yes" && active != "no")
+                    || state.Length == 0 || (active != "yes" && active != "no")
                     || !int.TryParse(leaderText, NumberStyles.None, CultureInfo.InvariantCulture, out leader)
-                    || leader <= 0)
+                    || leader <= 0 || type.Length == 0 || sessionClass.Length == 0)
                     return null;
-                if (active == "yes" && state == "active")
+                bool activeSession = active == "yes" && state == "active";
+                if (activeSession && type == "wayland") sawActiveWayland = true;
+                if (activeSession && type == "x11" && sessionClass == "user")
                 {
                     candidates.Add(new SessionCandidate
                     {
                         SessionId = sessionId,
                         Uid = uid,
                         Username = name,
-                        LeaderPid = leader
+                        LeaderPid = leader,
+                        SessionType = type,
+                        Seat = seat,
+                        Display = display
                     });
                 }
             }
-            if (!sawEntry || candidates.Count == 0)
-                return sawEntry ? KylinLoginSession.NoActiveSession : null;
+            if (!sawEntry) return null;
+            if (candidates.Count > 1)
+                return new KylinLoginSession
+                {
+                    HasActiveSession = false,
+                    NoActiveReason = "multi-graphical-session"
+                };
+            if (candidates.Count == 0)
+                return new KylinLoginSession
+                {
+                    HasActiveSession = false,
+                    NoActiveReason = sawActiveWayland ? "wayland-session" : ""
+                };
 
-            candidates.Sort((left, right) => string.CompareOrdinal(left.SessionId, right.SessionId));
             SessionCandidate selected = candidates[0];
             uint loginUid;
             if (!_loginuids.TryReadLoginUid(selected.LeaderPid, out loginUid) || loginUid == uint.MaxValue)
@@ -276,7 +444,11 @@ namespace NetGuard.Kylin
                 Uid = selected.Uid,
                 Username = selected.Username,
                 LeaderPid = selected.LeaderPid,
-                LoginUid = loginUid
+                LoginUid = loginUid,
+                SessionType = selected.SessionType,
+                Seat = selected.Seat,
+                Display = selected.Display,
+                NoActiveReason = ""
             };
         }
 
@@ -301,10 +473,11 @@ namespace NetGuard.Kylin
                 int equals = line.IndexOf('=');
                 if (equals <= 0) return false;
                 string key = line.Substring(0, equals);
-                if (key != "Name" && key != "State" && key != "Active" && key != "Leader") return false;
+                if (key != "Name" && key != "State" && key != "Active" && key != "Leader"
+                    && key != "Type" && key != "Class" && key != "Seat" && key != "Display") return false;
                 if (!properties.TryAdd(key, line.Substring(equals + 1))) return false;
             }
-            return properties.Count == 4;
+            return properties.Count == 8;
         }
 
         private sealed class SessionCandidate
@@ -313,6 +486,9 @@ namespace NetGuard.Kylin
             internal uint Uid;
             internal string Username;
             internal int LeaderPid;
+            internal string SessionType;
+            internal string Seat;
+            internal string Display;
         }
     }
 }
