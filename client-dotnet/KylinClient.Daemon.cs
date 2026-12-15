@@ -60,6 +60,7 @@ namespace NetGuard.Kylin
         private bool _forceRedraw = true;
         private string _lastDegraded = "";
         private string _offlinePolicy;
+        private KylinEvidencePolicy _evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
         private bool _identityRequiresBaseline;
 
         public KylinWatermarkDaemon(KylinPolicyStore store, IServerEndpointSource endpoint,
@@ -323,14 +324,26 @@ namespace NetGuard.Kylin
             }
             if (resolvedIdentity && !_identityRequiresBaseline && policy != KylinPolicyStore.SafeBaseline)
                 _offlinePolicy = policy;
+            KylinEvidencePolicy evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
             KylinVisualSpec spec = null;
             if (policy != KylinPolicyStore.SafeBaseline)
             {
                 IDictionary<string, string> kv;
-                if (!KylinVisualSpec.TryParseKvLines(policy, out kv)
-                    || !KylinVisualSpec.TryFromKv(kv, out spec)) spec = null;
+                if (KylinVisualSpec.TryParseKvLines(policy, out kv))
+                {
+                    evidencePolicy = KylinEvidencePolicy.FromKv(kv);
+                    if (!KylinVisualSpec.TryFromKv(kv, out spec)) spec = null;
+                }
             }
-            if (spec == null) spec = KylinVisualSpec.BaselineDefaults();
+            if (spec == null)
+            {
+                spec = KylinVisualSpec.BaselineDefaults();
+                evidencePolicy = KylinEvidencePolicy.SafeBaselineForced();
+            }
+            _evidencePolicy = evidencePolicy;
+            if (!EvidenceCaptureEnabled(_evidencePolicy, KylinBakedConfig.UninstallKeyHash)
+                && string.IsNullOrEmpty(KylinBakedConfig.UninstallKeyHash))
+                LogDegraded("evidence-key-missing");
             string username = resolvedIdentity && !string.IsNullOrEmpty(_activeIdentity.Username)
                 ? _activeIdentity.Username : _activeSession.Username;
             KylinPageIdentity identity = new KylinPageIdentity
@@ -583,6 +596,12 @@ namespace NetGuard.Kylin
         private static int MinimumBackoff()
         {
             return Math.Max(1, ReconnectBackoffMinMs);
+        }
+
+        private static bool EvidenceCaptureEnabled(KylinEvidencePolicy policy, string uninstallKeyHash)
+        {
+            return policy != null && policy.ScreenshotPolicy != "allow"
+                && !string.IsNullOrEmpty(uninstallKeyHash);
         }
 
         private static string SessionKey(KylinLoginSession session)

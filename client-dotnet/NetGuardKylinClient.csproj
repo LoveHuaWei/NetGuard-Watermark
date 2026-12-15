@@ -18,6 +18,7 @@
     <Compile Include="KylinClient.Core.cs" />
     <Compile Include="KylinClient.Baked.cs" />
     <Compile Include="KylinClient.EvidenceKey.cs" />
+    <Compile Include="KylinClient.EvidencePolicy.cs" />
     <Compile Include="KylinClient.PolicyStore.cs" />
     <Compile Include="KylinClient.Capabilities.cs" />
     <Compile Include="KylinClient.Identity.cs" />

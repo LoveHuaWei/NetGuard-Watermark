@@ -3913,6 +3913,155 @@ internal static class KylinClientTests
         Expect(KylinEndpointUrl.ToUrlBase(null) == null, "ToUrlBase(null) must be null");
     }
 
+    private static KylinEvidencePolicy EvidencePolicyWith(string key, string value)
+    {
+        return KylinEvidencePolicy.FromKv(new Dictionary<string, string> { { key, value } });
+    }
+
+    private static void ExpectEvidencePolicy(KylinEvidencePolicy actual, string screenshotPolicy,
+        bool vaultOn, int vaultMaxMb, int vaultDays, bool forensicFetchOn, bool autoSyncOn,
+        string context)
+    {
+        Expect(actual != null, context + ": policy was null");
+        Expect(actual.ScreenshotPolicy == screenshotPolicy, context + ": screenshot policy was "
+            + actual.ScreenshotPolicy + " instead of " + screenshotPolicy);
+        Expect(actual.VaultOn == vaultOn, context + ": shot_vault mismatch");
+        Expect(actual.VaultMaxMb == vaultMaxMb, context + ": shot_vault_max_mb was "
+            + actual.VaultMaxMb + " instead of " + vaultMaxMb);
+        Expect(actual.VaultDays == vaultDays, context + ": shot_vault_days was "
+            + actual.VaultDays + " instead of " + vaultDays);
+        Expect(actual.ForensicFetchOn == forensicFetchOn, context + ": forensic_fetch mismatch");
+        Expect(actual.AutoSyncOn == autoSyncOn, context + ": shot_auto_sync mismatch");
+    }
+
+    private static void Kylin_EvidencePolicyMirrorsWindowsKeysAndDefaults()
+    {
+        ExpectEvidencePolicy(KylinEvidencePolicy.FromKv(new Dictionary<string, string>()),
+            "audit", true, 512, 90, true, false, "empty KV defaults");
+        ExpectEvidencePolicy(KylinEvidencePolicy.FromKv(null),
+            "audit", true, 512, 90, true, false, "null KV defaults");
+
+        string[] screenshotValues = new string[] { "block", "audit", "watermark", "allow", "BLOCK", "deny", "", null };
+        string[] screenshotExpected = new string[] { "block", "audit", "watermark", "allow", "block", "audit", "audit", "audit" };
+        for (int i = 0; i < screenshotValues.Length; i++)
+            Expect(EvidencePolicyWith("screenshot_policy", screenshotValues[i]).ScreenshotPolicy == screenshotExpected[i],
+                "screenshot_policy value at matrix index " + i + " was not mirrored");
+
+        Expect(EvidencePolicyWith("anti_capture", "1").ScreenshotPolicy == "block",
+            "anti_capture=1 did not map to block");
+        Expect(EvidencePolicyWith("anti_capture", "0").ScreenshotPolicy == "audit",
+            "anti_capture=0 did not map to audit");
+        Expect(EvidencePolicyWith("anti_capture", "true").ScreenshotPolicy == "block",
+            "anti_capture=true did not mirror Guard's block mapping");
+        Expect(KylinEvidencePolicy.FromKv(new Dictionary<string, string>
+        {
+            { "anti_capture", "1" }, { "screenshot_policy", "allow" }
+        }).ScreenshotPolicy == "allow", "an explicit valid screenshot_policy did not override anti_capture");
+        Expect(KylinEvidencePolicy.FromKv(new Dictionary<string, string>
+        {
+            { "screenshot_policy", "invalid" }, { "anti_capture", "1" }
+        }).ScreenshotPolicy == "block", "an invalid screenshot_policy incorrectly suppressed anti_capture");
+
+        string[] vaultOff = new string[] { "off", "0", "false", "no", "OFF", "FALSE" };
+        for (int i = 0; i < vaultOff.Length; i++)
+            Expect(!EvidencePolicyWith("shot_vault", vaultOff[i]).VaultOn,
+                "shot_vault off value at matrix index " + i + " stayed enabled");
+        string[] vaultOn = new string[] { "on", "1", "true", "yes", "invalid", "", null };
+        for (int i = 0; i < vaultOn.Length; i++)
+            Expect(EvidencePolicyWith("shot_vault", vaultOn[i]).VaultOn,
+                "shot_vault default-on value at matrix index " + i + " was disabled");
+
+        int[] validMaxMb = new int[] { 50, 512, 10240 };
+        for (int i = 0; i < validMaxMb.Length; i++)
+            Expect(EvidencePolicyWith("shot_vault_max_mb", validMaxMb[i].ToString(CultureInfo.InvariantCulture)).VaultMaxMb == validMaxMb[i],
+                "valid shot_vault_max_mb at matrix index " + i + " was rejected");
+        string[] invalidMaxMb = new string[] { "49", "10241", "-1", "abc", "", null };
+        for (int i = 0; i < invalidMaxMb.Length; i++)
+            Expect(EvidencePolicyWith("shot_vault_max_mb", invalidMaxMb[i]).VaultMaxMb == 512,
+                "out-of-range/invalid shot_vault_max_mb at matrix index " + i + " did not retain 512");
+
+        int[] validDays = new int[] { 0, 90, 3650 };
+        for (int i = 0; i < validDays.Length; i++)
+            Expect(EvidencePolicyWith("shot_vault_days", validDays[i].ToString(CultureInfo.InvariantCulture)).VaultDays == validDays[i],
+                "valid shot_vault_days at matrix index " + i + " was rejected");
+        string[] invalidDays = new string[] { "-1", "3651", "abc", "", null };
+        for (int i = 0; i < invalidDays.Length; i++)
+            Expect(EvidencePolicyWith("shot_vault_days", invalidDays[i]).VaultDays == 90,
+                "out-of-range/invalid shot_vault_days at matrix index " + i + " did not retain 90");
+
+        string[] forensicOff = new string[] { "off", "0", "false", "OFF", "FALSE" };
+        for (int i = 0; i < forensicOff.Length; i++)
+            Expect(!EvidencePolicyWith("forensic_fetch", forensicOff[i]).ForensicFetchOn,
+                "forensic_fetch off value at matrix index " + i + " stayed enabled");
+        string[] forensicOn = new string[] { "on", "1", "true", "no", "invalid", "", null };
+        for (int i = 0; i < forensicOn.Length; i++)
+            Expect(EvidencePolicyWith("forensic_fetch", forensicOn[i]).ForensicFetchOn,
+                "forensic_fetch default-on value at matrix index " + i + " was disabled");
+
+        string[] autoSyncOn = new string[] { "on", "1", "true", "ON", "TRUE" };
+        for (int i = 0; i < autoSyncOn.Length; i++)
+            Expect(EvidencePolicyWith("shot_auto_sync", autoSyncOn[i]).AutoSyncOn,
+                "shot_auto_sync on value at matrix index " + i + " stayed disabled");
+        string[] autoSyncOff = new string[] { "off", "0", "false", "no", "invalid", "", null };
+        for (int i = 0; i < autoSyncOff.Length; i++)
+            Expect(!EvidencePolicyWith("shot_auto_sync", autoSyncOff[i]).AutoSyncOn,
+                "shot_auto_sync off value at matrix index " + i + " was enabled");
+    }
+
+    private static void Kylin_EvidencePolicySafeBaselineForced()
+    {
+        ExpectEvidencePolicy(KylinEvidencePolicy.SafeBaselineForced(),
+            "block", true, 512, 90, true, false, "SafeBaseline forced policy");
+    }
+
+    private static void Kylin_EvidencePolicyMissingBakedHashDisablesCapture()
+    {
+        MethodInfo gate = typeof(KylinWatermarkDaemon).GetMethod("EvidenceCaptureEnabled",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Expect(gate != null, "the daemon has no evidence capture gate");
+        KylinEvidencePolicy audit = KylinEvidencePolicy.FromKv(new Dictionary<string, string>());
+        KylinEvidencePolicy allow = EvidencePolicyWith("screenshot_policy", "allow");
+        Expect(!(bool)gate.Invoke(null, new object[] { audit, "" }),
+            "an empty baked uninstall hash did not disable evidence capture");
+        Expect(!(bool)gate.Invoke(null, new object[] { audit, null }),
+            "a missing baked uninstall hash did not disable evidence capture");
+        Expect((bool)gate.Invoke(null, new object[] { audit, "baked-hash" }),
+            "audit evidence capture was disabled with a baked key");
+        Expect(!(bool)gate.Invoke(null, new object[] { allow, "baked-hash" }),
+            "screenshot_policy=allow did not disable evidence capture");
+    }
+
+    private static void Kylin_DaemonBaselineUsesSafeBaselineForcedPolicy()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            store.SavePolicy("screenshot_policy=allow\nshot_vault=off\nshot_vault_max_mb=50\nshot_vault_days=0\n");
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(alice, alice), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore());
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(daemon))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 1,
+                        "the unprovisioned daemon did not draw its SafeBaseline frame");
+                }
+            });
+            Expect(screen.Frames[0].Commands.Count > 0
+                && screen.Frames[0].Commands[0].Text.IndexOf(" | ", StringComparison.Ordinal) >= 0,
+                "the daemon did not use BaselineDefaults for its baseline frame");
+            FieldInfo field = typeof(KylinWatermarkDaemon).GetField("_evidencePolicy",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Expect(field != null, "the daemon did not retain its resolved evidence policy");
+            ExpectEvidencePolicy(field.GetValue(daemon) as KylinEvidencePolicy,
+                "block", true, 512, 90, true, false, "daemon SafeBaseline policy");
+        }
+    }
+
     private static void Kylin_DaemonScrubHappensBeforeDefaultStoreConstruction()
     {
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -4296,6 +4445,10 @@ internal static class KylinClientTests
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),
+            new TestEntry("Kylin_EvidencePolicyMirrorsWindowsKeysAndDefaults", Kylin_EvidencePolicyMirrorsWindowsKeysAndDefaults),
+            new TestEntry("Kylin_EvidencePolicySafeBaselineForced", Kylin_EvidencePolicySafeBaselineForced),
+            new TestEntry("Kylin_EvidencePolicyMissingBakedHashDisablesCapture", Kylin_EvidencePolicyMissingBakedHashDisablesCapture),
+            new TestEntry("Kylin_DaemonBaselineUsesSafeBaselineForcedPolicy", Kylin_DaemonBaselineUsesSafeBaselineForcedPolicy),
             new TestEntry("Kylin_TilePlannerCoversOutputOnGrid", Kylin_TilePlannerCoversOutputOnGrid),
             new TestEntry("Kylin_TilePlannerSubstitutesPlaceholders", Kylin_TilePlannerSubstitutesPlaceholders),
             new TestEntry("Kylin_TilePlannerAdaptiveColorBuckets", Kylin_TilePlannerAdaptiveColorBuckets),
