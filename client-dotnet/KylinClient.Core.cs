@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 
 namespace NetGuard.Kylin
 {
@@ -16,6 +17,33 @@ namespace NetGuard.Kylin
         {
             if (output == null) throw new ArgumentNullException("output");
             if (error == null) throw new ArgumentNullException("error");
+            if (args != null && args.Length == 1 && args[0] == "--daemon")
+            {
+                using (CancellationTokenSource cancellation = new CancellationTokenSource())
+                {
+                    ConsoleCancelEventHandler cancel = (sender, eventArgs) =>
+                    {
+                        eventArgs.Cancel = true;
+                        cancellation.Cancel();
+                    };
+                    Console.CancelKeyPress += cancel;
+                    try
+                    {
+                        KylinPolicyStore store = KylinWatermarkDaemon.CreateDefaultStore();
+                        KylinWatermarkDaemon daemon = new KylinWatermarkDaemon(store,
+                            new KylinServerEndpointFileSource(store),
+                            new KylinApmTransportFactory(new KylinWatchTimeStore(store)),
+                            new LogindSessionSource(), new KylinLoginPageResolver(),
+                            new KylinX11ScreenFactory(), () => Environment.MachineName,
+                            () => DateTime.Now, error.WriteLine);
+                        return daemon.Run(cancellation.Token);
+                    }
+                    finally
+                    {
+                        Console.CancelKeyPress -= cancel;
+                    }
+                }
+            }
             if (args != null && args.Length == 1 && args[0] == "--self-check")
             {
                 KylinCapabilities capabilities = KylinCapabilities.Probe();
@@ -38,7 +66,7 @@ namespace NetGuard.Kylin
                 return 0;
             }
 
-            error.WriteLine("Usage: NetGuardKylinClient --self-check | --version");
+            error.WriteLine("Usage: NetGuardKylinClient --self-check | --version | --daemon");
             return 2;
         }
     }

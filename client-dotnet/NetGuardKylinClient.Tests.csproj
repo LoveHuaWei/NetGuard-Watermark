@@ -20,6 +20,7 @@
     <Compile Include="KylinClient.Identity.cs" Link="KylinClient.Identity.cs" />
     <Compile Include="KylinClient.Logind.cs" Link="KylinClient.Logind.cs" />
     <Compile Include="KylinClient.Watch.cs" Link="KylinClient.Watch.cs" />
+    <Compile Include="KylinClient.Daemon.cs" Link="KylinClient.Daemon.cs" />
     <Compile Include="KylinClient.X11.cs" Link="KylinClient.X11.cs" />
     <Compile Include="KylinClient.VisualSpec.cs" Link="KylinClient.VisualSpec.cs" />
     <Compile Include="KylinClient.TilePlanner.cs" Link="KylinClient.TilePlanner.cs" />

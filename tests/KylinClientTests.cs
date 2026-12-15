@@ -281,6 +281,7 @@ internal static class KylinClientTests
         internal string DisplayName;
         internal string XauthorityPath;
         internal int RaiseCount;
+        internal int DisposeCount;
 
         public bool IsConnected { get; private set; }
         public string FailureReason { get; private set; } = "";
@@ -324,8 +325,132 @@ internal static class KylinClientTests
 
         public void Dispose()
         {
+            DisposeCount++;
             IsConnected = false;
         }
+    }
+
+    private sealed class FakeX11ScreenFactory : IX11ScreenFactory
+    {
+        private readonly IX11Screen _screen;
+        internal int CreateCount;
+
+        internal FakeX11ScreenFactory(IX11Screen screen)
+        {
+            _screen = screen;
+        }
+
+        public IX11Screen Create()
+        {
+            CreateCount++;
+            return _screen;
+        }
+    }
+
+    private sealed class FakeLoginPageResolver : ILoginPageResolver
+    {
+        internal KylinLoginPage Result = new KylinLoginPage
+        {
+            Resolved = true,
+            Display = ":0",
+            XauthorityPath = "/home/alice/.Xauthority",
+            FailureReason = ""
+        };
+
+        public KylinLoginPage Resolve(KylinLoginSession session)
+        {
+            return Result;
+        }
+    }
+
+    private sealed class FakeServerEndpointSource : IServerEndpointSource
+    {
+        private readonly string _endpoint;
+        internal FakeServerEndpointSource(string endpoint) { _endpoint = endpoint; }
+        public string TryRead() { return _endpoint; }
+    }
+
+    private sealed class DaemonRun : IDisposable
+    {
+        private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly Thread _thread;
+        private Exception _error;
+        private int _exitCode = -1;
+
+        internal DaemonRun(KylinWatermarkDaemon daemon)
+        {
+            _thread = new Thread(() =>
+            {
+                try { _exitCode = daemon.Run(_cancellation.Token); }
+                catch (Exception ex) { _error = ex; }
+            });
+            _thread.IsBackground = true;
+            _thread.Start();
+        }
+
+        internal void WaitUntil(Func<bool> condition, string message)
+        {
+            Stopwatch elapsed = Stopwatch.StartNew();
+            while (!condition() && elapsed.ElapsedMilliseconds < 5000) Thread.Sleep(2);
+            Expect(condition(), message);
+        }
+
+        public void Dispose()
+        {
+            _cancellation.Cancel();
+            Expect(_thread.Join(5000), "the daemon did not stop after cancellation");
+            Expect(_error == null, "the daemon background loop threw: " + _error);
+            Expect(_exitCode == 0, "the daemon returned " + _exitCode + " instead of 0 after cancellation");
+            _cancellation.Dispose();
+        }
+    }
+
+    private static void WithDaemonTiming(Action body)
+    {
+        int sessionPoll = KylinWatermarkDaemon.SessionPollMs;
+        int redraw = KylinWatermarkDaemon.DefaultRedrawMs;
+        int reconnectMin = KylinWatermarkDaemon.ReconnectBackoffMinMs;
+        int reconnectMax = KylinWatermarkDaemon.ReconnectBackoffMaxMs;
+        KylinWatermarkDaemon.SessionPollMs = 2;
+        KylinWatermarkDaemon.DefaultRedrawMs = 3;
+        KylinWatermarkDaemon.ReconnectBackoffMinMs = 2;
+        KylinWatermarkDaemon.ReconnectBackoffMaxMs = 5;
+        try { body(); }
+        finally
+        {
+            KylinWatermarkDaemon.SessionPollMs = sessionPoll;
+            KylinWatermarkDaemon.DefaultRedrawMs = redraw;
+            KylinWatermarkDaemon.ReconnectBackoffMinMs = reconnectMin;
+            KylinWatermarkDaemon.ReconnectBackoffMaxMs = reconnectMax;
+        }
+    }
+
+    private static KylinWatermarkDaemon DaemonForTest(KylinPolicyStore store,
+        IServerEndpointSource endpoint, IKylinWatchTransportFactory transports,
+        ILoginSessionSource sessions, ILoginPageResolver pages, IX11ScreenFactory screens,
+        Action<string> log, IKylinIdentityStore identities)
+    {
+        return new KylinWatermarkDaemon(store, endpoint, transports, sessions, pages, screens,
+            () => "pc-001", () => new DateTime(2026, 12, 15, 9, 7, 0), log, identities,
+            new KylinPolicyGenerationStore(store, new FakePosixPermissions()));
+    }
+
+    private static FakeX11Screen DaemonScreen()
+    {
+        FakeX11Screen screen = new FakeX11Screen();
+        screen.ConnectOutputs = new KylinX11Output[]
+        {
+            new KylinX11Output { Name = "LVDS-1", X = 0, Y = 0, Width = 800, Height = 600 }
+        };
+        for (int i = 0; i < 10000; i++) screen.LuminanceQueue.Enqueue(200);
+        return screen;
+    }
+
+    private static KylinLoginSession[] RepeatedSessions(KylinLoginSession session, int pairs)
+    {
+        KylinLoginSession[] sessions = new KylinLoginSession[pairs * 2];
+        for (int i = 0; i < sessions.Length; i++) sessions[i] = session;
+        return sessions;
     }
 
     private sealed class FakeLogindProcess : ILogindProcessRunner
@@ -3595,6 +3720,231 @@ internal static class KylinClientTests
         Expect(KylinEndpointUrl.ToUrlBase(null) == null, "ToUrlBase(null) must be null");
     }
 
+    private static void Kylin_DaemonScrubHappensBeforeDefaultStoreConstruction()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            string oldDestination = Environment.GetEnvironmentVariable("NG_INSTALL_DEST");
+            string oldUi = Environment.GetEnvironmentVariable("NG_INSTALL_UI");
+            try
+            {
+                Environment.SetEnvironmentVariable("NG_INSTALL_DEST", isolated.InstallRoot);
+                Environment.SetEnvironmentVariable("NG_INSTALL_UI", isolated.InstallRoot);
+                KylinPolicyStore store = KylinWatermarkDaemon.CreateDefaultStore();
+                Expect(Environment.GetEnvironmentVariable("NG_INSTALL_ROOT") == null
+                    && Environment.GetEnvironmentVariable("NG_INSTALL_DEST") == null
+                    && Environment.GetEnvironmentVariable("NG_INSTALL_UI") == null,
+                    "CreateDefaultStore did not scrub every inherited install override");
+                Expect(!IsWithin(store.MachineConfigRoot, isolated.InstallRoot),
+                    "CreateDefaultStore constructed its machine root before scrubbing NG_INSTALL_ROOT");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("NG_INSTALL_DEST", oldDestination);
+                Environment.SetEnvironmentVariable("NG_INSTALL_UI", oldUi);
+            }
+        }
+    }
+
+    private static void Kylin_DaemonOfflineColdStartDrawsCachedPolicy()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy(CanonicalPolicyText());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 20));
+            FakeX11Screen screen = DaemonScreen();
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource("kylin.test:8888"), transports, sessions,
+                    new FakeLoginPageResolver(), new FakeX11ScreenFactory(screen),
+                    line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 1 && transports.Transport.Calls.Count >= 1,
+                        "the offline cold start did not draw and begin its fake watch");
+                    transports.Transport.Fire(0, WatchV1CompletionKind.NetworkFailure);
+                    run.WaitUntil(() => screen.Frames.Count >= 2 && transports.Transport.Calls.Count >= 2,
+                        "a NetworkFailure did not redraw and retry under the injected backoff");
+                }
+            });
+            Expect(screen.Frames.Count >= 2 && screen.Frames[0].Commands.Count > 0,
+                "the cached cold-start policy produced no draw commands");
+            for (int i = 0; i < screen.Frames[0].Commands.Count; i++)
+                Expect(screen.Frames[0].Commands[i].Text == "alice"
+                    && screen.Frames[0].Commands[i].Text.IndexOf(" | ", StringComparison.Ordinal) < 0,
+                    "the first offline frame did not use the cached {username} policy");
+            for (int i = 0; i < screen.Frames[1].Commands.Count; i++)
+                Expect(screen.Frames[1].Commands[i].Text == "alice"
+                    && screen.Frames[1].Commands[i].Text.IndexOf(" | ", StringComparison.Ordinal) < 0,
+                    "a NetworkFailure replaced the displayed cached policy with the baseline");
+        }
+    }
+
+    private static void Kylin_DaemonCorruptCacheFallsClosedToBaselineDefaults()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            store.SavePolicy("garbage");
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(alice, alice), new FakeLoginPageResolver(),
+                    new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 1,
+                        "a corrupt cache did not reach the baseline draw path");
+                }
+            });
+            KylinVisualFrame frame = screen.Frames[0];
+            Expect(frame.Commands.Count >= 4, "the corrupt-cache baseline frame is incomplete");
+            Expect(frame.Commands[0].R == 120 && frame.Commands[0].G == 120 && frame.Commands[0].B == 120
+                && frame.Commands[0].Alpha == 22 && frame.Commands[0].FontSize == 13
+                && frame.Commands[0].AngleDegrees == -22,
+                "the corrupt-cache frame did not use BaselineDefaults visual fields");
+            Expect(frame.Commands[1].X - frame.Commands[0].X == 380
+                && frame.Commands[3].Y - frame.Commands[0].Y == 240,
+                "the corrupt-cache frame did not use baseline tile spacing");
+            Expect(frame.Commands[0].Text.IndexOf(" | ", StringComparison.Ordinal) >= 0,
+                "the corrupt-cache frame did not use the baseline template");
+        }
+    }
+
+    private static void Kylin_DaemonNoCredentialStillDrawsBaseline()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource("kylin.test:8888"), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(alice, alice), new FakeLoginPageResolver(),
+                    new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 1,
+                        "an unprovisioned daemon did not draw its baseline");
+                }
+            });
+            Expect(screen.Frames[0].Commands.Count > 0
+                && screen.Frames[0].Commands[0].Text.IndexOf(" | ", StringComparison.Ordinal) >= 0,
+                "the no-credential frame did not use BaselineDefaults");
+        }
+    }
+
+    private static void Kylin_DaemonSessionSwitchRedrawsWithNewIdentity()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            KylinLoginSession bob = LoginSession("8", 1002, 1002, "bob");
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(alice, alice, bob, bob);
+            FakeX11Screen screen = DaemonScreen();
+            MemoryIdentityStore identities = new MemoryIdentityStore();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    sessions, new FakeLoginPageResolver(), new FakeX11ScreenFactory(screen),
+                    line => { }, identities)))
+                {
+                    run.WaitUntil(() => identities.SaveCount == 2 && screen.Frames.Count >= 2,
+                        "the alice-to-bob switch did not redraw and advance the identity fence twice");
+                }
+            });
+            Expect(screen.Frames[0].Commands[0].Text.StartsWith("alice", StringComparison.Ordinal)
+                && screen.Frames[1].Commands[0].Text.StartsWith("bob", StringComparison.Ordinal),
+                "the second session frame did not use bob's identity");
+            Expect(identities.SaveCount == 2, "the session switch did not persist exactly two identity fences");
+        }
+    }
+
+    private static void Kylin_DaemonSessionGoneClosesScreen()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(alice, alice, KylinLoginSession.NoActiveSession),
+                    new FakeLoginPageResolver(), new FakeX11ScreenFactory(screen),
+                    line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.DisposeCount >= 1 && !screen.IsConnected,
+                        "a resolved no-active session did not dispose and disconnect the overlay");
+                }
+            });
+        }
+    }
+
+    private static void Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            FakeX11Screen screen = DaemonScreen();
+            List<string> logs = new List<string>();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), transports,
+                    new FakeLoginSessionSource(alice, alice), new FakeLoginPageResolver(),
+                    new FakeX11ScreenFactory(screen), line => { lock (logs) logs.Add(line); },
+                    new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() =>
+                    {
+                        lock (logs) return logs.Exists(line => line.IndexOf("endpoint-missing", StringComparison.Ordinal) >= 0);
+                    }, "a missing endpoint did not emit its degraded sentinel");
+                }
+            });
+            Expect(transports.CreateCount == 0, "a missing endpoint still created a watch transport");
+        }
+    }
+
+    private static void Kylin_DaemonRaisesPeriodically()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 3));
+            FakeX11Screen screen = DaemonScreen();
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    sessions, new FakeLoginPageResolver(), new FakeX11ScreenFactory(screen),
+                    line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.RaiseCount >= 2,
+                        "two daemon ticks did not raise the overlay at least twice");
+                }
+            });
+        }
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -3652,6 +4002,14 @@ internal static class KylinClientTests
             new TestEntry("Kylin_TilePlannerGoldenBaselineCommandSequence", Kylin_TilePlannerGoldenBaselineCommandSequence),
             new TestEntry("Kylin_ServerEndpointParsesHostPortOnly", Kylin_ServerEndpointParsesHostPortOnly),
             new TestEntry("Kylin_EndpointToUrlPrefixesHttp", Kylin_EndpointToUrlPrefixesHttp),
+            new TestEntry("Kylin_DaemonScrubHappensBeforeDefaultStoreConstruction", Kylin_DaemonScrubHappensBeforeDefaultStoreConstruction),
+            new TestEntry("Kylin_DaemonOfflineColdStartDrawsCachedPolicy", Kylin_DaemonOfflineColdStartDrawsCachedPolicy),
+            new TestEntry("Kylin_DaemonCorruptCacheFallsClosedToBaselineDefaults", Kylin_DaemonCorruptCacheFallsClosedToBaselineDefaults),
+            new TestEntry("Kylin_DaemonNoCredentialStillDrawsBaseline", Kylin_DaemonNoCredentialStillDrawsBaseline),
+            new TestEntry("Kylin_DaemonSessionSwitchRedrawsWithNewIdentity", Kylin_DaemonSessionSwitchRedrawsWithNewIdentity),
+            new TestEntry("Kylin_DaemonSessionGoneClosesScreen", Kylin_DaemonSessionGoneClosesScreen),
+            new TestEntry("Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel", Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel),
+            new TestEntry("Kylin_DaemonRaisesPeriodically", Kylin_DaemonRaisesPeriodically),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
