@@ -13,6 +13,28 @@ namespace NetGuard.Kylin
             return Run(args, Console.Out, Console.Error);
         }
 
+        internal static string ProbeCredentialStatus(
+            Func<string> homeResolver = null, Func<string> userProfileResolver = null)
+        {
+            try
+            {
+                if (homeResolver == null)
+                    homeResolver = () => Environment.GetEnvironmentVariable("HOME");
+                if (userProfileResolver == null)
+                    userProfileResolver = () => Environment.GetEnvironmentVariable("USERPROFILE");
+                if (string.IsNullOrWhiteSpace(homeResolver())
+                    && string.IsNullOrWhiteSpace(userProfileResolver()))
+                    return "unknown";
+
+                KylinPolicyStore store = new KylinPolicyStore(new NativePosixPermissions());
+                return store.HasProvisionedCredential ? "provisioned" : "missing";
+            }
+            catch (Exception)
+            {
+                return "unknown";
+            }
+        }
+
         public static int Run(string[] args, TextWriter output, TextWriter error)
         {
             if (output == null) throw new ArgumentNullException("output");
@@ -47,7 +69,6 @@ namespace NetGuard.Kylin
             if (args != null && args.Length == 1 && args[0] == "--self-check")
             {
                 KylinCapabilities capabilities = KylinCapabilities.Probe();
-                KylinPolicyStore store = new KylinPolicyStore(new NativePosixPermissions());
                 output.WriteLine(JsonSerializer.Serialize(new
                 {
                     OS = capabilities.OS,
@@ -59,7 +80,7 @@ namespace NetGuard.Kylin
                     reason = capabilities.Reason,
                     x11Libraries = OperatingSystem.IsLinux() ? "not_run" : "n/a-linux-only",
                     evidenceKey = string.IsNullOrWhiteSpace(KylinBakedConfig.UninstallKeyHash) ? "missing" : "baked",
-                    credential = store.HasProvisionedCredential ? "provisioned" : "missing",
+                    credential = ProbeCredentialStatus(),
                     daemon = "available"
                 }));
                 return 0;

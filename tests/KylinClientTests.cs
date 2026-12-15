@@ -2594,6 +2594,36 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_SelfCheckCredentialProbeUnknownWithoutHome()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            Expect(KylinClientCore.ProbeCredentialStatus() == "provisioned",
+                "the credential probe changed the normal provisioned state");
+            File.Delete(store.CredentialPath);
+            Expect(KylinClientCore.ProbeCredentialStatus() == "missing",
+                "the credential probe changed the normal missing state");
+            Expect(KylinClientCore.ProbeCredentialStatus(() => null, () => null) == "unknown",
+                "injected empty home resolvers did not degrade to unknown without throwing");
+
+            Environment.SetEnvironmentVariable("HOME", null);
+            Environment.SetEnvironmentVariable("USERPROFILE", null);
+            StringWriter output = new StringWriter();
+            StringWriter error = new StringWriter();
+            int exit = KylinClientCore.Run(new string[] { "--self-check" }, output, error);
+            Expect(exit == 0 && error.ToString().Length == 0,
+                "self-check threw or failed when HOME and UserProfile were unresolvable");
+            using (JsonDocument document = JsonDocument.Parse(output.ToString()))
+            {
+                ExpectSelfCheckFields(document.RootElement, "home-less self-check");
+                Expect(document.RootElement.GetProperty("credential").GetString() == "unknown",
+                    "self-check did not honestly degrade an unresolvable credential probe to unknown");
+            }
+        }
+    }
+
     private static void Kylin_WatermarkUnitContract()
     {
         string path = Path.Combine(FindRepoRoot(), "templates", "netguard-watermark.service");
@@ -4210,6 +4240,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_WatchSingleInFlightConcurrentBeginRace", Kylin_WatchSingleInFlightConcurrentBeginRace),
             new TestEntry("Kylin_WatchCredentialFailuresPrintNoSecrets", Kylin_WatchCredentialFailuresPrintNoSecrets),
             new TestEntry("Kylin_SelfCheckOutputsCapabilityTruth", Kylin_SelfCheckOutputsCapabilityTruth),
+            new TestEntry("Kylin_SelfCheckCredentialProbeUnknownWithoutHome", Kylin_SelfCheckCredentialProbeUnknownWithoutHome),
             new TestEntry("Kylin_WatermarkUnitContract", Kylin_WatermarkUnitContract),
             new TestEntry("Kylin_BakedConstantIsDefaultHash", Kylin_BakedConstantIsDefaultHash),
             new TestEntry("Kylin_M1AcceptanceChecklistCoversRealMachineRisks", Kylin_M1AcceptanceChecklistCoversRealMachineRisks),
