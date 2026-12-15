@@ -240,6 +240,60 @@ internal static class KylinClientTests
         }
     }
 
+    private sealed class FakeX11Screen : IX11Screen
+    {
+        internal readonly List<KylinVisualFrame> Frames = new List<KylinVisualFrame>();
+        internal readonly Queue<int> LuminanceQueue = new Queue<int>();
+        internal KylinX11Output[] ConnectOutputs = new KylinX11Output[0];
+        internal KylinCaptureFrame CaptureFrame;
+        internal string DisplayName;
+        internal string XauthorityPath;
+        internal int RaiseCount;
+
+        public bool IsConnected { get; private set; }
+
+        public KylinX11Session Connect(string displayName, string xauthorityPath)
+        {
+            DisplayName = displayName;
+            XauthorityPath = xauthorityPath;
+            IsConnected = true;
+            return new KylinX11Session
+            {
+                Connected = true,
+                FailureReason = "",
+                Outputs = ConnectOutputs
+            };
+        }
+
+        public void Present(KylinVisualFrame frame)
+        {
+            Frames.Add(frame);
+        }
+
+        public void Raise()
+        {
+            RaiseCount++;
+        }
+
+        public int SampleLuminance(KylinRect rect)
+        {
+            if (!IsConnected) throw new InvalidOperationException("X11 screen is not connected");
+            if (LuminanceQueue.Count == 0) throw new InvalidOperationException("no scripted luminance");
+            return LuminanceQueue.Dequeue();
+        }
+
+        public KylinCaptureFrame CaptureFullScreen()
+        {
+            if (!IsConnected) throw new InvalidOperationException("X11 screen is not connected");
+            return CaptureFrame;
+        }
+
+        public void Dispose()
+        {
+            IsConnected = false;
+        }
+    }
+
     private sealed class FakeLogindProcess : ILogindProcessRunner
     {
         private readonly object _gate = new object();
@@ -2915,6 +2969,74 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_X11FakeRecordsFramesAndConnectArgs()
+    {
+        FakeX11Screen screen = new FakeX11Screen();
+        KylinRect sampleRect = new KylinRect { X = 3, Y = 4, Width = 20, Height = 10 };
+        ExpectThrows<InvalidOperationException>(() => screen.SampleLuminance(sampleRect),
+            "the X11 fake sampled luminance before connecting");
+        ExpectThrows<InvalidOperationException>(() => screen.CaptureFullScreen(),
+            "the X11 fake captured a frame before connecting");
+
+        KylinX11Session session = screen.Connect(":0", "/home/alice/.Xauthority");
+        Expect(screen.IsConnected, "the X11 fake did not enter the connected state");
+        Expect(session.Connected && session.FailureReason == "",
+            "the X11 fake returned an unsuccessful session after connecting");
+        Expect(screen.DisplayName == ":0", "the X11 fake did not record the display name");
+        Expect(screen.XauthorityPath == "/home/alice/.Xauthority",
+            "the X11 fake did not record the Xauthority path");
+
+        KylinVisualFrame first = new KylinVisualFrame
+        {
+            Commands = new List<KylinDrawCommand>
+            {
+                new KylinDrawCommand { Text = "first", X = 11, Y = 12 }
+            }
+        };
+        KylinVisualFrame second = new KylinVisualFrame
+        {
+            Commands = new List<KylinDrawCommand>
+            {
+                new KylinDrawCommand { Text = "second-a", X = 21, Y = 22 },
+                new KylinDrawCommand { Text = "second-b", X = 31, Y = 32 }
+            }
+        };
+        screen.Present(first);
+        screen.Present(second);
+        Expect(screen.Frames.Count == 2, "the X11 fake did not record both presented frames");
+        Expect(screen.Frames[0].Commands.Count == 1 && screen.Frames[0].Commands[0].Text == "first",
+            "the X11 fake did not preserve the first command sequence");
+        Expect(screen.Frames[1].Commands.Count == 2
+            && screen.Frames[1].Commands[0].Text == "second-a"
+            && screen.Frames[1].Commands[1].Text == "second-b",
+            "the X11 fake did not preserve the second command sequence");
+
+        screen.Raise();
+        screen.Raise();
+        Expect(screen.RaiseCount == 2, "the X11 fake did not record every Raise call");
+
+        screen.LuminanceQueue.Enqueue(37);
+        screen.LuminanceQueue.Enqueue(212);
+        Expect(screen.SampleLuminance(sampleRect) == 37,
+            "the X11 fake did not return the first scripted luminance");
+        Expect(screen.SampleLuminance(sampleRect) == 212,
+            "the X11 fake did not dequeue the second scripted luminance");
+
+        KylinCaptureFrame injected = new KylinCaptureFrame
+        {
+            Width = 2,
+            Height = 1,
+            Stride = 8,
+            Bgra = new byte[] { 1, 2, 3, 255, 5, 6, 7, 255 }
+        };
+        screen.CaptureFrame = injected;
+        Expect(object.ReferenceEquals(injected, screen.CaptureFullScreen()),
+            "the X11 fake did not return the injected capture frame");
+
+        screen.Dispose();
+        Expect(!screen.IsConnected, "disposing the X11 fake left it connected");
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -2952,6 +3074,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_BuildUsesExistingOfflineDotnetAndCache", Kylin_BuildUsesExistingOfflineDotnetAndCache),
             new TestEntry("Kylin_DocsDoNotClaimWdaOrX11Complete", Kylin_DocsDoNotClaimWdaOrX11Complete),
             new TestEntry("Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace", Kylin_CredentialDestinationSymlinkRejectedBeforeChmodOrReplace),
+            new TestEntry("Kylin_X11FakeRecordsFramesAndConnectArgs", Kylin_X11FakeRecordsFramesAndConnectArgs),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
