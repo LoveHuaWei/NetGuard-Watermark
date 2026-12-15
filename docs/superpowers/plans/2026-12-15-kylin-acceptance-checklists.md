@@ -358,3 +358,193 @@ systemctl show netguard-watermark.service -p MainPID -p CPUUsageNSec
 - [ ] **状态：not_run（2403）。** 在银河麒麟 V10 SP1 2403 ARM64 上逐项完成 M2-00 至 M2-10，回填命令输出、服务端证据位置、Windows 解密哈希和性能记录。
 
 预期输出：两个版本分别通过各自适用项；故障注入或性能观察无法执行的项目继续标 not_run 并说明阻塞，不以另一版本或 Windows 回归替代。任何截图无水印、Windows/服务端不能解密、allow 新增证据、SafeBaseline 未强制或哨兵文本不符均判失败并修复后复验。只有两项均完成回填，才可宣称 M2 真机验收完成。
+
+## M3：批推包真机验收（2303 / 2403）
+
+本章节所有结果均为 **not_run**。在专用验收机与可回滚的维护窗口中，以 root 走真实 scp/ssh、真实 ARM64 二进制和真实 systemd；Windows/Git Bash 的 stub systemctl、隔离安装根、静态 ELF/tar 检查只作前置回归。批推成功的唯一口径是“字节已校验 + root 布局就位 + 单元已启用 + 本次新鲜自检证据”，不等于水印、取证或防杀已生效。`NG_KYLIN_TEST_INSTALL_ROOT`、`NG_KYLIN_SYSTEMCTL_STUB` 只允许非真机调试使用，本章验收命令不得用它们重定向安装根或替换 systemctl。
+
+### M3-00 四产物、传输前哈希与验收机身份
+
+- [ ] **状态：not_run。** 在管理机确认本轮 bundle 恰有四个交付文件、外置哈希通过，并记录两台验收机的版本、架构、tar/stat 品种和 root 身份。
+
+```bash
+export NG_BUNDLE=/path/to/kylin/bundle
+cd "$NG_BUNDLE"
+find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+sha256sum -c SHA256SUMS
+wc -c NetGuardKylinClientSetup.run
+ssh root@<host> 'uname -m; cat /etc/os-release; id -u; tar --version; stat --version'
+```
+
+预期输出：文件集合仅为 `NetGuardKylinClientSetup.run`、`kylin-client-payload.tar.gz`、`payload.sha256`、`SHA256SUMS`，不得出现第五个交付文件；`sha256sum -c` 依次显示 `NetGuardKylinClientSetup.run: OK`、`kylin-client-payload.tar.gz: OK`、`payload.sha256: OK` 并返回 0。验收机 `uname -m` 为 `aarch64`、`id -u` 为 `0`，系统分别为 2303/2403；记录 `.run` 实际字节数（复审所述真实 ARM64 载荷约 73 MB，以本轮实测和 SHA256SUMS 为准，不预设逐字节大小）以及 tar/stat 的实际版本。tar/stat 不支持下述 GNU 风格显示参数时须如实记录，不得拿 Git Bash 输出顶替真机结果。
+
+### M3-01 root 推送、安装与四口径成功门
+
+- [ ] **状态：not_run。** 从管理机向验收机 root 推送单文件并静默安装，保留本次控制台输出、退出码、布局和单元状态；不得只凭 scp/ssh 已连接判成功。
+
+```bash
+scp kylin/bundle/NetGuardKylinClientSetup.run root@<host>:
+ssh root@<host> 'unset NG_KYLIN_TEST_INSTALL_ROOT NG_KYLIN_SYSTEMCTL_STUB; sh NetGuardKylinClientSetup.run --silent --server <服务器IP>:8888'
+rc=$?
+printf 'INSTALL_RC=%s\n' "$rc"
+test "$rc" -eq 0
+ssh root@<host> 'stat -c "%a %U:%G %n" /opt/netguard/client/NetGuardKylinClient /etc/systemd/system/netguard-watermark.service /etc/systemd/system/netguard-kylin-client.service /etc/netguard/server.conf; systemctl is-enabled netguard-watermark.service netguard-kylin-client.service; systemctl is-active netguard-watermark.service'
+```
+
+预期输出：安装器第二次逐文件校验依次显示以下五行，随后才出现成功哨兵，`INSTALL_RC=0`：
+
+```text
+NetGuardKylinClient: OK
+netguard-kylin-client.service: OK
+netguard-watermark.service: OK
+kylin-install.sh: OK
+kylin-uninstall.sh: OK
+[RESULT] SUCCESS rc=0
+```
+
+`[RESULT] SUCCESS rc=0` 只在本次新建暂存捕获中的 `--self-check` 末行通过固定 11 字段和 `"supported":true` 成功后打印；该暂存 JSON 会随暂存目录清理，须保存本项控制台日志，不能拿旧 journal 冒充本次新鲜自检。二进制为 root 0755，两个 unit 和 `server.conf` 为 root 0644；`server.conf` 仅一行 `<服务器IP>:8888`。两个 `is-enabled` 均为 `enabled`，水印单元 `is-active` 为 `active`；oneshot 自检单元只要求 enabled，不要求常驻 active。布局只能是 `/opt/netguard/client/NetGuardKylinClient`，`--dest` 不接受其他生产路径。
+
+安装失败按交付表现行退出码表记录，`.run` 原样透传；不得自行增加或改义：
+
+| 退出码 | 当前实现含义 |
+|---:|---|
+| 0 | 字节校验、root 布局、两个单元启用和本次新鲜自检门全部通过 |
+| 1 | 用法错误：参数缺失/非法、`--server` 不是 `host:port`，或 `--dest` 不是 `/opt/netguard/client` |
+| 10 | 非 root 执行 |
+| 11 | payload/manifest 缺失或哈希校验失败 |
+| 12 | 暂存、备份、目录创建或文件落位失败 |
+| 13 | `systemctl daemon-reload` 或 `enable --now` 失败，进入逆序回滚 |
+| 14 | 本次新鲜自检执行/末行 JSON/字段/`supported` 门失败，进入逆序回滚 |
+| 15 | 交互安装手动取消或确认输入 EOF |
+
+### M3-02 凭据带外、自检、守护起与水印出现
+
+- [ ] **状态：not_run。** 安装成功后按既有受控流程另做一次 root-only 凭据带外下发；包和安装器不得生成、嵌入或回显凭据。随后核验自检、重启守护并观察真实桌面。
+
+```bash
+# 先按既有带外流程下发非空 /etc/netguard/device.credential；不得把内容复制到本清单。
+ssh root@<host> 'test -s /etc/netguard/device.credential && /opt/netguard/client/NetGuardKylinClient --self-check'
+ssh root@<host> 'systemctl restart netguard-watermark.service; sleep 3; systemctl is-active netguard-watermark.service; journalctl -u netguard-watermark.service -b --since "-5 min" --no-pager'
+```
+
+预期输出：自检是依次含 `OS, arch, displayServer, wdaEffective, supported, degraded, reason, x11Libraries, evidenceKey, credential, daemon` 的 11 字段 JSON，`supported=true`、`wdaEffective=false`、`evidenceKey="baked"`、**`credential="provisioned"`**、`daemon="available"`；`missing` 和 `unknown` 均不算带外下发完成，不能用 `evidenceKey` 代替凭据核验。纯 SSH 环境没有 DISPLAY/XDG_SESSION_TYPE 时，自检可如实为 `displayServer="unknown"`、`degraded=true`、`reason="display-server-degraded"`，不得为追求好看而伪造 x11。守护为 `active`，最新日志出现 `NG-KYLIN daemon active user=<username> policy=<policy_id> rev=<rev>`；活动桌面肉眼和手机实拍可见可读水印。水印生效仍以 M1-00 至 M1-13（含手机实拍）分别通过为准，本项的批推 SUCCESS 不是替代品。
+
+### M3-03 同版本二次推送幂等与保留边界
+
+- [ ] **状态：not_run。** 在已安装且凭据已带外的机器上再次完整 scp + 安装同一 `.run`，对比前后哈希与运行状态。 Watch 合法更新的 `policy.cache` 不做静态相等假设，另用本轮 root-only sentinel 检查安装器不碰机器数据。
+
+```bash
+ssh root@<host> 'umask 077; printf "%s\n" m3-preserve > /var/lib/netguard/m3-acceptance.sentinel; sha256sum /etc/netguard/device.credential /etc/netguard/server.conf /var/lib/netguard/m3-acceptance.sentinel /opt/netguard/client/NetGuardKylinClient /etc/systemd/system/netguard-watermark.service /etc/systemd/system/netguard-kylin-client.service > /root/m3-before.sha256'
+scp kylin/bundle/NetGuardKylinClientSetup.run root@<host>:
+ssh root@<host> 'unset NG_KYLIN_TEST_INSTALL_ROOT NG_KYLIN_SYSTEMCTL_STUB; sh NetGuardKylinClientSetup.run --silent --server <服务器IP>:8888'
+rc=$?
+printf 'SECOND_INSTALL_RC=%s\n' "$rc"
+test "$rc" -eq 0
+ssh root@<host> 'sha256sum /etc/netguard/device.credential /etc/netguard/server.conf /var/lib/netguard/m3-acceptance.sentinel /opt/netguard/client/NetGuardKylinClient /etc/systemd/system/netguard-watermark.service /etc/systemd/system/netguard-kylin-client.service > /root/m3-after.sha256; diff -u /root/m3-before.sha256 /root/m3-after.sha256; systemctl is-active netguard-watermark.service; find /opt/netguard /etc/systemd/system -maxdepth 1 \( -name ".kylin-install.*" -o -name ".netguard-*.backup.*" \) -print'
+```
+
+预期输出：第二次仍显示五个 payload 文件 `OK`、`[RESULT] SUCCESS rc=0` 和 `SECOND_INSTALL_RC=0`；前后六个被保护/交付文件的 SHA256 清单 `diff` 无输出，凭据、server.conf、本轮数据 sentinel 与同版本交付字节不变，守护恢复 `active`，正常结束后无暂存/备份残留。不得以 stub 重推记录回填本项；真实二次推送的 systemd 重载、运行中替换与新鲜自检均须留证。
+
+### M3-04 共享传输副本先被 SHA256SUMS 拦下
+
+- [ ] **状态：not_run。** 只在临时副本模拟共享传输字节变化，先验证管理机的外置哈希门；损坏副本不得推送，原 bundle 不得修改。
+
+```bash
+export NG_CORRUPT=$(mktemp -d)
+cp "$NG_BUNDLE/NetGuardKylinClientSetup.run" "$NG_BUNDLE/kylin-client-payload.tar.gz" "$NG_BUNDLE/payload.sha256" "$NG_BUNDLE/SHA256SUMS" "$NG_CORRUPT/"
+printf '%s\n' 'shared-transfer-corruption' >> "$NG_CORRUPT/NetGuardKylinClientSetup.run"
+(cd "$NG_CORRUPT" && sha256sum -c SHA256SUMS)
+outer_rc=$?
+printf 'CORRUPT_BUNDLE_RC=%s\n' "$outer_rc"
+test "$outer_rc" -ne 0
+```
+
+预期输出：未改动的 tar.gz 和外置 `payload.sha256` 为 `OK`，被改动的 `.run` 显示 `NetGuardKylinClientSetup.run: FAILED`，命令返回非零并给出校验和不匹配警告；流程在此停止，不执行 scp。本项证明传输前外置门，不宣称任意截断/任意 tar 损坏都必然映射为安装器退出码 11。
+
+### M3-05 .run 内嵌 payload 哈希失败返回 11
+
+- [ ] **状态：not_run。** 另行制作“tar 可解、其中客户端字节与内嵌 manifest 不符”的受控副本，验证真实 `.run` 在调用安装器和 systemctl 前拒绝。使用已安装机器时须先记录守护状态，失败不得清除既有安装。
+
+```bash
+mkdir "$NG_CORRUPT/repack"
+tar -xzf "$NG_BUNDLE/kylin-client-payload.tar.gz" -C "$NG_CORRUPT/repack"
+printf '%s\n' 'tampered-after-manifest' >> "$NG_CORRUPT/repack/NetGuardKylinClient"
+tar -czf "$NG_CORRUPT/kylin-client-payload.tar.gz" -C "$NG_CORRUPT/repack" NetGuardKylinClient netguard-kylin-client.service netguard-watermark.service kylin-install.sh kylin-uninstall.sh payload.sha256
+awk '{print} $0 == "__NG_PAYLOAD__" {exit}' "$NG_BUNDLE/NetGuardKylinClientSetup.run" > "$NG_CORRUPT/run-header"
+cat "$NG_CORRUPT/run-header" "$NG_CORRUPT/kylin-client-payload.tar.gz" > "$NG_CORRUPT/NetGuardKylinClientSetup-corrupt.run"
+scp "$NG_CORRUPT/NetGuardKylinClientSetup-corrupt.run" root@<host>:
+ssh root@<host> 'sh NetGuardKylinClientSetup-corrupt.run --silent'
+corrupt_rc=$?
+printf 'CORRUPT_RUN_RC=%s\n' "$corrupt_rc"
+test "$corrupt_rc" -eq 11
+ssh root@<host> 'systemctl is-active netguard-watermark.service; test -s /etc/netguard/device.credential'
+```
+
+预期输出：`.run` 先成功解 tar，再打印精确文本 `payload sha256 mismatch`，`CORRUPT_RUN_RC=11`，不得出现 `[RESULT] SUCCESS rc=0`；既有守护保持 `active`，凭据仍在。该受控用例对应内嵌哈希分支； gzip/tar 结构本身损坏时可由 tar 以其自身非零码中止，不得篡写成 11。测试结束仅删除损坏包副本，保留原始交付物。
+
+### M3-06 真机 tar 解包、GNU 风格断言兼容与实际 mode/hash
+
+- [ ] **状态：not_run。** 把原始 tar.gz 送到每种麒麟版本，实际解包并核对六成员、五文件 manifest 与 mode；同时留下卸载脚本所在的受控解包目录。
+
+```bash
+scp kylin/bundle/kylin-client-payload.tar.gz root@<host>:
+ssh root@<host> 'test ! -e /root/m3-kylin-payload && mkdir -m 700 /root/m3-kylin-payload && tar -xzf kylin-client-payload.tar.gz -C /root/m3-kylin-payload && cd /root/m3-kylin-payload && tar -tzf /root/kylin-client-payload.tar.gz && sha256sum -c payload.sha256 && stat -c "%a %n" NetGuardKylinClient kylin-install.sh kylin-uninstall.sh netguard-kylin-client.service netguard-watermark.service payload.sha256 && tar -tvzf /root/kylin-client-payload.tar.gz'
+```
+
+预期输出：tar 恰含 `NetGuardKylinClient`、两个 unit、`kylin-install.sh`、`kylin-uninstall.sh`、`payload.sha256` 六成员；manifest 五个文件均 `OK`。客户端和两个脚本实际 mode 为 `755`，两个 unit 与 manifest 为 `644`。现有回归解析的是 GNU `tar -tvzf` 首列和 `stat -c` 格式；若某麒麟 tar/stat 品种的列表格式或参数不同，须保存真实输出并用等价的只读方式核实相同 mode/hash 语义，不得把解析器不兼容伪报为产品通过，也不得用 Windows 沙箱结果代替。M3-01/M3-03 必须已经执行真实约 73 MB 级 ARM64 `.run`，本项不接受只解 stub 小包作为充分证据。
+
+### M3-07 卸载保留凭据/数据与真实二次卸载
+
+- [ ] **状态：not_run。** 从上一项解包目录以 root 执行卸载，比较凭据、server.conf 和本轮数据 sentinel；随后再执行一次，专门观察缺失单元下的真实幂等性。
+
+```bash
+ssh root@<host> 'sha256sum /etc/netguard/device.credential /etc/netguard/server.conf /var/lib/netguard/m3-acceptance.sentinel > /root/m3-uninstall-before.sha256; sh /root/m3-kylin-payload/kylin-uninstall.sh'
+uninstall_rc=$?
+printf 'UNINSTALL_RC=%s\n' "$uninstall_rc"
+test "$uninstall_rc" -eq 0
+ssh root@<host> 'set -e; test ! -e /opt/netguard/client && test ! -e /etc/systemd/system/netguard-watermark.service && test ! -e /etc/systemd/system/netguard-kylin-client.service; sha256sum /etc/netguard/device.credential /etc/netguard/server.conf /var/lib/netguard/m3-acceptance.sentinel > /root/m3-uninstall-after.sha256; diff -u /root/m3-uninstall-before.sha256 /root/m3-uninstall-after.sha256; systemctl is-active netguard-watermark.service || true'
+ssh root@<host> 'sh /root/m3-kylin-payload/kylin-uninstall.sh'
+second_uninstall_rc=$?
+printf 'SECOND_UNINSTALL_RC=%s\n' "$second_uninstall_rc"
+```
+
+预期输出：首次 `UNINSTALL_RC=0`，程序目录和两个 unit 文件删除，守护停止；凭据、server.conf、`/var/lib/netguard` 中本轮 sentinel 的哈希前后一致，`diff` 无输出。卸载脚本只返回 `0/10/13`，不得删除 `/etc/netguard` 或机器数据。
+
+当前卸载脚本删除 unit 后**不执行 `daemon-reload`，也没有缺失单元特殊处理**。幂等验收目标是第二次仍返回 0；若真实 systemctl 对已缺失单元返回失败，脚本会按现状返回 `SECOND_UNINSTALL_RC=13`，本项须判失败并记录真实 stderr，不能宣称二次卸载幂等已通过。首次删除后 systemd 是否仍有缓存视图也须记录；如需在记录后手工执行 `systemctl daemon-reload` 清理验收机，该管理员工步不得反写为脚本自身已执行。
+
+### M3-08 安装信号中断观察（仅 EXIT trap 的现状）
+
+- [ ] **状态：not_run。** 只在具有可恢复快照的专用验收机、维护窗口内观察 TERM/KILL 中断；不得在唯一生产机上做破坏性注入。先记录正常安装和布局，再在覆盖暂存/备份/落位窗口的时刻中断真实 `.run`，检查现场并恢复快照。
+
+```bash
+ssh root@<host> 'cd /root && timeout --signal=TERM --kill-after=5s <覆盖暂存或备份窗口的实测延迟> sh NetGuardKylinClientSetup.run --silent --server <服务器IP>:8888'
+signal_rc=$?
+printf 'SIGNAL_PROBE_RC=%s\n' "$signal_rc"
+ssh root@<host> 'find /opt/netguard /etc/systemd/system -maxdepth 1 \( -name ".kylin-install.*" -o -name ".netguard-*.backup.*" \) -print; ls -ld /opt/netguard/client /etc/systemd/system/netguard-watermark.service /etc/systemd/system/netguard-kylin-client.service 2>&1; systemctl status netguard-watermark.service --no-pager || true'
+```
+
+预期输出：如实记录实际信号时刻、返回码、旧/新布局、unit 状态和残留目录；`timeout` 的 124 或 shell 的 143 不是 install.sh 退出码表的新定义。当前安装器和 `.run` 仅有 EXIT 清理 trap，没有独立 INT/TERM/KILL 回滚编排，kill 落在旧目的地已移入暂存之后时可能搁浅 `.kylin-install.*` 或 unit 备份并破坏可用布局；一旦出现，必须按快照/备份人工恢复并保留失败证据，不得写成“信号安全”或“所有中断均自动回滚”。KILL 无法由 shell trap 处理，不得纳入自动清理承诺。卸载脚本同样没有信号回滚编排；若另做卸载中断，只能在同一类可恢复快照环境记录实际停止/删除阶段，不得因本项只测安装而宣称卸载信号安全。
+
+### M3-09 批推后既有证据边界回归（关联 M2-09 / M2-10）
+
+- [ ] **状态：not_run。** 在重推后的真实守护上复验 M2-09 和 M2-10，确认批推 SUCCESS 没有掩盖既有 `.sent` 清理与 `_gate` 内同步上传边界；不得为 M3 重复删除共享历史证据。
+
+```bash
+# 严格按 M2-09 的专用夹具触发 Prune 后（target 仅指本轮已上传测试证据）：
+target=<本轮已上传且有.sent的测试NGS绝对路径>
+test ! -e "$target" && test -f "$target.sent"
+find "$(dirname "$target")" -maxdepth 1 -type f -printf '%f\n' | sort
+# 按 M2-10 分别观察正常网络、拒绝与网络黑洞：
+date --iso-8601=seconds
+journalctl -u netguard-watermark.service -b --since '-30 min' --no-pager
+systemctl show netguard-watermark.service -p MainPID -p CPUUsageNSec
+```
+
+预期输出：Prune 仍只删除超期 `.ngs`，相邻 `.sent` 保留、可能留下非空日期目录，且 `.sent` 不计入配额字节；不得宣称孤儿标记已修复。自动上传仍在守护 `_gate` 内同步调用，单个 HTTP Timeout/ReadWriteTimeout 均为 30000 ms，网络黑洞可能阻塞同 gate 的 Raise/Watch 和会话切换；记录实际阻塞秒数、置顶延迟与恢复情况，不把 fake 即时返回写成“真机无阻塞”。完整判定步骤与通过标准分别沿用 M2-09、M2-10，两项初值仍为 not_run。
+
+### M3-10 2303 与 2403 分别闭环
+
+- [ ] **状态：not_run（2303）。** 在银河麒麟 V10 SP1 2303 ARM64 上逐项完成 M3-00 至 M3-09，回填四产物哈希、真实安装/重推/损坏拦截/卸载输出、凭据与数据前后哈希、tar/stat 版本、守护与水印证据以及信号/性能观察位置。
+- [ ] **状态：not_run（2403）。** 在银河麒麟 V10 SP1 2403 ARM64 上逐项完成 M3-00 至 M3-09，回填四产物哈希、真实安装/重推/损坏拦截/卸载输出、凭据与数据前后哈希、tar/stat 版本、守护与水印证据以及信号/性能观察位置。
+
+预期输出：两个版本分别满足批推成功四口径，真实二次推送幂等、损坏包被哈希拦下、卸载保留凭据/数据，并由 M1 清单证明水印出现与手机实拍可读。任何正向安装/重推非零、凭据/数据被安装或卸载触碰、二次卸载非零、缺失单元/daemon-reload 异常、暂存搁浅或 mode/hash 不符均须按真实结果记录并修复后复验；观察项无法安全执行时继续 not_run，不得豁免。真实批量规模、5000 规模与长期稳定性不在两台单机构造通过证据之内，仍保持 **not_run**；只有两版本各自完成适用项回填，才可宣称 M3 真机验收完成。
