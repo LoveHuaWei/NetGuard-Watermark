@@ -24,6 +24,7 @@
     <Compile Include="KylinClient.VisualSpec.cs" Link="KylinClient.VisualSpec.cs" />
     <Compile Include="KylinClient.TilePlanner.cs" Link="KylinClient.TilePlanner.cs" />
     <Compile Include="KylinClient.X11Native.cs" Link="KylinClient.X11Native.cs" />
+    <Compile Include="KylinClient.ServerEndpoint.cs" Link="KylinClient.ServerEndpoint.cs" />
     <Compile Include="..\EvidenceCrypto.cs" Link="EvidenceCrypto.cs" />
     <Compile Include="..\WatchV1Protocol.cs" Link="WatchV1Protocol.cs" />
     <Compile Include="..\tests\WatchV1GuardTests.cs" Link="WatchV1GuardTests.cs" />

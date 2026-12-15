@@ -3548,6 +3548,53 @@ internal static class KylinClientTests
         screen.Dispose();
     }
 
+    private static void Kylin_ServerEndpointParsesHostPortOnly()
+    {
+        using (IsolatedInstall install = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinServerEndpointFileSource source = new KylinServerEndpointFileSource(store);
+            string path = Path.Combine(store.MachineConfigRoot, "server.conf");
+
+            // Missing file is "unconfigured", not an error.
+            Expect(source.TryRead() == null, "missing server.conf must read as null");
+
+            Directory.CreateDirectory(store.MachineConfigRoot);
+            File.WriteAllText(path, "20.8.254.1:8888\n");
+            Expect(source.TryRead() == "20.8.254.1:8888", "valid host:port must parse");
+
+            string[] invalid = new string[]
+            {
+                "http://x:80",
+                "x :80",
+                "x:0",
+                "x:70000",
+                "x",
+                "",
+                "   ",
+                "a:1\nb:2",
+                "x/y:80",
+                ":80",
+                "x:",
+                "x:abc",
+                "x:80:90",
+            };
+            for (int i = 0; i < invalid.Length; i++)
+            {
+                File.WriteAllText(path, invalid[i]);
+                Expect(source.TryRead() == null,
+                    "invalid server.conf must read as null: '" + invalid[i] + "'");
+            }
+        }
+    }
+
+    private static void Kylin_EndpointToUrlPrefixesHttp()
+    {
+        Expect(KylinEndpointUrl.ToUrlBase("20.8.254.1:8888") == "http://20.8.254.1:8888",
+            "ToUrlBase must prefix http://");
+        Expect(KylinEndpointUrl.ToUrlBase(null) == null, "ToUrlBase(null) must be null");
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -3603,6 +3650,8 @@ internal static class KylinClientTests
             new TestEntry("Kylin_TilePlannerAdaptiveColorBuckets", Kylin_TilePlannerAdaptiveColorBuckets),
             new TestEntry("Kylin_TilePlannerEmptyIdentityUsesDash", Kylin_TilePlannerEmptyIdentityUsesDash),
             new TestEntry("Kylin_TilePlannerGoldenBaselineCommandSequence", Kylin_TilePlannerGoldenBaselineCommandSequence),
+            new TestEntry("Kylin_ServerEndpointParsesHostPortOnly", Kylin_ServerEndpointParsesHostPortOnly),
+            new TestEntry("Kylin_EndpointToUrlPrefixesHttp", Kylin_EndpointToUrlPrefixesHttp),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
