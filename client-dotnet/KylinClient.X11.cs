@@ -20,7 +20,11 @@ namespace NetGuard.Kylin
         public int R; public int G; public int B; public int Alpha;   // 0..255
         public int OutlineWidth; public int OutlineAlpha; public int OutlineR; public int OutlineG; public int OutlineB;
     }
-    public sealed class KylinVisualFrame { public IReadOnlyList<KylinDrawCommand> Commands; }
+    public sealed class KylinVisualFrame
+    {
+        public IReadOnlyList<KylinDrawCommand> Commands;
+        public string OutputName; // null/empty = broadcast to every output window; otherwise exact ordinal match
+    }
     public interface IX11Screen : IDisposable
     {
         KylinX11Session Connect(string displayName, string xauthorityPath);

@@ -167,6 +167,7 @@ namespace NetGuard.Kylin
                     {
                         for (int i = 0; i < _windows.Count; i++)
                         {
+                            if (!ShouldDrawOutput(frame, _windows[i].Output)) continue;
                             if (!DrawWindow(_windows[i], frame, fonts))
                             {
                                 failure = "draw-failed";
@@ -199,6 +200,12 @@ namespace NetGuard.Kylin
                 }
                 if (failure != null) FailPresent(failure);
             }
+        }
+
+        internal static bool ShouldDrawOutput(KylinVisualFrame frame, KylinX11Output output)
+        {
+            if (frame == null || string.IsNullOrEmpty(frame.OutputName)) return true;
+            return output != null && string.Equals(frame.OutputName, output.Name, StringComparison.Ordinal);
         }
 
         public void Raise()

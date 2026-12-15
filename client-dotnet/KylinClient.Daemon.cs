@@ -367,6 +367,7 @@ namespace NetGuard.Kylin
                             Width = rect.Width,
                             Height = rect.Height
                         }));
+                    frame.OutputName = output.Name;
                     _screen.Present(frame);
                 }
                 catch { }
@@ -446,7 +447,16 @@ namespace NetGuard.Kylin
             bool terminal = completion.IsCurrent
                 || completion.Kind == WatchV1CompletionKind.Timeout
                 || completion.Kind == WatchV1CompletionKind.Aborted;
-            if (!terminal) return;
+            if (!terminal)
+            {
+                lock (_gate)
+                {
+                    if (object.ReferenceEquals(client, _watch) && !_cancellation.IsCancellationRequested)
+                        _nextWatchAt = NowMs() + NextWatchBackoff();
+                }
+                _wake.Set();
+                return;
+            }
             lock (_gate)
             {
                 if (!object.ReferenceEquals(client, _watch) || _cancellation.IsCancellationRequested) return;
@@ -547,14 +557,7 @@ namespace NetGuard.Kylin
 
         private void OnIoError()
         {
-            lock (_gate)
-            {
-                CloseScreenLocked();
-                LogDegraded(IoFailureReason);
-                _forceRedraw = true;
-                _nextReconnectAt = NowMs();
-            }
-            _wake.Set();
+            lock (_gate) LogDegraded(IoFailureReason);
         }
 
         private int NextReconnectBackoff()
@@ -617,6 +620,8 @@ namespace NetGuard.Kylin
 
         private static void InstallIoErrorHandler(Action listener)
         {
+            // Xlib exits the process after a fatal I/O handler returns. Record the reason only;
+            // systemd Restart=always performs recovery. Never attempt a managed reconnect here.
             if (!OperatingSystem.IsLinux()) return;
             lock (IoGate)
             {
@@ -649,7 +654,7 @@ namespace NetGuard.Kylin
             lock (IoGate) listener = _ioListener;
             try { if (listener != null) listener(); }
             catch { }
-            // The managed owner tears down and reconnects; never cross the native boundary with an exception.
+            // Record only: Xlib exits after this returns; systemd Restart=always owns process recovery.
             return 0;
         }
 

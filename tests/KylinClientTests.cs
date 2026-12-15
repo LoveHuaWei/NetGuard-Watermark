@@ -3412,6 +3412,27 @@ internal static class KylinClientTests
             "closing an errored display erased its protocol failure");
     }
 
+    private static void Kylin_X11NativeFrameOutputTargeting()
+    {
+        KylinX11Output left = new KylinX11Output { Name = "LVDS-1" };
+        KylinX11Output right = new KylinX11Output { Name = "HDMI-1" };
+        KylinVisualFrame frame = new KylinVisualFrame { Commands = new KylinDrawCommand[0] };
+        Expect(KylinX11Screen.ShouldDrawOutput(frame, left),
+            "a frame without OutputName did not preserve broadcast semantics");
+        Expect(KylinX11Screen.ShouldDrawOutput(null, left),
+            "a null frame did not preserve the existing clear/broadcast path");
+        frame.OutputName = "";
+        Expect(KylinX11Screen.ShouldDrawOutput(frame, right),
+            "an empty OutputName did not broadcast to every output");
+        frame.OutputName = "HDMI-1";
+        Expect(!KylinX11Screen.ShouldDrawOutput(frame, left)
+            && KylinX11Screen.ShouldDrawOutput(frame, right),
+            "a targeted frame did not select exactly its matching output");
+        frame.OutputName = "hdmi-1";
+        Expect(!KylinX11Screen.ShouldDrawOutput(frame, right),
+            "output targeting must remain ordinal and case-sensitive");
+    }
+
     private static void Kylin_KvLinesParseDuplicatesLastWins()
     {
         IDictionary<string, string> kv;
@@ -3843,6 +3864,34 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_DaemonStaleCompletionSchedulesNextWatch()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            SaveWatchTestCredential(store);
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeLoginSessionSource sessions = new FakeLoginSessionSource(RepeatedSessions(alice, 20));
+            FakeX11Screen screen = DaemonScreen();
+            ScriptedWatchTransportFactory transports = new ScriptedWatchTransportFactory();
+            WithDaemonTiming(() =>
+            {
+                KylinWatermarkDaemon.DefaultRedrawMs = 60000;
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource("kylin.test:8888"), transports, sessions,
+                    new FakeLoginPageResolver(), new FakeX11ScreenFactory(screen),
+                    line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => transports.Transport.Calls.Count >= 1,
+                        "the stale-completion fixture did not start its first watch");
+                    transports.Transport.FireNotCurrent(0, WatchV1CompletionKind.NetworkFailure);
+                    run.WaitUntil(() => transports.Transport.Calls.Count >= 2,
+                        "a stale completion retired the attempt without scheduling the next watch");
+                }
+            });
+        }
+    }
+
     private static void Kylin_DaemonSessionSwitchRedrawsWithNewIdentity()
     {
         using (IsolatedInstall isolated = new IsolatedInstall())
@@ -3869,6 +3918,35 @@ internal static class KylinClientTests
                 && screen.Frames[1].Commands[0].Text.StartsWith("bob", StringComparison.Ordinal),
                 "the second session frame did not use bob's identity");
             Expect(identities.SaveCount == 2, "the session switch did not persist exactly two identity fences");
+        }
+    }
+
+    private static void Kylin_DaemonFramesCarryOutputName()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            KylinLoginSession alice = LoginSession("7", 1000, 1001);
+            FakeX11Screen screen = DaemonScreen();
+            screen.ConnectOutputs = new KylinX11Output[]
+            {
+                new KylinX11Output { Name = "LVDS-1", X = 0, Y = 0, Width = 800, Height = 600 },
+                new KylinX11Output { Name = "HDMI-1", X = 800, Y = 0, Width = 800, Height = 600 }
+            };
+            WithDaemonTiming(() =>
+            {
+                using (DaemonRun run = new DaemonRun(DaemonForTest(store,
+                    new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                    new FakeLoginSessionSource(alice, alice), new FakeLoginPageResolver(),
+                    new FakeX11ScreenFactory(screen), line => { }, new MemoryIdentityStore())))
+                {
+                    run.WaitUntil(() => screen.Frames.Count >= 2,
+                        "two connected outputs did not each receive a planned frame");
+                }
+            });
+            Expect(screen.Frames[0].OutputName == "LVDS-1"
+                && screen.Frames[1].OutputName == "HDMI-1",
+                "daemon frames did not carry their planned output targets");
         }
     }
 
@@ -3945,6 +4023,50 @@ internal static class KylinClientTests
         }
     }
 
+    private static void Kylin_DaemonIoErrorHandlerRecordsAndReturns()
+    {
+        using (IsolatedInstall isolated = new IsolatedInstall())
+        {
+            KylinPolicyStore store = new KylinPolicyStore(new FakePosixPermissions());
+            FakeX11Screen screen = DaemonScreen();
+            List<string> logs = new List<string>();
+            KylinWatermarkDaemon daemon = DaemonForTest(store,
+                new FakeServerEndpointSource(null), new ScriptedWatchTransportFactory(),
+                new FakeLoginSessionSource(), new FakeLoginPageResolver(),
+                new FakeX11ScreenFactory(screen), logs.Add, new MemoryIdentityStore());
+            Type type = typeof(KylinWatermarkDaemon);
+            FieldInfo screenField = type.GetField("_screen", BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo listenerField = type.GetField("_ioListener", BindingFlags.Static | BindingFlags.NonPublic);
+            MethodInfo onIoError = type.GetMethod("OnIoError", BindingFlags.Instance | BindingFlags.NonPublic);
+            MethodInfo dispatch = type.GetMethod("DispatchIoError", BindingFlags.Static | BindingFlags.NonPublic);
+            Expect(screenField != null && listenerField != null && onIoError != null && dispatch != null,
+                "the fatal X11 I/O handler reflection seam is incomplete");
+            screenField.SetValue(daemon, screen);
+            object previousListener = listenerField.GetValue(null);
+            Action listener = (Action)Delegate.CreateDelegate(typeof(Action), daemon, onIoError);
+            listenerField.SetValue(null, listener);
+            try
+            {
+                object returned;
+                try { returned = dispatch.Invoke(null, new object[] { IntPtr.Zero }); }
+                catch (TargetInvocationException ex)
+                {
+                    throw new Exception("the fatal X11 I/O callback threw across its seam", ex.InnerException);
+                }
+                Expect(returned is int && (int)returned == 0,
+                    "the fatal X11 I/O callback did not return normally to Xlib");
+            }
+            finally
+            {
+                listenerField.SetValue(null, previousListener);
+            }
+            Expect(logs.Count == 1 && logs[0] == "NG-KYLIN daemon degraded x11-connection-lost",
+                "the fatal X11 I/O callback did not record its connection-lost reason");
+            Expect(screen.DisposeCount == 0,
+                "the fatal X11 I/O callback attempted an impossible managed reconnect/teardown");
+        }
+    }
+
     private static TestEntry[] RegisteredTests()
     {
         return new TestEntry[]
@@ -3992,6 +4114,7 @@ internal static class KylinClientTests
             new TestEntry("Kylin_X11NativeStructLayoutsMatchLP64", Kylin_X11NativeStructLayoutsMatchLP64),
             new TestEntry("Kylin_X11FailureReasonSurvivesDisconnectAndDispose", Kylin_X11FailureReasonSurvivesDisconnectAndDispose),
             new TestEntry("Kylin_X11NativeErrorAndCompositorWiring", Kylin_X11NativeErrorAndCompositorWiring),
+            new TestEntry("Kylin_X11NativeFrameOutputTargeting", Kylin_X11NativeFrameOutputTargeting),
             new TestEntry("Kylin_KvLinesParseDuplicatesLastWins", Kylin_KvLinesParseDuplicatesLastWins),
             new TestEntry("Kylin_VisualSpecParsesWhitelistedKeysWithClamps", Kylin_VisualSpecParsesWhitelistedKeysWithClamps),
             new TestEntry("Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline", Kylin_VisualSpecBaselineDefaultsMirrorWindowsSafeBaseline),
@@ -4006,10 +4129,13 @@ internal static class KylinClientTests
             new TestEntry("Kylin_DaemonOfflineColdStartDrawsCachedPolicy", Kylin_DaemonOfflineColdStartDrawsCachedPolicy),
             new TestEntry("Kylin_DaemonCorruptCacheFallsClosedToBaselineDefaults", Kylin_DaemonCorruptCacheFallsClosedToBaselineDefaults),
             new TestEntry("Kylin_DaemonNoCredentialStillDrawsBaseline", Kylin_DaemonNoCredentialStillDrawsBaseline),
+            new TestEntry("Kylin_DaemonStaleCompletionSchedulesNextWatch", Kylin_DaemonStaleCompletionSchedulesNextWatch),
             new TestEntry("Kylin_DaemonSessionSwitchRedrawsWithNewIdentity", Kylin_DaemonSessionSwitchRedrawsWithNewIdentity),
+            new TestEntry("Kylin_DaemonFramesCarryOutputName", Kylin_DaemonFramesCarryOutputName),
             new TestEntry("Kylin_DaemonSessionGoneClosesScreen", Kylin_DaemonSessionGoneClosesScreen),
             new TestEntry("Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel", Kylin_DaemonEndpointMissingSkipsWatchLogsSentinel),
             new TestEntry("Kylin_DaemonRaisesPeriodically", Kylin_DaemonRaisesPeriodically),
+            new TestEntry("Kylin_DaemonIoErrorHandlerRecordsAndReturns", Kylin_DaemonIoErrorHandlerRecordsAndReturns),
             new TestEntry("EvidenceCrypto_LegacyGoldenDecrypts", EvidenceCryptoContractTests.LegacyGoldenDecrypts, true),
             new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", EvidenceCryptoContractTests.InvalidBlobsPreserveLegacyErrors, true),
             new TestEntry("EvidenceCrypto_NullIvGeneratesRandomPerMessage", EvidenceCryptoContractTests.NullIvGeneratesRandomPerMessage, true)
