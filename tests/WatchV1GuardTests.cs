@@ -5666,8 +5666,8 @@ internal static class WatchV1GuardTests
     /// Task 4: all four delivery scripts keep the D1/D1b block shape (no RAW ')' in echo
     /// lines inside parenthesized blocks, blocks balanced), and README.md / 使用手册.md
     /// document the current storage model: the per-user staging directory, the machine
-    /// vault, the ~3 second staging deletion window, the honest user-mode limitation
-    /// (evidence the user can delete) and the MigrationSourcePath migration rule.
+    /// vault, the ~3 second staging deletion window, the honest staging deletion
+    /// limitation, the retired /user install path and the MigrationSourcePath rule.
     /// </summary>
     private static void Install_BatchParenthesesAndEvidenceDocsStayConsistent()
     {
@@ -5693,12 +5693,12 @@ internal static class WatchV1GuardTests
                 docs[d] + " does not document the per-user evidence staging directory");
             Expect(doc.IndexOf("NetGuard\\Vault", StringComparison.Ordinal) >= 0,
                 docs[d] + " does not document the machine vault directory");
-            Expect(doc.IndexOf("LOCALAPPDATA%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
-                docs[d] + " does not document the user-mode default install directory");
+            Expect(doc.IndexOf("`/user` 安装模式已退役", StringComparison.Ordinal) >= 0,
+                docs[d] + " does not document that the user-mode install path is retired");
             Expect(doc.IndexOf("约 3 秒", StringComparison.Ordinal) >= 0,
                 docs[d] + " does not state the staging deletion window (about 3 seconds)");
             Expect(doc.IndexOf("用户可删除", StringComparison.Ordinal) >= 0,
-                docs[d] + " does not state honestly that user-mode evidence can be deleted by the user");
+                docs[d] + " does not state honestly that staging evidence can be deleted by the user");
             Expect(doc.IndexOf("MigrationSourcePath", StringComparison.Ordinal) >= 0,
                 docs[d] + " does not document the migration source rule");
         }

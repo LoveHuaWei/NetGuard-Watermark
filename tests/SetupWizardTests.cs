@@ -73,14 +73,12 @@
 // UTF-8. These are text contracts on the checked-in sources only - no
 // build, install, real UI or UAC runs here.
 //
-// Task 4 fix 1 manifest contract: Step 7 must also hash the visual installer
-// (the :NG_SHA256 call for release\client\NetGuardSetup.exe captured in
-// NG_SHA_SETUP, the missing-hash abort guard, its VERSION.txt manifest line,
-// and the final echo counting 7 SHA256 entries), and README.md's delivery
-// section must state 4 exe + 4 config, the double-click NetGuardSetup.exe
-// wizard, that NetGuardSetup.exe must NOT be deleted because /dest installs
-// depend on it (exit 11), and that VERSION.txt now carries 7 SHA256 entries
-// shipping must verify. README.md is UTF-8 and is read as UTF-8.
+// Single-exe build/docs contract: Step 7 hashes WatermarkClient.exe,
+// its CLR config, NetGuardSetup.exe, WatermarkServer.exe, start_server.sh,
+// and netguard-server.service (six SHA256 entries). README.md's delivery
+// sections must describe the 1 exe + 1 config client payload, exclude the
+// visual wizard from standard delivery, and keep optional /dest validation.
+// README.md is UTF-8 and is read as UTF-8.
 //
 // Compiled by tests/run_setup_tests.cmd with the real product source
 // (SetupWizard.cs) into one .NET 3.5 / C# 3 test exe - no Task/async/await,
@@ -2106,8 +2104,8 @@ internal static class SetupWizardTests
         Check(HasText(quick, "/dest") && HasText(quick, "本地目录"),
             "README must preserve explicit /dest to a LOCAL directory from a UNC package");
         string inventory = DocumentSection(readme, "### 客户端 (release/client/)", "### 服务端 (release/server/)");
-        Check(HasText(inventory, "3 个 exe + 3 个 config"),
-            "README delivery inventory must contain only the three resident exes and configs");
+        Check(HasText(inventory, "1 个 exe + 1 个 config"),
+            "README delivery inventory must contain only the single client exe and config");
         Check(!HasText(inventory, "| NetGuardSetup.exe |") &&
             !HasText(inventory, "| NetGuardSetup.exe.config |"),
             "README delivery inventory still ships the wizard or its config");
@@ -2131,11 +2129,19 @@ internal static class SetupWizardTests
     private static void Readme_DocumentsBinLayout()
     {
         string readme = ReadReadme();
-        // quick-start build output list names the bin\ paths
-        Check(HasText(readme, "release/client/bin/WatermarkOverlay.exe") &&
-            HasText(readme, "release/client/bin/WatermarkGuard.exe") &&
-            HasText(readme, "release/client/bin/WatermarkService.exe"),
-            "README quick start must list the three resident exes at release/client/bin/");
+        // quick-start build output list names the single bin\ client path
+        string quick = DocumentSection(readme, "### 第二步：客户端安装（两种方式）", "### 第三步：服务端启动");
+        Check(HasText(readme, "release/client/bin/WatermarkClient.exe"),
+            "README quick start must list WatermarkClient.exe at release/client/bin/");
+        Check(!HasText(quick, "release/client/bin/WatermarkOverlay.exe") &&
+            !HasText(quick, "release/client/bin/WatermarkGuard.exe") &&
+            !HasText(quick, "release/client/bin/WatermarkService.exe"),
+            "README quick start must not list the retired three client exes");
+        Check(HasText(quick, "--service") && HasText(quick, "--session") &&
+            HasText(quick, "剪贴板取证"),
+            "README quick start must describe both single-exe roles");
+        Check(HasText(quick, "不做进程隐藏") && HasText(quick, "666888"),
+            "README quick start must state the no-hiding boundary and current uninstall password");
         Check(HasText(readme, "release/client/bin/_version.cmd"),
             "README quick start must list _version.cmd under bin\\");
         // the pipeline diagram shows the split
@@ -2144,8 +2150,8 @@ internal static class SetupWizardTests
         // client inventory keeps the pinned count but documents the split
         string clientInventory = DocumentSection(readme,
             "### 客户端 (release/client/)", "### 服务端 (release/server/)");
-        Check(HasText(clientInventory, "3 个 exe + 3 个 config"),
-            "README client inventory must state the wizard-free 3 exe + 3 config delivery");
+        Check(HasText(clientInventory, "1 个 exe + 1 个 config"),
+            "README client inventory must state the wizard-free 1 exe + 1 config delivery");
         Check(HasText(clientInventory, "根目录（`release/client/`）") &&
             HasText(clientInventory, "运行时目录（`release/client/bin/`）"),
             "README client inventory must split into a root group and a bin\\ runtime group");
@@ -2155,8 +2161,8 @@ internal static class SetupWizardTests
         // the delivery description still ships the whole folder, now with bin\
         string delivery = DocumentSection(readme,
             "## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询", "## 十七、v2.29：");
-        Check(HasText(delivery, "3 个 exe + 3 个 config"),
-            "README delivery description must state the wizard-free 3 exe + 3 config count");
+        Check(HasText(delivery, "1 个 exe + 1 个 config"),
+            "README delivery description must state the wizard-free 1 exe + 1 config count");
         Check(HasText(delivery, "bin\\"),
             "README delivery description must tell operators the folder now contains a bin\\ subfolder");
     }
@@ -2167,8 +2173,8 @@ internal static class SetupWizardTests
         string manual = ReadManual();
         // overview keeps the pinned phrase and notes the bin\ location
         string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
-        Check(HasText(overview, "3 个常驻 exe") && !HasText(overview, "安装向导"),
-            "the manual overview must list only the three resident exes, not a setup wizard");
+        Check(HasText(overview, "1 个常驻 exe") && !HasText(overview, "安装向导"),
+            "the manual overview must list only the single client exe, not a setup wizard");
         Check(HasText(overview, "bin\\"),
             "the manual overview must note the resident exes ship under bin\\");
         // section 十 documents the root + bin\ split
@@ -2369,8 +2375,8 @@ internal static class SetupWizardTests
     {
         string manual = ReadManual();
         string overview = DocumentSection(manual, "## 一、系统由三部分组成", "## 二、十分钟上手");
-        Check(HasText(overview, "3 个常驻 exe") && !HasText(overview, "安装向导"),
-            "the component overview must contain only three resident exes and no setup wizard");
+        Check(HasText(overview, "1 个常驻 exe") && !HasText(overview, "安装向导"),
+            "the component overview must contain only one resident exe and no setup wizard");
         Check(!HasText(overview, "NetGuardSetup.exe"),
             "the overview must not list the setup wizard as a client component");
     }
@@ -2454,8 +2460,8 @@ internal static class SetupWizardTests
             "README quick start must exclude the setup wizard from the delivery");
         string clientInventory = DocumentSection(readme,
             "### 客户端 (release/client/)", "### 服务端 (release/server/)");
-        Check(HasText(clientInventory, "3 个 exe + 3 个 config"),
-            "README client inventory must state the wizard-free 3 exe + 3 config count");
+        Check(HasText(clientInventory, "1 个 exe + 1 个 config"),
+            "README client inventory must state the wizard-free 1 exe + 1 config count");
         Check(HasText(clientInventory, "不再包含 `NetGuardSetup.exe`"),
             "README client inventory must explicitly exclude the wizard and config");
         Check(HasText(readme, "右键"), "README must keep the right-click admin install.cmd path");
@@ -2463,8 +2469,8 @@ internal static class SetupWizardTests
         Check(HasText(readme, "/dest") && HasText(readme, "仅限需要时"),
             "README must keep explicit /dest as the optional wizard-validator path");
         Check(HasText(quickStart, "`11`="), "README must keep the /dest exit-11 contract");
-        Check(HasText(readme, "7 个 SHA256"),
-            "README must state the build VERSION.txt carries 7 SHA256 entries");
+        Check(HasText(readme, "6 个 SHA256"),
+            "README must state the build VERSION.txt carries 6 SHA256 entries");
         Check(HasText(readme, "不再随包分发"),
             "README must clarify that the wizard's build hash does not put it in the delivery");
     }
@@ -2508,10 +2514,10 @@ internal static class SetupWizardTests
             "manual must document that an unelevated /dest on a machine with an existing admin install is re-validated by the elevated instance");
         Check(HasText(manual, "仍为 12 则中止（退出码 12）"),
             "manual must document that a 12 AFTER elevation aborts - it is never silently accepted or defaulted");
-        Check(HasText(manual, "静默非用户模式保持既有退出码 10"),
-            "manual must document that the unelevated silent non-user run keeps exit 10 (needs admin) - a deferred 12 does not mask it");
-        Check(HasText(manual, "ALREADY_ADMIN 退出码 0"),
-            "manual must document that user mode with an existing admin install keeps the historical ALREADY_ADMIN exit 0");
+        Check(HasText(manual, "静默未提权保持既有退出码 10"),
+            "manual must document that the unelevated silent run keeps exit 10 (needs admin)");
+        Check(HasText(manual, "`/user` 安装模式已退役"),
+            "manual must reject the retired user-mode install rather than documenting ALREADY_ADMIN success");
         Check(HasText(manual, "恰一次 runas 重启并携带目的地"),
             "manual must document the GUI unelevated-admin precheck 12: exactly one runas restart carrying the destination");
         Check(HasText(manual, "phase=dest-deferred"),
@@ -2532,8 +2538,8 @@ internal static class SetupWizardTests
             "README quick start must document that a 12 after elevation aborts");
         Check(HasText(quickStart, "静默未提权仍返回 `10`"),
             "README quick start must document that the unelevated silent run keeps exit 10");
-        Check(HasText(quickStart, "ALREADY_ADMIN"),
-            "README quick start must document the user-mode ALREADY_ADMIN exit 0 on machines with an existing admin install");
+        Check(HasText(quickStart, "`/user` 安装模式已退役"),
+            "README quick start must document that the user-mode install path is retired");
     }
 
     // =====================================================================

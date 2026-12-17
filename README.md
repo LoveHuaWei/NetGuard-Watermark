@@ -5,7 +5,7 @@
 2. **免装 Visual Studio**：利用 Windows 操作系统自带的 `.NET Framework` 编译器 `csc.exe` 即可一秒完成编译。
 3. **零环境依赖**：支持 Windows XP SP3、Windows 7、Windows 10、Windows 11、Windows Server 2003~2025 全系列。
 4. **精简架构**：已清理全部冗余代码，单文件自包含编译，方便快速调试与二次开发。
-5. **三重互保防杀**：Service + Guard + Overlay 三进程互相监控，任一被杀 2 秒内自动复活；服务崩溃 1 秒自动重启。
+5. **单 exe 双角色**：`WatermarkClient.exe --service` 以 SYSTEM 开机自启，负责策略 Watch、取证上传与会话监督；无参或 `--session` 在登录用户会话中画水印并做剪贴板取证。会话进程被结束后由服务秒级发现并按退避策略重启，服务自身由 SCM 配置 1 秒重启。
 6. **截图本地加密存证**：任何截图（含微信/QQ Alt+A 等 IM 内置截图）写入剪贴板时，终端立即将图像内容 AES-256 加密后按"年\月\日"目录留痕，服务端只保留 shotId/路径/哈希元数据，可溯源取证。
 
 ---
@@ -15,23 +15,15 @@
 ### 第一步：一键编译（在你的电脑上）
 1. 在源码根目录（`build_all.bat` 所在目录）操作。
 2. **双击运行 `build_all.bat`**。
-3. 批处理会自动调用系统内置 .NET 3.5 编译器，编译 4 个组件，并在 `release` 目录下生成：
+3. 批处理会自动调用系统内置 .NET 3.5 编译器，编译客户端、构建辅助校验器与服务端，并在 `release` 目录下生成：
    - `release/client/NetGuardSetup.exe`（仅构建期保留，供显式 `/dest` 校验；**不再打入标准交付包**）
-   - `release/client/bin/WatermarkOverlay.exe`（全屏防截屏水印核心）
-   - `release/client/bin/WatermarkGuard.exe`（轻量防杀守护进程）
-   - `release/client/bin/WatermarkService.exe`（SYSTEM 服务，开机自启 + 巡检拉活）
+   - `release/client/bin/WatermarkClient.exe`（唯一客户端 exe，双角色运行）
+   - `release/client/bin/WatermarkClient.exe.config`（CLR v2.0 优先、v4.0 回退及未处理异常策略）
    - `release/server/WatermarkServer.exe`（独立内网服务端）
    - `release/client/bin/_version.cmd`（构建期生成的版本号与卸载密码哈希，install/uninstall 脚本读取）
-4. 服务器地址与卸载密码在编译时烘焙进 exe，无需任何配置文件。
+4. 服务器地址与卸载密码在编译时烘焙进 exe；运行时 CLR 声明保留在同名 `.config` 中，客户端整包与 bundle 都必须携带它。
 
-> **可选：改名部署降低可识别性**。运行 `build_all.bat` 前先设置环境变量即可，三个组件与部署脚本的名称都由它统一决定，不会出现互相找不到的情况：
-> ```bat
-> set NG_OVERLAY=svcimg.exe
-> set NG_GUARD=ngsvcguard.exe
-> set NG_SVCNAME=NgImageSvc
-> build_all.bat
-> ```
-> 不设置则沿用 `WatermarkOverlay.exe` / `WatermarkGuard.exe` / `NetGuardWatermarkService`，与原版完全一致。
+> **可选：服务改名部署**。运行 `build_all.bat` 前可设置 `NG_SVCNAME` 改变 SCM 服务名；客户端文件固定为 `WatermarkClient.exe`，旧 `NG_OVERLAY` / `NG_GUARD` 变量只用于识别和清理旧安装，不再生成独立 Overlay/Guard exe。改名构建会生成 `bin\_names.cmd`，必须使用完整文件夹包，不支持固定文件集的单文件 bundle。
 
 ### Linux 服务端（银河麒麟 V10 原生自包含 / Ubuntu Mono，二选一）
 
@@ -106,15 +98,24 @@ unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本�
 
 ### 第二步：客户端安装（两种方式）
 
+现行 Windows 客户端只有一个 **`WatermarkClient.exe`**，以两种角色运行：
+
+| 角色 | 启动方式与身份 | 职责 |
+|---|---|---|
+| 服务模式 | `WatermarkClient.exe --service`，由 SCM 以 **SYSTEM** 开机自启 | 策略 Watch、取证保管库上传、会话监督；为每个登录会话拉起会话客户端，子进程退出后通常约 2 秒发现并按退避策略重启 |
+| 会话模式 | 无参或 `WatermarkClient.exe --session`，以当前登录用户运行 | 绘制多屏水印、读取已验签策略缓存、剪贴板取证采集与加密暂存 |
+
+**不做进程隐藏**：进程在任务管理器中可见，这是明确的产品边界，不使用 rootkit 或反任务管理器手段。普通用户可以结束自己会话中的子进程，但服务会监督重启；停止受 DACL 保护的 SYSTEM 服务需要管理员权限。旧 `/user` 安装模式已退役，安装必须提权，不再提供无服务的 HKCU 安装拓扑。
+
 **方式 A：交互安装（单机 / 小批量）**
-1. 将 `release/client/` 整个文件夹分发到员工机并解压，保留其中的 `bin\` 子目录。
+1. 将 `release/client/` 整个文件夹分发到员工机并解压，保留其中的 `bin\` 子目录（**1 个 exe + 1 个 config** 及运维脚本）。
 2. **右键"以管理员身份运行" `install.cmd`**（或直接双击并确认 UAC）→ 就在解压目录**原地安装**，SYSTEM 服务也指向该目录；旧的 D 盘优先/默认目录流程不再使用。**UNC 共享目录不可原地安装**，请先把包拷贝到本地磁盘再运行，避免 SYSTEM 服务在开机或断网时指向不可用的 UNC exe。
 3. 标准交付包**不再包含 `NetGuardSetup.exe` 或其 `.config`**。如需改装到别处，仍可用 `install.cmd /dest:<本地目录>`，但仅限需要时把构建出的 `NetGuardSetup.exe` 放到脚本旁用于校验；从 UNC 包执行显式 `/dest` 到本地目录仍受支持。
-4. 屏幕立即显示水印；重启后自动生效。
+4. 服务启动后按登录会话拉起水印，不需要 HKLM Run、开机计划任务或常驻托盘程序。
 
 **方式 B：后台静默推送（SCCM / 域启动脚本 / 管理软件，推荐大规模）**
 
-**首选：管理员终端推送 `NetGuardClientSetup.exe`（与整包并存）。** 签名和构建顺序必须是：先运行 `sign_all.cmd` 签好 3 个内部水印 exe（此时 bundle 尚不存在只 WARN）→ 从这些**最终签名字节**运行 `build_singlefile_installer.cmd` 生成内嵌 11 文件与 `payload.sha256` 的 bundle → 运行 `sign_all.cmd /sign-bundle` 只签外层 exe 并验证全部目标。最后组包，把 `NetGuardClientSetup.exe` 和可选 `NetGuardClientSetup.exe.config` 加入根目录 `SHA256SUMS`；改名构建使用整包，不支持此固定 11 文件 bundle。
+**首选：管理员终端推送 `NetGuardClientSetup.exe`（与整包并存）。** 签名和构建顺序必须是：先运行 `sign_all.cmd` 签好内部 `WatermarkClient.exe`（此时 bundle 尚不存在只 WARN）→ 从这些**最终签名字节**运行 `build_singlefile_installer.cmd` 生成内嵌 **7 文件**与 `payload.sha256` 的 bundle → 运行 `sign_all.cmd /sign-bundle` 只签外层 exe 并验证全部目标。最后组包，把 `NetGuardClientSetup.exe` 和可选 `NetGuardClientSetup.exe.config` 加入根目录 `SHA256SUMS`；改名构建使用整包，不支持此固定 7 文件 bundle。
 ```
 rem 从共享推送时先复制到本地固定磁盘，不能直接从 UNC 运行
 copy \\server\share\NetGuardClientSetup.exe C:\ProgramData\NetGuardPush\
@@ -123,31 +124,40 @@ rem 可选本地目录；缺省为 %ProgramFiles%\NetGuardWatermark
 NetGuardClientSetup.exe /silent /dest:D:\NetGuardWatermark
 ```
 - 以**管理员或 SYSTEM** 运行；无参数也按 `/silent` 处理，不弹 UAC、不等待输入。`/dest:` 只是外层释放目录，**不会转发给 install.cmd**；该目录是永久安装目录，成功后绝不删除。
-- 已启用 .NET 3.5 的 XP SP3/Win7/受管 Win10-11 可只推一个 exe。若 Win10/11 未启用 3.5，需同时推旁边的 `NetGuardClientSetup.exe.config`（CLR v2.0.50727 优先、v4.0 回退），或用获批离线源启用 3.5；不联网下载运行时。伴随配置必须与外层 exe 同目录同名：构建脚本按 `[output-exe]` 生成 `<输出名>.exe.config`，标准交付的固定名就是 `NetGuardClientSetup.exe.config`。
-- exe 校验精确 12 个资源名、释放全部 11 文件并逐文件核对 SHA256，再以该目录为工作目录调用 `install.cmd /silent`。它清除子进程继承的 `NG_INSTALL_DEST/NG_INSTALL_UI/NG_INSTALL_ROOT`，避免错误目的地、会话 0 直启和证据根重定向；服务注册、自启动、证据和目录 ACL 仍完全由既有 `install.cmd` 负责。
-- `/provision-watch` 与 `/downgrade-watch` 互斥；Watch 凭据只经环境变量传递。`/provision-watch` 要求已有管理员安装及能力标记，是安装完成后的**第二次**运行操作，不是首次推送步骤。
-- 单文件日志：`%TEMP%\NetGuardClientSetup.log`；安装脚本仍写 `%TEMP%\NetGuard_install.log`。外层只读 `%TEMP%` 下本次新增日志尾（不读 TMP 优先的临时目录），普通 `/silent` 安装必须看到新的 `phase=pre` 和 `[RESULT] SUCCESS rc=0` 才返回 0；`/provision-watch` 与 `/downgrade-watch` 因安装脚本在发出 SUCCESS 前跳转 watch 分支，只要求本次新增 `phase=pre`，并在阶段日志明确记为 watch operation, not an install success，绝不宣称安装成功。无用户登录的安装仍可随真实 SUCCESS 返回 0（水印由服务/HKLM Run 在登录时拉起），外层不输出任何"延迟到登录"的状态令牌，也不把它冒充实机水印可见性。
-- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 3 个 bin exe、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS/`phase=pre`、`24`=`%TEMP%` 缺失或不可用（失败关闭）。任何非零都按失败处理。
-- **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，并探测同目录 `bin\` 下的 3 个常驻 exe；缺少 `bin\` 及这些文件会返回 `11`，即使文本显示 invalid setup destination 也可能实际是 bin 缺失，所以策略通道可显示下发成功而水印不触发。服务器“策略成功”不是终端安装/可见性回执。
-- **not_run**：真实 XP SP3/Win7、真实 SCCM/域/SYSTEM 推送及规模、真实安装/升级/回滚、无登录/重启后可见性、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均须现场验收。
+- **兼容矩阵与 `.config` 随推规则**：
+
+  | 终端 | 运行时要求与已验证边界 | 单文件推送方式 |
+  |---|---|---|
+  | Windows XP SP3 | 必须先用获批离线包安装/启用 .NET Framework 3.5；WDA 黑屏不可用，现场兼容性仍需验收 | 3.5 就位后可只推外层 exe；客户端自身 `.config` 已嵌在 bundle 内 |
+  | Windows 7 | 启用 .NET 3.5；**Win7 RTM VM 全链路已实测**，其它补丁、驱动与现场组合仍以验收为准 | 3.5 就位后可只推外层 exe |
+  | 受管 Windows 10/11 | 推荐从获批离线源启用 .NET 3.5；若仅启用 .NET 4.x，外层需要 CLR 回退声明 | 3.5 就位可只推 exe；未启用 3.5 时把 `NetGuardClientSetup.exe.config` 与 exe **同目录随推** |
+
+  伴随配置由构建脚本按 `[output-exe]` 生成 `<输出名>.exe.config`，声明 CLR `v2.0.50727` 优先、`v4.0` 回退；标准固定名为 `NetGuardClientSetup.exe.config`。它不替代 XP/Win7 的 3.5 安装要求，也不联网下载运行时。正式面向 XP/仅 3.5 的 Win7 分发必须使用 .NET 3.5 编译产物。
+- 外层校验精确 **8 个资源**（7 个 payload + 1 个 `payload.sha256`），释放全部 7 文件并逐文件核对 SHA256，再以该目录为工作目录调用 `install.cmd /silent`。它清除子进程继承的 `NG_INSTALL_DEST/NG_INSTALL_UI/NG_INSTALL_ROOT`，避免错误目的地、会话 0 直启和证据根重定向；服务注册、自启动、证据和目录 ACL 仍完全由 `install.cmd` 负责。
+- **每机成功判定必须同时看两份日志**：`%TEMP%\NetGuardClientSetup.log` 本次运行尾部为 `phase=exit code=0`，且 `%TEMP%\NetGuard_install.log` 本次新增尾部有 `[RESULT] SUCCESS rc=0`。外层自身还会要求本次新增 `phase=pre`，缺任一新证据就失败关闭；服务器“策略成功”或分发工具“已下发”都不是安装成功回执。
+- `/provision-watch` 与 `/downgrade-watch` 互斥；Watch 凭据只经环境变量传递。`/provision-watch` 要求已有管理员安装及单客户端能力标记 `watch_v1_client.cap`，是安装完成后的**第二次**运行操作，不是首次推送步骤。watch 操作只要求新鲜 `phase=pre`，日志明确写 `watch operation, not an install success`，不能套用上述安装成功口径。
+- **升级迁移与回滚**：在旧三 exe 管理员安装上运行新 bundle 或新整包即可升级。安装器停止旧服务和旧进程，把旧三 exe/config（以及已存在的新单 exe/config）备份到 `<安装目录>\rollback`，复制并 `fc /b` 校验 `WatermarkClient.exe` 与 `.config`，再删除旧运行时文件，将原服务改为 `"<DEST>\WatermarkClient.exe" --service`，清理旧 HKLM Run 与 `NetGuardWatermarkBoot` 计划任务；证据目录和既有数据保留。复制、校验或注册失败时走既有回滚，恢复备份、旧 `InstallPath` 与旧服务路径并尝试启动旧服务，脚本以 `40` 表示回滚。升级后仍须逐机核对双日志、服务路径和实际水印，不能把“已执行升级命令”当作迁移完成。
+- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 `bin\WatermarkClient.exe`、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS/`phase=pre`、`24`=`%TEMP%` 缺失或不可用（失败关闭）。任何非零都按失败处理。
+- **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，并探测同目录 `bin\` 下的 `WatermarkClient.exe` 与 `.config`；缺少 `bin\` 及这些文件会返回 `11`，即使文本显示 invalid setup destination 也可能实际是 bin 缺失，所以策略通道可显示下发成功而水印不触发。
+- **验收边界**：Win7 RTM VM 全链路已实测；真实 XP SP3、其它 Win7/Win10/11 现场组合、真实 SCCM/域/SYSTEM 推送及规模、升级故障注入、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均为 **not_run**，须现场验收。无登录时服务可开机运行，但水印要等用户登录后由服务拉起；安装成功不等于已验证水印可见。
 
 **备选：完整文件夹静默安装**（先复制整个 `release/client/`，保留 `bin\`）：
 ```
 install.cmd /silent
 ```
-- **零提示、零停顿**，全程输出写日志 `%TEMP%\NetGuard_install.log`。
+- **零提示、零停顿**，全程输出写日志 `%TEMP%\NetGuard_install.log`，本次尾部必须出现 `[RESULT] SUCCESS rc=0`。
 - **UNC 共享目录不可原地安装**：请先把包复制到本地磁盘再运行 `install.cmd`；若从 UNC 包运行，必须显式 `/dest` 到本地目录（仍需 NetGuardSetup.exe 校验），不能让 SYSTEM 服务指向 UNC exe。
 - 以 **管理员或 SYSTEM** 运行（推送工具通常就是 SYSTEM）；非管理员会直接返回退出码 10，不会弹 UAC。
 - 退出码：`0`=成功 `10`=非管理员 `11`=文件部署失败或安装目录被拒（双义见《使用手册》8.1.1） `12`=服务注册失败或目的地无法安全校验（双义见《使用手册》8.1.1）。
-- **已有管理员安装机器上的未提权 `/dest`（v3.3.1）**：交互运行会先请求一次 UAC 并在提升后重新校验目的地；提升后仍为 `12` 则中止，绝不回退默认目录；静默未提权仍返回 `10`；`/user` 模式遇已有管理员安装返回 `0`（既有 ALREADY_ADMIN 行为，不叠加用户模式）。
-- **后台检测规则（SCCM 用）**：注册表 `HKLM\SOFTWARE\NetGuard` 下 `Installed=1`、`Version`、`InstallPath`、`ServiceName`。
+- **已有管理员安装机器上的未提权 `/dest`（v3.3.1）**：交互运行会先请求一次 UAC 并在提升后重新校验目的地；提升后仍为 `12` 则中止，绝不回退默认目录；静默未提权仍返回 `10`。`/user` 安装模式已退役，旧用户模式安装会明确失败并提示先卸载，不能借此绕过管理员安装要求。
+- **后台检测规则（SCCM 用）**：注册表 `HKLM\SOFTWARE\NetGuard` 下 `Installed=1`、`Version`、`InstallPath`、`ServiceName`、`ClientExe`；再结合上述新鲜日志尾判断，不只看注册表。
 
 **静默卸载**（后台批量移除，需提供卸载密码；`uninstall.cmd` 位于交付包 `bin\` 子目录，从交付文件夹运行）：
 ```
 bin\uninstall.cmd /silent /key:<卸载密码>
 ```
 已安装机器也可执行 `"<DEST>\bin\uninstall.cmd" /silent /key:<卸载密码>`。ARP 历史 `UninstallString` 若指向 `<DEST>\uninstall.cmd` 属于既有不一致；请显式使用上述 `bin\` 路径，不创建新卸载 shim。
-退出码：`0`=成功 `10`=非管理员 `11`=未找到客户端 `12`=密码错误或未提供。
+**当前仓库默认构建烘焙的卸载密码是 `666888`**；若构建时通过 `NG_UNINSTALL_PWD` 修改，必须使用现场实际密码。卸载会要求密码并清理服务及旧自启残留，但保留证据数据。退出码：`0`=成功 `10`=非管理员 `11`=未找到客户端 `12`=密码错误或未提供。
 
 ### 第三步：服务端启动
 1. 进入 `release/server` 目录，双击 `start_server.cmd`（黑窗口保持开启即服务在线）。
@@ -164,7 +174,7 @@ bin\uninstall.cmd /silent /key:<卸载密码>
 1. 在新机器部署并启动服务器，同时拷贝原服务器数据目录（策略、终端与 Watch 凭据等）。
 2. 用浏览器和控制台验证新服务器可登录、接口正常。
 3. 管理员在原控制台把「服务器地址」设为新服务器地址：只填 IP/主机名时仅迁移主机，端口沿用各客户端构建时烧录的 `ServerPort`；需要显式指定端口时用 `host:port`。自定义端口 fleet 只需填写 IP。不得填写 URL；空值表示不迁移。
-4. 客户端下一轮策略同步自动切换并本地保存地址，零重装、零用户感知；Watch v1 设备也通过其已验签策略通道迁移 Service 的 Watch 与心跳地址。Guard 的策略拉取、错误/离线报告及 Service 的取证取回/同步发送器同样切换到新地址。
+4. 客户端下一轮策略同步自动切换并本地保存地址，零重装、零用户感知；Watch v1 设备也通过其已验签策略通道迁移服务角色的 Watch 与心跳地址。会话模式的策略拉取、错误/离线报告及服务模式的取证取回/同步发送器同样切换到新地址。
 5. 确认终端已切换、旧服务器流量静默后再下线旧服务器。
 
 **回滚**：把该值改回旧地址。若新地址心跳/策略传输失败，客户端自动清除迁移覆盖并回退到烘焙的旧地址，立即重试；旧服务器再次下发新地址后会重试迁移，直至新服务器可用。
@@ -183,11 +193,12 @@ Watch v1 设备在服务器签名 `200`、策略 hash 校验和本地 ready wire
 
 ### 系统要求
 - **Windows XP SP3**：需预先离线安装 [.NET Framework 3.5](https://www.microsoft.com/en-us/download/details.aspx?id=21)（完整包约 230MB，内网分发一次即可）。
-- **Windows 7+**：.NET 3.5 为系统自带组件，零额外安装。
+- **Windows 7**：需启用 .NET 3.5；Win7 RTM VM 全链路已实测，其它现场组合仍以验收为准。
+- **Windows 10/11**：使用 .NET 3.5 编译的正式产物；目标机启用 3.5，或按分发矩阵同时携带 CLR v4 回退 `.config`。
 
 ### XP 已知限制
 - `SetWindowDisplayAffinity(WDA_MONITOR)` 需要 DWM 1.0+，XP 无此 API，因此 **block 模式（截图显示黑屏）在 XP 下不生效**。audit（截图审计上报）和 watermark（仅水印）模式正常。
-- XP 无雅黑字体，Overlay 内置字体自动回退链（雅黑 → SimHei → 黑体 → SimSun → 宋体），不影响水印显示。
+- XP 无雅黑字体，会话模式内置字体自动回退链（雅黑 → SimHei → 黑体 → SimSun → 宋体），不影响水印显示。
 
 ### XP 脚本兼容
 - 安装/卸载/诊断脚本已全部使用 XP 兼容命令：
@@ -197,56 +208,45 @@ Watch v1 设备在服务器签名 `200`、策略 hash 校验和本地 ready wire
 
 ---
 
-## 四、防杀架构
+## 四、单 exe 双角色与监督架构
 
 ```
-  ┌─────────────┐     拉活      ┌──────────────┐
-  │  Service     │─────────────→│  Guard        │
-  │  (SYSTEM)    │              │  (用户会话)    │
-  │  开机自启     │←─────────────│  2s 巡检拉活   │
-  │  2s 巡检      │  拉活        │              │
-  └──────┬───────┘              └──────┬───────┘
-         │                             │
-         │  拉活                        │  拉活
-         ↓                             ↓
-  ┌──────────────┐              ┌──────────────┐
-  │  Overlay      │←────────────│  Overlay      │
-  │  (用户会话)    │  拉活 Guard  │  2s 巡检      │
-  │  水印窗口      │              │              │
-  └──────────────┘              └──────────────┘
+WatermarkClient.exe
+  ├─ --service（SYSTEM，SCM start=auto）
+  │    ├─ 策略 Watch / Legacy 拉取与机器级已验签缓存
+  │    ├─ 取证保管库迁移、取件与自动同步上传
+  │    └─ WTS 会话事件 + 约 2 秒巡检
+  │         └─ CreateProcessAsUser 拉起每会话子进程
+  │              WatermarkClient.exe --session
+  └─ 无参 / --session（登录用户）
+       ├─ GDI 多屏水印、策略缓存读取、心跳与审计上传
+       └─ 剪贴板取证、PNG 加密与用户暂存
 ```
 
-- **三重互保**：Service 监控 Guard+Overlay，Guard 监控 Overlay，Overlay 监控 Guard。任一进程被杀，2 秒内由其余进程恢复。
-- **多会话覆盖（v2.18）**：Service 枚举所有"有登录用户"的会话（活动/已连接/已断开），逐个补齐水印与守护进程。旧版只盯活动控制台会话，快速用户切换/多用户共用机上，非活动会话的水印被杀后永不复活；现在每个会话都被独立守护。
-- **防同名伪造（v2.18）**：三处看门狗都按**可执行文件完整路径**校验，而非仅进程名。用户放一个同名空壳 `WatermarkOverlay.exe` 骗过看门狗的绕过手法已失效（路径读不到时退回按名认定，宁可少拉也不双开图层）。
-- **四路自启（v2.20）**：① SYSTEM 服务 `start= auto` ② 开机计划任务（onstart, SYSTEM）③ **HKLM Run 自启**（登录即拉起水印，普通用户无权删改 HKLM）④ 服务按会话穿透拉起。
-- **服务崩溃自动重启**：`sc failure WatermarkService actions= restart/1000/restart/1000/restart/1000`，1 秒后自动重启，最多连续 3 次。
-- **安全模式不再绕过（v2.20）**：把服务注册进 `HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\{Minimal,Network}` —— 开机按 F8 进安全模式时水印服务**同样启动**，堵住此前唯一的系统级绕过路径。
-- **服务 DACL 收紧（v2.20）**：`sc sdset` 把服务访问权限限为 `SYSTEM + Administrators`（移除 IU/SU），普通用户连查询/停止都无权。
-- **安装目录 ACL 收紧（v2.20）**：主目录设为"用户只读"（SYSTEM/管理员完全控制），杜绝普通用户替换 exe 借 SYSTEM 服务提权；审计/暂存子目录仍授权用户可写。
-- **优雅停机（v2.18）**：服务停止改为信号 + Join，不再 `Thread.Abort()` 硬撕裂工作线程。
-- **服务端单实例（v2.18）**：全局互斥体拒绝重复启动 WatermarkServer.exe，杜绝"两个服务端抢端口、数据各自为政"。
-- **用户无管理员权限**：无法停止 SYSTEM 服务、无法结束互相守护的进程。
+- **真实开机自启**：只有 SCM 服务 `start=auto`；不再注册 HKLM Run 或 `NetGuardWatermarkBoot` 开机计划任务。登录后由服务按会话拉起画图进程。
+- **每会话一个实例**：服务枚举活动、已连接和已断开的用户会话，以对应用户 token 拉起 `--session`；会话内 mutex 防重复。子进程被杀或崩溃后，服务通常约 2 秒发现，持续失败按有界退避重试并写服务日志。
+- **角色与路径双重识别**：监督探测排除服务角色自身，并核对进程完整路径，避免同名空壳或 session 0 的服务进程被误当成水印会话。
+- **策略缓存单写者**：服务模式是 HKLM `PolicyCache` 的唯一写者；会话模式只读已验签缓存。断网或重启后暂时不可达时沿用最后一次成功保存的可信策略，从未保存过策略才使用内置安全基线。
+- **服务恢复与权限边界**：SCM failure 配置服务崩溃后 1 秒重启；服务注册进 SafeBoot，DACL 限 SYSTEM+Administrators，安装目录对普通用户只读。
 
 ### 仍然存在的边界（诚实说明）
 
-| 绕过方式 | 现状 | 说明 |
+| 操作 | 结果 | 说明 |
 |---------|------|------|
-| 普通用户结束水印进程 | 2 秒内复活 | 进程属主是用户，必然能结束；互保使其无效 |
-| 普通用户停止服务 | 不可能 | 需要管理员权限（v2.20 进一步收紧 DACL） |
-| 普通用户删除截图证据 | 不可能 | 保管库 SYSTEM 独占 + 属主为 SYSTEM |
-| **管理员** `sc stop` / `taskkill` | **可绕过** | 用户态程序无法阻止管理员，这是系统边界 |
-| 安全模式 F8 | **已封堵（v2.20）** | 服务已在 SafeBoot 中注册 |
-| 物理接触 BIOS / 启动菜单 | 可绕过 | 建议配合 BIOS 密码 / BitLocker |
+| 普通用户结束会话客户端 | 服务秒级监督重启 | 子进程属主是该用户，不能阻止其结束；持续拉起失败会退避并记录日志 |
+| 普通用户停止服务 | 拒绝 | 需要管理员权限，服务 DACL 进一步收紧 |
+| 普通用户删除机器保管库证据 | 拒绝 | 保管库 SYSTEM 独占；搬入前约 3 秒的用户暂存窗口仍可能被删 |
+| **管理员** `sc stop` / `taskkill` / 改文件 | **可绕过** | 用户态程序无法阻止管理员，这是操作系统边界 |
+| 任务管理器查看进程 | **可见** | 不做进程隐藏，不使用 rootkit 或反检测手段 |
 
-> 要连**管理员**都防住，只能上**内核驱动**（`ObRegisterCallbacks` 剥离 PROCESS_TERMINATE + 文件微过滤）——那是商业 DLP 的做法，需要驱动开发 + EV 签名 + WHQL 送签，投入是另一个量级。对"无管理员权限的员工在隔离内网"这个威胁模型，当前四路自启 + 三重互保已是合适形态。
+> 防护目标是“普通用户看得见、杀掉会话进程也无法永久关闭”，不是防管理员或物理控制机器。需要抵抗管理员必须采用更高成本的系统/内核方案，不属于本产品边界。
 
 ---
 
 ## 六、截图本地加密存证（v2.19 受保护保管库）
 
 ### 工作原理（三级：采集加密 → 用户暂存 → 搬入机器保管库 → 归档）
-1. **采集加密**：任何截图（含微信/QQ Alt+A、钉钉等 IM 内置截图，绕过 PrintScreen 键）写入剪贴板时，Guard 立即将图像取入内存，**PNG 编码 → GZip 压缩 → AES-256-CBC 加密**，先落到**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\NG_时间戳_随机.ngs`。磁盘只存密文，明文图像绝不落盘。
+1. **采集加密**：任何截图（含微信/QQ Alt+A、钉钉等 IM 内置截图，绕过 PrintScreen 键）写入剪贴板时，`WatermarkClient.exe --session` 立即将图像取入内存，**PNG 编码 → GZip 压缩 → AES-256-CBC 加密**，先落到**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging\年\月\日\NG_时间戳_随机.ngs`。磁盘只存密文，明文图像绝不落盘。
 2. **搬入机器保管库**：SYSTEM 水印服务每 3 秒把各登录用户暂存目录里的 `.ngs` 经校验复制（复制后 SHA-256 比对一致才删源）搬入**机器保管库** `%ALLUSERSPROFILE%\NetGuard\Vault\年\月\日\`（XP：`C:\Documents and Settings\All Users\Application Data\NetGuard\Vault`）。搬入前服务会逐段检查保管库全路径（从盘符根到叶子）没有联接/重解析点，任何一级是联接都拒绝创建与搬入。搬入后的文件**创建者与属主都是 SYSTEM**。
 3. `block`（完全禁止截图）策略下：**先加密留痕，再清空剪贴板**，既阻断泄密又保留证据。
 
@@ -263,15 +263,15 @@ Watch v1 设备在服务器签名 `200`、策略 hash 校验和本地 ready wire
 
 > 诚实说明：暂存目录在**当前用户可写**的 `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，从截图到被 SYSTEM 服务搬入机器保管库之间**通常约 3 秒**窗口，此期间**用户可删除**暂存密文；**用户注销后**其会话暂存目录不再可解析，该窗口会延长到下次可解析会话（如重新登录）为止。真实防护在机器保管库；且服务端已先收到 `shotId`/`sha256` 元数据，即使文件被抢删也可从审计日志发现这一事实。
 
-### 用户模式限制（诚实说明）
-用户模式（无管理员权限安装）没有 SYSTEM 服务：证据只写**当前用户暂存目录** `%LOCALAPPDATA%\NetGuard\Evidence\Staging`，没有搬入机器保管库这一步，**没有防删保护，用户可删除**；控制台"一键解密"也不可用（取件需要 SYSTEM 服务），请在终端右键以管理员运行 `export_shots.cmd` 从暂存目录导出。需要防删保护请让管理员以管理员模式重新安装。
+### 安装模式边界（诚实说明）
+`/user` 安装模式已退役。无管理员权限时安装明确失败，不再退化为无 SYSTEM 服务的 HKCU 安装；发现旧用户模式安装时会提示先卸载。现行管理员安装始终提供服务监督与机器保管库，但截图进入机器保管库之前，用户暂存窗口内仍存在**用户可删除**密文的边界。
 
 ### 磁盘配额
 - 默认 512MB，超出后由服务按日期从旧到新滚动清理（优先保留近期证据）。
 - 策略键：`shot_vault=on|off` 控制开关（默认开）；`shot_vault_max_mb=50~10240` 调配额（服务主动解析并生效）。
 
 ### 管理员取证（解密）
-解密密钥由编译期固化的卸载密码哈希派生，**同一构建产出的 Guard.exe 即取证工具**，无需额外密钥管理。读取保管库**需要管理员权限**。
+解密密钥由编译期固化的卸载密码哈希派生，**同一构建产出的 `WatermarkClient.exe` 即取证工具**，无需额外密钥管理。读取保管库**需要管理员权限**。
 
 **方式一（推荐，双击即用，按需只导一张）**：在终端交付包的 `bin\` 子目录**右键以管理员运行 `export_shots.cmd`**。它自动定位保管库并列出存证总数，然后：
 
@@ -283,11 +283,11 @@ Watch v1 设备在服务器签名 `200`、策略 hash 校验和本地 ready wire
 
 **方式二（命令行，需管理员）**：
 ```
-WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png   解密单个（保管库相对路径）
-WatermarkGuard.exe /exportshot  <绝对路径.ngs> <输出.png>                解密单个（绝对路径）
-WatermarkGuard.exe /exportshots                                          整库批量 → 桌面（无参默认）
-WatermarkGuard.exe /exportshots "<保管库>" "<输出目录>"                    整库批量到指定目录
-WatermarkGuard.exe /vaultpath                                            打印保管库路径
+WatermarkClient.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png   解密单个（保管库相对路径）
+WatermarkClient.exe /exportshot  <绝对路径.ngs> <输出.png>                解密单个（绝对路径）
+WatermarkClient.exe /exportshots                                          整库批量 → 桌面（无参默认）
+WatermarkClient.exe /exportshots "<保管库>" "<输出目录>"                    整库批量到指定目录
+WatermarkClient.exe /vaultpath                                            打印保管库路径
 ```
 
 控制台「审计日志」页签中：
@@ -297,12 +297,12 @@ WatermarkGuard.exe /vaultpath                                            打印�
 - 管理员按需取回完成后，PNG 在控制台点击会以浏览器内联方式预览；浏览器仍可另存图片。自动同步默认关闭，以免默认集中传输屏幕内容并占用全网带宽/服务器空间；需要启用时到「策略中心」→「截图存证与取回策略」，确认 `shot_vault` 开启，将「截图自动同步到服务端」设为开启，再点「保存存证策略并全网下发」。SYSTEM 服务随机错峰 5~60 分钟启动并每轮上传 1 张密文（成功后 15~45 分钟再传，失败后 15~60 分钟重试），服务端最多并行解密 2 张，保存终端/IP/截图来源元数据供检索。
 - 搜索框支持按 shotId / 设备 / 用户 / 已同步截图的 IP 和类别检索。
 
-### Guard 无响应自恢复
+### 会话客户端无响应自恢复
 
-Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消息处理连续卡住 4.5 秒，Guard 会以退出码 73 退出，由现有 SYSTEM 服务重新拉起；剪贴板采集、审计落盘仍在后台线程。该机制避免卡死进程长期占用键盘钩子，但无法替代在 XP/Win7 现场采集日志和验证。
+会话模式保留消息泵与 UI 看门狗。若键盘钩子或 Win32 消息处理连续卡住 4.5 秒，会话客户端会以退出码 73 退出；UI 停滞也有独立退出路径。SYSTEM 服务发现会话子进程消失后按监督退避重新拉起。该机制避免卡死进程长期占用键盘钩子，但无法替代 XP/Win7 现场日志和恢复时延验收。
 
 ### 溯源建议
-- 服务端保留的 shotId 与终端保管库 `Vault\年\月\日\` 一一对应；管理员在任意机器上运行 `WatermarkGuard.exe /exportshotv <路径> out.png` 即可解密（密钥内置，与终端无关）。
+- 服务端保留的 shotId 与终端保管库 `Vault\年\月\日\` 一一对应；管理员在任意机器上运行 `WatermarkClient.exe /exportshotv <路径> out.png` 即可解密（密钥内置，与终端无关）。
 - 如需服务器集中归档，可启用策略中心的自动同步；传输的是密文，服务端解密后供管理员按需预览。同步按设备错峰，首次可能需要较长时间覆盖全网。
 
 ---
@@ -311,11 +311,12 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 | 路径 | 是什么 | 你需要动它吗 |
 |------|--------|-------------|
-| `build_all.bat` | **编译脚本**：调系统自带 .NET 3.5 编译器，把 6 个 `.cs` 源码编成 exe，并把脚本、页面部署进 `release/` | 要改服务器 IP/端口/卸载密码、或给 exe 改名时改这里（或直接双击运行、按提示输入） |
+| `build_all.bat` | **编译脚本**：调系统内置 .NET 3.5 编译器生成单个 `WatermarkClient.exe`、构建辅助校验器与服务端，并把脚本、页面部署进 `release/` | 要改服务器 IP/端口/卸载密码或服务名时，通过构建参数设置 |
 | `build_server_linux.bat` | **Linux 服务端编译脚本**：调 .NET 8 SDK 产出 `release/server/linux-arm64/NetGuardServer` 并自动打包 `release/NetGuard-server-linux-arm64-v3.0.zip` | 编译麒麟 V10 服务端时运行 |
 | `server-dotnet/` | **.NET 8 服务端工程**（直接链接 `WatermarkServer.cs` + `ConfigBaked.cs`，与 Windows 交付线共用同一份源码） | 不需要 |
 | `tests/` | 只读部署冒烟脚本（`server_smoke.sh`，检查版本/策略/登录页/TCP 四项） | 可选 |
-| `*.cs`（6 个） | **客户端/服务端源码**：Overlay（水印）、Guard（截图管控+存证）、Service（SYSTEM 服务）、Server（策略服务端）、ScreenVault（加密存证）、StoragePaths（安装目录/数据路径解析） | 不需要 |
+| `client/` | **单 exe 客户端源码与专属测试入口**：`WatermarkClient.cs` 负责双模式分派，水印、服务、剪贴板取证源码由构建清单合并编译 | 客户端改造与测试以该目录为单元 |
+| 根目录共享 `*.cs` | **客户端/服务端共享源码**：Watch v1 协议与策略缓存、ScreenVault、EvidenceCrypto、StoragePaths 等；服务端入口也保留在根目录 | 不需要 |
 | `ConfigBaked.cs` | **构建产物**：由 `build_all.bat` 每次运行自动生成，装着"烘焙进 exe 的参数"（服务器地址、端口、卸载密码哈希、exe 名称） | **不要手改**（下次构建会覆盖） |
 | `console/` | **控制台页面源码**（单文件 `index.html`，零外链）。构建时被复制到 `release/server/` | 不需要 |
 | `templates/` | **部署脚本模板**（GBK 编码，中文 Windows 的 cmd 才能正确显示中文）。构建时被复制到 `release/client` 与 `release/server` | 不需要改；要改脚本请改这里（改完重新构建） |
@@ -328,8 +329,8 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 **一句话理解流水线**：
 
 ```
-   *.cs + ConfigBaked.cs ──build_all.bat ──►  release/client/NetGuardSetup.exe（根目录）
-                                    （编译）  release/client/bin/*.exe（3 个常驻 exe + 3 config）
+   client/*.cs + 共享 *.cs + ConfigBaked.cs ──build_all.bat ──►  release/client/NetGuardSetup.exe（仅构建辅助）
+                                    （编译）  release/client/bin/*.exe（1 个常驻 exe + 1 config）
    templates/install.cmd ─────────────────►  release/client/install.cmd（根目录）
    templates/uninstall/diagnose/export_shots.cmd ──►  release/client/bin/*.cmd
    console/index.html ──────────────────────►  release/server/index.html
@@ -425,32 +426,28 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ## 十、文件清单
 
 ### 客户端 (release/client/)
-客户端交付包含 **3 个 exe + 3 个 config**，以及下表脚本与版本文件；根目录只放 `install.cmd`，三个常驻 exe 与运维脚本都在 `bin\` 子目录（整个文件夹照原样分发，`bin\` 必须随包）：
+客户端交付包含 **1 个 exe + 1 个 config**，以及下表脚本与版本文件；根目录只放 `install.cmd`，常驻 exe、CLR config 与运维脚本都在 `bin\` 子目录（整个文件夹照原样分发，`bin\` 必须随包）：
 
 **根目录（`release/client/`）**——安装入口：
 
 | 文件 | 说明 |
 |------|------|
-| install.cmd | 一键原地安装（自动提权、部署文件逐文件校验、注册服务、失败回滚、三重互保启动）；运行时文件从 `bin\` 子目录取 |
+| install.cmd | 一键原地安装（自动提权、校验并部署单 exe/config、注册服务、清理旧三 exe 自启残留、失败回滚）；运行时文件从 `bin\` 子目录取 |
 
 标准交付包不再包含 `NetGuardSetup.exe` / `NetGuardSetup.exe.config`；它们仅在构建目录保留，供确实需要显式 `/dest` 时校验目的地。
 
-**运行时目录（`release/client/bin/`）**——三个常驻 exe、config 与运维脚本：
+**运行时目录（`release/client/bin/`）**——单客户端 exe、config 与运维脚本：
 
 | 文件 | 说明 |
 |------|------|
-| WatermarkOverlay.exe | 全屏透明水印窗口 |
-| WatermarkOverlay.exe.config | 运行时配置（.NET 2.0/4.0 双声明） |
-| WatermarkGuard.exe | 看门狗守护进程 |
-| WatermarkGuard.exe.config | 运行时配置 |
-| WatermarkService.exe | SYSTEM 服务（开机自启 + 巡检拉活） |
-| WatermarkService.exe.config | 运行时配置 |
+| WatermarkClient.exe | 唯一客户端 exe：`--service` 为 SYSTEM 服务角色；无参/`--session` 为会话水印与剪贴板取证角色；兼作取证导出工具 |
+| WatermarkClient.exe.config | 运行时配置（CLR v2.0 优先、v4.0 回退与未处理异常策略） |
 | _version.cmd | 构建期生成的版本号（NG_VERSION）与卸载密码哈希（NG_UNINSTALL_HASH），install/uninstall 运行时读取 |
-| uninstall.cmd | 管理员卸载（需输入卸载密码） |
-| diagnose.cmd | 一键诊断（服务状态/进程/策略/日志/存证目录统计） |
-| export_shots.cmd | 一键取证导出（机器保管库/用户暂存存证解密为 PNG，仅显式运行时产生明文） |
+| uninstall.cmd | 管理员卸载（需输入卸载密码，当前默认构建密码见安装节） |
+| diagnose.cmd | 一键诊断（服务状态/单客户端进程/策略/日志/存证目录统计） |
+| export_shots.cmd | 调用 `WatermarkClient.exe` 导出机器保管库/用户暂存存证为 PNG，仅显式运行时产生明文 |
 
-改名部署时 `build_all.bat` 生成的 `_names.cmd` 同样位于 `bin\` 子目录。
+服务改名部署时 `build_all.bat` 生成的 `_names.cmd` 同样位于 `bin\` 子目录；固定 7 文件 bundle 不接受改名构建。
 
 ### 服务端 (release/server/)
 随盘分发文件：
@@ -468,10 +465,10 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十一、客户端自检 / 错误上报（v2.26 新增）
 
-- **做什么**：`WatermarkGuard.exe` 内置自检线程，每 60 秒检查本机 NetGuard 运行状况并增量上报错误日志与健康信息；不新增任何客户端进程。
+- **做什么**：`WatermarkClient.exe --session` 保留自检线程，每 60 秒检查本机 NetGuard 运行状况并增量上报错误日志与健康信息；不新增独立 Guard 进程。
 - **上报什么**：
   - 错误：安装目录 `audit` 目录下 guard_error.log / overlay_error.log / client_error.log / overlay_wda.log / service_error.log（存在才读），以及服务日志中含 FAIL / ERROR / Exception / 异常 / 失败 的行；
-  - 健康：水印进程是否运行、Guard/Overlay 内存占用、已运行分钟数、当前截图策略、安装模式、客户端版本。
+  - 健康：会话水印进程是否运行、会话客户端内存占用、已运行分钟数、当前截图策略、安装模式、客户端版本。
 - **去重与限额**：同来源+级别+消息前 200 字，24 小时内只报一次；本地待发队列上限 200 条 / 256KB，超限丢最旧；单次每文件最多读 64KB、最多取 30 条，消息截断 1000 字。
 - **接口**：终端 `POST /api/client/errors`（免登录、只写不读，body ≤256KB / ≤100 条）；控制台 `GET /api/client/errors?limit=200`（需管理员登录）。
 - **控制台查看**：
@@ -483,7 +480,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 ## 十二、B 批性能优化（v2.26）
 
 - **控制台**：终端页轮询 10 秒（原 5 秒）、审计页 15 秒（原 10 秒）、客户端错误 30 秒；页面切到后台自动暂停轮询，切回立即刷新一次；首屏由 9 个并发请求改为「先摘要+策略、再分组串行」；终端列表只渲染当前页 100 行（健康点也只算当前页）——5000 台规模下打开/切换页签更流畅、服务端瞬时压力更低。
-- **客户端常驻**：水印重绘改为 tile 缓存 + 帧缓冲复用（模板不含时间且参数未变时不再重绘）；背景亮度采样降频到 10 秒且只在需要自动配色时才采样；WDA 调用去重（失败 30 秒退避）；Guard/Service 的 2 秒巡检改为「一次进程快照 + 内存过滤」——常驻 CPU 明显下降，不降低 2 秒互保与截图管控时效。
+- **客户端常驻**：水印重绘改为 tile 缓存 + 帧缓冲复用（模板不含时间且参数未变时不再重绘）；背景亮度采样降频到 10 秒且只在需要自动配色时才采样；WDA 调用去重（失败 30 秒退避）；服务监督沿用「一次进程快照 + 内存过滤」。单 exe 合并后这些优化保留，但旧三进程的 CPU/内存数字不能直接当作新单 exe 实测值。
 - **服务端**：/api/clients 等热路径加内存快照/结果缓存、策略 KV 文本按版本预生成；审计与客户端错误文件按 30 天 / 容量上限滚动清理，避免长期运行膨胀。
 - 以上优化包含在 v2.26 源码中，按常规流程重新构建并发布客户端/服务端；控制台页面随 `release/server/` 更新，浏览器刷新即生效（页面已禁用缓存）。
 
@@ -503,9 +500,9 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十四、C 批：Win7 客户端无响应 + 运行日志交付（v2.27）
 
-- **Win7 偶发“应用程序无响应”**：Overlay 的 IP/MAC 网络枚举与工作集回收已移出 UI 线程；新增 UI 看门狗，UI 线程卡顿 >4.2 秒会在 Windows 5 秒“未响应”弹窗前主动退出，由 Guard/Service 2 秒内复活，用户不再看到卡死窗口；`audit\overlay_error.log` 会记录 `[Hang] lastOp=...` 明细。已抑制 WER 崩溃弹窗。客户端需更新 Overlay/Guard/Service 三个 exe。
+- **Win7 偶发“应用程序无响应”**：会话模式的 IP/MAC 网络枚举与工作集回收已移出 UI 线程；UI 看门狗在卡顿 >4.2 秒时退出会话客户端，由 SYSTEM 服务按监督策略重新拉起，`audit\overlay_error.log` 记录 `[Hang] lastOp=...` 明细。升级只需替换并重新安装新的 `WatermarkClient.exe` 与 `.config`，不再分别更新 Overlay/Guard/Service 三个 exe。
 - **服务端运行日志**：见第十三章；默认 CMD 只显示启动 + WARN/ERROR，完整日志在 `logs\server_yyyyMMdd.log`，控制台“运行日志”页签可按级别/类别/日期/关键字筛选。
-- **验证**：4 组件 .NET 3.5 csc 编译通过；服务端全量冒烟（含日志 API）全部 PASS；控制台日志页已用真实服务端数据做 headless 校验。Overlay 因会接管桌面，未在本机运行，需 XP/Win7 真机回归。
+- **验证**：现行构建编译单 exe 客户端、构建辅助校验器与服务端；Win7 RTM VM 全链路已实测。其它 XP/Win7/Win10/11 现场组合、长时间运行与具体性能仍须验收。
 - **注意**：release 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`）；生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。
 
 ## 十五、安装位置与数据目录（v2.28 历史；v3.1 起存储已取代为"用户暂存 + 机器保管库"）
@@ -514,10 +511,10 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ### 15.1 安装位置
 - 未显式指定目的地时，`install.cmd` 直接在脚本所在文件夹**原地安装**，不再执行 D 盘优先或其它默认目录探测；如需其它位置，显式 `/dest` 才沿用共享校验流程。
-- `install.cmd` 用户模式默认 `%LOCALAPPDATA%\NetGuardWatermark`，**不再探测数据盘**。
+- `/user` 安装模式已退役；不再使用 `%LOCALAPPDATA%\NetGuardWatermark` 作为用户模式默认目录，也不探测数据盘。旧用户模式安装须先按提示卸载，再以管理员安装。
 - 显式 `/dest` 仍要求 `NetGuardSetup.exe` 在脚本旁用于目的地校验；标准原地安装不调用它，因此交付包无需携带该 exe。
 - 可用参数指定：`install.cmd /dest:D:\NetGuardWatermark`（必须是盘符绝对路径）。
-- 安装目录主 ACL 为"用户只读"，普通用户不能替换 exe；`audit` 仍允许当前用户写入；管理员安装会在服务启动前创建并加固机器保管库（断继承，仅 SYSTEM+Administrators 完全控制），且不预写任何用户暂存目录（暂存由 Guard 运行时创建）。
+- 安装目录主 ACL 为"用户只读"，普通用户不能替换 exe；`audit` 仍允许当前用户写入；管理员安装会在服务启动前创建并加固机器保管库（断继承，仅 SYSTEM+Administrators 完全控制），且不预写任何用户暂存目录（暂存由 `WatermarkClient.exe --session` 运行时创建）。
 
 ### 15.2 数据目录（v3.1 现行）
 | 数据 | 路径 |
@@ -545,7 +542,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
 
 ## 十六、v2.28 补充：单安装包、日志 90 天、审计历史查询
 
-- **分发方式（现行）**：直接分发 `release/client/` 文件夹（3 个 exe + 3 个 config + `_version.cmd` + install/uninstall/diagnose/export_shots 四个脚本；根目录只保留 `install.cmd`，三个常驻 exe、config 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。**标准交付包不再包含 `NetGuardSetup.exe` 或其 `.config`**，它只在构建目录保留供显式 `/dest` 使用；v2.28 旧 GUI 单文件安装包不恢复，当前新增的 `NetGuardClientSetup.exe` 是专供管理员/SYSTEM 终端推送的 bundle，两者不是同一入口。
+- **分发方式（现行单 exe）**：直接分发 `release/client/` 文件夹（**1 个 exe + 1 个 config** + `_version.cmd` + install/uninstall/diagnose/export_shots 四个脚本；根目录只保留 `install.cmd`，`WatermarkClient.exe`、`.config` 与运维脚本收在 `bin\` 子目录，整文件夹含 `bin\` 原样分发）。单 exe 以 `--service` 和 `--session` 双角色运行。**标准交付包不再包含 `NetGuardSetup.exe` 或其 `.config`**，它只在构建目录保留供显式 `/dest` 使用；v2.28 旧 GUI 单文件安装包不恢复，当前 `NetGuardClientSetup.exe` 是专供管理员/SYSTEM 终端推送的 7 文件 bundle，两者不是同一入口。
   - 交互安装：把整个文件夹拷到终端并解压，**右键"以管理员身份运行" `install.cmd`**，确认 UAC 后就在解压目录原地安装。
   - 脚本安装：与交互入口相同，无需安装向导。
   - 静默推送：SCCM / 域启动脚本 / 管理软件执行 `install.cmd /silent`。
@@ -555,7 +552,7 @@ Guard 消息泵增加独立心跳看门狗。若低级键盘钩子或 Win32 消�
   - 卸载在交付包的 `bin\` 子目录运行 `uninstall.cmd`（需卸载密码；它不会复制进安装目录）。
 - **服务端日志**：每天一个 `logs\server_yyyyMMdd.log`，不再按单日 200MB 滚动，保留 90 天；启动时只清理 90 天前日志。控制台「运行日志」页签支持级别/类别/日期/关键字 + **重点操作** 筛选（`scope=ops`）。
 - **审计历史查询**：`GET /api/audit/events` 在带 `date`/`device`/`type`/`q`/`offset` 时从审计 `watermark_audit_yyyyMMdd.jsonl` 服务端过滤+分页（`stats.total/returned/hasMore`），不再受 20k 内存环限制；控制台审计页增加“历史日期、终端名、上一页/下一页”。截图存证查询用 `GET /api/shots?date=...&device=...&q=...&offset=...`（只返回 shot_archived 元数据，图像仍在终端保管库，按 shotId 取证）。
-- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 的构建清单仍含 **7 个 SHA256** 条目（3 个常驻客户端 exe + 构建辅助 `NetGuardSetup.exe` + 3 个服务端文件）；标准交付包只取其中实际随包的文件逐条核对，`NetGuardSetup.exe` 不再随包分发，仅限显式 `/dest` 需要时使用。
+- **注意**：`release` 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`），生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。`release\VERSION.txt` 的构建清单含 **6 个 SHA256** 条目（`WatermarkClient.exe` + 其 `.config` + 构建辅助 `NetGuardSetup.exe` + 3 个服务端文件）；标准交付包只取其中实际随包的文件逐条核对，`NetGuardSetup.exe` 不再随包分发，仅限显式 `/dest` 需要时使用。
 
 ## 十七、v2.29：银河麒麟 V10 服务端、日志/数据独立目录、截图存储 ACL 自愈
 
@@ -717,15 +714,15 @@ ssh root@<host> '/opt/netguard/client/NetGuardKylinClient --self-check'
 
 ## 十九、代码签名（sign_all.cmd）
 
-`build_all.bat` 完成后可对六个交付 exe 做 Authenticode 代码签名（SHA-256），提升合规性与杀软信誉。先签内部，再构建 bundle，最后只签外层：
+`build_all.bat` 完成后可对三个原始 exe 做 Authenticode 代码签名（SHA-256），再构建并签外层 bundle，合计四个签名目标。先签内部，再构建 bundle，最后只签外层：
 ```
-sign_all.cmd               rem 先签 5 个原始目标；bundle 尚未生成只 WARN，再验证
+sign_all.cmd               rem 先签 3 个原始目标；bundle 尚未生成只 WARN，再验证
 build_singlefile_installer.cmd
 sign_all.cmd /sign-bundle  rem 只签 NetGuardClientSetup.exe，再验证现有签名
-sign_all.cmd /verify       rem 只验证已有签名；bundle 存在时合计六个目标
+sign_all.cmd /verify       rem 只验证已有签名；bundle 存在时合计四个目标
 ```
 
-签名对象：`release\client\NetGuardSetup.exe`、`release\client\bin\` 下三个水印 exe、`release\server\WatermarkServer.exe`，以及独立构建的 `release\client\NetGuardClientSetup.exe`。原始客户端文件缺失即失败；服务端与尚未生成的 bundle 缺失只 WARN。`/sign-bundle` 则强制要求 bundle 存在且只重写它的签名，避免嵌入后再次改写内部 exe 导致资源字节与 `release-client/bin/*`、`SHA256SUMS` 分叉。脚本调用系统自带 PowerShell 的 `Set-AuthenticodeSignature -Hash SHA256`，不依赖 signtool / Windows SDK，纯离线内网可用；密码只经环境变量传入，绝不回显。
+签名对象：`release\client\NetGuardSetup.exe`、`release\client\bin\WatermarkClient.exe`、`release\server\WatermarkServer.exe`，以及独立构建的 `release\client\NetGuardClientSetup.exe`。原始客户端文件缺失即失败；服务端与尚未生成的 bundle 缺失只 WARN。`/sign-bundle` 则强制要求 bundle 存在且只重写它的签名，避免嵌入后再次改写内部 exe 导致资源字节与 `release-client/bin/*`、`SHA256SUMS` 分叉。脚本调用系统自带 PowerShell 的 `Set-AuthenticodeSignature -Hash SHA256`，不依赖 signtool / Windows SDK，纯离线内网可用；密码只经环境变量传入，绝不回显。
 
 ### 19.1 证书从哪来（重要）
 
@@ -750,7 +747,7 @@ sign_all.cmd
 - 可选 `set NG_SIGN_PUBLISHER=<期望的主题文本>`：验证阶段额外要求签名者 Subject 包含该文本（防止签错证书）。
 - 退出码：`0`=全部有效；`1`=签名或验证失败（逐文件打印原因）；`2`=用法错误（未设置或同时设置两种证书输入）。
 - 运行环境需要 Windows PowerShell 5.1 / .NET 4.6.2+（EphemeralKeySet 与 SHA256 参数），Win10/11 构建机默认满足。
-- sign_all.cmd 的目标清单为默认文件名构建；改名部署（自定义 NG_OVERLAY 等名称）需自行扩展签名清单。
+- sign_all.cmd 的目标清单为默认文件名构建；服务改名（自定义 `NG_SVCNAME`）不影响固定 `WatermarkClient.exe` 路径，其它自定义产物名需自行扩展签名清单。
 
 ### 19.3 三端兼容结论
 

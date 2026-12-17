@@ -1213,6 +1213,21 @@ internal static class SingleFileInstallerTests
                 "document success-gate 23 and install rollback 40 in doc " + i);
             Check(text.IndexOf("NetGuardClientSetup.exe.config", StringComparison.Ordinal) >= 0,
                 "document optional CLR companion in doc " + i);
+            Check(text.IndexOf("8 个资源", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("7 文件", StringComparison.Ordinal) >= 0,
+                "document the seven-payload/eight-resource single-exe bundle in doc " + i);
+            Check(text.IndexOf("phase=exit code=0", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("[RESULT] SUCCESS rc=0", StringComparison.Ordinal) >= 0,
+                "document both per-machine success log tails in doc " + i);
+            Check(text.IndexOf("--service", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("--session", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("剪贴板取证", StringComparison.Ordinal) >= 0,
+                "document both WatermarkClient.exe roles in doc " + i);
+            Check(text.IndexOf("不做进程隐藏", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("666888", StringComparison.Ordinal) >= 0,
+                "document the no-hiding boundary and current uninstall password in doc " + i);
+            Check(text.IndexOf("Win7 RTM VM", StringComparison.Ordinal) >= 0,
+                "document the verified Win7 RTM VM baseline in doc " + i);
             Check(text.IndexOf("/sign-bundle", StringComparison.Ordinal) >= 0,
                 "document inner-before-outer signing order in doc " + i);
             Check(text.IndexOf("copy \\\\server\\share\\NetGuardClientSetup.exe", StringComparison.Ordinal) >= 0,
