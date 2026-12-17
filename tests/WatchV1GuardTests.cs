@@ -194,6 +194,7 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_EntryDispatchesToolModeAndService", "Client", Client_EntryDispatchesToolModeAndService));
         tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
+        tests.Add(new TestEntry("Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment", "Client", Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment));
         tests.Add(new TestEntry("Client_SupervisorExcludesServiceRoleFromSessionProbe", "Client", Client_SupervisorExcludesServiceRoleFromSessionProbe));
         tests.Add(new TestEntry("Client_SupervisorRejectsToolModeCommandLines", "Client", Client_SupervisorRejectsToolModeCommandLines));
         tests.Add(new TestEntry("Client_ServiceMaintenanceListsSingleExeAndLegacyWer", "Client", Client_ServiceMaintenanceListsSingleExeAndLegacyWer));
@@ -471,6 +472,67 @@ internal static class WatchV1GuardTests
             worker.IndexOf("_wakeSignal.WaitOne(2000)", StringComparison.Ordinal) >= 0,
             "the existing 2-second/event-wakeup patrol or exponential backoff changed");
         Console.WriteLine("PASS Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff");
+    }
+
+    /// <summary>
+    /// Win7 live regression: the service spawned WatermarkClient.exe --session with
+    /// lpEnvironment=NULL and no LoadUserProfile, so the .NET 3.5 child inherited the
+    /// SYSTEM environment (USERPROFILE/LOCALAPPDATA =&gt; systemprofile) and died within
+    /// seconds BEFORE any managed logging, while the same exe started by the user ran fine.
+    /// A regression that drops the userenv P/Invoke declarations, reorders the canonical
+    /// sequence, makes profile/environment failure fatal, or passes a null/ANSI-misinterpreted
+    /// environment block to CreateProcessAsUser must fail here.
+    /// </summary>
+    private static void Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string session = ScriptSection(serviceSource, "public static class SessionHelper", "static class ServiceRunner");
+        Expect(session.IndexOf("DllImport(\"userenv.dll\"", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("extern bool LoadUserProfileW(", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("extern bool CreateEnvironmentBlock(", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("extern bool DestroyEnvironmentBlock(", StringComparison.Ordinal) >= 0,
+            "SessionHelper lacks the userenv.dll declarations LoadUserProfileW/CreateEnvironmentBlock/DestroyEnvironmentBlock");
+        Expect(session.IndexOf("struct PROFILEINFO", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("public int dwSize;", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("public int dwFlags;", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("public string lpUserName;", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("public string lpProfilePath;", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("public IntPtr hProfile;", StringComparison.Ordinal) >= 0,
+            "PROFILEINFO lost the fields LoadUserProfileW requires (dwSize/dwFlags/lpUserName/lpProfilePath/hProfile)");
+
+        string launch = ScriptSection(serviceSource, "public static bool LaunchProcessInSession(", "static class ServiceRunner");
+        int duplicate = launch.IndexOf("DuplicateTokenEx(userToken", StringComparison.Ordinal);
+        int load = launch.IndexOf("LoadUserProfileW(primaryToken, ref profile)", StringComparison.Ordinal);
+        int createEnv = launch.IndexOf("CreateEnvironmentBlock(out envBlock, primaryToken, false)", StringComparison.Ordinal);
+        int createProcess = launch.IndexOf("bool success = CreateProcessAsUser(", StringComparison.Ordinal);
+        int destroyEnv = launch.IndexOf("DestroyEnvironmentBlock(envBlock)", StringComparison.Ordinal);
+        Expect(duplicate >= 0 && load > duplicate && createEnv > load && createProcess > createEnv,
+            "the launch sequence must be DuplicateTokenEx -> LoadUserProfileW -> CreateEnvironmentBlock -> CreateProcessAsUser");
+        Expect(destroyEnv > createProcess,
+            "the per-user environment block is never released with DestroyEnvironmentBlock after CreateProcessAsUser");
+        Expect(launch.IndexOf("profile.dwSize = Marshal.SizeOf(", StringComparison.Ordinal) >= 0 &&
+            launch.IndexOf("profile.dwFlags = 0x1", StringComparison.Ordinal) >= 0,
+            "PROFILEINFO must be sized and carry PI_NOUI (0x1) so no profile UI can appear in the service session");
+        Expect(launch.IndexOf("profile.lpUserName = SessionUserName(sessionId)", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("string SessionUserName(uint sessionId)", StringComparison.Ordinal) >= 0 &&
+            session.IndexOf("WTSFreeMemory(buf)", StringComparison.Ordinal) >= 0,
+            "LoadUserProfileW documents lpUserName as required, so it must come from the session's WTSUserName (and be freed)");
+        Expect(launch.IndexOf("Launch: LoadUserProfile failed, Win32Error=", StringComparison.Ordinal) >= 0 &&
+            launch.IndexOf("Launch: CreateEnvironmentBlock failed, Win32Error=", StringComparison.Ordinal) >= 0,
+            "profile/environment setup failures must be logged with their Win32 error");
+        Expect(launch.Substring(load < 0 ? 0 : load,
+                (createProcess < 0 ? launch.Length : createProcess) - (load < 0 ? 0 : load))
+                .IndexOf("return false;", StringComparison.Ordinal) < 0,
+            "LoadUserProfile/CreateEnvironmentBlock failure must fall back and continue, not abort the launch");
+        string call = ScriptSection(launch, "bool success = CreateProcessAsUser(", "out pi);");
+        int flags = call.IndexOf("NORMAL_PRIORITY_CLASS", StringComparison.Ordinal);
+        int environment = call.IndexOf("envBlock,", StringComparison.Ordinal);
+        int workDir = call.IndexOf("workDir,", StringComparison.Ordinal);
+        Expect(flags >= 0 && environment > flags && workDir > environment,
+            "CreateProcessAsUser must receive envBlock as lpEnvironment (between dwCreationFlags and lpCurrentDirectory), not IntPtr.Zero");
+        Expect(call.IndexOf("0x00000400 /* CREATE_UNICODE_ENVIRONMENT */", StringComparison.Ordinal) >= 0,
+            "CreateEnvironmentBlock returns a Unicode block, so CREATE_UNICODE_ENVIRONMENT must be set or the child reads it as ANSI");
+        Console.WriteLine("PASS Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment");
     }
 
     private static void Client_SupervisorExcludesServiceRoleFromSessionProbe()

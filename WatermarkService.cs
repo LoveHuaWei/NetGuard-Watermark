@@ -2531,6 +2531,39 @@ namespace NetGuard.Service
             int TokenType,
             out IntPtr phNewToken);
 
+        // Win7 live fix: a service->session child needs the TARGET user's profile and
+        // environment block. Passing lpEnvironment=NULL made the .NET 3.5 client inherit
+        // the SERVICE's SYSTEM environment (USERPROFILE/LOCALAPPDATA -> systemprofile)
+        // and die within seconds before any managed logging, while the very same exe
+        // started by the logged-on user ran normally.
+        // Field order is fixed by userenv.h - do not reorder or trim these fields.
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROFILEINFO
+        {
+            public int dwSize;
+            public int dwFlags;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string lpUserName;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string lpProfilePath;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string lpDefaultPath;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string lpServerName;
+            [MarshalAs(UnmanagedType.LPTStr)]
+            public string lpPolicyPath;
+            public IntPtr hProfile;
+        }
+
+        [DllImport("userenv.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool LoadUserProfileW(IntPtr hToken, ref PROFILEINFO lpProfileInfo);
+
+        [DllImport("userenv.dll", SetLastError = true)]
+        public static extern bool CreateEnvironmentBlock(out IntPtr lpEnvironment, IntPtr hToken, bool bInherit);
+
+        [DllImport("userenv.dll", SetLastError = true)]
+        public static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct STARTUPINFO
         {
@@ -2563,10 +2596,29 @@ namespace NetGuard.Service
             public int dwThreadId;
         }
 
+        // LoadUserProfileW documents lpUserName as required, so take the session's own
+        // WTSUserName (class 5) instead of the service account. Lookup failure is not fatal:
+        // the profile may already be loaded and CreateEnvironmentBlock can still succeed.
+        private static string SessionUserName(uint sessionId)
+        {
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                int bytes = 0;
+                if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, 5, out buf, out bytes)) return null;
+                if (buf == IntPtr.Zero || bytes <= 1) return null;
+                string name = Marshal.PtrToStringUni(buf);
+                return string.IsNullOrEmpty(name) ? null : name.Trim();
+            }
+            catch { return null; }
+            finally { if (buf != IntPtr.Zero) WTSFreeMemory(buf); }
+        }
+
         public static bool LaunchProcessInSession(string appPath, uint sessionId, string arguments)
         {
             IntPtr userToken = IntPtr.Zero;
             IntPtr primaryToken = IntPtr.Zero;
+            IntPtr envBlock = IntPtr.Zero;
             try
             {
                 if (!WTSQueryUserToken(sessionId, out userToken))
@@ -2579,6 +2631,29 @@ namespace NetGuard.Service
                 {
                     ServiceLog.Write("Launch: DuplicateTokenEx failed, Win32Error=" + Marshal.GetLastWin32Error());
                     return false;
+                }
+
+                // LoadUserProfile makes the target user's hive/profile available to the
+                // environment builder; PI_NOUI (0x1) keeps it silent in a service context.
+                // Failure is NOT fatal (the interactive profile is usually already loaded).
+                // There is deliberately NO UnloadUserProfile: the hive belongs to the
+                // logged-on user and must stay loaded for the whole session, not the spawn.
+                PROFILEINFO profile = new PROFILEINFO();
+                profile.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
+                profile.dwFlags = 0x1; // PI_NOUI
+                profile.lpUserName = SessionUserName(sessionId);
+                if (!LoadUserProfileW(primaryToken, ref profile))
+                {
+                    ServiceLog.Write("Launch: LoadUserProfile failed, Win32Error=" + Marshal.GetLastWin32Error());
+                }
+
+                // bInherit=false builds the target user's environment instead of merging the
+                // service's SYSTEM block. On failure envBlock stays NULL, which preserves the
+                // previous inherit-parent behavior instead of failing the launch outright.
+                if (!CreateEnvironmentBlock(out envBlock, primaryToken, false))
+                {
+                    ServiceLog.Write("Launch: CreateEnvironmentBlock failed, Win32Error=" + Marshal.GetLastWin32Error());
+                    envBlock = IntPtr.Zero;
                 }
 
                 STARTUPINFO si = new STARTUPINFO();
@@ -2598,8 +2673,11 @@ namespace NetGuard.Service
                     IntPtr.Zero,
                     IntPtr.Zero,
                     false,
-                    0x00000020 /* NORMAL_PRIORITY_CLASS */,
-                    IntPtr.Zero,
+                    // CreateEnvironmentBlock returns a Unicode block; without
+                    // CREATE_UNICODE_ENVIRONMENT the child would parse it as ANSI.
+                    0x00000020 /* NORMAL_PRIORITY_CLASS */ |
+                    0x00000400 /* CREATE_UNICODE_ENVIRONMENT */,
+                    envBlock,
                     workDir,
                     ref si,
                     out pi);
@@ -2623,6 +2701,7 @@ namespace NetGuard.Service
             }
             finally
             {
+                if (envBlock != IntPtr.Zero) DestroyEnvironmentBlock(envBlock);
                 if (userToken != IntPtr.Zero) CloseHandle(userToken);
                 if (primaryToken != IntPtr.Zero) CloseHandle(primaryToken);
             }
