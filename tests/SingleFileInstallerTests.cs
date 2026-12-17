@@ -1209,8 +1209,8 @@ internal static class SingleFileInstallerTests
             Check(text.IndexOf("SHA256SUMS", StringComparison.Ordinal) >= 0,
                 "document package SHA256SUMS coverage in doc " + i);
             Check(text.IndexOf("`23`", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("`40`", StringComparison.Ordinal) >= 0,
-                "document success-gate 23 and install rollback 40 in doc " + i);
+                text.IndexOf("回滚路径按调用点返回 `11` 或 `12`", StringComparison.Ordinal) >= 0,
+                "document success-gate 23 and rollback caller exits 11/12 in doc " + i);
             Check(text.IndexOf("NetGuardClientSetup.exe.config", StringComparison.Ordinal) >= 0,
                 "document optional CLR companion in doc " + i);
             Check(text.IndexOf("8 个资源", StringComparison.Ordinal) >= 0 &&

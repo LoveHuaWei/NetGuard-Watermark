@@ -115,7 +115,7 @@ unit 通过 `/bin/sh` 启动脚本，不依赖 Windows 解包工具保留脚本�
 
 **方式 B：后台静默推送（SCCM / 域启动脚本 / 管理软件，推荐大规模）**
 
-**首选：管理员终端推送 `NetGuardClientSetup.exe`（与整包并存）。** 签名和构建顺序必须是：先运行 `sign_all.cmd` 签好内部 `WatermarkClient.exe`（此时 bundle 尚不存在只 WARN）→ 从这些**最终签名字节**运行 `build_singlefile_installer.cmd` 生成内嵌 **7 文件**与 `payload.sha256` 的 bundle → 运行 `sign_all.cmd /sign-bundle` 只签外层 exe 并验证全部目标。最后组包，把 `NetGuardClientSetup.exe` 和可选 `NetGuardClientSetup.exe.config` 加入根目录 `SHA256SUMS`；改名构建使用整包，不支持此固定 7 文件 bundle。
+**首选：管理员终端推送 `NetGuardClientSetup.exe`（与整包并存）。** 签名和构建顺序必须是：先运行 `sign_all.cmd` 签好三个原始目标 `NetGuardSetup.exe`、`WatermarkClient.exe`、`WatermarkServer.exe`（此时第四个目标 bundle 尚不存在只 WARN）→ 从这些**最终签名字节**运行 `build_singlefile_installer.cmd` 生成内嵌 **7 文件**与 `payload.sha256` 的 bundle → 运行 `sign_all.cmd /sign-bundle` 只签外层 exe 并验证全部目标。最后组包，把 `NetGuardClientSetup.exe` 和可选 `NetGuardClientSetup.exe.config` 加入根目录 `SHA256SUMS`；改名构建使用整包，不支持此固定 7 文件 bundle。
 ```
 rem 从共享推送时先复制到本地固定磁盘，不能直接从 UNC 运行
 copy \\server\share\NetGuardClientSetup.exe C:\ProgramData\NetGuardPush\
@@ -129,17 +129,17 @@ NetGuardClientSetup.exe /silent /dest:D:\NetGuardWatermark
   | 终端 | 运行时要求与已验证边界 | 单文件推送方式 |
   |---|---|---|
   | Windows XP SP3 | 必须先用获批离线包安装/启用 .NET Framework 3.5；WDA 黑屏不可用，现场兼容性仍需验收 | 3.5 就位后可只推外层 exe；客户端自身 `.config` 已嵌在 bundle 内 |
-  | Windows 7 | 启用 .NET 3.5；**Win7 RTM VM 全链路已实测**，其它补丁、驱动与现场组合仍以验收为准 | 3.5 就位后可只推外层 exe |
+  | Windows 7 | 启用 .NET 3.5；**Win7 RTM VM 仅安装与水印出现已实测，监督复活与重启自启待用户回传**，其它补丁、驱动与现场组合仍以验收为准 | 3.5 就位后可只推外层 exe |
   | 受管 Windows 10/11 | 推荐从获批离线源启用 .NET 3.5；若仅启用 .NET 4.x，外层需要 CLR 回退声明 | 3.5 就位可只推 exe；未启用 3.5 时把 `NetGuardClientSetup.exe.config` 与 exe **同目录随推** |
 
   伴随配置由构建脚本按 `[output-exe]` 生成 `<输出名>.exe.config`，声明 CLR `v2.0.50727` 优先、`v4.0` 回退；标准固定名为 `NetGuardClientSetup.exe.config`。它不替代 XP/Win7 的 3.5 安装要求，也不联网下载运行时。正式面向 XP/仅 3.5 的 Win7 分发必须使用 .NET 3.5 编译产物。
 - 外层校验精确 **8 个资源**（7 个 payload + 1 个 `payload.sha256`），释放全部 7 文件并逐文件核对 SHA256，再以该目录为工作目录调用 `install.cmd /silent`。它清除子进程继承的 `NG_INSTALL_DEST/NG_INSTALL_UI/NG_INSTALL_ROOT`，避免错误目的地、会话 0 直启和证据根重定向；服务注册、自启动、证据和目录 ACL 仍完全由 `install.cmd` 负责。
 - **每机成功判定必须同时看两份日志**：`%TEMP%\NetGuardClientSetup.log` 本次运行尾部为 `phase=exit code=0`，且 `%TEMP%\NetGuard_install.log` 本次新增尾部有 `[RESULT] SUCCESS rc=0`。外层自身还会要求本次新增 `phase=pre`，缺任一新证据就失败关闭；服务器“策略成功”或分发工具“已下发”都不是安装成功回执。
 - `/provision-watch` 与 `/downgrade-watch` 互斥；Watch 凭据只经环境变量传递。`/provision-watch` 要求已有管理员安装及单客户端能力标记 `watch_v1_client.cap`，是安装完成后的**第二次**运行操作，不是首次推送步骤。watch 操作只要求新鲜 `phase=pre`，日志明确写 `watch operation, not an install success`，不能套用上述安装成功口径。
-- **升级迁移与回滚**：在旧三 exe 管理员安装上运行新 bundle 或新整包即可升级。安装器停止旧服务和旧进程，把旧三 exe/config（以及已存在的新单 exe/config）备份到 `<安装目录>\rollback`，复制并 `fc /b` 校验 `WatermarkClient.exe` 与 `.config`，再删除旧运行时文件，将原服务改为 `"<DEST>\WatermarkClient.exe" --service`，清理旧 HKLM Run 与 `NetGuardWatermarkBoot` 计划任务；证据目录和既有数据保留。复制、校验或注册失败时走既有回滚，恢复备份、旧 `InstallPath` 与旧服务路径并尝试启动旧服务，脚本以 `40` 表示回滚。升级后仍须逐机核对双日志、服务路径和实际水印，不能把“已执行升级命令”当作迁移完成。
-- 退出码：安装脚本 `0/10/11/12/13/40` 原样返回，其中 `11` 可为外层目录拒绝，也可为脚本缺 `bin\WatermarkClient.exe`、部署/Vault ACL/目的地失败；`12` 为服务注册或目的地无法安全校验，`40` 为脚本回滚。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS/`phase=pre`、`24`=`%TEMP%` 缺失或不可用（失败关闭）。任何非零都按失败处理。
-- **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，并探测同目录 `bin\` 下的 `WatermarkClient.exe` 与 `.config`；缺少 `bin\` 及这些文件会返回 `11`，即使文本显示 invalid setup destination 也可能实际是 bin 缺失，所以策略通道可显示下发成功而水印不触发。
-- **验收边界**：Win7 RTM VM 全链路已实测；真实 XP SP3、其它 Win7/Win10/11 现场组合、真实 SCCM/域/SYSTEM 推送及规模、升级故障注入、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均为 **not_run**，须现场验收。无登录时服务可开机运行，但水印要等用户登录后由服务拉起；安装成功不等于已验证水印可见。
+- **升级迁移与回滚**：在旧三 exe 管理员安装上运行新 bundle 或新整包即可升级。安装器停止旧服务和旧进程，把旧三 exe/config（以及已存在的新单 exe/config）备份到 `<安装目录>\rollback`，复制并 `fc /b` 校验 `WatermarkClient.exe` 与 `.config`，再删除旧运行时文件，将原服务改为 `"<DEST>\WatermarkClient.exe" --service`，清理旧 HKLM Run 与 `NetGuardWatermarkBoot` 计划任务；证据目录和既有数据保留。复制、校验或注册失败时走既有回滚，恢复备份、旧 `InstallPath` 与旧服务路径并尝试启动旧服务，**回滚路径按调用点返回 `11` 或 `12`**（复制/校验失败为 11，服务创建/配置失败为 12）；40 仅是子例程内部值。升级后仍须逐机核对双日志、服务路径和实际水印，不能把“已执行升级命令”当作迁移完成。
+- 退出码：当前安装脚本主流程返回 `0/10/11/12/13`，外层原样透传子进程实际退出码。其中 `11` 可为外层目录拒绝，也可为脚本缺 `bin\WatermarkClient.exe`、部署/Vault ACL/目的地失败，**含复制/校验失败后的回滚路径**；`12` 为服务注册或目的地无法安全校验，**含服务创建/配置失败后的回滚路径**。40 仅是安装脚本子例程内部值，不作为这些回滚路径的最终退出码。外层另有 `2`=参数错误、`20`=资源/清单/哈希失败、`21`=释放或原子替换失败、`22`=无法启动安装脚本、`23`=子进程 0 但无本次新鲜 SUCCESS/`phase=pre`、`24`=`%TEMP%` 缺失或不可用（失败关闭）。任何非零都按失败处理。
+- **为什么只推送 install.cmd 会失败**：无 `/dest` 时它在自己的目录原地安装，前置探测只检查同目录 `bin\WatermarkClient.exe`；`.config` 由后续复制与 `fc /b` 校验门检查，并非前置探测项。缺少 `bin\` 或 exe 会在前置门返回 `11`，缺 config 会在复制/校验门失败并回滚后返回 `11`；即使文本显示 invalid setup destination 也可能实际是 exe 前置探测失败，所以策略通道可显示下发成功而水印不触发。
+- **验收边界**：Win7 RTM VM 仅安装与水印出现已实测，监督复活与重启自启待用户回传；真实 XP SP3、其它 Win7/Win10/11 现场组合、真实 SCCM/域/SYSTEM 推送及规模、升级故障注入、XP/未装 KB4474419 Win7 的 SHA256 Authenticode、首次签名包 AV/SmartScreen 与手机实拍水印可读性均为 **not_run**，须现场验收。无登录时服务可开机运行，但水印要等用户登录后由服务拉起；安装成功不等于已验证水印可见。
 
 **备选：完整文件夹静默安装**（先复制整个 `release/client/`，保留 `bin\`）：
 ```
@@ -193,7 +193,7 @@ Watch v1 设备在服务器签名 `200`、策略 hash 校验和本地 ready wire
 
 ### 系统要求
 - **Windows XP SP3**：需预先离线安装 [.NET Framework 3.5](https://www.microsoft.com/en-us/download/details.aspx?id=21)（完整包约 230MB，内网分发一次即可）。
-- **Windows 7**：需启用 .NET 3.5；Win7 RTM VM 全链路已实测，其它现场组合仍以验收为准。
+- **Windows 7**：需启用 .NET 3.5；Win7 RTM VM 仅安装与水印出现已实测，监督复活与重启自启待用户回传，其它现场组合仍以验收为准。
 - **Windows 10/11**：使用 .NET 3.5 编译的正式产物；目标机启用 3.5，或按分发矩阵同时携带 CLR v4 回退 `.config`。
 
 ### XP 已知限制
@@ -224,7 +224,7 @@ WatermarkClient.exe
 ```
 
 - **真实开机自启**：只有 SCM 服务 `start=auto`；不再注册 HKLM Run 或 `NetGuardWatermarkBoot` 开机计划任务。登录后由服务按会话拉起画图进程。
-- **每会话一个实例**：服务枚举活动、已连接和已断开的用户会话，以对应用户 token 拉起 `--session`；会话内 mutex 防重复。子进程被杀或崩溃后，服务通常约 2 秒发现，持续失败按有界退避重试并写服务日志。
+- **每会话一个实例**：服务枚举活动、已连接和已断开的用户会话，以对应用户 token 拉起 `--session`；会话内 mutex 防重复。子进程被杀或崩溃后，服务通常约 2 秒发现，持续失败按有界退避重试并写服务日志。**现场恢复时延不是固定 2 秒**：秒级轮询会叠加失败退避，持续失败时最坏可达 300 秒退避上限，须通过杀进程与重启现场验收测量。
 - **角色与路径双重识别**：监督探测排除服务角色自身，并核对进程完整路径，避免同名空壳或 session 0 的服务进程被误当成水印会话。
 - **策略缓存单写者**：服务模式是 HKLM `PolicyCache` 的唯一写者；会话模式只读已验签缓存。断网或重启后暂时不可达时沿用最后一次成功保存的可信策略，从未保存过策略才使用内置安全基线。
 - **服务恢复与权限边界**：SCM failure 配置服务崩溃后 1 秒重启；服务注册进 SafeBoot，DACL 限 SYSTEM+Administrators，安装目录对普通用户只读。
@@ -399,7 +399,7 @@ WatermarkClient.exe /vaultpath                                            打印
 - `assign`：目标规则（`id==policyId`，不存在则按稀疏差异覆盖新建）`scope = 旧令牌 ∪ 勾选 deviceIds`，保留 `dept:`/`ip:`/`host:` 组级默认令牌。勾选「从其它策略移出」即 `steal=true`，一次事务把冲突终端从其它规则移出；不勾选时同 deviceId 已在别的规则里则返回 **409** `{"success":false,"error":"conflict","conflicts":[...]}`，整批不写状态，控制台显示冲突明细并保留勾选集。
 - `unassign`：从所有规则的精确令牌中移除这些 id（不需要 `policyId`），组级默认保留，终端回落到部门/分组默认。
 - 上限与净化：单次 ≤1000 ids、每条规则 ≤5000 个精确令牌、≤64 条规则、body ≤256KB；令牌 `Trim().ToLowerInvariant()`，拒绝空串、>128 字符、含 `, ; \n \r |` 或空格、`:` 前缀的 id（`invalid_device_id` / `selection_too_large` / `invalid_json` / `invalid_mode` / `policy_not_found` 均 400）。一个精确 deviceId 最多出现在一条规则的 scope 中。
-- 一次批量 = 一次 `_policyRev++` + 一次 `SaveTargetedPolicies()` + 恰好一次 Watch v1 发布 + 一行 `watermark_policy_history.jsonl`；`watermark_policy_ui.json` 不被新端点写入，不改两条解析器 / manifest 校验和 / 客户端三个 exe。
+- 一次批量 = 一次 `_policyRev++` + 一次 `SaveTargetedPolicies()` + 恰好一次 Watch v1 发布 + 一行 `watermark_policy_history.jsonl`；`watermark_policy_ui.json` 不被新端点写入，不改两条解析器与 manifest 校验和，客户端仍为现行单 exe。
 - 同 pass 内按定向规则列表顺序「先定义先命中」，列表顺序不被本功能重排。**分组**（IP/主机名前缀）、**部门标签**（`dept:`，以 deviceId 为键）、**精确选人**（deviceId）是三个不同概念。
 - **不是推送**：仍靠下一次心跳（4.5-6 秒，控制台文案 ≤6 秒）/ 30 秒 KV 拉取。结果立即持久化在 `watermark_policies.json`，离线、已卸载、从未上线终端只有下次上报才取到；`POST /api/clients/{id}/sync` 只是状态回显。一次批量会 bump 全局 rev，全网默认终端会短暂显示「滞后」，与既有定向下发行为一致。
 - **安全边界如实说明**：legacy `/api/clients/heartbeat` 与 `GET /api/policy` 在 `IsPublicEndpoint` 白名单内、身份自报且免认证，精确选人**不能当作「已认证下发」**；可信身份路径是 Watch v1 的 HMAC 通道。新端点位于 `CheckAdminToken` 之后，需要管理员令牌。
@@ -502,7 +502,7 @@ WatermarkClient.exe /vaultpath                                            打印
 
 - **Win7 偶发“应用程序无响应”**：会话模式的 IP/MAC 网络枚举与工作集回收已移出 UI 线程；UI 看门狗在卡顿 >4.2 秒时退出会话客户端，由 SYSTEM 服务按监督策略重新拉起，`audit\overlay_error.log` 记录 `[Hang] lastOp=...` 明细。升级只需替换并重新安装新的 `WatermarkClient.exe` 与 `.config`，不再分别更新 Overlay/Guard/Service 三个 exe。
 - **服务端运行日志**：见第十三章；默认 CMD 只显示启动 + WARN/ERROR，完整日志在 `logs\server_yyyyMMdd.log`，控制台“运行日志”页签可按级别/类别/日期/关键字筛选。
-- **验证**：现行构建编译单 exe 客户端、构建辅助校验器与服务端；Win7 RTM VM 全链路已实测。其它 XP/Win7/Win10/11 现场组合、长时间运行与具体性能仍须验收。
+- **验证**：现行构建编译单 exe 客户端、构建辅助校验器与服务端；Win7 RTM VM 仅安装与水印出现已实测，监督复活与重启自启待用户回传。其它 XP/Win7/Win10/11 现场组合、长时间运行与具体性能仍须验收。
 - **注意**：release 烘焙的服务器地址见 `release\VERSION.txt` 的 `Server baked` 行（当前为 `20.8.254.57`）；生产分发前核对是否为现场 IP，不一致则重跑 `build_all.bat`。
 
 ## 十五、安装位置与数据目录（v2.28 历史；v3.1 起存储已取代为"用户暂存 + 机器保管库"）
