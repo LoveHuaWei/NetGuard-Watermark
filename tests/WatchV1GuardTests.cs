@@ -6253,8 +6253,10 @@ internal static class WatchV1GuardTests
         Expect(stripped.IndexOf(":EXISTING_USER_INSTALL", StringComparison.Ordinal) >= 0 &&
             stripped.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v InstallMode", StringComparison.Ordinal) >= 0,
             "an existing HKCU user install is not stopped with an uninstall-first instruction");
-        Expect(stripped.IndexOf("if /i \"!NGD_PA!\"==\"/user\"", StringComparison.Ordinal) < 0,
-            "the argument walk still recognizes the retired /user install mode");
+        Expect(stripped.IndexOf("if /i \"!NGD_PA!\"==\"/user\" goto :NGD_USER_RETIRED", StringComparison.Ordinal) >= 0 &&
+            stripped.IndexOf(":NGD_USER_RETIRED", StringComparison.Ordinal) >= 0 &&
+            stripped.IndexOf("The /user install mode has been retired", StringComparison.Ordinal) >= 0,
+            "a legacy /user request must fail explicitly instead of becoming an unintended admin install");
 
         // Other exact-match mode flags and /dest parsing remain in the walk.
         string walk = ScriptSection(install, "\r\n:NGD_ARGWALK\r\n", "\r\n:NGD_WALKDONE\r\n");

@@ -102,6 +102,7 @@ rem never raw %* substring scans: /dest:D:/silent-install and
 rem /dest:D:/elevated-backup carry the flag text as a substring and must not
 rem flip the flags. %~1 above already stripped any outer quotes, so a quoted
 rem flag argument matches too, consistent with the walk semantics.
+if /i "!NGD_PA!"=="/user" goto :NGD_USER_RETIRED
 if /i "!NGD_PA!"=="/silent" set "SILENT=1"
 if /i "!NGD_PA!"=="/elevated" set "ELEVATED=1"
 if /i "!NGD_PA!"=="/provision-watch" set "PROVISION_WATCH=1"
@@ -164,6 +165,9 @@ goto :NGD_DESTDONE
 :NGD_NOEXE
 echo [X] NetGuardSetup.exe was not found next to install.cmd - the setup destination cannot be validated
 exit /b 11
+:NGD_USER_RETIRED
+echo [X] The /user install mode has been retired. Run install.cmd as administrator; no files or registry were changed.
+exit /b 10
 :NGD_REJECT
 echo [X] invalid setup destination - use a local drive absolute directory; UNC, relative, root, device, newline, quotes and cmd/PowerShell metacharacters are rejected
 exit /b 11
