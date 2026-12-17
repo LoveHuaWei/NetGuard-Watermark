@@ -1,5 +1,5 @@
 // NetGuard single-file administrator installer (.NET 3.5 / C# 3).
-// The eleven delivery files and their build-time SHA-256 manifest are managed
+// The seven delivery files and their build-time SHA-256 manifest are managed
 // resources. This wrapper only extracts, verifies and launches install.cmd;
 // install.cmd remains the sole owner of service registration, autostart and ACLs.
 
@@ -22,12 +22,8 @@ namespace NetGuard.SingleFile
         public static readonly string[] ExpectedPaths = new string[]
         {
             "install.cmd",
-            "bin/WatermarkOverlay.exe",
-            "bin/WatermarkOverlay.exe.config",
-            "bin/WatermarkGuard.exe",
-            "bin/WatermarkGuard.exe.config",
-            "bin/WatermarkService.exe",
-            "bin/WatermarkService.exe.config",
+            "bin/WatermarkClient.exe",
+            "bin/WatermarkClient.exe.config",
             "bin/_version.cmd",
             "bin/uninstall.cmd",
             "bin/diagnose.cmd",
@@ -50,7 +46,7 @@ namespace NetGuard.SingleFile
             }
             int expectedCount = ExpectedPaths.Length + 1;
             if (names.Count != expectedCount)
-                throw new PayloadException("manifest resource set must contain exactly eleven payloads and payload.sha256");
+                throw new PayloadException("manifest resource set must contain exactly seven payloads and payload.sha256");
             if (!names.ContainsKey(ManifestResourceName)) throw new PayloadException("payload.sha256 resource is missing");
             for (int i = 0; i < ExpectedPaths.Length; i++)
                 if (!names.ContainsKey(ResourceName(ExpectedPaths[i])))
@@ -547,7 +543,7 @@ namespace NetGuard.SingleFile
                 entries.Add(path, hash.ToLowerInvariant());
             }
             if (entries.Count != PayloadLayout.ExpectedPaths.Length)
-                throw new PayloadException("payload manifest does not contain exactly the eleven delivery files");
+                throw new PayloadException("payload manifest does not contain exactly the seven delivery files");
             for (int i = 0; i < PayloadLayout.ExpectedPaths.Length; i++)
                 if (!entries.ContainsKey(PayloadLayout.ExpectedPaths[i]))
                     throw new PayloadException("payload manifest is missing " + PayloadLayout.ExpectedPaths[i]);

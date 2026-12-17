@@ -20,12 +20,8 @@ internal static class SingleFileInstallerTests
     private static readonly string[] ExpectedPaths = new string[]
     {
         "install.cmd",
-        "bin/WatermarkOverlay.exe",
-        "bin/WatermarkOverlay.exe.config",
-        "bin/WatermarkGuard.exe",
-        "bin/WatermarkGuard.exe.config",
-        "bin/WatermarkService.exe",
-        "bin/WatermarkService.exe.config",
+        "bin/WatermarkClient.exe",
+        "bin/WatermarkClient.exe.config",
         "bin/_version.cmd",
         "bin/uninstall.cmd",
         "bin/diagnose.cmd",
@@ -602,7 +598,7 @@ internal static class SingleFileInstallerTests
         Directory.CreateDirectory(f.Destination);
         string install = Path.Combine(f.Destination, "install.cmd");
         File.WriteAllText(install, "old-install", Encoding.ASCII);
-        f.Resources.Bytes[ResourceName("bin/WatermarkOverlay.exe")] = Encoding.ASCII.GetBytes("tampered");
+        f.Resources.Bytes[ResourceName("bin/WatermarkClient.exe")] = Encoding.ASCII.GetBytes("tampered");
         Expect(20, f.Run(), "payload hash mismatch exit");
         Check(File.ReadAllText(install, Encoding.ASCII) == "old-install", "existing payload is untouched by a hash mismatch");
         Check(f.Launcher.Calls == 0, "payload hash mismatch never launches install.cmd");
@@ -621,12 +617,12 @@ internal static class SingleFileInstallerTests
     private static void Resources_ExecutableAtOrBelow4KbIsRejected()
     {
         Fixture f = Fixture.Create("tinyexe");
-        ReplaceResourceAndManifestHash(f.Resources, "bin/WatermarkOverlay.exe", new byte[4096]);
+        ReplaceResourceAndManifestHash(f.Resources, "bin/WatermarkClient.exe", new byte[4096]);
         Expect(20, f.Run(), "4096-byte executable rejection");
         Check(f.Launcher.Calls == 0, "tiny executable never launches install.cmd");
     }
 
-    private static void Extract_AllElevenFilesThenLaunchSilent()
+    private static void Extract_AllSevenFilesThenLaunchSilent()
     {
         Fixture f = Fixture.Create("success");
         Expect(0, f.Run(), "successful install");
@@ -878,7 +874,7 @@ internal static class SingleFileInstallerTests
     private static void Resource_ReadFailureReturns20WithoutLaunch()
     {
         Fixture f = Fixture.Create("readfail");
-        f.Resources.ThrowOnOpen = ResourceName("bin/WatermarkGuard.exe");
+        f.Resources.ThrowOnOpen = ResourceName("bin/WatermarkClient.exe");
         Expect(20, f.Run(), "resource read failure exit");
         Check(f.Launcher.Calls == 0, "resource read failure never launches install.cmd");
         Check(!File.Exists(Path.Combine(f.Destination, "install.cmd")), "resource read failure writes no final payload");
@@ -889,28 +885,28 @@ internal static class SingleFileInstallerTests
         Fixture f = Fixture.Create("rollbackold");
         Directory.CreateDirectory(f.Destination);
         string install = Path.Combine(f.Destination, "install.cmd");
-        string overlay = Path.Combine(Path.Combine(f.Destination, "bin"), "WatermarkOverlay.exe");
-        Directory.CreateDirectory(Path.GetDirectoryName(overlay));
+        string client = Path.Combine(Path.Combine(f.Destination, "bin"), "WatermarkClient.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(client));
         File.WriteAllText(install, "old-install", Encoding.ASCII);
-        File.WriteAllText(overlay, "old-overlay", Encoding.ASCII);
-        string blockedGuard = Path.Combine(f.Destination, "bin\\WatermarkGuard.exe");
-        Directory.CreateDirectory(blockedGuard); // a directory where the third commit expects a file
+        File.WriteAllText(client, "old-client", Encoding.ASCII);
+        string blockedPayload = Path.Combine(f.Destination, "bin\\diagnose.cmd");
+        Directory.CreateDirectory(blockedPayload); // a directory where a later commit expects a file
         Expect(21, f.Run(), "commit failure exit");
         Check(File.ReadAllText(install, Encoding.ASCII) == "old-install", "rollback restores old install.cmd");
-        Check(File.ReadAllText(overlay, Encoding.ASCII) == "old-overlay", "rollback restores the old overlay");
-        Check(Directory.Exists(blockedGuard), "the unrelated blocking directory is not deleted");
+        Check(File.ReadAllText(client, Encoding.ASCII) == "old-client", "rollback restores the old client");
+        Check(Directory.Exists(blockedPayload), "the unrelated blocking directory is not deleted");
         Check(f.Launcher.Calls == 0, "commit failure never launches install.cmd");
     }
 
     private static void Extract_CommitFailureRemovesNewFiles()
     {
         Fixture f = Fixture.Create("rollbacknew");
-        string blockedGuard = Path.Combine(f.Destination, "bin\\WatermarkGuard.exe");
-        Directory.CreateDirectory(blockedGuard);
+        string blockedPayload = Path.Combine(f.Destination, "bin\\diagnose.cmd");
+        Directory.CreateDirectory(blockedPayload);
         Expect(21, f.Run(), "new-file rollback exit");
         Check(!File.Exists(Path.Combine(f.Destination, "install.cmd")), "rollback removes newly committed install.cmd");
-        Check(!File.Exists(Path.Combine(f.Destination, "bin\\WatermarkOverlay.exe")),
-            "rollback removes the newly committed overlay");
+        Check(!File.Exists(Path.Combine(f.Destination, "bin\\WatermarkClient.exe")),
+            "rollback removes the newly committed client");
         Check(f.Launcher.Calls == 0, "new-file rollback never launches install.cmd");
     }
 
@@ -942,8 +938,12 @@ internal static class SingleFileInstallerTests
         return Assembly.LoadFile(Path.GetFullPath(builtInstallerPath));
     }
 
-    private static void Build_ActualExeContainsExactlyElevenPayloadsAndManifest()
+    private static void Build_ActualExeContainsExactlySevenPayloadsAndManifest()
     {
+        Expect(7, ExpectedPaths.Length, "fixed payload count");
+        Expect(ExpectedPaths.Length, PayloadLayout.ExpectedPaths.Length, "production payload count");
+        for (int i = 0; i < ExpectedPaths.Length; i++)
+            Check(ExpectedPaths[i] == PayloadLayout.ExpectedPaths[i], "production payload order " + i);
         Assembly assembly = LoadBuiltInstaller();
         string[] actual = assembly.GetManifestResourceNames();
         Array.Sort(actual, StringComparer.Ordinal);
@@ -1069,7 +1069,7 @@ internal static class SingleFileInstallerTests
         Check(File.ReadAllText(sidecar, Encoding.UTF8) == File.ReadAllText(canonicalConfig, Encoding.UTF8),
             "derived sidecar is a byte-identical copy of the audited CLR companion");
         Check(new FileInfo(custom).Length > 4096,
-            "custom output-name bundle is a real compiled exe (its 12 resources are pinned by the canonical build test)");
+            "custom output-name bundle is a real compiled exe (its 8 resources are pinned by the canonical build test)");
     }
 
     private static void Build_ActualResourcesMatchSourcePayloadAndSha256Sums()
@@ -1107,8 +1107,8 @@ internal static class SingleFileInstallerTests
         string sumsPath = Path.Combine(package, "SHA256SUMS");
         File.WriteAllText(sumsPath, sums.ToString(), new UTF8Encoding(false));
         string[] lines = File.ReadAllLines(sumsPath, Encoding.UTF8);
-        Check(lines.Length == (File.Exists(configDest) ? 13 : 12),
-            "fixture SHA256SUMS contains eleven payload entries plus bundle and optional config");
+        Check(lines.Length == (File.Exists(configDest) ? 9 : 8),
+            "fixture SHA256SUMS contains seven payload entries plus bundle and optional config");
         for (int i = 0; i < lines.Length; i++)
         {
             string path = lines[i].Substring(66).Replace('/', '\\');
@@ -1253,7 +1253,7 @@ internal static class SingleFileInstallerTests
             "Payload_TamperIsRejectedBeforeExistingFilesChange",
             "Resources_ExtraRuntimeResourceIsRejected",
             "Resources_ExecutableAtOrBelow4KbIsRejected",
-            "Extract_AllElevenFilesThenLaunchSilent",
+            "Extract_AllSevenFilesThenLaunchSilent",
             "Launch_ChildExitCodesArePropagatedExactly",
             "Launch_RealWatchFlagsNeedOnlyFreshPre",
             "Launch_RealSilentWithoutFreshSuccessReturns23",
@@ -1272,7 +1272,7 @@ internal static class SingleFileInstallerTests
             "Extract_CommitFailureRemovesNewFiles",
             "Extract_UsesInjectedDefaultInstallRoot",
             "Logging_UsesInjectedTempAndPreservesInstallLogSentinel",
-            "Build_ActualExeContainsExactlyElevenPayloadsAndManifest",
+            "Build_ActualExeContainsExactlySevenPayloadsAndManifest",
             "Build_ActualManifestHashesMatchActualResources",
             "Build_ActualResourcesMatchSourcePayloadAndSha256Sums",
             "Build_IncompletePayloadIsRejected",
@@ -1305,7 +1305,7 @@ internal static class SingleFileInstallerTests
             new Action(Payload_TamperIsRejectedBeforeExistingFilesChange),
             new Action(Resources_ExtraRuntimeResourceIsRejected),
             new Action(Resources_ExecutableAtOrBelow4KbIsRejected),
-            new Action(Extract_AllElevenFilesThenLaunchSilent),
+            new Action(Extract_AllSevenFilesThenLaunchSilent),
             new Action(Launch_ChildExitCodesArePropagatedExactly),
             new Action(Launch_RealWatchFlagsNeedOnlyFreshPre),
             new Action(Launch_RealSilentWithoutFreshSuccessReturns23),
@@ -1324,7 +1324,7 @@ internal static class SingleFileInstallerTests
             new Action(Extract_CommitFailureRemovesNewFiles),
             new Action(Extract_UsesInjectedDefaultInstallRoot),
             new Action(Logging_UsesInjectedTempAndPreservesInstallLogSentinel),
-            new Action(Build_ActualExeContainsExactlyElevenPayloadsAndManifest),
+            new Action(Build_ActualExeContainsExactlySevenPayloadsAndManifest),
             new Action(Build_ActualManifestHashesMatchActualResources),
             new Action(Build_ActualResourcesMatchSourcePayloadAndSha256Sums),
             new Action(Build_IncompletePayloadIsRejected),

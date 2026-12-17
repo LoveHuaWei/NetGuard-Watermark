@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 rem NetGuard single-file installer tests: compile the real C# 3.5 source,
-rem build a fixture installer with eleven harmless payload files, then run
+rem build a fixture installer with seven harmless payload files, then run
 rem isolated behavioral/resource tests. The fixture install.cmd is NEVER run.
 rem Exit codes: 0 all green, 1 build/test failure, 2 toolchain missing.
 set "ROOT=%~dp0.."
@@ -22,11 +22,9 @@ mkdir "%WORK%\sentinel" || exit /b 1
 
 >"%WORK%\payload\install.cmd" echo @echo off
 >>"%WORK%\payload\install.cmd" echo rem TEST FIXTURE ONLY - NEVER EXECUTED
-for %%F in (WatermarkOverlay WatermarkGuard WatermarkService) do (
-    >"%WORK%\payload\bin\%%F.exe" echo fixture-%%F
-    for /l %%N in (1,1,160) do >>"%WORK%\payload\bin\%%F.exe" echo 0123456789ABCDEF0123456789ABCDEF
-    >"%WORK%\payload\bin\%%F.exe.config" echo ^<configuration/^>
-)
+>"%WORK%\payload\bin\WatermarkClient.exe" echo fixture-WatermarkClient
+for /l %%N in (1,1,160) do >>"%WORK%\payload\bin\WatermarkClient.exe" echo 0123456789ABCDEF0123456789ABCDEF
+>"%WORK%\payload\bin\WatermarkClient.exe.config" echo ^<configuration/^>
 for %%F in (_version uninstall diagnose export_shots) do (
     >"%WORK%\payload\bin\%%F.cmd" echo rem fixture-%%F - never executed
 )

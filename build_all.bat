@@ -502,6 +502,14 @@ for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\NetGuardSet
         echo      - [OK] %%~F !NG_SZ! bytes
     )
 )
+set "NG_CLIENT_CONFIG_SIZE=0"
+if exist "release\client\bin\WatermarkClient.exe.config" for %%F in ("release\client\bin\WatermarkClient.exe.config") do set "NG_CLIENT_CONFIG_SIZE=%%~zF"
+if !NG_CLIENT_CONFIG_SIZE! LEQ 0 (
+    echo [ERROR] bad or missing artifact: release\client\bin\WatermarkClient.exe.config size=!NG_CLIENT_CONFIG_SIZE! bytes, must be non-empty
+    set "NG_VFAIL=1"
+) else (
+    echo      - [OK] release\client\bin\WatermarkClient.exe.config !NG_CLIENT_CONFIG_SIZE! bytes
+)
 if not exist "release\server\WatermarkServer.exe" (
     echo [ERROR] missing artifact: release\server\WatermarkServer.exe
     set "NG_VFAIL=1"
@@ -529,7 +537,7 @@ if "!NG_VFAIL!"=="1" (
 echo.
 
 :: ------------------------------------------------------------------
-:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 5 个 SHA256]
+:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 6 个 SHA256]
 ::   SHA256 优先 certutil [Win7+], 失败回退 PowerShell Get-FileHash; 都失败则报错退出.
 ::   清单为纯 ASCII, 无 BOM, 明确写出 DO NOT SHIP if any hash missing.
 :: ------------------------------------------------------------------
@@ -548,6 +556,8 @@ if not defined NG_BUILD_UTC (
 )
 call :NG_SHA256 "release\client\bin\WatermarkClient.exe"
 set "NG_SHA_CLIENT=!NG_HASH!"
+call :NG_SHA256 "release\client\bin\WatermarkClient.exe.config"
+set "NG_SHA_CLIENT_CONFIG=!NG_HASH!"
 call :NG_SHA256 "release\client\NetGuardSetup.exe"
 set "NG_SHA_SETUP=!NG_HASH!"
 call :NG_SHA256 "release\server\WatermarkServer.exe"
@@ -558,6 +568,7 @@ call :NG_SHA256 "release\server\netguard-server.service"
 set "NG_SHA_LINUX_SVC=!NG_HASH!"
 set "NG_SHA_MISS="
 if not defined NG_SHA_CLIENT set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe]"
+if not defined NG_SHA_CLIENT_CONFIG set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe.config]"
 if not defined NG_SHA_SETUP set "NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]"
 if not defined NG_SHA_SRV set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkServer.exe]"
 if not defined NG_SHA_LINUX_SH set "NG_SHA_MISS=!NG_SHA_MISS! [start_server.sh]"
@@ -584,6 +595,7 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo SHA256 [verify: certutil -hashfile ^<file^> SHA256]:
 >> "release\VERSION.txt" echo !NG_SHA_CLIENT!  release\client\bin\WatermarkClient.exe
+>> "release\VERSION.txt" echo !NG_SHA_CLIENT_CONFIG!  release\client\bin\WatermarkClient.exe.config
 >> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
 >> "release\VERSION.txt" echo !NG_SHA_LINUX_SH!  release\server\start_server.sh
@@ -598,7 +610,7 @@ if not exist "release\VERSION.txt" (
     pause
     exit /b 1
 )
-echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 5 SHA256 entries]
+echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 6 SHA256 entries]
 echo.
 echo ======================================================================
 echo [OK] All components compiled successfully!

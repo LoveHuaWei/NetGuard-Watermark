@@ -3,7 +3,7 @@ setlocal EnableExtensions
 rem Build NetGuardClientSetup.exe without the legacy full build or baked config.
 rem Usage: build_singlefile_installer.cmd [payload-directory] [output-exe]
 rem Defaults: release\client and release\client\NetGuardClientSetup.exe.
-rem The input directory must contain the eleven audited delivery files.
+rem The input directory must contain the seven audited delivery files.
 rem The CLR companion is copied next to OUTPUT as <output-exe>.config, since
 rem the CLR loads <exename>.exe.config from the exe's own directory.
 rem Exit codes: 0 built, 1 build/payload failure, 2 usage/toolchain error.
@@ -56,12 +56,8 @@ if errorlevel 1 goto :CLEANUP
 
 "%CSC%" /nologo /codepage:65001 /target:exe /platform:anycpu /optimize+ /main:NetGuard.SingleFile.InstallerMain /r:System.dll /out:"%OUTPUT%" ^
  /resource:"%PAYLOAD%\install.cmd",NetGuard.Payload.install.cmd ^
- /resource:"%PAYLOAD%\bin\WatermarkOverlay.exe",NetGuard.Payload.bin.WatermarkOverlay.exe ^
- /resource:"%PAYLOAD%\bin\WatermarkOverlay.exe.config",NetGuard.Payload.bin.WatermarkOverlay.exe.config ^
- /resource:"%PAYLOAD%\bin\WatermarkGuard.exe",NetGuard.Payload.bin.WatermarkGuard.exe ^
- /resource:"%PAYLOAD%\bin\WatermarkGuard.exe.config",NetGuard.Payload.bin.WatermarkGuard.exe.config ^
- /resource:"%PAYLOAD%\bin\WatermarkService.exe",NetGuard.Payload.bin.WatermarkService.exe ^
- /resource:"%PAYLOAD%\bin\WatermarkService.exe.config",NetGuard.Payload.bin.WatermarkService.exe.config ^
+ /resource:"%PAYLOAD%\bin\WatermarkClient.exe",NetGuard.Payload.bin.WatermarkClient.exe ^
+ /resource:"%PAYLOAD%\bin\WatermarkClient.exe.config",NetGuard.Payload.bin.WatermarkClient.exe.config ^
  /resource:"%PAYLOAD%\bin\_version.cmd",NetGuard.Payload.bin._version.cmd ^
  /resource:"%PAYLOAD%\bin\uninstall.cmd",NetGuard.Payload.bin.uninstall.cmd ^
  /resource:"%PAYLOAD%\bin\diagnose.cmd",NetGuard.Payload.bin.diagnose.cmd ^
@@ -72,7 +68,7 @@ if errorlevel 1 goto :CLEANUP
 copy /y "%ROOT%NetGuardClientSetup.exe.config" "%OUTPUT%.config" >nul
 if errorlevel 1 goto :CLEANUP
 set "RC=0"
-echo [OK] Built %OUTPUT% with eleven payload files and payload.sha256
+echo [OK] Built %OUTPUT% with seven payload files and payload.sha256
 
 :CLEANUP
 if exist "%WORK%" rmdir /s /q "%WORK%"

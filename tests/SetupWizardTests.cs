@@ -1786,15 +1786,21 @@ internal static class SetupWizardTests
         Check(HasText(build,
             ">> \"release\\VERSION.txt\" echo !NG_SHA_SETUP!  release\\client\\NetGuardSetup.exe"),
             "VERSION.txt must list the NetGuardSetup.exe SHA256 manifest line");
-        Check(HasText(build, ", 5 SHA256 entries]"),
-            "the final manifest echo must count 5 SHA256 entries after three-exe retirement");
-        Check(!HasText(build, ", 7 SHA256 entries]") && !HasText(build, ", 6 SHA256 entries]"),
-            "the stale 6/7 SHA256 entry counts must be gone");
+        Check(HasText(build, ", 6 SHA256 entries]"),
+            "the final manifest echo must count 6 SHA256 entries including the client CLR config");
+        Check(!HasText(build, ", 7 SHA256 entries]") && !HasText(build, ", 5 SHA256 entries]"),
+            "the stale 5/7 SHA256 entry counts must be gone");
+        Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\WatermarkClient.exe.config\"") &&
+            HasText(build, "set \"NG_SHA_CLIENT_CONFIG=!NG_HASH!\"") &&
+            HasText(build, "if not defined NG_SHA_CLIENT_CONFIG set \"NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe.config]\"") &&
+            HasText(build, ">> \"release\\VERSION.txt\" echo !NG_SHA_CLIENT_CONFIG!  release\\client\\bin\\WatermarkClient.exe.config"),
+            "Step 7 must hash, fail-close and list WatermarkClient.exe.config");
         int client = build.IndexOf("call :NG_SHA256 \"release\\client\\bin\\WatermarkClient.exe\"", StringComparison.Ordinal);
+        int clientConfig = build.IndexOf("call :NG_SHA256 \"release\\client\\bin\\WatermarkClient.exe.config\"", StringComparison.Ordinal);
         int setup = build.IndexOf("call :NG_SHA256 \"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
         int server = build.IndexOf("call :NG_SHA256 \"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
-        Check(client >= 0 && setup >= 0 && server >= 0 && client < setup && setup < server,
-            "the NetGuardSetup.exe hash call must sit after WatermarkClient and before the server hash");
+        Check(client >= 0 && clientConfig > client && setup > clientConfig && server > setup,
+            "hash order must be WatermarkClient, its CLR config, NetGuardSetup, then the server");
         Check(!HasText(build, "NG_SHA_SVC"), "the retired standalone service hash must be gone");
     }
 
@@ -1857,6 +1863,10 @@ internal static class SetupWizardTests
         // the two remaining configs are written beside their exes in bin\
         Check(HasText(build, "> \"release\\client\\bin\\WatermarkClient.exe.config\""),
             "WatermarkClient.exe.config must be written into release\\client\\bin\\");
+        Check(HasText(build, ">> \"release\\client\\bin\\WatermarkClient.exe.config\" echo     ^<supportedRuntime version=\"v2.0.50727\"/^>") &&
+            HasText(build, ">> \"release\\client\\bin\\WatermarkClient.exe.config\" echo     ^<supportedRuntime version=\"v4.0\" sku=\".NETFramework,Version=v4.0\"/^>") &&
+            HasText(build, ">> \"release\\client\\bin\\WatermarkClient.exe.config\" echo     ^<legacyUnhandledExceptionPolicy enabled=\"1\"/^>"),
+            "the client CLR config must keep dual-CLR preference and legacy unhandled-exception policy");
         Check(!HasText(build, "> \"release\\client\\bin\\!NG_GUARD!.config\"") &&
             !HasText(build, "> \"release\\client\\bin\\!NG_SERVICE!.config\""),
             "retired Guard/Service configs must no longer be generated");
@@ -1903,10 +1913,14 @@ internal static class SetupWizardTests
             HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_SERVICE!\"") &&
             HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_SERVICE!.config\""),
             "an incremental rebuild must remove every dropped standalone Overlay, Guard and Service artifact from bin\\");
-        // Step 6 verifies WatermarkClient.exe in bin\ and NetGuardSetup.exe at the root.
+        // Step 6 verifies WatermarkClient.exe in bin\ and NetGuardSetup.exe at the root,
+        // and separately requires a non-empty WatermarkClient.exe.config.
         Check(HasText(build, "for %%F in (\"release\\client\\bin\\WatermarkClient.exe\" " +
             "\"release\\client\\NetGuardSetup.exe\")"),
-            "the Step 6 artifact loop must verify exactly the merged client and NetGuardSetup.exe");
+            "the Step 6 executable loop must verify exactly the merged client and NetGuardSetup.exe");
+        Check(HasText(build, "if exist \"release\\client\\bin\\WatermarkClient.exe.config\" for %%F in (\"release\\client\\bin\\WatermarkClient.exe.config\") do set \"NG_CLIENT_CONFIG_SIZE=%%~zF\"") &&
+            HasText(build, "if !NG_CLIENT_CONFIG_SIZE! LEQ 0"),
+            "Step 6 must reject a missing or empty WatermarkClient.exe.config");
         // Step 7 hashes and the manifest list the bin\ paths; the hash count is now 6
         Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\WatermarkClient.exe\"") &&
             !HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_GUARD!\""),
@@ -2200,16 +2214,14 @@ internal static class SetupWizardTests
             "sign_all.cmd must start with @echo off");
     }
 
-    private static void Sign_TargetsExactlySixReleaseArtifacts()
+    private static void Sign_TargetsExactlyFourReleaseArtifacts()
     {
         string script = ReadSignScript();
         string[] targets = new string[]
         {
             "release\\client\\NetGuardClientSetup.exe",
             "release\\client\\NetGuardSetup.exe",
-            "release\\client\\bin\\WatermarkOverlay.exe",
-            "release\\client\\bin\\WatermarkGuard.exe",
-            "release\\client\\bin\\WatermarkService.exe",
+            "release\\client\\bin\\WatermarkClient.exe",
             "release\\server\\WatermarkServer.exe"
         };
         for (int i = 0; i < targets.Length; i++)
@@ -2223,7 +2235,7 @@ internal static class SetupWizardTests
             Check(n >= 2,
                 "sign_all.cmd must target " + targets[i] + " in BOTH the sign and the verify pass, found " + n);
         }
-        // exactly these six: scrub the known paths, nothing else under
+        // exactly these four: scrub the known paths, nothing else under
         // release\client or release\server may be targeted
         string scrubbed = script;
         for (int i = 0; i < targets.Length; i++) scrubbed = scrubbed.Replace(targets[i], "");
@@ -2628,7 +2640,7 @@ internal static class SetupWizardTests
             "Readme_DocumentsBinLayout",
             "Manual_DocumentsBinLayout",
             "Sign_ScriptExistsAtRepoRoot",
-            "Sign_TargetsExactlySixReleaseArtifacts",
+            "Sign_TargetsExactlyFourReleaseArtifacts",
             "Sign_UsesAuthenticodeSha256WithCertInputs",
             "Sign_VerifyModeRequiresValidStatus",
             "Sign_OptionalTimestampPassthrough",
@@ -2737,7 +2749,7 @@ internal static class SetupWizardTests
             new Action(Readme_DocumentsBinLayout),
             new Action(Manual_DocumentsBinLayout),
             new Action(Sign_ScriptExistsAtRepoRoot),
-            new Action(Sign_TargetsExactlySixReleaseArtifacts),
+            new Action(Sign_TargetsExactlyFourReleaseArtifacts),
             new Action(Sign_UsesAuthenticodeSha256WithCertInputs),
             new Action(Sign_VerifyModeRequiresValidStatus),
             new Action(Sign_OptionalTimestampPassthrough),
