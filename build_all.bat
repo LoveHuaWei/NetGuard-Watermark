@@ -377,6 +377,17 @@ if !errorlevel! neq 0 (
 >> "release\client\bin\!NG_GUARD!.config" echo ^</configuration^>
 echo      - [OK] release\client\bin\WatermarkGuard.exe
 
+echo [*] [client skeleton] Compiling WatermarkClient.exe...
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs WatermarkOverlay.cs WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
+if !errorlevel! neq 0 (
+    color 0C
+    echo [ERROR] WatermarkClient.exe compilation failed!
+    echo.
+    pause
+    exit /b 1
+)
+echo      - [OK] release\client\bin\WatermarkClient.exe
+
 echo [*] [3/5] Compiling WatermarkService.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\bin\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (

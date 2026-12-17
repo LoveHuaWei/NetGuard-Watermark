@@ -190,6 +190,7 @@ internal static class WatchV1GuardTests
     {
         List<TestEntry> tests = new List<TestEntry>();
         tests.Add(new TestEntry("Guard_RunnerMatchesCommandContract", "Runner", Guard_RunnerMatchesCommandContract));
+        tests.Add(new TestEntry("Client_EntryDispatchesToolModeAndService", "Client", Client_EntryDispatchesToolModeAndService));
         tests.Add(new TestEntry("EvidenceCrypto_SharedRoundTripMatchesLegacy", "EvidenceCrypto",
             EvidenceCryptoContractTests.SharedRoundTripMatchesLegacy));
         tests.Add(new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", "EvidenceCrypto",
@@ -358,6 +359,43 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Install_Rc12DeferralFlagSurvivesDestDoneCleanup", "Install",
             Install_Rc12DeferralFlagSurvivesDestDoneCleanup));
         return tests;
+    }
+
+    private static void Client_EntryDispatchesToolModeAndService()
+    {
+        Type client = Assembly.GetExecutingAssembly().GetType("NetGuard.Client.ClientMain", false);
+        Expect(client != null, "NetGuard.Client.ClientMain type is missing");
+        MethodInfo main = client.GetMethod("Main", BindingFlags.Public | BindingFlags.Static,
+            null, new Type[] { typeof(string[]) }, null);
+        Expect(main != null && main.ReturnType == typeof(int),
+            "ClientMain.Main(string[]) must be a public static int entry point");
+        MethodInfo serviceRoute = client.GetMethod("RunService", BindingFlags.NonPublic | BindingFlags.Static,
+            null, Type.EmptyTypes, null);
+        Expect(serviceRoute != null && serviceRoute.ReturnType == typeof(int),
+            "the --service routing member RunService() is missing");
+
+        TextWriter originalOut = Console.Out;
+        StringWriter stdout = new StringWriter();
+        try
+        {
+            Console.SetOut(stdout);
+            object sessionExit = main.Invoke(null, new object[] { new string[0] });
+            Expect((int)sessionExit == 0, "the no-argument session stub did not return 0");
+            string[] sessionLines = stdout.ToString().Split(new string[] { Environment.NewLine },
+                StringSplitOptions.None);
+            Expect(sessionLines.Length == 2 && sessionLines[0].Length > 0 && sessionLines[1].Length == 0,
+                "the no-argument session stub must write exactly one stdout line");
+
+            stdout.GetStringBuilder().Length = 0;
+            object toolExit = main.Invoke(null, new object[] { new string[] { "/verifyplain", "not-the-password" } });
+            Expect((int)toolExit == 0 && stdout.ToString().Trim() == "NO",
+                "the /verifyplain skeleton must return 0 and print NO without entering service mode");
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
+        Console.WriteLine("PASS Client_EntryDispatchesToolModeAndService");
     }
 
     // ============================== fixtures ==============================
