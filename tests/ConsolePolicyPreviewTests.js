@@ -2622,10 +2622,15 @@ function Deploy_WatchReadonlyAndAdminActionsRemainSeparated() {
         "deployment timeline must contain compile, start, install, and verify steps");
     var deploymentText = ["编译服务端与客户端", "启动服务端", "终端安装", "验证",
         "build_all.bat", "start_server.cmd", "install.cmd", "WatermarkServer.exe",
-        "WatermarkOverlay.exe", "WatermarkClient.exe", "WatermarkService.exe"];
+        "WatermarkClient.exe", "服务监督会话进程"];
     for (var d = 0; d < deploymentText.length; d++) {
         assert.ok(deploymentCard.indexOf(deploymentText[d]) >= 0,
             "deployment timeline lost " + deploymentText[d]);
+    }
+    var retiredClientNames = ["WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe"];
+    for (var retired = 0; retired < retiredClientNames.length; retired++) {
+        assert.ok(HTML.indexOf(retiredClientNames[retired]) < 0,
+            "console retains retired client executable " + retiredClientNames[retired]);
     }
     assert.ok(deploymentCard.indexOf('<a href="#fleet">终端与分组</a>') >= 0,
         "deployment verification does not link to the fleet workspace");
@@ -2645,11 +2650,16 @@ function Deploy_WatchReadonlyAndAdminActionsRemainSeparated() {
         "Watch contains an editable status region");
 
     var protectCard = workspaceCard("deploy", "card-protect");
-    var protectionText = ["WatermarkService.exe", "WatermarkOverlay.exe", "WatermarkClient.exe",
+    var protectionText = ["WatermarkClient.exe", "--service", "--session", "单 exe 双模式", "服务监督",
         "卸载保护", "uninstall.cmd", "合规提示", "法务"];
     for (var p = 0; p < protectionText.length; p++) {
         assert.ok(protectCard.indexOf(protectionText[p]) >= 0,
             "bottom protection card lost " + protectionText[p]);
+    }
+    var retiredTopologyText = ["三方互保", "三角互护", "双重复活"];
+    for (var topology = 0; topology < retiredTopologyText.length; topology++) {
+        assert.ok(deploy.indexOf(retiredTopologyText[topology]) < 0,
+            "deploy retains retired three-process topology text " + retiredTopologyText[topology]);
     }
     assert.ok(settings.indexOf('<a href="#fleet">终端与分组</a>') >= 0,
         "FAQ does not link to #fleet with the new workspace name");
@@ -3309,6 +3319,8 @@ function Capture_VaultPollingAndEvidenceLinksSurviveMove() {
     assert.deepStrictEqual(opened, [{ url: previewUrl, target: "_blank" }], "evidence polling did not open the decrypted preview");
     evidenceConsole.context.copyShotCmd(0);
     assert.deepStrictEqual(copied, [expectedCommand], "copyShotCmd changed the original export command");
+    assert.ok(HTML.indexOf("WatermarkClient.exe /exportshots") >= 0,
+        "the FAQ batch-export command does not use WatermarkClient.exe");
 }
 
 function Capture_IndependentDispatchDoesNotIncludeWatermarkEdits() {

@@ -1370,7 +1370,7 @@ table.data tr:hover td { background: #f8fbff; }
           <h4>编译服务端与客户端</h4>
           <p>在 Windows 服务器上双击 <span class="inline-code">build_all.bat</span>，自动定位 .NET 离线编译器 csc.exe 完成编译。</p>
           <pre>build_all.bat
-:: 产物: WatermarkServer.exe / WatermarkOverlay.exe / WatermarkClient.exe / WatermarkService.exe</pre>
+:: 产物: WatermarkServer.exe / WatermarkClient.exe</pre>
         </li>
         <li>
           <h4>启动服务端</h4>
@@ -1382,7 +1382,7 @@ table.data tr:hover td { background: #f8fbff; }
           <p>将 <span class="inline-code">release\client</span> 整个文件夹发放到终端，员工双击 (服务器地址与卸载密码已在构建时编译进程序内部，无任何输入)：</p>
           <pre>install.cmd
 :: 自动注册 SYSTEM 级服务 NetGuardWatermarkService
-:: (开机自启 + 崩溃 1 秒自重启 + 服务/看门狗三方互保)</pre>
+:: (开机自启 + 崩溃 1 秒自重启 + 服务监督会话进程)</pre>
         </li>
         <li>
           <h4>验证</h4>
@@ -1409,14 +1409,13 @@ table.data tr:hover td { background: #f8fbff; }
 
     <div class="card" id="card-protect">
       <div class="card-title">终端防护模型 (不可轻易终止 / 无感知运行)</div>
-      <div class="card-desc">三角互护架构：任何一环被终止都会被其余环节秒级复活，并上报防篡改告警。</div>
+      <div class="card-desc">单 exe 双模式架构：服务模式开机自启并监督会话模式；会话进程被终止后由服务秒级重新拉起，并上报防篡改告警。</div>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>组件</th><th>运行身份</th><th>可见性</th><th>被终止后的自愈</th></tr></thead>
           <tbody>
-            <tr><td>WatermarkService.exe</td><td>SYSTEM Windows 服务</td><td>服务列表可见 (普通用户无权操作)</td><td>sc failure 自动重启 (1s/1s/1s)</td></tr>
-            <tr><td>WatermarkOverlay.exe</td><td>用户会话进程</td><td>无窗口 / 无托盘 / 不进任务栏与 Alt+Tab</td><td>服务与守护双重复活，复活后上报 tamperEvent</td></tr>
-            <tr><td>WatermarkClient.exe</td><td>用户会话进程</td><td>无窗口 / 无托盘</td><td>服务在用户会话内自动重新拉起</td></tr>
+            <tr><td>WatermarkClient.exe --service</td><td>SYSTEM Windows 服务</td><td>服务列表可见 (普通用户无权操作)</td><td>sc failure 自动重启 (1s/1s/1s)</td></tr>
+            <tr><td>WatermarkClient.exe --session</td><td>用户会话进程</td><td>无窗口 / 无托盘 / 不进任务栏与 Alt+Tab</td><td>服务监督自动重新拉起，复活后上报 tamperEvent</td></tr>
           </tbody>
         </table>
       </div>
