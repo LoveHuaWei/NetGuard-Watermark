@@ -191,6 +191,9 @@ internal static class WatchV1GuardTests
         List<TestEntry> tests = new List<TestEntry>();
         tests.Add(new TestEntry("Guard_RunnerMatchesCommandContract", "Runner", Guard_RunnerMatchesCommandContract));
         tests.Add(new TestEntry("Client_EntryDispatchesToolModeAndService", "Client", Client_EntryDispatchesToolModeAndService));
+        tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
+        tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
+        tests.Add(new TestEntry("Client_OfflinePolicyReadVerifiedSurvivesSessionMerge", "Client", Client_OfflinePolicyReadVerifiedSurvivesSessionMerge));
         tests.Add(new TestEntry("EvidenceCrypto_SharedRoundTripMatchesLegacy", "EvidenceCrypto",
             EvidenceCryptoContractTests.SharedRoundTripMatchesLegacy));
         tests.Add(new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", "EvidenceCrypto",
@@ -369,24 +372,20 @@ internal static class WatchV1GuardTests
             null, new Type[] { typeof(string[]) }, null);
         Expect(main != null && main.ReturnType == typeof(int),
             "ClientMain.Main(string[]) must be a public static int entry point");
+        Expect(main.GetCustomAttributes(typeof(STAThreadAttribute), false).Length == 1,
+            "ClientMain.Main must remain STA for the WinForms session role");
         MethodInfo serviceRoute = client.GetMethod("RunService", BindingFlags.NonPublic | BindingFlags.Static,
             null, Type.EmptyTypes, null);
         Expect(serviceRoute != null && serviceRoute.ReturnType == typeof(int),
             "the --service routing member RunService() is missing");
+        Expect(typeof(WatermarkWindowsService) != null && typeof(WatermarkForm) != null,
+            "the merged client assembly no longer contains both service and session types");
 
         TextWriter originalOut = Console.Out;
         StringWriter stdout = new StringWriter();
         try
         {
             Console.SetOut(stdout);
-            object sessionExit = main.Invoke(null, new object[] { new string[0] });
-            Expect((int)sessionExit == 0, "the no-argument session stub did not return 0");
-            string[] sessionLines = stdout.ToString().Split(new string[] { Environment.NewLine },
-                StringSplitOptions.None);
-            Expect(sessionLines.Length == 2 && sessionLines[0].Length > 0 && sessionLines[1].Length == 0,
-                "the no-argument session stub must write exactly one stdout line");
-
-            stdout.GetStringBuilder().Length = 0;
             object toolExit = main.Invoke(null, new object[] { new string[] { "/verifyplain", "not-the-password" } });
             Expect((int)toolExit == 0 && stdout.ToString().Trim() == "NO",
                 "the /verifyplain skeleton must return 0 and print NO without entering service mode");
@@ -396,6 +395,112 @@ internal static class WatchV1GuardTests
             Console.SetOut(originalOut);
         }
         Console.WriteLine("PASS Client_EntryDispatchesToolModeAndService");
+    }
+
+    private static void Client_SessionBootstrapCarriesOverlayAndModesCoexist()
+    {
+        MethodInfo runSession = typeof(WatermarkForm).GetMethod("RunSession",
+            BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+        Expect(runSession != null && runSession.ReturnType == typeof(int),
+            "WatermarkForm.RunSession() must expose the moved Overlay startup to ClientMain");
+        if (runSession != null)
+            Expect(runSession.GetCustomAttributes(typeof(STAThreadAttribute), false).Length == 1,
+                "the moved session startup lost its [STAThread] contract");
+
+        string clientSource = File.ReadAllText(RepoFile("client\\WatermarkClient.cs"), Encoding.UTF8);
+        Expect(clientSource.IndexOf("mode == \"--session\"", StringComparison.Ordinal) >= 0 &&
+            clientSource.IndexOf("return WatermarkForm.RunSession();", StringComparison.Ordinal) >= 0,
+            "ClientMain does not route explicit/default session mode to WatermarkForm.RunSession");
+        Expect(clientSource.IndexOf("session-mode skeleton", StringComparison.Ordinal) < 0,
+            "the Task 1 session stub is still present");
+
+        string overlaySource = File.ReadAllText(RepoFile("client\\WatermarkOverlay.cs"), Encoding.UTF8);
+        Expect(overlaySource.IndexOf("Local\\\\NetGuard_Watermark_Client", StringComparison.Ordinal) >= 0 &&
+            overlaySource.IndexOf("Local\\\\NetGuard_Watermark_Overlay", StringComparison.Ordinal) < 0,
+            "the session mutex was not renamed to Local\\NetGuard_Watermark_Client");
+        Expect(overlaySource.IndexOf("string procName = \"WatermarkClient\";", StringComparison.Ordinal) >= 0,
+            "the same-path single-instance probe still looks for WatermarkOverlay instead of WatermarkClient");
+        Expect(overlaySource.IndexOf("Application.Run(new WatermarkForm())", StringComparison.Ordinal) >= 0 &&
+            overlaySource.IndexOf("LoadServerConfig();", StringComparison.Ordinal) >= 0 &&
+            overlaySource.IndexOf("IndexOf(\"respawn\")", StringComparison.Ordinal) >= 0,
+            "the moved startup dropped WinForms, initial policy loading, or --respawn handling");
+        Console.WriteLine("PASS Client_SessionBootstrapCarriesOverlayAndModesCoexist");
+    }
+
+    private static void Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string index = ScriptSection(serviceSource, "private static ProcSnapshotIndex BuildProcSnapshotIndex",
+            "private static void DisposeProcSnapshot");
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        string supervised = index + worker;
+        Expect(supervised.IndexOf("ClientProcName()", StringComparison.Ordinal) >= 0 &&
+            supervised.IndexOf("ClientExeName()", StringComparison.Ordinal) >= 0,
+            "the supervisor does not probe the WatermarkClient process/exe");
+        Expect(supervised.IndexOf("OverlayProcName()", StringComparison.Ordinal) < 0 &&
+            supervised.IndexOf("GuardProcName()", StringComparison.Ordinal) < 0 &&
+            supervised.IndexOf("guardExe", StringComparison.Ordinal) < 0,
+            "the supervisor still patrols separate Overlay/Guard children");
+        Expect(supervised.IndexOf("\"WatermarkClient.exe\"", StringComparison.Ordinal) >= 0 ||
+            serviceSource.IndexOf("return \"WatermarkClient.exe\";", StringComparison.Ordinal) >= 0,
+            "the supervisor launch target is not WatermarkClient.exe");
+        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("\"--session\"", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("\" --respawn\"", StringComparison.Ordinal) >= 0,
+            "the single child launch must use --session and preserve --respawn after a seen child disappears");
+        Expect(worker.IndexOf("BeginLaunchAttempt(clientFails, sid, \"Client\"", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("[VERIFY] Client started SUCCESSFULLY", StringComparison.Ordinal) >= 0 &&
+            serviceSource.IndexOf("\"[\" + what + \"] session \"", StringComparison.Ordinal) >= 0,
+            "the supervisor logs were not converted to the single [Client] child");
+        string backoff = ScriptSection(serviceSource, "private static bool BeginLaunchAttempt",
+            "private static void ResetLaunchBackoff");
+        Expect(backoff.IndexOf("int delay = 2 << st.Fail;", StringComparison.Ordinal) >= 0 &&
+            backoff.IndexOf("if (delay > 300) delay = 300;", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("_wakeSignal.WaitOne(2000)", StringComparison.Ordinal) >= 0,
+            "the existing 2-second/event-wakeup patrol or exponential backoff changed");
+        Console.WriteLine("PASS Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff");
+    }
+
+    private static void Client_OfflinePolicyReadVerifiedSurvivesSessionMerge()
+    {
+        string clientSource = File.ReadAllText(RepoFile("client\\WatermarkClient.cs"), Encoding.UTF8);
+        string overlaySource = File.ReadAllText(RepoFile("client\\WatermarkOverlay.cs"), Encoding.UTF8);
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string sharedSource = File.ReadAllText(RepoFile("WatermarkClient.PolicyCacheV1.cs"), Encoding.UTF8);
+        Expect(clientSource.IndexOf("return WatermarkForm.RunSession();", StringComparison.Ordinal) >= 0,
+            "the session entry no longer reaches the Overlay policy consumer");
+
+        string readerFactory = ScriptSection(overlaySource, "private WatchV1CacheReader WatchCacheReader()",
+            "private void ResolveWatchBundleMode()");
+        string tick = ScriptSection(overlaySource, "internal bool RunWatchCacheTick()",
+            "private void ApplyWatchSnapshot");
+        Expect(readerFactory.IndexOf("new WatchV1RegistryPolicyCacheStore()", StringComparison.Ordinal) >= 0 &&
+            tick.IndexOf("WatchCacheReader().ReadVerified()", StringComparison.Ordinal) >= 0,
+            "the session child does not read the verified HKLM cache exactly as Overlay did");
+        Expect(overlaySource.IndexOf("new WatchV1CacheWriter(", StringComparison.Ordinal) < 0,
+            "the merged session role gained a PolicyCache writer; Service must remain the sole writer");
+        string writerFactory = ScriptSection(serviceSource, "internal static WatchV1CacheWriter CreateWriter()",
+            "internal static WatchV1CacheWriter CreateWriter(WatchV1PolicyEvent signalEvent)");
+        Expect(writerFactory.IndexOf("new WatchV1RegistryPolicyCacheStore()", StringComparison.Ordinal) >= 0,
+            "the Service writer no longer targets the shared HKLM store");
+        Expect(sharedSource.IndexOf("Registry.LocalMachine.OpenSubKey(\"SOFTWARE\\\\NetGuard\", false)", StringComparison.Ordinal) >= 0 &&
+            sharedSource.IndexOf("public const string ValueName = \"PolicyCache\";", StringComparison.Ordinal) >= 0,
+            "the shared policy reader no longer reads HKLM\\SOFTWARE\\NetGuard\\PolicyCache");
+
+        // Exercise the same signed wire without touching the real HKLM: the production
+        // factory assertions above pin both endpoints to HKLM; this proves the moved
+        // reader still verifies exactly what the Service-role writer persists offline.
+        MemoryStore store = new MemoryStore();
+        WatchV1Identity identity = Ident("offline-user", 11, 110, 1);
+        string kv = "watermark=on\nopacity=37\npolicy_id=pol-offline\npolicy_rev=3\npolicy_hash=fnv-offline\n";
+        WatchV1CacheWriteResult result = NewWriter(store).WriteReady(
+            "pol-offline", 3, HashOf("pol-offline"), kv, identity, "10.1.1.1", "watch");
+        Expect(result == WatchV1CacheWriteResult.Written, "the Service-role fixture writer rejected the ready wire");
+        WatchV1CacheSnapshot snapshot = new WatchV1CacheReader(store, LocalPolicyKey()).ReadVerified();
+        Expect(snapshot != null && snapshot.State == WatchV1CacheState.Ready && snapshot.Kv == kv,
+            "the session-role ReadVerified path did not recover the persisted offline policy");
+        Console.WriteLine("PASS Client_OfflinePolicyReadVerifiedSurvivesSessionMerge");
     }
 
     // ============================== fixtures ==============================

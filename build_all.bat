@@ -312,6 +312,8 @@ call :NG_DEL_FILE "release\client\!NG_SERVICE!"
 call :NG_DEL_FILE "release\client\!NG_OVERLAY!.config"
 call :NG_DEL_FILE "release\client\!NG_GUARD!.config"
 call :NG_DEL_FILE "release\client\!NG_SERVICE!.config"
+call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!"
+call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!.config"
 call :NG_DEL_FILE "release\client\_version.cmd"
 call :NG_DEL_FILE "release\client\_names.cmd"
 call :NG_DEL_FILE "release\client\uninstall.cmd"
@@ -333,28 +335,27 @@ echo.
 :: ── 3. 编译 5 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
-echo [*] [1/5] Compiling WatermarkOverlay.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\bin\!NG_OVERLAY!" WatermarkOverlay.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
+echo [*] [1/5] Compiling WatermarkClient.exe...
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
-    echo [ERROR] WatermarkOverlay.exe compilation failed!
+    echo [ERROR] WatermarkClient.exe compilation failed!
     echo.
     pause
     exit /b 1
 )
-:: .config 双保险: CLR 优先 2.0(3.5) 缺失时回退 4.0 [Win10 未启用 3.5 也能跑];
-:: legacyUnhandledExceptionPolicy 兜底任何漏网异常, 进程不再弹系统错误框
-> "release\client\bin\!NG_OVERLAY!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\bin\!NG_OVERLAY!.config" echo ^<configuration^>
->> "release\client\bin\!NG_OVERLAY!.config" echo   ^<startup^>
->> "release\client\bin\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\bin\!NG_OVERLAY!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\bin\!NG_OVERLAY!.config" echo   ^</startup^>
->> "release\client\bin\!NG_OVERLAY!.config" echo   ^<runtime^>
->> "release\client\bin\!NG_OVERLAY!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\bin\!NG_OVERLAY!.config" echo   ^</runtime^>
->> "release\client\bin\!NG_OVERLAY!.config" echo ^</configuration^>
-echo      - [OK] release\client\bin\WatermarkOverlay.exe
+:: Dual CLR runtime preference and legacy unhandled-exception policy.
+> "release\client\bin\WatermarkClient.exe.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>> "release\client\bin\WatermarkClient.exe.config" echo ^<configuration^>
+>> "release\client\bin\WatermarkClient.exe.config" echo   ^<startup^>
+>> "release\client\bin\WatermarkClient.exe.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
+>> "release\client\bin\WatermarkClient.exe.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
+>> "release\client\bin\WatermarkClient.exe.config" echo   ^</startup^>
+>> "release\client\bin\WatermarkClient.exe.config" echo   ^<runtime^>
+>> "release\client\bin\WatermarkClient.exe.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
+>> "release\client\bin\WatermarkClient.exe.config" echo   ^</runtime^>
+>> "release\client\bin\WatermarkClient.exe.config" echo ^</configuration^>
+echo      - [OK] release\client\bin\WatermarkClient.exe
 
 echo [*] [2/5] Compiling WatermarkGuard.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\bin\!NG_GUARD!" WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
@@ -376,17 +377,6 @@ if !errorlevel! neq 0 (
 >> "release\client\bin\!NG_GUARD!.config" echo   ^</runtime^>
 >> "release\client\bin\!NG_GUARD!.config" echo ^</configuration^>
 echo      - [OK] release\client\bin\WatermarkGuard.exe
-
-echo [*] [client skeleton] Compiling WatermarkClient.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs WatermarkOverlay.cs WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
-if !errorlevel! neq 0 (
-    color 0C
-    echo [ERROR] WatermarkClient.exe compilation failed!
-    echo.
-    pause
-    exit /b 1
-)
-echo      - [OK] release\client\bin\WatermarkClient.exe
 
 echo [*] [3/5] Compiling WatermarkService.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\bin\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
@@ -540,7 +530,7 @@ echo ======================================================================
 echo  [Step 6] Verify compiled artifacts
 echo ======================================================================
 set "NG_VFAIL=0"
-for %%F in ("release\client\bin\!NG_OVERLAY!" "release\client\bin\!NG_GUARD!" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
+for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\bin\!NG_GUARD!" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
     set "NG_SZ=%%~zF"
     if "!NG_SZ!"=="" set "NG_SZ=0"
     if !NG_SZ! LEQ 4096 (
@@ -594,8 +584,8 @@ if not defined NG_BUILD_UTC (
     set "NG_BUILD_UTC=%DATE% %TIME%"
     set "NG_UTC_NOTE=   [WARN: PowerShell missing, local time, NOT verified UTC]"
 )
-call :NG_SHA256 "release\client\bin\!NG_OVERLAY!"
-set "NG_SHA_OVL=!NG_HASH!"
+call :NG_SHA256 "release\client\bin\WatermarkClient.exe"
+set "NG_SHA_CLIENT=!NG_HASH!"
 call :NG_SHA256 "release\client\bin\!NG_GUARD!"
 set "NG_SHA_GRD=!NG_HASH!"
 call :NG_SHA256 "release\client\bin\!NG_SERVICE!"
@@ -609,7 +599,7 @@ set "NG_SHA_LINUX_SH=!NG_HASH!"
 call :NG_SHA256 "release\server\netguard-server.service"
 set "NG_SHA_LINUX_SVC=!NG_HASH!"
 set "NG_SHA_MISS="
-if not defined NG_SHA_OVL set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_OVERLAY!]"
+if not defined NG_SHA_CLIENT set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe]"
 if not defined NG_SHA_GRD set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_GUARD!]"
 if not defined NG_SHA_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_SERVICE!]"
 if not defined NG_SHA_SETUP set "NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]"
@@ -637,7 +627,7 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo Compiler: .NET !NG_CLR! csc
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo SHA256 [verify: certutil -hashfile ^<file^> SHA256]:
->> "release\VERSION.txt" echo !NG_SHA_OVL!  release\client\bin\!NG_OVERLAY!
+>> "release\VERSION.txt" echo !NG_SHA_CLIENT!  release\client\bin\WatermarkClient.exe
 >> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\bin\!NG_GUARD!
 >> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\bin\!NG_SERVICE!
 >> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe

@@ -8131,6 +8131,14 @@ namespace NetGuard.Watermark
             }
             catch { return "00:00:00:00:00:00"; }
         }
+
+        // Keep the session entry on WatermarkForm while retaining the original
+        // Program bootstrap verbatim (mutex, WER handlers, config and WinForms Run).
+        [STAThread]
+        public static int RunSession()
+        {
+            return Program.RunSession();
+        }
     }
 
     /// <summary>
@@ -8280,15 +8288,14 @@ namespace NetGuard.Watermark
 
         /// <summary>
         /// FIX OVL-01 (契约 C3): 判断本会话是否已有"合法的"水印实例在运行。
-        /// 按烧入的 OverlayProc 枚举进程, 排除自身; MainModule 路径可读且与本 exe 完全一致
+        /// 按合并后的 WatermarkClient 进程名枚举, 排除自身; MainModule 路径可读且与本 exe 完全一致
         /// 才算合法 (不可读视为不合法) —— 同名空壳/互斥占位都无法骗过它。
         /// </summary>
         private static bool LegitOverlayRunning()
         {
             try
             {
-                string procName = "WatermarkOverlay";
-                try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) procName = BakedConfig.OverlayProc; } catch { }
+                string procName = "WatermarkClient";
                 string selfPath = null;
                 try { selfPath = System.IO.Path.GetFullPath(System.Windows.Forms.Application.ExecutablePath); } catch { }
                 int selfId = -1;
@@ -8315,7 +8322,7 @@ namespace NetGuard.Watermark
         }
 
         [STAThread]
-        static void Main()
+        public static int RunSession()
         {
             // FIX-C: 禁止 Win7/WER 弹出"程序已停止工作/未响应"对话框; 崩溃由 Guard/Service 静默复活。
             WatermarkForm.SuppressSystemErrorDialogs();
@@ -8327,11 +8334,11 @@ namespace NetGuard.Watermark
             try
             {
                 bool createdNew;
-                _overlayMutex = new System.Threading.Mutex(true, "Local\\NetGuard_Watermark_Overlay", out createdNew);
+                _overlayMutex = new System.Threading.Mutex(true, "Local\\NetGuard_Watermark_Client", out createdNew);
                 GC.KeepAlive(_overlayMutex);
                 if (!createdNew)
                 {
-                    if (LegitOverlayRunning()) return;   // 真的已有水印在运行, 直接退出
+                    if (LegitOverlayRunning()) return 0;   // 真的已有水印在运行, 直接退出
                     try
                     {
                         File.AppendAllText(LogPath("overlay_error.log"),
@@ -8386,6 +8393,7 @@ namespace NetGuard.Watermark
                 }
                 catch { }
             }
+            return 0;
         }
 
         // v2.20: 日志统一写到 audit 子目录 (install.cmd 已授权 Users 可写),

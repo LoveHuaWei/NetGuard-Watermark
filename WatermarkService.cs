@@ -28,8 +28,7 @@ namespace NetGuard.Service
         // (预登录阶段会话可能已存在但取不到用户 token, 退避会被推到 300s, 不能让它压住登录后的首次拉起)
         private volatile bool _forceRetry = false;
         // v2.7c: 复活后存活校验 (-1=无需校验; N=已复活 N 次, 等待下一轮巡检确认是否真的活着)
-        private int _overlayVerify = -1;
-        private int _guardVerify = -1;
+        private int _clientVerify = -1;
 
         public WatermarkWindowsService()
         {
@@ -62,15 +61,13 @@ namespace NetGuard.Service
             try { if (!string.IsNullOrEmpty(BakedConfig.ServiceExe)) return BakedConfig.ServiceExe; } catch { }
             return "WatermarkService.exe";
         }
-        private static string OverlayProcName()
+        private static string ClientExeName()
         {
-            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) return BakedConfig.OverlayProc; } catch { }
-            return "WatermarkOverlay";
+            return "WatermarkClient.exe";
         }
-        private static string GuardProcName()
+        private static string ClientProcName()
         {
-            try { if (!string.IsNullOrEmpty(BakedConfig.GuardProc)) return BakedConfig.GuardProc; } catch { }
-            return "WatermarkGuard";
+            return "WatermarkClient";
         }
 
         // v2.7d: 唤醒信号 —— 会话/电源事件触发 WorkerLoop 立即巡检 (不等 2 秒轮询)。
@@ -2103,27 +2100,24 @@ namespace NetGuard.Service
 
         /// <summary>
         /// FIX-B B-5: 构建进程索引 —— Process.GetProcesses() 返回的 ProcessInfo 已带进程名,
-        /// 读 ProcessName 不会为每个进程额外开句柄; 只有名字命中 Overlay/Guard 的进程才取
-        /// SessionId 并入库, 其余进程直接跳过 (典型 1~2 个目标)。
+        /// 读 ProcessName 不会为每个进程额外开句柄; 只有名字命中 WatermarkClient 的进程才取
+        /// SessionId 并入库, 其余进程直接跳过。
         /// </summary>
         private static ProcSnapshotIndex BuildProcSnapshotIndex(Process[] procs)
         {
             ProcSnapshotIndex index = new ProcSnapshotIndex();
             if (procs == null) return index;
-            string ovName = OverlayProcName();
-            string gdName = GuardProcName();
+            string clientName = ClientProcName();
             for (int i = 0; i < procs.Length; i++)
             {
                 Process p = procs[i];
                 try
                 {
                     string pn = p.ProcessName;
-                    if (string.IsNullOrEmpty(pn)) continue;
-                    bool isOverlay = string.Equals(pn, ovName, StringComparison.OrdinalIgnoreCase);
-                    bool isGuard = !isOverlay && string.Equals(pn, gdName, StringComparison.OrdinalIgnoreCase);
-                    if (!isOverlay && !isGuard) continue;
+                    if (string.IsNullOrEmpty(pn) ||
+                        !string.Equals(pn, clientName, StringComparison.OrdinalIgnoreCase)) continue;
                     uint sid = (uint)p.SessionId;
-                    index.Add(isOverlay ? ovName : gdName, sid, p);
+                    index.Add(clientName, sid, p);
                 }
                 catch { }
             }
@@ -2140,18 +2134,13 @@ namespace NetGuard.Service
         private void WorkerLoopInner()
         {
             string appDir = AppDomain.CurrentDomain.BaseDirectory;
-            string clientExe = Path.Combine(appDir, OverlayExeName());
-            string guardExe = Path.Combine(appDir, GuardExeName());
+            string clientExe = Path.Combine(appDir, ClientExeName());
             // v2.18: 每个会话独立的"曾经见过"标记 (多用户/快速用户切换场景下
-            // 不能共用一个 bool, 否则 A 会话的 overlay 会让 B 会话被误判为已见过)
-            System.Collections.Generic.Dictionary<uint, bool> overlaySeen =
+            // 不能共用一个 bool, 否则 A 会话的 client 会让 B 会话被误判为已见过)
+            System.Collections.Generic.Dictionary<uint, bool> clientSeen =
                 new System.Collections.Generic.Dictionary<uint, bool>();
-            System.Collections.Generic.Dictionary<uint, bool> guardSeen =
-                new System.Collections.Generic.Dictionary<uint, bool>();
-            // FIX SVC-02: 每会话独立拉活退避状态 (Overlay/Guard 分开记账)
-            System.Collections.Generic.Dictionary<uint, LaunchFailState> overlayFails =
-                new System.Collections.Generic.Dictionary<uint, LaunchFailState>();
-            System.Collections.Generic.Dictionary<uint, LaunchFailState> guardFails =
+            // FIX SVC-02: 每会话独立拉活退避状态 (单 Client 子进程)
+            System.Collections.Generic.Dictionary<uint, LaunchFailState> clientFails =
                 new System.Collections.Generic.Dictionary<uint, LaunchFailState>();
 
             while (_isRunning)
@@ -2163,11 +2152,10 @@ namespace NetGuard.Service
                     if (_forceRetry)
                     {
                         _forceRetry = false;
-                        overlayFails.Clear();
-                        guardFails.Clear();
+                        clientFails.Clear();
                     }
                     // v2.18: 遍历所有"有登录用户"的会话 —— 旧实现只盯活动控制台会话,
-                    // 快速用户切换 / 多用户共用机上, 非活动会话里的 overlay/guard 被
+                    // 快速用户切换 / 多用户共用机上, 非活动会话里的 client 被
                     // 杀掉后永不复活 (水印在那台机器上就消失了)。此处枚举全部
                     // 活动/已连接/已断开(仍有用户)会话, 逐个补齐; 枚举失败时回退到
                     // 单活动会话的旧行为, 保证任何环境都不会"一个都不巡检"。
@@ -2190,73 +2178,41 @@ namespace NetGuard.Service
                     for (int si = 0; si < sessions.Length; si++)
                     {
                         uint sid = sessions[si];
-                        bool ovSeen = overlaySeen.ContainsKey(sid) && overlaySeen[sid];
-                        bool gdSeen = guardSeen.ContainsKey(sid) && guardSeen[sid];
+                        bool seen = clientSeen.ContainsKey(sid) && clientSeen[sid];
 
-                        // ── Overlay 守护 ──
-                        bool overlayRunning = IsProcessRunningInIndex(procIndex, OverlayProcName(), sid, clientExe, ref ovSeen);
-                        overlaySeen[sid] = ovSeen;
-                        if (overlayRunning)
+                        // ── 单 Client 会话子进程守护 ──
+                        bool clientRunning = IsProcessRunningInIndex(procIndex, ClientProcName(), sid, clientExe, ref seen);
+                        clientSeen[sid] = seen;
+                        if (clientRunning)
                         {
-                            ResetLaunchBackoff(overlayFails, sid, "Overlay");   // FIX SVC-02
-                            if (ovSeen && _overlayVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
+                            ResetLaunchBackoff(clientFails, sid, "Client");   // FIX SVC-02
+                            if (seen && _clientVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
                             {
-                                ServiceLog.Write("[VERIFY] Overlay started SUCCESSFULLY - confirmed running after " + _overlayVerify + " relaunch attempt(s).");
-                                _overlayVerify = -1;
+                                ServiceLog.Write("[VERIFY] Client started SUCCESSFULLY - confirmed running after " + _clientVerify + " relaunch attempt(s).");
+                                _clientVerify = -1;
                             }
                         }
                         else if (File.Exists(clientExe))
                         {
-                            int oAttempt;   // FIX SVC-02: 指数退避, 未到 nextTry 时本轮不尝试拉起
-                            if (BeginLaunchAttempt(overlayFails, sid, "Overlay", out oAttempt))
+                            int attempt;   // FIX SVC-02: 指数退避, 未到 nextTry 时本轮不尝试拉起
+                            if (BeginLaunchAttempt(clientFails, sid, "Client", out attempt))
                             {
                                 if (sid == SessionHelper.WTSGetActiveConsoleSessionId())
                                 {
-                                    if (_overlayVerify < 0) _overlayVerify = 0;
-                                    _overlayVerify++;
+                                    if (_clientVerify < 0) _clientVerify = 0;
+                                    _clientVerify++;
                                 }
-                                string oarg = ovSeen ? "--respawn" : "";
-                                bool ok = SessionHelper.LaunchProcessInSession(clientExe, sid, oarg);
+                                string clientArgs = "--session" + (seen ? " --respawn" : "");
+                                bool ok = SessionHelper.LaunchProcessInSession(clientExe, sid, clientArgs);
                                 // FIX SVC-02: 只有首次尝试才输出拉起结果, 后续失败由退避日志承载
-                                if (oAttempt == 1)
-                                    ServiceLog.Write(ok ? "[OK] Overlay relaunched in session " + sid + (oarg.Length > 0 ? " (tamper respawn)" : "") + "."
-                                                         : "[FAIL] Overlay relaunch FAILED for session " + sid + " (details above; retries back off).");
-                            }
-                        }
-
-                        // ── Guard 守护 ──
-                        bool guardRunning = IsProcessRunningInIndex(procIndex, GuardProcName(), sid, guardExe, ref gdSeen);
-                        guardSeen[sid] = gdSeen;
-                        if (guardRunning)
-                        {
-                            ResetLaunchBackoff(guardFails, sid, "Guard");   // FIX SVC-02
-                            if (gdSeen && _guardVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
-                            {
-                                ServiceLog.Write("[VERIFY] Guard started SUCCESSFULLY - confirmed running after " + _guardVerify + " relaunch attempt(s).");
-                                _guardVerify = -1;
-                            }
-                        }
-                        else if (File.Exists(guardExe))
-                        {
-                            int gAttempt;   // FIX SVC-02: 指数退避, 未到 nextTry 时本轮不尝试拉起
-                            if (BeginLaunchAttempt(guardFails, sid, "Guard", out gAttempt))
-                            {
-                                if (sid == SessionHelper.WTSGetActiveConsoleSessionId())
-                                {
-                                    if (_guardVerify < 0) _guardVerify = 0;
-                                    _guardVerify++;
-                                }
-                                string garg = gdSeen ? "--respawn" : "";
-                                bool ok2 = SessionHelper.LaunchProcessInSession(guardExe, sid, garg);
-                                if (gAttempt == 1)
-                                    ServiceLog.Write(ok2 ? "[OK] Guard relaunched in session " + sid + (garg.Length > 0 ? " (tamper respawn)" : "") + "."
-                                                          : "[FAIL] Guard relaunch FAILED for session " + sid + " (details above; retries back off).");
+                                if (attempt == 1)
+                                    ServiceLog.Write(ok ? "[OK] Client relaunched in session " + sid + (seen ? " (tamper respawn)" : "") + "."
+                                                         : "[FAIL] Client relaunch FAILED for session " + sid + " (details above; retries back off).");
                             }
                         }
                     }
                     // FIX SVC-02: 会话消失后清理退避状态 (sessionId 会被复用)
-                    PruneLaunchStates(overlayFails, sessions);
-                    PruneLaunchStates(guardFails, sessions);
+                    PruneLaunchStates(clientFails, sessions);
                 }
                 catch (Exception exLoop)
                 {

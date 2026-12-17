@@ -2307,8 +2307,8 @@ internal static class WatermarkRenderingTests
         for (int i = 0; i < 8; i++)
         {
             if (File.Exists(Path.Combine(dir, "WatermarkServer.cs")) &&
-                File.Exists(Path.Combine(dir, "WatermarkOverlay.cs")))
-                return Path.Combine(dir, relativeName);
+                File.Exists(Path.Combine(dir, "client\\WatermarkOverlay.cs")))
+                return Path.Combine(Path.Combine(dir, "client"), relativeName);
             DirectoryInfo parent = Directory.GetParent(dir);
             if (parent == null) break;
             dir = parent.FullName;

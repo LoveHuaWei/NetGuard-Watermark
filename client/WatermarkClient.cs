@@ -1,6 +1,7 @@
 using System;
 using System.ServiceProcess;
 using NetGuard.Service;
+using NetGuard.Watermark;
 
 namespace NetGuard.Client
 {
@@ -13,6 +14,7 @@ namespace NetGuard.Client
         {
             string mode = args != null && args.Length > 0 ? args[0] : null;
             if (mode == "--service") return RunService();
+            if (mode == "--session") return WatermarkForm.RunSession();
 
             if (mode == "/verifyplain")
             {
@@ -26,9 +28,8 @@ namespace NetGuard.Client
                 return 0;
             }
 
-            // Task 1 session-mode stub. Task 2 installs the real Overlay bootstrap.
-            Console.WriteLine("WatermarkClient session-mode skeleton");
-            return 0;
+            // No arguments and unrecognized arguments retain the session-mode default.
+            return WatermarkForm.RunSession();
         }
 
         private static int RunService()
