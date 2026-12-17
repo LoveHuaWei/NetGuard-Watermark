@@ -1015,16 +1015,33 @@ internal static class SetupWizardTests
             "NG_INSTALL_UI=1 keeps the post-install launch behavior");
     }
 
-    private static void Launch_UserBuildsUserSilentStart()
+    private static void Launch_RetiredUserModeIsRejected()
     {
         string installCmd = "C:\\ng\\install.cmd";
         string root = NewTempRoot("launch2");
         string dest = Path.Combine(root, "NetGuard");
-        ProcessStartInfo psi = InstallLauncher.BuildInstallStart(SetupFlow.ModeUser, installCmd, dest);
-        Check(psi.Arguments == "/c \"\"C:\\ng\\install.cmd\" /silent /user\"",
-            "user mode runs install.cmd /silent /user, got: " + psi.Arguments);
-        Check(psi.EnvironmentVariables["NG_INSTALL_DEST"] == dest,
-            "user mode also passes the destination through NG_INSTALL_DEST");
+        bool rejected = false;
+        try
+        {
+            InstallLauncher.BuildInstallStart(SetupFlow.ModeUser, installCmd, dest);
+        }
+        catch (ArgumentException ex)
+        {
+            rejected = ex.ParamName == "mode";
+        }
+        Check(rejected, "retired user mode must be rejected before an install child can be constructed");
+    }
+
+    private static void Wizard_UiExposesOnlyAdminInstall()
+    {
+        string source = File.ReadAllText(RepoPath("SetupWizard.cs"), Encoding.UTF8);
+        Check(source.IndexOf("rbUser", StringComparison.Ordinal) < 0 &&
+            source.IndexOf("new RadioButton", StringComparison.Ordinal) < 0,
+            "the wizard must not expose a retired user-mode radio option");
+        Check(source.IndexOf("get { return SetupFlow.ModeAdmin; }", StringComparison.Ordinal) >= 0,
+            "the wizard mode must be fixed to administrator installation");
+        Check(source.IndexOf("/silent /user", StringComparison.Ordinal) < 0,
+            "no wizard routing path may emit the retired /user installer flag");
     }
 
     private static void Launch_DestinationNeverEntersCommandLine()
@@ -1479,25 +1496,19 @@ internal static class SetupWizardTests
         Check(f.Progress.FinishedCalled == false, "no install result is reported after a cancel");
     }
 
-    private static void Sequence_UserModePrechecksHklmBeforeSilentUserInstall()
+    private static void Sequence_RetiredUserModeStartsNothing()
     {
         SequenceFixture f = SequenceFixture.Create("sequser");
         f.Elevation.Value = false;
         string dest = "D:\\User Dest\\NetGuard";
         StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, dest, false);
-        Check(r == StartResult.InstallRunning, "user mode runs the install without elevation");
-        Check(f.Store.ModeQueries == 1, "the HKLM InstallMode precheck runs first");
-        Check(f.Store.InstalledQueries == 1, "the HKLM Installed precheck runs first");
-        Check(f.Launcher.RunasStarts.Count == 0, "user mode never elevates");
-        f.CompleteRun("[RESULT] SUCCESS rc=0\r\n", 0);
-        Check(f.Progress.FinishedSignal.WaitOne(5000), "the install completed");
-        Check(f.Progress.FinishedSuccess, "success is the double-gated result");
-        Check(f.Launcher.InstallStarts.Count == 1, "exactly one /silent /user install starts");
-        Check(f.Launcher.Calls.Count == 1, "no other process is started");
-        Check(f.Launcher.InstallStarts[0].Arguments.IndexOf("/silent /user") >= 0,
-            "user mode runs install.cmd /silent /user, got: " + f.Launcher.InstallStarts[0].Arguments);
-        Check(f.Launcher.InstallStarts[0].EnvironmentVariables["NG_INSTALL_DEST"] == dest,
-            "user mode passes the destination through NG_INSTALL_DEST");
+        Check(r == StartResult.NotStarted, "retired user mode does not start an install");
+        Check(f.Store.ModeQueries == 0 && f.Store.InstalledQueries == 0,
+            "retired user mode is rejected before the legacy HKLM precheck");
+        Check(f.Precheck.Queries == 0, "retired user mode is rejected before destination validation");
+        Check(f.Launcher.RunasStarts.Count == 0 && f.Launcher.InstallStarts.Count == 0 &&
+            f.Launcher.Calls.Count == 0, "retired user mode starts zero processes of any kind");
+        Check(f.Progress.FinishedCalled == false, "retired user mode reports no install result");
     }
 
     private static void Sequence_RejectedPrecheckStartsZeroProcesses()
@@ -1519,9 +1530,9 @@ internal static class SetupWizardTests
     private static void Sequence_ClosingNeverKillsOrRollsBack()
     {
         SequenceFixture f = SequenceFixture.Create("seqclose");
-        f.Elevation.Value = false;
+        f.Elevation.Value = true;
         string dest = "D:\\Close Dest\\NetGuard";
-        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, dest, false);
+        StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeAdmin, dest, false);
         Check(r == StartResult.InstallRunning, "the install is running");
         Check(f.Launcher.ChildStarted.WaitOne(5000), "the install child is running");
         // the wizard is closed mid-run: production does nothing to the child
@@ -1552,7 +1563,7 @@ internal static class SetupWizardTests
     // starts ZERO processes on a 12 there. All observed with the same fakes.
     // =====================================================================
 
-    private static void Sequence_UserModeAdminBlockWinsOverDeferredPrecheck()
+    private static void Sequence_RetiredUserModeRejectsBeforePrecheck()
     {
         SequenceFixture f = SequenceFixture.Create("sequserblk");
         f.Elevation.Value = false;
@@ -1560,20 +1571,17 @@ internal static class SetupWizardTests
         f.Precheck.Result = DestValidator.Unsafe;
         f.Precheck.ErrorText = "vault: cannot read the path attributes (error 5)";
         StartResult r = f.Orchestrator.StartInstall(SetupFlow.ModeUser, "D:\\User Dest\\NetGuard", false);
-        Check(r == StartResult.NotStarted, "a blocked user mode starts nothing");
-        Check(f.Launcher.Calls.Count == 0, "the blocked user mode starts zero processes of any kind");
-        Check(f.Launcher.RunasStarts.Count == 0, "the blocked user mode never elevates");
-        Check(f.Launcher.InstallStarts.Count == 0, "the blocked user mode starts no install child");
-        Check(f.Store.ModeQueries == 1,
-            "the HKLM admin-install block is consulted FIRST in user mode");
+        Check(r == StartResult.NotStarted, "retired user mode starts nothing even when the old block would apply");
+        Check(f.Launcher.Calls.Count == 0, "retired user mode starts zero processes of any kind");
+        Check(f.Store.ModeQueries == 0 && f.Store.InstalledQueries == 0,
+            "the removed user-mode HKLM block is not consulted");
         Check(f.Precheck.Queries == 0,
-            "the destination precheck must not run once the admin-install block stopped the run - the block wins even over a deferred 12");
-        bool hasBlockMessage = false;
+            "the destination precheck does not run for the retired mode");
+        bool hasRetiredMessage = false;
         for (int i = 0; i < f.Progress.Logs.Count; i++)
-            if (f.Progress.Logs[i].IndexOf("已存在管理员模式安装") >= 0) hasBlockMessage = true;
-        Check(hasBlockMessage,
-            "the existing admin-install block message is shown, not a destination-validation message");
-        Check(f.Progress.Statuses.Count > 0, "the block is reported in the status line");
+            if (f.Progress.Logs[i].IndexOf("用户模式安装已停用") >= 0) hasRetiredMessage = true;
+        Check(hasRetiredMessage, "the user receives an honest retired-mode message");
+        Check(f.Progress.Statuses.Count > 0, "the retired mode is reported in the status line");
         Check(f.Progress.FinishedCalled == false, "no install result is reported");
     }
 
@@ -2580,7 +2588,8 @@ internal static class SetupWizardTests
             "Log_RedactsEntireLineOnSecretMarkers",
             "Log_SuccessNeedsExitCodeAndResultLine",
             "Launch_AdminBuildsElevatedSilentStart",
-            "Launch_UserBuildsUserSilentStart",
+            "Launch_RetiredUserModeIsRejected",
+            "Wizard_UiExposesOnlyAdminInstall",
             "Launch_DestinationNeverEntersCommandLine",
             "Launch_RunasRestartQuotesDestination",
             "Uac_ClassifiesCancelError",
@@ -2594,10 +2603,10 @@ internal static class SetupWizardTests
             "Sequence_ElevatedContinuationRunsOneSilentElevatedInstall",
             "Sequence_AlreadyElevatedAdminRunsInstallDirectly",
             "Sequence_UacCancelStartsNothingAndNeverFallsBack",
-            "Sequence_UserModePrechecksHklmBeforeSilentUserInstall",
+            "Sequence_RetiredUserModeStartsNothing",
             "Sequence_RejectedPrecheckStartsZeroProcesses",
             "Sequence_ClosingNeverKillsOrRollsBack",
-            "Sequence_UserModeAdminBlockWinsOverDeferredPrecheck",
+            "Sequence_RetiredUserModeRejectsBeforePrecheck",
             "Sequence_UnelevatedAdminDeferred12RestartsOnce",
             "Sequence_ElevatedContinuation12StartsNothing",
             "Build_SetupCompileLineContract",
@@ -2688,7 +2697,8 @@ internal static class SetupWizardTests
             new Action(Log_RedactsEntireLineOnSecretMarkers),
             new Action(Log_SuccessNeedsExitCodeAndResultLine),
             new Action(Launch_AdminBuildsElevatedSilentStart),
-            new Action(Launch_UserBuildsUserSilentStart),
+            new Action(Launch_RetiredUserModeIsRejected),
+            new Action(Wizard_UiExposesOnlyAdminInstall),
             new Action(Launch_DestinationNeverEntersCommandLine),
             new Action(Launch_RunasRestartQuotesDestination),
             new Action(Uac_ClassifiesCancelError),
@@ -2702,10 +2712,10 @@ internal static class SetupWizardTests
             new Action(Sequence_ElevatedContinuationRunsOneSilentElevatedInstall),
             new Action(Sequence_AlreadyElevatedAdminRunsInstallDirectly),
             new Action(Sequence_UacCancelStartsNothingAndNeverFallsBack),
-            new Action(Sequence_UserModePrechecksHklmBeforeSilentUserInstall),
+            new Action(Sequence_RetiredUserModeStartsNothing),
             new Action(Sequence_RejectedPrecheckStartsZeroProcesses),
             new Action(Sequence_ClosingNeverKillsOrRollsBack),
-            new Action(Sequence_UserModeAdminBlockWinsOverDeferredPrecheck),
+            new Action(Sequence_RetiredUserModeRejectsBeforePrecheck),
             new Action(Sequence_UnelevatedAdminDeferred12RestartsOnce),
             new Action(Sequence_ElevatedContinuation12StartsNothing),
             new Action(Build_SetupCompileLineContract),

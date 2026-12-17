@@ -23,9 +23,7 @@ echo        建议右键本脚本选择"以管理员身份运行"后重试。
 :NG_ADMIN_OK
 
 :: 名称优先读安装标记 (改名部署后也能正确诊断)
-set "NG_OVERLAY=WatermarkOverlay.exe"
-set "NG_GUARD=WatermarkGuard.exe"
-set "NG_SERVICE=WatermarkService.exe"
+set "NG_CLIENT=WatermarkClient.exe"
 set "NG_SVCNAME=NetGuardWatermarkService"
 if exist "%~dp0_names.cmd" call "%~dp0_names.cmd"
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v ServiceName 2^>nul ^| findstr /i "ServiceName"') do set "NG_SVCNAME=%%B"
@@ -45,7 +43,7 @@ if "!ADMININST!"=="0" reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | 
 if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
-if "!ADMININST!"=="0" if exist "!UDEST!\!NG_OVERLAY!" set "USERINST=1"
+if "!ADMININST!"=="0" if exist "!UDEST!\!NG_CLIENT!" set "USERINST=1"
 set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
 if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
 set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
@@ -68,7 +66,7 @@ if "!ADMININST!"=="1" (
 if "!USERINST!"=="1" set "DEST=!UDEST!"
 
 echo ===== 0. 安装标记 (后台/SCCM 检测用) =====
-reg query "HKLM\SOFTWARE\NetGuard" 2>nul | findstr /i "Installed Version InstallPath ServiceName OverlayExe GuardExe InstallMode"
+reg query "HKLM\SOFTWARE\NetGuard" 2>nul | findstr /i "Installed Version InstallPath ServiceName ClientExe InstallMode"
 echo ===== 1. 操作系统版本 =====
 ver
 echo ===== 2. 服务状态 =====
@@ -85,7 +83,7 @@ schtasks /query /tn "NetGuardWatermarkBoot" 2>nul
 echo ===== 5. 安装目录 =====
 dir "%DEST%" 2>nul
 echo ===== 6. 水印进程 =====
-tasklist 2>nul | findstr /i "!NG_OVERLAY! !NG_GUARD! !NG_SERVICE!"
+tasklist 2>nul | findstr /i "!NG_CLIENT!"
 if errorlevel 1 echo [X] 未发现任何 Watermark 进程
 echo ===== 7. HKLM 策略缓存 =====
 reg query "HKLM\SOFTWARE\NetGuard" 2>nul

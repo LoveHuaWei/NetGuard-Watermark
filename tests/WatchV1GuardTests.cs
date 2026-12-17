@@ -33,6 +33,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -195,6 +196,7 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
         tests.Add(new TestEntry("Client_SupervisorExcludesServiceRoleFromSessionProbe", "Client", Client_SupervisorExcludesServiceRoleFromSessionProbe));
         tests.Add(new TestEntry("Client_ServiceMaintenanceListsSingleExeAndLegacyWer", "Client", Client_ServiceMaintenanceListsSingleExeAndLegacyWer));
+        tests.Add(new TestEntry("Client_HealthProbeFindsSessionClient", "Client", Client_HealthProbeFindsSessionClient));
         tests.Add(new TestEntry("Client_PumpWatchdogExitIsRevivedByServiceSupervisor", "Client", Client_PumpWatchdogExitIsRevivedByServiceSupervisor));
         tests.Add(new TestEntry("Client_OfflinePolicyReadVerifiedSurvivesSessionMerge", "Client", Client_OfflinePolicyReadVerifiedSurvivesSessionMerge));
         tests.Add(new TestEntry("Client_SessionCaptureAndToolModesSurviveGuardRemoval", "Client", Client_SessionCaptureAndToolModesSurviveGuardRemoval));
@@ -294,6 +296,8 @@ internal static class WatchV1GuardTests
         // Task 4: the delivery scripts aligned with the user-evidence storage model.
         tests.Add(new TestEntry("Install_SingleExeTopologyAndLegacyMigration", "Install",
             Install_SingleExeTopologyAndLegacyMigration));
+        tests.Add(new TestEntry("Install_DeliveryDiagnosticsUseSingleClientName", "Install",
+            Install_DeliveryDiagnosticsUseSingleClientName));
         tests.Add(new TestEntry("Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure", "Install",
             Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure));
         tests.Add(new TestEntry("Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator", "Install",
@@ -513,6 +517,52 @@ internal static class WatchV1GuardTests
             uninstall.IndexOf("/v WatermarkClient.exe", StringComparison.Ordinal) >= 0,
             "install/uninstall WER handling is not aligned on WatermarkClient.exe");
         Console.WriteLine("PASS Client_ServiceMaintenanceListsSingleExeAndLegacyWer");
+    }
+
+    private static void Client_HealthProbeFindsSessionClient()
+    {
+        // Run the real merged assembly under its deployed process name. The child
+        // invokes BuildHealthJson in place, so name, full-path and session matching
+        // are exercised against a live WatermarkClient.exe process.
+        string root = Path.Combine(Path.GetTempPath(), "ng-client-health-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        TempDirs.Add(root);
+        string clientExe = Path.Combine(root, "WatermarkClient.exe");
+        File.Copy(Assembly.GetExecutingAssembly().Location, clientExe, true);
+        ProcessStartInfo psi = new ProcessStartInfo(clientExe, "--health-probe");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        using (Process child = Process.Start(psi))
+        {
+            bool exited = child.WaitForExit(15000);
+            if (!exited)
+            {
+                try { child.Kill(); } catch { }
+            }
+            string stdout = child.StandardOutput.ReadToEnd();
+            string stderr = child.StandardError.ReadToEnd();
+            Expect(exited && child.ExitCode == 0,
+                "the WatermarkClient.exe health probe child failed: " + stderr);
+            Expect(stdout.IndexOf("\"overlayRunning\":true", StringComparison.Ordinal) >= 0,
+                "the live session client still reports overlayRunning=false: " + stdout.Trim());
+            Expect(stdout.IndexOf("\"overlayWorkingSetMB\":0", StringComparison.Ordinal) < 0,
+                "the live session client working set was not captured: " + stdout.Trim());
+        }
+
+        string guardSource = File.ReadAllText(RepoFile("client\\WatermarkGuard.cs"), Encoding.UTF8);
+        string health = ScriptSection(guardSource, "private static void CheckOverlayHealth",
+            "private static string ReadInstallMode");
+        Expect(health.IndexOf("SessionId", StringComparison.Ordinal) >= 0 &&
+            health.IndexOf("Process.GetCurrentProcess()", StringComparison.Ordinal) >= 0 &&
+            health.IndexOf("currentProcessId", StringComparison.Ordinal) >= 0 &&
+            health.IndexOf("procs[i].Id != currentProcessId", StringComparison.Ordinal) >= 0,
+            "the health probe must match only this session client, not another same-path role or session");
+        Expect(health.IndexOf("BakedConfig.Overlay", StringComparison.Ordinal) < 0 &&
+            health.IndexOf("WatermarkOverlay", StringComparison.Ordinal) < 0,
+            "the health probe still depends on the deleted Overlay identity");
+        Console.WriteLine("PASS Client_HealthProbeFindsSessionClient");
     }
 
     private static void Client_PumpWatchdogExitIsRevivedByServiceSupervisor()
@@ -5379,6 +5429,32 @@ internal static class WatchV1GuardTests
         Console.WriteLine("PASS Install_SingleExeTopologyAndLegacyMigration");
     }
 
+    private static void Install_DeliveryDiagnosticsUseSingleClientName()
+    {
+        string diagnose = ReadScript(RepoFile("templates\\diagnose.cmd"));
+        Expect(diagnose.IndexOf("set \"NG_CLIENT=WatermarkClient.exe\"", StringComparison.Ordinal) >= 0 &&
+            diagnose.IndexOf("set \"NG_OVERLAY=", StringComparison.Ordinal) < 0 &&
+            diagnose.IndexOf("set \"NG_GUARD=", StringComparison.Ordinal) < 0 &&
+            diagnose.IndexOf("set \"NG_SERVICE=", StringComparison.Ordinal) < 0,
+            "diagnose.cmd still defines retired process identities for current-install health checks");
+        Expect(diagnose.IndexOf("if \"!ADMININST!\"==\"0\" if exist \"!UDEST!\\!NG_CLIENT!\" set \"USERINST=1\"", StringComparison.Ordinal) >= 0,
+            "diagnose.cmd does not recognize a legacy user-mode install containing WatermarkClient.exe");
+        Expect(diagnose.IndexOf("ServiceName ClientExe InstallMode", StringComparison.Ordinal) >= 0 &&
+            diagnose.IndexOf("ServiceName OverlayExe GuardExe InstallMode", StringComparison.Ordinal) < 0,
+            "diagnose.cmd registry output still filters for retired OverlayExe/GuardExe values");
+        Expect(diagnose.IndexOf("tasklist 2>nul | findstr /i \"!NG_CLIENT!\"", StringComparison.Ordinal) >= 0 &&
+            diagnose.IndexOf("!NG_OVERLAY!", StringComparison.Ordinal) < 0 &&
+            diagnose.IndexOf("!NG_GUARD!", StringComparison.Ordinal) < 0 &&
+            diagnose.IndexOf("!NG_SERVICE!", StringComparison.Ordinal) < 0,
+            "diagnose.cmd process health output still filters the retired three-exe names");
+
+        string export = ReadScript(RepoFile("templates\\export_shots.cmd"));
+        Expect(export.IndexOf("if \"!ADMININST!\"==\"0\" if exist \"!UDEST!\\WatermarkClient.exe\" set \"USERINST=1\"", StringComparison.Ordinal) >= 0 &&
+            export.IndexOf("!UDEST!\\WatermarkOverlay.exe", StringComparison.Ordinal) < 0,
+            "export_shots.cmd does not recognize a user-mode client by WatermarkClient.exe");
+        Console.WriteLine("PASS Install_DeliveryDiagnosticsUseSingleClientName");
+    }
+
     private static void Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator()
     {
         string path = RepoFile("templates\\install.cmd");
@@ -6535,6 +6611,12 @@ internal static class WatchV1GuardTests
 
     private static int Main(string[] args)
     {
+        if (args != null && args.Length == 1 && args[0] == "--health-probe")
+        {
+            SetField(typeof(GuardProgram), "_appDir", AppDomain.CurrentDomain.BaseDirectory);
+            Console.WriteLine((string)Invoke(typeof(GuardProgram), "BuildHealthJson"));
+            return 0;
+        }
         string root;
         string suite;
         string filter;

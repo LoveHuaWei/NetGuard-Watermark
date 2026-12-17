@@ -2602,26 +2602,37 @@ namespace NetGuard.Guard
                    ",\"lastHeartbeatAt\":\"\"}";
         }
 
-        // FIX-B 2.1: overlay 存活按"名称+完整路径"校验, 路径不可读一律按 false (健康信息不阻塞上报)
+        // 会话健康按"WatermarkClient 名称+当前会话+完整路径"校验; 路径不可读一律按 false。
         private static void CheckOverlayHealth(out bool running, out int workingSetMb)
         {
             running = false;
             workingSetMb = 0;
-            string overlayName = "WatermarkOverlay.exe";
-            string overlayProc = "WatermarkOverlay";
-            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayExe)) overlayName = BakedConfig.OverlayExe; } catch { }
-            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) overlayProc = BakedConfig.OverlayProc; } catch { }
+            const string clientName = "WatermarkClient.exe";
+            const string clientProc = "WatermarkClient";
             string want = null;
-            try { want = Path.GetFullPath(Path.Combine(_appDir, overlayName)); } catch { }
+            try { want = Path.GetFullPath(Path.Combine(_appDir, clientName)); } catch { }
             if (want == null) return;
+            int sessionId;
+            int currentProcessId;
+            try
+            {
+                using (Process current = Process.GetCurrentProcess())
+                {
+                    sessionId = current.SessionId;
+                    currentProcessId = current.Id;
+                }
+            }
+            catch { return; }
             Process[] procs = null;
-            try { procs = Process.GetProcessesByName(overlayProc); } catch { }
+            try { procs = Process.GetProcessesByName(clientProc); } catch { }
             if (procs == null) return;
             int hit = -1;
             for (int i = 0; i < procs.Length; i++)
             {
                 try
                 {
+                    // XP session 0 can also contain the --service role with the same name/path.
+                    if (procs[i].Id != currentProcessId || procs[i].SessionId != sessionId) continue;
                     string actual = procs[i].MainModule == null ? null : procs[i].MainModule.FileName;
                     if (!string.IsNullOrEmpty(actual) &&
                         string.Equals(Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase))

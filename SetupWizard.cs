@@ -730,8 +730,8 @@ namespace NetGuard.Setup
     // (sections 3/4/5) and the 2026-11-20 shared-validation supplement. The
     // wizard never reimplements install logic: it prechecks the destination
     // through the SAME DestValidator, launches the existing install.cmd
-    // through cmd.exe (/silent /elevated for admin mode, /silent /user for
-    // user mode) and passes the directory ONLY through the NG_INSTALL_DEST
+    // through cmd.exe (/silent /elevated for the sole administrator mode)
+    // and passes the directory ONLY through the NG_INSTALL_DEST
     // environment variable - it is never spliced into a command line.
     //
     // Single elevation: an unelevated admin-mode install restarts the wizard
@@ -1035,12 +1035,13 @@ namespace NetGuard.Setup
 
         public static string BuildCmdArguments(string mode, string installCmdPath)
         {
+            if (mode != SetupFlow.ModeAdmin)
+                throw new ArgumentException("Only administrator installation is supported", "mode");
             if (installCmdPath == null || installCmdPath.Length == 0)
                 throw new ArgumentException("installCmdPath is required");
             if (installCmdPath.IndexOf('"') >= 0)
                 throw new ArgumentException("install.cmd path must not contain quotes");
-            string modeArgs = mode == SetupFlow.ModeUser ? "/silent /user" : "/silent /elevated";
-            return "/c \"\"" + installCmdPath + "\" " + modeArgs + "\"";
+            return "/c \"\"" + installCmdPath + "\" /silent /elevated\"";
         }
 
         public static ProcessStartInfo BuildInstallStart(string mode, string installCmdPath, string destination)
@@ -1500,7 +1501,6 @@ namespace NetGuard.Setup
 
         private readonly IProcessLauncher launcher;
         private readonly IElevationSource elevation;
-        private readonly IAdminInstallStore adminStore;
         private readonly ISingleInstanceLock singleInstance;
         private readonly IInstallSite site;
         private readonly IInstallProgress progress;
@@ -1523,7 +1523,6 @@ namespace NetGuard.Setup
                 throw new ArgumentException("selfExePath is required");
             this.launcher = launcher;
             this.elevation = elevation;
-            this.adminStore = adminStore;
             this.singleInstance = singleInstance;
             this.site = site;
             this.progress = progress;
@@ -1533,30 +1532,21 @@ namespace NetGuard.Setup
         }
 
         /// <summary>
-        /// One install start attempt: the HKLM user-mode block, the shared-core
-        /// destination precheck, the single elevation decision and the child
-        /// install.cmd launch - the exact sequence the wizard form drives.
-        /// Final review fix (v3.3.1): in USER mode the HKLM existing-admin
-        /// block is consulted BEFORE the destination precheck and stops the run
-        /// there, so a machine with an existing admin install shows the block
-        /// message and starts zero processes even when the hardened machine
-        /// Vault also makes the destination undecidable (rc 12) while
-        /// unelevated. Admin mode never consults the store for the destination
-        /// decision (its Decide branches ignore the result), so a rejected
-        /// admin destination never queries HKLM.
+        /// One administrator install start attempt: the shared-core destination
+        /// precheck, the single elevation decision and the child install.cmd launch.
+        /// Retired user mode is rejected before elevation, validation or any process
+        /// creation, so no stale caller can reach the installer's /user rejection.
         /// </summary>
         public StartResult StartInstall(string mode, string destination, bool adminContinuation)
         {
-            bool elevated = elevation.IsElevated();
-
-            if (mode == SetupFlow.ModeUser
-                && UserModePrecheck.IsBlockedByAdminInstall(adminStore))
+            if (mode != SetupFlow.ModeAdmin)
             {
-                progress.Log("[X] 本机已存在管理员模式安装(系统服务), 用户模式安装被阻止。");
-                progress.Log("    请以管理员模式运行本安装器升级, 或先用 uninstall.cmd 卸载。");
-                progress.Status("[X] 已阻止: 本机已有管理员模式安装。");
+                progress.Log("[X] 用户模式安装已停用; 请使用管理员安装。");
+                progress.Status("[X] 仅支持管理员模式安装。");
                 return StartResult.NotStarted;
             }
+
+            bool elevated = elevation.IsElevated();
 
             string error;
             int rc = precheck.Check(destination, out error);
@@ -1587,8 +1577,7 @@ namespace NetGuard.Setup
                 return StartResult.InstallRunning;
             }
 
-            // the user-mode block already stopped above, so Decide only picks
-            // the elevation path here
+            // administrator mode either elevates once or runs directly
             string plan = InstallPlan.Decide(mode, elevated, false);
             if (plan == InstallPlan.PlanRunasRestart)
                 return RestartElevated(destination);
@@ -1784,8 +1773,6 @@ namespace NetGuard.Setup
         private readonly InstallOrchestrator orchestrator;
         private readonly bool adminContinuation;
 
-        private RadioButton rbAdmin;
-        private RadioButton rbUser;
         private TextBox txtDest;
         private Button btnBrowse;
         private Button btnDefault;
@@ -1825,8 +1812,6 @@ namespace NetGuard.Setup
             BuildUi();
             if (adminContinuation)
             {
-                rbAdmin.Checked = true;
-                rbUser.Enabled = false;
                 txtDest.Text = continuationDestination;
                 UpdateEvidenceText();
                 // the elevated continuation starts the install right away
@@ -1834,7 +1819,6 @@ namespace NetGuard.Setup
             }
             else
             {
-                rbAdmin.Checked = true;
                 txtDest.Text = SetupFlow.DefaultDestination(SetupFlow.ModeAdmin);
                 UpdateEvidenceText();
             }
@@ -1842,7 +1826,7 @@ namespace NetGuard.Setup
 
         private string CurrentMode
         {
-            get { return rbAdmin.Checked ? SetupFlow.ModeAdmin : SetupFlow.ModeUser; }
+            get { return SetupFlow.ModeAdmin; }
         }
 
         // ---- UI construction (single page, native controls) ----
@@ -1859,16 +1843,11 @@ namespace NetGuard.Setup
             GroupBox grpMode = new GroupBox();
             grpMode.Text = "安装模式";
             grpMode.SetBounds(12, 10, 624, 74);
-            rbAdmin = new RadioButton();
-            rbAdmin.AutoSize = true;
-            rbAdmin.Location = new Point(14, 22);
-            rbAdmin.Text = "管理员安装(推荐): 注册系统服务, 对全部用户生效";
-            rbUser = new RadioButton();
-            rbUser.AutoSize = true;
-            rbUser.Location = new Point(14, 46);
-            rbUser.Text = "仅当前用户: 无需管理员权限, 当前用户登录时自动运行";
-            grpMode.Controls.Add(rbAdmin);
-            grpMode.Controls.Add(rbUser);
+            Label lblAdminMode = new Label();
+            lblAdminMode.AutoSize = true;
+            lblAdminMode.Location = new Point(14, 30);
+            lblAdminMode.Text = "管理员安装: 注册系统服务, 对全部用户生效 (用户模式已停用)";
+            grpMode.Controls.Add(lblAdminMode);
             Controls.Add(grpMode);
 
             Label lblDest = new Label();
@@ -1931,7 +1910,6 @@ namespace NetGuard.Setup
             Controls.Add(btnOpenDir);
             Controls.Add(lblStatus);
 
-            rbAdmin.CheckedChanged += new EventHandler(ModeChanged);
             btnBrowse.Click += new EventHandler(BrowseClick);
             btnDefault.Click += new EventHandler(RestoreDefaultClick);
             btnInstall.Click += new EventHandler(InstallClick);
@@ -1942,13 +1920,6 @@ namespace NetGuard.Setup
         }
 
         // ---- control events ----
-
-        private void ModeChanged(object sender, EventArgs e)
-        {
-            if (installing || adminContinuation) return;
-            txtDest.Text = SetupFlow.DefaultDestination(CurrentMode);
-            UpdateEvidenceText();
-        }
 
         private void UpdateEvidenceText()
         {
@@ -2093,8 +2064,6 @@ namespace NetGuard.Setup
         private void InstallFinished(bool success)
         {
             installing = false;
-            rbAdmin.Enabled = true;
-            rbUser.Enabled = !adminContinuation;
             btnBrowse.Enabled = true;
             btnDefault.Enabled = true;
             btnInstall.Enabled = !success;
@@ -2136,8 +2105,6 @@ namespace NetGuard.Setup
         private void SetInstalling(bool value)
         {
             installing = value;
-            rbAdmin.Enabled = !value;
-            rbUser.Enabled = !value && !adminContinuation;
             btnBrowse.Enabled = !value;
             btnDefault.Enabled = !value;
             btnInstall.Enabled = !value;

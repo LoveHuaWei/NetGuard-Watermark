@@ -32,7 +32,7 @@ if "!ADMININST!"=="0" reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2>nul | 
 if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
-if "!ADMININST!"=="0" if exist "!UDEST!\WatermarkOverlay.exe" set "USERINST=1"
+if "!ADMININST!"=="0" if exist "!UDEST!\WatermarkClient.exe" set "USERINST=1"
 set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
 if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
 if "!USERINST!"=="1" goto :ADMIN_OK
