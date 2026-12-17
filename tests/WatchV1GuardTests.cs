@@ -193,6 +193,9 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_EntryDispatchesToolModeAndService", "Client", Client_EntryDispatchesToolModeAndService));
         tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
+        tests.Add(new TestEntry("Client_SupervisorExcludesServiceRoleFromSessionProbe", "Client", Client_SupervisorExcludesServiceRoleFromSessionProbe));
+        tests.Add(new TestEntry("Client_ServiceMaintenanceListsSingleExeAndLegacyWer", "Client", Client_ServiceMaintenanceListsSingleExeAndLegacyWer));
+        tests.Add(new TestEntry("Client_PumpWatchdogExitIsRevivedByServiceSupervisor", "Client", Client_PumpWatchdogExitIsRevivedByServiceSupervisor));
         tests.Add(new TestEntry("Client_OfflinePolicyReadVerifiedSurvivesSessionMerge", "Client", Client_OfflinePolicyReadVerifiedSurvivesSessionMerge));
         tests.Add(new TestEntry("Client_SessionCaptureAndToolModesSurviveGuardRemoval", "Client", Client_SessionCaptureAndToolModesSurviveGuardRemoval));
         tests.Add(new TestEntry("EvidenceCrypto_SharedRoundTripMatchesLegacy", "EvidenceCrypto",
@@ -289,6 +292,8 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen", "Bundle",
             InstallCmd_EchoLinesInsideBlocksHaveNoRawCloseParen));
         // Task 4: the delivery scripts aligned with the user-evidence storage model.
+        tests.Add(new TestEntry("Install_SingleExeTopologyAndLegacyMigration", "Install",
+            Install_SingleExeTopologyAndLegacyMigration));
         tests.Add(new TestEntry("Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure", "Install",
             Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure));
         tests.Add(new TestEntry("Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator", "Install",
@@ -461,6 +466,69 @@ internal static class WatchV1GuardTests
             worker.IndexOf("_wakeSignal.WaitOne(2000)", StringComparison.Ordinal) >= 0,
             "the existing 2-second/event-wakeup patrol or exponential backoff changed");
         Console.WriteLine("PASS Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff");
+    }
+
+    private static void Client_SupervisorExcludesServiceRoleFromSessionProbe()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string index = ScriptSection(serviceSource, "private static ProcSnapshotIndex BuildProcSnapshotIndex",
+            "private static void DisposeProcSnapshot");
+        Expect(index.IndexOf("Process.GetCurrentProcess().Id", StringComparison.Ordinal) >= 0,
+            "the merged supervisor does not capture its own service-role PID");
+        Expect(index.IndexOf("p.Id == serviceProcessId", StringComparison.Ordinal) >= 0 &&
+            index.IndexOf("continue;", StringComparison.Ordinal) >= 0,
+            "the WatermarkClient.exe --service process can satisfy the session-child probe on XP/session 0");
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0,
+            "excluding the service role removed the session-child relaunch path");
+        Console.WriteLine("PASS Client_SupervisorExcludesServiceRoleFromSessionProbe");
+    }
+
+    private static void Client_ServiceMaintenanceListsSingleExeAndLegacyWer()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string heal = ScriptSection(serviceSource, "private void SelfHealTick()",
+            "private static string BackupManifestPath");
+        Expect(heal.IndexOf("ClientExeName()", StringComparison.Ordinal) >= 0 &&
+            heal.IndexOf("ClientExeName() + \".config\"", StringComparison.Ordinal) >= 0,
+            "self-heal does not protect WatermarkClient.exe and its config");
+        Expect(heal.IndexOf("OverlayExeName()", StringComparison.Ordinal) < 0 &&
+            heal.IndexOf("GuardExeName()", StringComparison.Ordinal) < 0 &&
+            heal.IndexOf("ServiceExeName()", StringComparison.Ordinal) < 0,
+            "self-heal can still resurrect the dropped three-exe runtime");
+
+        string wer = ScriptSection(serviceSource, "private static void EnsureWerExclusion()",
+            "private void MaintenanceLoop()");
+        Expect(wer.IndexOf("\"WatermarkClient.exe\"", StringComparison.Ordinal) >= 0,
+            "the service WER fallback omits WatermarkClient.exe");
+        Expect(wer.IndexOf("\"WatermarkOverlay.exe\"", StringComparison.Ordinal) >= 0 &&
+            wer.IndexOf("\"WatermarkGuard.exe\"", StringComparison.Ordinal) >= 0 &&
+            wer.IndexOf("\"WatermarkService.exe\"", StringComparison.Ordinal) >= 0,
+            "legacy WER names must remain covered during upgrade cleanup");
+
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string uninstall = ReadScript(RepoFile("templates\\uninstall.cmd"));
+        Expect(install.IndexOf("/v WatermarkClient.exe", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("/v WatermarkClient.exe", StringComparison.Ordinal) >= 0,
+            "install/uninstall WER handling is not aligned on WatermarkClient.exe");
+        Console.WriteLine("PASS Client_ServiceMaintenanceListsSingleExeAndLegacyWer");
+    }
+
+    private static void Client_PumpWatchdogExitIsRevivedByServiceSupervisor()
+    {
+        string guardSource = File.ReadAllText(RepoFile("client\\WatermarkGuard.cs"), Encoding.UTF8);
+        Expect(guardSource.IndexOf("Environment.Exit(73)", StringComparison.Ordinal) >= 0,
+            "the specified message-pump watchdog exit(73) behavior changed");
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        Expect(worker.IndexOf("else if (File.Exists(clientExe))", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("BeginLaunchAttempt(clientFails, sid, \"Client\"", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("_wakeSignal.WaitOne(2000)", StringComparison.Ordinal) >= 0,
+            "a session client that exits(73) is not covered by the 2-second service relaunch loop");
+        Console.WriteLine("PASS Client_PumpWatchdogExitIsRevivedByServiceSupervisor");
     }
 
     private static void Client_OfflinePolicyReadVerifiedSurvivesSessionMerge()
@@ -4114,17 +4182,18 @@ internal static class WatchV1GuardTests
         {
             Expect(!WatchV1ServiceBundleGate.Evaluate(false, dir),
                 "the Watch gate passed without the controlled enablement flag");
-            WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.GuardComponent);
+            File.WriteAllText(Path.Combine(dir, "watch_v1_guard.cap"), "policyWatchV1 2 guard\n");
+            File.WriteAllText(Path.Combine(dir, "watch_v1_overlay.cap"), "policyWatchV1 2 overlay\n");
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, dir),
-                "a partial bundle (missing the overlay marker) passed the Watch gate");
-            WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.OverlayComponent);
+                "legacy Guard/Overlay markers passed the single-client Watch gate");
+            WatchV1ConsumerCapability.WriteMarker(dir, "client");
             Expect(WatchV1ServiceBundleGate.Evaluate(true, dir),
-                "the complete bundle did not pass the Watch gate");
-            File.WriteAllText(Path.Combine(dir, WatchV1ConsumerCapability.OverlayMarkerFileName),
+                "the single protocol-2 client marker did not pass the Watch gate");
+            File.WriteAllText(Path.Combine(dir, "watch_v1_client.cap"),
                 "policyWatchV0 overlay 1\r\n");
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, dir),
                 "a marker with a wrong capability passed the Watch gate");
-            File.Delete(Path.Combine(dir, WatchV1ConsumerCapability.GuardMarkerFileName));
+            File.Delete(Path.Combine(dir, "watch_v1_client.cap"));
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, dir),
                 "a bundle without the guard marker passed the Watch gate");
         }
@@ -4453,8 +4522,9 @@ internal static class WatchV1GuardTests
                 "a no-wire Legacy start resolved a mode other than Legacy");
             SetField(typeof(GuardProgram), "_appDir", AppDomain.CurrentDomain.BaseDirectory);
             Invoke(typeof(GuardProgram), "PublishWatchConsumerCapability");
-            Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.GuardComponent),
-                "a Legacy-mode Guard start did not publish its capability marker");
+            Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, "client") &&
+                File.Exists(Path.Combine(auditDir, "watch_v1_client.cap")),
+                "a Legacy-mode client capture start did not publish watch_v1_client.cap");
             GuardProgram.WatchCacheStoreOverride = null;
 
             // Overlay: the same Legacy start publishes through its REAL ctor path
@@ -4466,8 +4536,9 @@ internal static class WatchV1GuardTests
                 Expect(form.BundleMode == WatchV1BundleMode.Legacy,
                     "a no-wire Legacy Overlay start resolved a mode other than Legacy");
                 Invoke(form, "PublishWatchConsumerCapability");
-                Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent),
-                    "a Legacy-mode Overlay start did not publish its capability marker");
+                Expect(WatchV1ConsumerCapability.TryReadMarker(auditDir, "client") &&
+                    Directory.GetFiles(auditDir, "watch_v1_*.cap").Length == 1,
+                    "the merged session published more than the single client capability marker");
                 // publishing a marker never flips the mode by itself (no wire exists yet)
                 Expect(form.BundleMode == WatchV1BundleMode.Legacy,
                     "publishing the capability marker flipped the bundle mode");
@@ -4857,29 +4928,23 @@ internal static class WatchV1GuardTests
                 "the identity wire did not raise the bundle consumer protocol to 2");
 
             // A protocol-1 marker (an old Task 13 consumer) NEVER passes the current gate.
-            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName),
-                "policyWatchV1 1 guard\n", new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
-                "policyWatchV1 1 overlay\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(auditDir, "watch_v1_client.cap"),
+                "policyWatchV1 1 client\n", new UTF8Encoding(false));
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
-                "protocol-1 markers passed the protocol-2 bundle gate");
+                "a protocol-1 client marker passed the protocol-2 bundle gate");
 
-            // A partial upgrade (a protocol-2 Guard marker over a protocol-1 Overlay marker) fails.
-            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.GuardComponent);
-            Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
-                "a partial protocol-2/protocol-1 bundle passed the bundle gate");
-            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            WatchV1ConsumerCapability.WriteMarker(auditDir, "client");
             Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir),
-                "both protocol-2 markers did not pass the bundle gate");
+                "the single protocol-2 client marker did not pass the bundle gate");
 
             // The markers are EXACT: a wrong capability, protocol or component never passes.
-            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
+            File.WriteAllText(Path.Combine(auditDir, "watch_v1_client.cap"),
                 "policyWatchV1 2 guard\n", new UTF8Encoding(false));
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
                 "a wrong-component marker passed the bundle gate");
-            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            WatchV1ConsumerCapability.WriteMarker(auditDir, "client");
             Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir),
-                "the restored protocol-2 overlay marker did not pass the bundle gate");
+                "the restored protocol-2 client marker did not pass the bundle gate");
 
             // The flag still gates everything: no markers matter without the enablement flag.
             Expect(!WatchV1ServiceBundleGate.Evaluate(false, auditDir),
@@ -4913,8 +4978,7 @@ internal static class WatchV1GuardTests
         for (int i = 0; i < lines.Length; i++)
         {
             string line = lines[i].Trim('\r');
-            if (markerCheckAt < 0 && line.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) >= 0
-                && line.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) >= 0)
+            if (markerCheckAt < 0 && line.IndexOf("if not exist \"!WATCH_AUDIT!\\watch_v1_client.cap\"", StringComparison.Ordinal) >= 0)
                 markerCheckAt = i;
             if (flagSetAt < 0 && line.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0
                 && line.IndexOf("reg add", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -4923,14 +4987,19 @@ internal static class WatchV1GuardTests
                 restartCallAt = i;
         }
         Expect(markerCheckAt >= 0,
-            "install.cmd does not confirm BOTH capability markers before enabling the bundle");
+            "install.cmd does not confirm the single client capability marker before enabling the bundle");
         Expect(flagSetAt >= 0,
             "install.cmd does not set the WatchV1BundleEnabled enablement flag");
         Expect(restartCallAt >= 0,
             "install.cmd does not restart the whole bundle (Service + Guard + Overlay) after enabling");
         Expect(markerCheckAt < flagSetAt && flagSetAt < restartCallAt,
-            "the enable order changed: markers must be confirmed before the flag, the flag before the whole-group restart ("
+            "the enable order changed: marker confirmed before the flag, the flag before the service restart ("
             + markerCheckAt + "/" + flagSetAt + "/" + restartCallAt + ")");
+        string provision = ScriptSection(install, "\r\n:WATCH_PROVISION\r\n", "\r\nrem ================= Task 14 Watch v1 downgrade");
+        Expect(provision.IndexOf("findstr /x /c:\"policyWatchV1 2 client\" \"!WATCH_AUDIT!\\watch_v1_client.cap\"", StringComparison.Ordinal) >= 0 &&
+            provision.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) < 0 &&
+            provision.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) < 0,
+            "provision-watch must validate exactly one protocol-2 client marker");
         // Task 14 fix round 1 (I2): the provisioning block FAILS CLOSED - the out-of-band secret
         // is validated in memory BEFORE any secret value exists, a regini ACL hardening
         // failure EXITS before any secret write / flag / restart, and the flag is never set
@@ -4985,12 +5054,13 @@ internal static class WatchV1GuardTests
         Expect(restartText.IndexOf("sc stop", StringComparison.OrdinalIgnoreCase) >= 0
             && restartText.IndexOf("sc start", StringComparison.OrdinalIgnoreCase) >= 0,
             "the whole-group restart does not stop and start the Service");
-        Expect(restartText.IndexOf("NG_SERVICE", StringComparison.Ordinal) >= 0
-            && restartText.IndexOf("NG_OVERLAY", StringComparison.Ordinal) >= 0
-            && restartText.IndexOf("NG_GUARD", StringComparison.Ordinal) >= 0,
-            "the whole-group restart does not cover Service + Guard + Overlay");
-        Expect(restartText.IndexOf("taskkill", StringComparison.OrdinalIgnoreCase) >= 0,
-            "the whole-group restart does not kill the running Guard/Overlay processes");
+        Expect(restartText.IndexOf("NG_CLIENT", StringComparison.Ordinal) >= 0 &&
+            restartText.IndexOf("--service", StringComparison.Ordinal) >= 0,
+            "the restart block does not reconfigure and start WatermarkClient.exe --service");
+        Expect(restartText.IndexOf("taskkill /f /im \"!NG_CLIENT!\"", StringComparison.OrdinalIgnoreCase) >= 0,
+            "the restart block does not kill running session clients before the service restart");
+        Expect(restartText.IndexOf("start \"\"", StringComparison.OrdinalIgnoreCase) < 0,
+            "the restart block directly starts a session client instead of relying on supervision");
 
         // A service restart recreates the supervisor bundle over the CURRENT credential: the
         // stopped latch is cleared, so the next StartSupervisor builds a NEW bundle (the
@@ -5017,24 +5087,19 @@ internal static class WatchV1GuardTests
         try
         {
             // Enabled state: protocol-2 markers + the flag.
-            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.GuardComponent);
-            WatchV1ConsumerCapability.WriteMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
-            Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir), "the enabled state did not pass the gate");
+            WatchV1ConsumerCapability.WriteMarker(auditDir, "client");
+            Expect(WatchV1ServiceBundleGate.Evaluate(true, auditDir), "the enabled single-client state did not pass the gate");
 
             // The downgrade invalidation deletes BOTH marker files.
             WatchV1ConsumerCapability.InvalidateMarkers(auditDir);
-            Expect(!File.Exists(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName)),
-                "the downgrade left the guard capability marker behind");
-            Expect(!File.Exists(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName)),
-                "the downgrade left the overlay capability marker behind");
+            Expect(!File.Exists(Path.Combine(auditDir, "watch_v1_client.cap")),
+                "the downgrade left the client capability marker behind");
             // A stale re-enable (the flag set again, no markers) stays Legacy.
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
                 "a re-enable over invalidated markers passed the bundle gate");
             // Stale protocol-1 markers (an old build restored over the new markers) stay Legacy.
-            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.GuardMarkerFileName),
-                "policyWatchV1 1 guard\n", new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(auditDir, WatchV1ConsumerCapability.OverlayMarkerFileName),
-                "policyWatchV1 1 overlay\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(auditDir, "watch_v1_client.cap"),
+                "policyWatchV1 1 client\n", new UTF8Encoding(false));
             Expect(!WatchV1ServiceBundleGate.Evaluate(true, auditDir),
                 "protocol-1 markers passed the bundle gate after a downgrade");
 
@@ -5075,9 +5140,10 @@ internal static class WatchV1GuardTests
                 && downgradeText.IndexOf("WatchV1BundleEnabled", StringComparison.Ordinal) >= 0,
                 "the downgrade block does not clear the enablement flag");
             Expect(downgradeText.IndexOf("del ", StringComparison.OrdinalIgnoreCase) >= 0
-                && downgradeText.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) >= 0
-                && downgradeText.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) >= 0,
-                "the downgrade block does not delete both capability marker files");
+                && downgradeText.IndexOf("watch_v1_client.cap", StringComparison.Ordinal) >= 0
+                && downgradeText.IndexOf("watch_v1_guard.cap", StringComparison.Ordinal) < 0
+                && downgradeText.IndexOf("watch_v1_overlay.cap", StringComparison.Ordinal) < 0,
+                "the downgrade block does not delete exactly the single client capability marker");
             Expect(downgradeText.IndexOf("call :WATCH_RESTART_BUNDLE", StringComparison.Ordinal) >= 0,
                 "the downgrade block does not restart the whole bundle back onto the legacy channels");
             // The flag clear precedes the marker deletion (the gate never re-enables while the
@@ -5247,6 +5313,72 @@ internal static class WatchV1GuardTests
         return true;
     }
 
+    private static void Install_SingleExeTopologyAndLegacyMigration()
+    {
+        string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string body = ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK\r\n");
+        string rollback = ScriptSection(install, "\r\n:ROLLBACK\r\n", "\r\n:PickDrive\r\n");
+        Expect(install.IndexOf("set \"NG_CLIENT=WatermarkClient.exe\"", StringComparison.Ordinal) >= 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\!NG_CLIENT!\" goto :NGD_REJECT", StringComparison.Ordinal) >= 0,
+            "install.cmd does not probe the single WatermarkClient.exe payload");
+        Expect(install.IndexOf("if not exist \"%~dp0bin\\!NG_OVERLAY!\" goto :NGD_REJECT", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\!NG_GUARD!\" goto :NGD_REJECT", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("if not exist \"%~dp0bin\\!NG_SERVICE!\" goto :NGD_REJECT", StringComparison.Ordinal) < 0,
+            "install.cmd still requires the retired three-exe payload");
+        Expect(body.IndexOf("taskkill /f /im \"!NG_CLIENT!\"", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("taskkill /f /im WatermarkGuard.exe", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("taskkill /f /im WatermarkOverlay.exe", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("taskkill /f /im WatermarkService.exe", StringComparison.Ordinal) >= 0,
+            "the upgrade does not stop both the new client and every legacy process (including the old Guard mutex owner)");
+        string serviceBinPath = "binPath= \"\\\"!DEST!\\!NG_CLIENT!\\\" --service\"";
+        Expect(body.IndexOf(serviceBinPath, StringComparison.Ordinal) >= 0,
+            "the SCM binPath must launch WatermarkClient.exe with --service");
+        Expect(body.IndexOf("sc start \"!NG_SVCNAME!\"", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("start \"\" \"!DEST!", StringComparison.Ordinal) < 0,
+            "session children must come from service supervision, not direct install.cmd starts");
+        Expect(install.IndexOf("NetGuardWatermarkBoot", StringComparison.Ordinal) < 0,
+            "the obsolete NetGuardWatermarkBoot scheduled task is still installed");
+        Expect(install.IndexOf("reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\"", StringComparison.Ordinal) < 0 &&
+            install.IndexOf(":USER_BODY", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("BODYLBL=:USER_BODY", StringComparison.Ordinal) < 0,
+            "the retired HKLM Run or /user install topology is still present");
+        Expect(body.IndexOf("reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\"", StringComparison.Ordinal) < 0 &&
+            body.IndexOf("reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v NetGuardWatermarkService", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("sc delete NetGuardWatermarkService", StringComparison.Ordinal) >= 0,
+            "renamed upgrades do not remove the default legacy service/Run residues");
+        Expect(body.IndexOf("/v ClientExe", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("!DEST!\\!NG_CLIENT!", StringComparison.Ordinal) >= 0,
+            "the registry/ARP install identity is not the single client exe");
+
+        Expect(rollback.IndexOf("!NG_CLIENT!", StringComparison.Ordinal) >= 0 &&
+            rollback.IndexOf("!NG_OVERLAY!", StringComparison.Ordinal) >= 0 &&
+            rollback.IndexOf("!NG_GUARD!", StringComparison.Ordinal) >= 0 &&
+            rollback.IndexOf("!NG_SERVICE!", StringComparison.Ordinal) >= 0,
+            "rollback no longer covers both the single-exe and legacy three-exe generations");
+        Expect(rollback.IndexOf("--service", StringComparison.Ordinal) >= 0,
+            "rollback cannot restore a previous single-exe service binPath");
+        Expect(rollback.IndexOf("del /f /q \"!DEST!\\!NG_CLIENT!\"", StringComparison.Ordinal) >= 0 &&
+            rollback.IndexOf("del /f /q \"!DEST!\\!NG_CLIENT!.config\"", StringComparison.Ordinal) >= 0,
+            "a failed first-time in-place install leaves the new runtime behind");
+
+        string uninstall = ReadScript(RepoFile("templates\\uninstall.cmd"));
+        Expect(uninstall.IndexOf("set \"NG_CLIENT=WatermarkClient.exe\"", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("set \"TOOL=!DEST!\\!NG_CLIENT!\"", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("set \"TOOL=%~dp0!NG_CLIENT!\"", StringComparison.Ordinal) >= 0,
+            "uninstall password/tool modes do not resolve WatermarkClient.exe");
+        Expect(uninstall.IndexOf("taskkill /f /im \"!NG_CLIENT!\"", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("taskkill /f /im WatermarkGuard.exe", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("taskkill /f /im WatermarkOverlay.exe", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("taskkill /f /im WatermarkService.exe", StringComparison.Ordinal) >= 0,
+            "uninstall does not clean both single-exe and legacy process names");
+        Expect(uninstall.IndexOf("\"!TOOL!\" /verifyplain \"!KEY!\"", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf(":PWD_BAD", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("sc delete \"!NG_SVCNAME!\"", StringComparison.Ordinal) >= 0 &&
+            uninstall.IndexOf("reg delete \"HKLM\\SOFTWARE\\NetGuard\" /f", StringComparison.Ordinal) >= 0,
+            "the uninstall password gate or service/registry cleanup changed");
+        Console.WriteLine("PASS Install_SingleExeTopologyAndLegacyMigration");
+    }
+
     private static void Install_InPlaceDefaultUsesScriptFolderAndSkipsWizardValidator()
     {
         string path = RepoFile("templates\\install.cmd");
@@ -5257,15 +5389,13 @@ internal static class WatchV1GuardTests
         Expect(noDestAt >= 0 && validateAt > noDestAt && inPlaceAt > validateAt,
             "the in-place script-folder assignment is not AFTER the explicit-destination validator block");
         int namesLoadAt = install.IndexOf("if exist \"%~dp0bin\\_names.cmd\" (", StringComparison.Ordinal);
-        int overlayProbeAt = install.IndexOf("if not exist \"%~dp0bin\\!NG_OVERLAY!\" goto :NGD_REJECT", StringComparison.Ordinal);
-        Expect(namesLoadAt >= 0 && overlayProbeAt > namesLoadAt &&
-            install.IndexOf("if not exist \"%~dp0bin\\!NG_GUARD!\" goto :NGD_REJECT", overlayProbeAt, StringComparison.Ordinal) >= 0 &&
-            install.IndexOf("if not exist \"%~dp0bin\\!NG_SERVICE!\" goto :NGD_REJECT", overlayProbeAt, StringComparison.Ordinal) >= 0,
-            "the in-place path does not probe custom-renamed executables AFTER loading _names.cmd");
+        int clientProbeAt = install.IndexOf("if not exist \"%~dp0bin\\!NG_CLIENT!\" goto :NGD_REJECT", StringComparison.Ordinal);
+        Expect(namesLoadAt >= 0 && clientProbeAt > namesLoadAt,
+            "the in-place path does not probe WatermarkClient.exe AFTER loading legacy _names.cmd");
         Expect(install.IndexOf("%~dp0bin\\WatermarkOverlay.exe", StringComparison.Ordinal) < 0 &&
             install.IndexOf("%~dp0bin\\WatermarkGuard.exe", StringComparison.Ordinal) < 0 &&
             install.IndexOf("%~dp0bin\\WatermarkService.exe", StringComparison.Ordinal) < 0,
-            "the in-place probes still hardcode the standard exe names before _names.cmd");
+            "the in-place probes still hardcode a retired standard exe name before _names.cmd");
         Expect(install.IndexOf("if \"!DEST:~0,2!\"==\"\\\\\" (", StringComparison.Ordinal) >= 0 &&
             install.IndexOf("Copy the package to a local disk first", StringComparison.OrdinalIgnoreCase) >= 0,
             "UNC in-place is not explicitly rejected with a local-copy instruction");
@@ -5273,7 +5403,7 @@ internal static class WatchV1GuardTests
         Expect(pickDriveAt < 0 || inPlaceAt < pickDriveAt,
             "the no-argument flow reaches PickDrive before assigning the script folder");
         int createdAt = install.IndexOf("set \"DEST_CREATED=0\"", StringComparison.Ordinal);
-        int rollbackDeleteAt = install.IndexOf("if \"!DEST_CREATED!\"==\"1\" (", StringComparison.Ordinal);
+        int rollbackDeleteAt = install.IndexOf("if \"!DEST_CREATED!\"==\"1\"", StringComparison.Ordinal);
         Expect(createdAt >= 0 && rollbackDeleteAt > createdAt,
             "the pre-existing in-place folder is not protected by DEST_CREATED=0 rollback semantics");
         Expect(install.IndexOf("set \"SRCDIR=%~dp0bin\\\"", StringComparison.Ordinal) >= 0,
@@ -5295,26 +5425,18 @@ internal static class WatchV1GuardTests
     private static void Install_UserModePrefersLocalAppDataAndAdminPathsRemainSecure()
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
-        string userBody = StripComments(ScriptSection(install, "\r\n:USER_BODY\r\n", "rem ================= Task 14"));
         string body = StripComments(ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK"));
 
-        // User mode: no data-drive probing, the default is %LOCALAPPDATA%\NetGuardWatermark.
+        // The HKCU user-mode topology is retired: only the supervised admin body remains.
+        Expect(install.IndexOf(":USER_BODY", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("reg add \"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\"", StringComparison.Ordinal) < 0,
+            "install.cmd still carries the retired user-mode install or HKCU Run registration");
         Expect(install.IndexOf("PickDrive user", StringComparison.Ordinal) < 0,
-            "install.cmd still probes data drives for the USER-mode install (PickDrive user)");
+            "install.cmd still probes data drives for the retired USER-mode install (PickDrive user)");
         Expect(install.IndexOf("PD_SUFFIX=NetGuardWatermarkUser", StringComparison.Ordinal) < 0,
             "install.cmd still carries the user-mode data-drive directory name NetGuardWatermarkUser");
-        Expect(userBody.IndexOf("LOCALAPPDATA%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
-            "the user-mode body no longer defaults to %LOCALAPPDATA%\\NetGuardWatermark");
         Expect(install.IndexOf("call :PickDrive admin", StringComparison.Ordinal) >= 0,
             "the admin install no longer resolves its program directory via PickDrive admin");
-        // User mode never pre-creates evidence directories (the retired data\screens /
-        // data\Vault or the per-user staging root NetGuard\Evidence).
-        Expect(userBody.IndexOf("data\\screens", StringComparison.Ordinal) < 0,
-            "the user-mode install still pre-creates the retired data\\screens staging directory");
-        Expect(userBody.IndexOf("data\\Vault", StringComparison.Ordinal) < 0,
-            "the user-mode install still pre-creates the retired data\\Vault vault directory");
-        Expect(NoLineCreates(userBody, "NetGuard\\Evidence"),
-            "the user-mode install pre-writes the per-user evidence staging root");
 
         // Admin mode: creates and hardens the machine vault before the service starts.
         string vaultGrant = "icacls \"!MACHVAULT!\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F";
@@ -5349,23 +5471,18 @@ internal static class WatchV1GuardTests
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
         string body = StripComments(ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK"));
-        string userBody = StripComments(ScriptSection(install, "\r\n:USER_BODY\r\n", "rem ================= Task 14"));
 
-        // No data-drive default for the user-mode install: %LOCALAPPDATA% first,
-        // %USERPROFILE% only as the fallback for a missing LOCALAPPDATA.
-        Expect(userBody.IndexOf("if not defined DEST set \"DEST=%LOCALAPPDATA%\\NetGuardWatermark\"",
-            StringComparison.Ordinal) >= 0,
-            "the user-mode body does not default DEST to %LOCALAPPDATA%\\NetGuardWatermark first");
-        Expect(userBody.IndexOf("%USERPROFILE%\\NetGuardWatermark", StringComparison.Ordinal) >= 0,
-            "the user-mode body lost the %USERPROFILE% fallback for a missing LOCALAPPDATA");
+        // Both the legacy three-exe service and the previous single-exe generation are
+        // valid migration/rollback sources.
 
         // The old install root is captured for migration BEFORE the rollback exe check
         // clears PREV_INSTALL.
         int captureAt = body.IndexOf("set \"MIG_SRC=!PREV_INSTALL!\"", StringComparison.Ordinal);
         int exeClearAt = body.IndexOf(
-            "if not exist \"!PREV_INSTALL!\\!NG_SERVICE!\" set \"PREV_INSTALL=\"", StringComparison.Ordinal);
-        Expect(captureAt >= 0 && exeClearAt > captureAt,
-            "the migration source is not captured before the rollback exe check clears PREV_INSTALL");
+            "if not exist \"!PREV_INSTALL!\\!NG_CLIENT!\"", StringComparison.Ordinal);
+        Expect(captureAt >= 0 && exeClearAt > captureAt &&
+            body.IndexOf("if not exist \"!PREV_INSTALL!\\!NG_SERVICE!\"", StringComparison.Ordinal) >= 0,
+            "the migration source is not captured before the dual-generation rollback exe checks clear PREV_INSTALL");
 
         // MigrationSourcePath is written BEFORE the InstallPath reg add overwrites the old
         // root, in both views, and only when the old root differs from DEST.
@@ -5404,16 +5521,9 @@ internal static class WatchV1GuardTests
                 + " touches MigrationSourcePath outside the reg add write: " + line);
         }
 
-        // The user mode records its old root into HKCU the same way.
-        Expect(userBody.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v MigrationSourcePath", StringComparison.Ordinal) >= 0,
-            "the user-mode install does not record its old root as HKCU MigrationSourcePath");
-        // Final review Minor (targeted re-check): the USER-mode comparison normalizes both
-        // sides too (UMIG_DEST), so a same-root /user /dest with a trailing backslash does
-        // not write a redundant HKCU MigrationSourcePath.
-        Expect(userBody.IndexOf("set \"UMIG_DEST=!DEST!\"", StringComparison.Ordinal) >= 0
-            && userBody.IndexOf("if \"!UMIG_DEST:~-1!\"==\"\\\" set \"UMIG_DEST=!UMIG_DEST:~0,-1!\"", StringComparison.Ordinal) >= 0
-            && userBody.IndexOf("if /i not \"!UMIG_SRC!\"==\"!UMIG_DEST!\"", StringComparison.Ordinal) >= 0,
-            "the user-mode HKCU MigrationSourcePath comparison does not normalize both sides via UMIG_DEST");
+        Expect(body.IndexOf("for %%F in (\"!NG_CLIENT!\" \"!NG_CLIENT!.config\"", StringComparison.Ordinal) >= 0 &&
+            body.IndexOf("\"!NG_OVERLAY!\" \"!NG_GUARD!\" \"!NG_SERVICE!\"", StringComparison.Ordinal) >= 0,
+            "the folder-level rollback backup does not include both single-exe and legacy three-exe file sets");
         Console.WriteLine("PASS Install_PreviousRootSavedForMigrationAndNoDefaultD");
     }
 
@@ -5823,11 +5933,10 @@ internal static class WatchV1GuardTests
         int abortExitFileAt = install.IndexOf("exit /b 12", abortAt, StringComparison.Ordinal);
         int pickAt = install.IndexOf("call :PickDrive admin", StringComparison.Ordinal);
         int defAt = install.IndexOf("set \"DEST=%ALLUSERSPROFILE%\\NetGuardWatermark\"", StringComparison.Ordinal);
-        int userBodyAt = install.IndexOf(":USER_BODY", StringComparison.Ordinal);
-        Expect(pickAt >= 0 && defAt >= 0 && userBodyAt >= 0 && abortExitFileAt >= 0,
-            "install.cmd lost a default-flow landmark (PickDrive / ALLUSERSPROFILE default / user body / abort exit)");
-        Expect(pickAt > abortExitFileAt && defAt > abortExitFileAt && userBodyAt > abortExitFileAt,
-            "the exit-12 abort is not positioned before the default-directory flow (PickDrive / %ALLUSERSPROFILE% default / user body) - a 12 must never fall back to a default directory");
+        Expect(pickAt >= 0 && defAt >= 0 && abortExitFileAt >= 0,
+            "install.cmd lost a default-flow landmark (PickDrive / ALLUSERSPROFILE default / abort exit)");
+        Expect(pickAt > abortExitFileAt && defAt > abortExitFileAt,
+            "the exit-12 abort is not positioned before the default-directory flow (PickDrive / %ALLUSERSPROFILE% default) - a 12 must never fall back to a default directory");
         Console.WriteLine("PASS Install_SharedValidatorExitCodesRouteFailClosed");
     }
 
@@ -5932,8 +6041,10 @@ internal static class WatchV1GuardTests
             "the machine vault path moved (only the destination channel was allowed to change)");
         Expect(install.IndexOf("if not defined DEST call :PickDrive admin", StringComparison.Ordinal) >= 0,
             "the admin PickDrive default flow changed");
-        Expect(install.IndexOf("if not defined DEST set \"DEST=%LOCALAPPDATA%\\NetGuardWatermark\"", StringComparison.Ordinal) >= 0,
-            "the user-mode default directory changed");
+        Expect(install.IndexOf("if not defined DEST set \"DEST=%ALLUSERSPROFILE%\\NetGuardWatermark\"", StringComparison.Ordinal) >= 0,
+            "the admin default directory changed");
+        Expect(install.IndexOf(":USER_BODY", StringComparison.Ordinal) < 0,
+            "the retired user-mode default directory is still present");
         string body = ScriptSection(install, "\r\n:BODY\r\n", "\r\n:ROLLBACK");
         Expect(body.IndexOf("%LOCALAPPDATA%\\NetGuard\\Evidence\\Staging", StringComparison.Ordinal) >= 0,
             "the admin body lost its Staging documentation comment");
@@ -6092,32 +6203,19 @@ internal static class WatchV1GuardTests
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
 
-        // User mode: ALREADY_ADMIN first (historical exit 0), THEN the pending-12
-        // abort, then the body becomes reachable.
-        string userGate = ScriptSection(install, "\r\n:USER_MODE\r\n", "\r\n:USER_BODY_CONT\r\n");
-        int imodeAt = userGate.IndexOf("if /i \"!IMODE!\"==\"admin\" goto :ALREADY_ADMIN", StringComparison.Ordinal);
-        int installedAt = userGate.IndexOf("if not errorlevel 1 goto :ALREADY_ADMIN", StringComparison.Ordinal);
-        int userPendAt = userGate.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12", StringComparison.Ordinal);
-        Expect(imodeAt >= 0 && installedAt > imodeAt,
-            "the user-mode HKLM InstallMode/Installed ALREADY_ADMIN checks disappeared");
-        Expect(userPendAt > installedAt,
-            "the user-mode pending-12 abort is not placed AFTER the ALREADY_ADMIN checks - an existing admin install must keep its historical exit 0");
-        Expect(userGate.IndexOf("exit /b 0", StringComparison.Ordinal) >= 0,
-            "the ALREADY_ADMIN branch lost its historical exit 0");
-        int userBodyAt = install.IndexOf(":USER_BODY", StringComparison.Ordinal);
-        int userPendFileAt = install.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12",
-            install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal), StringComparison.Ordinal);
-        Expect(userBodyAt > 0 && userPendFileAt >= 0 && userPendFileAt < userBodyAt,
-            "the user-mode install body is reachable without crossing the pending-12 abort gate");
-
-        // The unelevated silent non-user branch keeps its historical exit 10: the
-        // admin-detection failure path exits 10 BEFORE the user-mode flow, so a
-        // deferred 12 never masks "needs admin".
+        // Admin-only topology: a deferred 12 still reaches ADMIN_OK, while an
+        // unelevated silent run exits 10 and no user-mode body is reachable.
+        string adminGate = ScriptSection(install, "\r\n:ADMIN_OK\r\n",
+            "\r\nif \"!PROVISION_WATCH!\"==\"1\" goto :WATCH_PROVISION\r\n");
+        Expect(adminGate.IndexOf("if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12", StringComparison.Ordinal) >= 0,
+            "the ADMIN_OK admin/SYSTEM context does not abort with exit 12 while validation is pending");
         int silentAt = install.IndexOf("silent install needs admin/SYSTEM", StringComparison.Ordinal);
         int exit10At = install.IndexOf("exit /b 10", silentAt, StringComparison.Ordinal);
-        int userModeAt = install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal);
-        Expect(silentAt >= 0 && exit10At > silentAt && exit10At < userModeAt,
-            "the silent non-user exit 10 is not kept before the user-mode flow - a deferred 12 must not mask it");
+        Expect(silentAt >= 0 && exit10At > silentAt,
+            "the unelevated silent admin-only install no longer exits 10");
+        Expect(install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal) < 0 &&
+            install.IndexOf("\r\n:USER_BODY\r\n", StringComparison.Ordinal) < 0,
+            "a deferred validation result can still reach a retired user-mode flow");
 
         // The interactive unelevated self-elevation is unchanged: the
         // environment-only destination is still appended as a WHOLE-ARGUMENT
@@ -6146,91 +6244,24 @@ internal static class WatchV1GuardTests
     private static void Install_UserFlagIsExactWholeArgumentMatch()
     {
         string install = ReadScript(RepoFile("templates\\install.cmd"));
+        string stripped = StripComments(install);
+        Expect(stripped.IndexOf("USERMODE", StringComparison.Ordinal) < 0 &&
+            stripped.IndexOf(":USER_BODY", StringComparison.Ordinal) < 0 &&
+            stripped.IndexOf(":USER_MODE", StringComparison.Ordinal) < 0 &&
+            stripped.IndexOf("BODYLBL=:USER_BODY", StringComparison.Ordinal) < 0,
+            "the retired /user dispatch or USER_BODY is still present in install.cmd");
+        Expect(stripped.IndexOf(":EXISTING_USER_INSTALL", StringComparison.Ordinal) >= 0 &&
+            stripped.IndexOf("HKCU\\SOFTWARE\\NetGuard\" /v InstallMode", StringComparison.Ordinal) >= 0,
+            "an existing HKCU user install is not stopped with an uninstall-first instruction");
+        Expect(stripped.IndexOf("if /i \"!NGD_PA!\"==\"/user\"", StringComparison.Ordinal) < 0,
+            "the argument walk still recognizes the retired /user install mode");
 
-        // The raw %* substring scan for /user is gone in EVERY form: no code
-        // line feeds a /user needle to findstr (comment lines may mention it).
-        string[] allLines = install.Split('\n');
-        for (int i = 0; i < allLines.Length; i++)
-        {
-            string t = allLines[i].Trim('\r').Trim();
-            if (t.Length == 0) continue;
-            if (t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) continue;
-            if (t.StartsWith("::")) continue;
-            if (t.IndexOf("findstr", StringComparison.OrdinalIgnoreCase) < 0) continue;
-            Expect(t.IndexOf("/user", StringComparison.Ordinal) < 0,
-                "install.cmd line " + (i + 1).ToString(CultureInfo.InvariantCulture)
-                + " still scans a /user needle through findstr - a destination like /dest:D:/Users/NetGuard carries the substring and is misrouted into user mode");
-        }
-        // The flag starts clear before the walk runs.
-        int initAt = install.IndexOf("set \"USERMODE=0\"", StringComparison.Ordinal);
-        int walkLabelAt = install.IndexOf("\r\n:NGD_ARGWALK\r\n", StringComparison.Ordinal);
-        Expect(initAt >= 0 && walkLabelAt > initAt,
-            "the USERMODE flag is not initialized to 0 before the argument walk");
-
-        // The ONLY argument-driven detection is the exact whole-argument match:
-        // the staged %~1 copy (outer quotes stripped) compared with NO substring
-        // operator, placed between the staging and the shift so ANY argument
-        // position is matched.
+        // Other exact-match mode flags and /dest parsing remain in the walk.
         string walk = ScriptSection(install, "\r\n:NGD_ARGWALK\r\n", "\r\n:NGD_WALKDONE\r\n");
-        string rule = "if /i \"!NGD_PA!\"==\"/user\" set \"USERMODE=1\"";
-        int ruleAt = walk.IndexOf(rule, StringComparison.Ordinal);
-        Expect(ruleAt >= 0,
-            "the /user flag is not set by an exact whole-argument match inside the shift /1 argument walk");
-        int stageAt = walk.IndexOf("set \"NGD_PA=%~1\"", StringComparison.Ordinal);
-        int shiftAt = walk.IndexOf("\r\nshift /1\r\n", StringComparison.Ordinal);
-        Expect(stageAt >= 0 && shiftAt > stageAt && ruleAt > stageAt && ruleAt < shiftAt,
-            "the exact /user match is not positioned between the %~1 staging and the shift /1 - an argument at any position must be matched");
-        // The comparison is against the WHOLE staged argument, not a :~ slice.
-        int refAt = walk.IndexOf("if /i \"!NGD_PA!\"==\"", StringComparison.Ordinal);
-        Expect(refAt == ruleAt,
-            "the /user match does not compare the whole staged argument !NGD_PA! - a substring slice would re-create the substring bug");
-
-        // The pinned rule evaluated over the argument shapes the review called
-        // out: the destination carrying "/user" as a SUBSTRING and every other
-        // mode flag never match; the standalone flag matches in any case,
-        // quoted or not (%~1 strips only the outer quotes, exactly like the
-        // walk stages the argument).
-        string[] nonUserShapes = new string[]
-        {
-            "/dest:D:/Users/NetGuard",
-            "/silent",
-            "/elevated",
-            "/provision-watch",
-            "/downgrade-watch"
-        };
-        for (int i = 0; i < nonUserShapes.Length; i++)
-            Expect(!StagedArgEqualsUserFlag(nonUserShapes[i]),
-                "the exact whole-argument /user match fires for " + nonUserShapes[i] + " - the substring misroute is back");
-        Expect(StagedArgEqualsUserFlag("/user") && StagedArgEqualsUserFlag("/USER")
-            && StagedArgEqualsUserFlag("\"/user\""),
-            "a standalone /user argument (any case, quoted or unquoted) no longer sets user mode");
-
-        // The ONLY places USERMODE becomes 1: the exact match inside the walk
-        // and the :USER_MODE fallback block (reached by goto when the flag is
-        // already set or the elevation failed) - no argument text can reach
-        // user mode any other way.
-        int userModeAt = install.IndexOf("\r\n:USER_MODE\r\n", StringComparison.Ordinal);
-        int alreadyAdminAt = install.IndexOf("\r\n:ALREADY_ADMIN\r\n", StringComparison.Ordinal);
-        Expect(userModeAt >= 0 && alreadyAdminAt > userModeAt,
-            "the :USER_MODE fallback block is missing");
-        string rulePrefix = "if /i \"!NGD_PA!\"==\"/user\" ";
-        int find = 0;
-        int setters = 0;
-        while (true)
-        {
-            find = install.IndexOf("set \"USERMODE=1\"", find, StringComparison.Ordinal);
-            if (find < 0) break;
-            setters++;
-            bool ruleSetter = find >= rulePrefix.Length
-                && install.Substring(find - rulePrefix.Length, rulePrefix.Length) == rulePrefix;
-            bool fallbackSetter = find > userModeAt && find < alreadyAdminAt;
-            Expect(ruleSetter || fallbackSetter,
-                "USERMODE=1 is set outside the exact walk match and the :USER_MODE fallback block - an argument substring could reach user mode again");
-            find++;
-        }
-        Expect(setters == 2,
-            "install.cmd must carry exactly two USERMODE=1 setters (the exact walk match and the :USER_MODE fallback), found "
-            + setters.ToString(CultureInfo.InvariantCulture));
+        Expect(walk.IndexOf("set \"NGD_PA=%~1\"", StringComparison.Ordinal) >= 0 &&
+            walk.IndexOf("shift /1", StringComparison.Ordinal) >= 0 &&
+            walk.IndexOf("if /i \"!NGD_PA!\"==\"/silent\" set \"SILENT=1\"", StringComparison.Ordinal) >= 0,
+            "removing /user damaged the remaining exact whole-argument walk");
         Console.WriteLine("PASS Install_UserFlagIsExactWholeArgumentMatch");
     }
 
@@ -6251,7 +6282,7 @@ internal static class WatchV1GuardTests
         string install = ReadScript(RepoFile("templates\\install.cmd"));
         string[] modeFlags = new string[] { "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
         string[] flagVars = new string[] { "SILENT", "ELEVATED", "PROVISION_WATCH", "DOWNGRADE_WATCH" };
-        string[] allFlags = new string[] { "/user", "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
+        string[] allFlags = new string[] { "/silent", "/elevated", "/provision-watch", "/downgrade-watch" };
 
         // The raw %* substring scans are gone in EVERY form: no code line feeds
         // any flag needle to findstr and no code line echoes the raw %* into a
@@ -6429,21 +6460,17 @@ internal static class WatchV1GuardTests
         Expect(doneCode.IndexOf("set \"NGD_FROMENV=\"", StringComparison.Ordinal) < 0,
             "the :NGD_DESTDONE cleanup clears NGD_FROMENV - the environment-only destination loses its elevation handoff");
 
-        // The flag is set BEFORE the block and both gates read it AFTER the
-        // block - the deferral must survive the cleanup on its way to the gates.
+        // The flag is set BEFORE the block and the sole ADMIN_OK gate reads it AFTER
+        // the block - the deferral must survive cleanup on the admin-only path.
         int doneAt = install.IndexOf("\r\n:NGD_DESTDONE\r\n", StringComparison.Ordinal);
         int pendSetAt = install.IndexOf("set \"NGD_PENDING12=1\"", StringComparison.Ordinal);
         Expect(pendSetAt >= 0 && pendSetAt < doneAt,
             "the deferred rc 12 flag is not set before :NGD_DESTDONE");
         string gate = "if \"!NGD_PENDING12!\"==\"1\" goto :NGD_ABORT12";
         int gate1 = install.IndexOf(gate, StringComparison.Ordinal);
-        int gate2 = install.IndexOf(gate, gate1 + 1, StringComparison.Ordinal);
-        int gate3 = gate2 >= 0 ? install.IndexOf(gate, gate2 + 1, StringComparison.Ordinal) : -1;
-        Expect(gate1 >= 0 && gate2 >= 0 && gate3 < 0,
-            "install.cmd must carry exactly two pending-12 abort gates (the user-mode gate and ADMIN_OK), found "
-            + (gate1 < 0 ? 0 : (gate2 < 0 ? 1 : 2)).ToString(CultureInfo.InvariantCulture) + "+");
-        Expect(gate1 > doneAt && gate2 > doneAt,
-            "a pending-12 abort gate reads the flag before :NGD_DESTDONE - the deferral must survive the cleanup block to reach both gates");
+        int gate2 = gate1 >= 0 ? install.IndexOf(gate, gate1 + 1, StringComparison.Ordinal) : -1;
+        Expect(gate1 > doneAt && gate2 < 0,
+            "install.cmd must carry exactly one pending-12 abort gate at ADMIN_OK after :NGD_DESTDONE");
         Console.WriteLine("PASS Install_Rc12DeferralFlagSurvivesDestDoneCleanup");
     }
 

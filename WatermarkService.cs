@@ -1645,12 +1645,10 @@ namespace NetGuard.Service
                 if (!_backupAclOk) SecureBackupDir(bak);
 
                 string[] files = new string[] {
-                    OverlayExeName(), GuardExeName(), ServiceExeName(),
-                    OverlayExeName() + ".config", GuardExeName() + ".config", ServiceExeName() + ".config"
+                    ClientExeName(), ClientExeName() + ".config"
                 };
-                // v2.28: 服务自身也纳入备份/恢复 —— 旧版注释担心"改名部署时
-                // 覆盖成旧名", 但安装器支持自定义 exe 名且 BakedConfig 已固化,
-                // 备份清单按当前名保存; 服务停止/被杀后文件被删时可由 repair 任务还原。
+                // The merged executable hosts both roles, so one live/backup pair protects
+                // the service and every supervised session without reviving dropped exes.
                 // FIX SVC-03: 升级安全 —— 备份带版本清单 manifest.txt, 版本/内容变化时以 live 为准
                 // 重新播种, 只有 live 缺失或 0 字节才从备份恢复, 绝不覆盖新版本。
                 string version = InstalledVersionText();
@@ -1934,7 +1932,8 @@ namespace NetGuard.Service
         /// 一键解密取件回传 (HTTP 20s) 全部放这里。旧实现把这些同步 I/O 放在
         /// 巡检线程里, 服务端不可达时会把"2 秒复活"拖到几十秒。
         /// <summary>
-        /// v3.0: 把 Overlay/Guard 加入 Windows 错误报告(WER)"排除应用程序"清单(幂等, 一次)。
+        /// v3.0: Register the merged client (and legacy names during upgrades) in the
+        /// Windows Error Reporting (WER) exclusion list (idempotent, once).
         /// 现场 0xc06d007e 弹窗 = CLR 在 Main 之前延迟加载 DLL 偶发失败(首次开机/.NET
         /// 刚装完的窗口期)——进程必死无疑, 但守护 2 秒内拉起的第二次即恢复正常;
         /// 唯一问题是那个吓人的系统错误弹窗。WER 排除清单只压弹窗, 不影响自愈。
@@ -1951,8 +1950,9 @@ namespace NetGuard.Service
                 {
                     if (k != null)
                     {
-                        string[] names = new string[] { BakedConfig.OverlayExe, BakedConfig.GuardExe,
-                                                        "WatermarkOverlay.exe", "WatermarkGuard.exe" };
+                        string[] names = new string[] { "WatermarkClient.exe",
+                                                        BakedConfig.OverlayExe, BakedConfig.GuardExe,
+                                                        "WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe" };
                         for (int i = 0; i < names.Length; i++)
                         {
                             string n = names[i];
@@ -1962,7 +1962,7 @@ namespace NetGuard.Service
                     }
                 }
                 _werExclusionDone = true; // v3.0.2: 成功后才置位, 失败下一轮重试
-                ServiceLog.Write("[Maint] WER exclusion registered for overlay/guard (0xc06d007e first-boot popup suppression)");
+                ServiceLog.Write("[Maint] WER exclusion registered for client + legacy process names (0xc06d007e first-boot popup suppression)");
             }
             catch (Exception ex)
             {
@@ -2108,11 +2108,16 @@ namespace NetGuard.Service
             ProcSnapshotIndex index = new ProcSnapshotIndex();
             if (procs == null) return index;
             string clientName = ClientProcName();
+            int serviceProcessId = Process.GetCurrentProcess().Id;
             for (int i = 0; i < procs.Length; i++)
             {
                 Process p = procs[i];
                 try
                 {
+                    // WatermarkClient.exe also hosts the --service role. On XP session 0
+                    // that role has the same name/path/session as the interactive child;
+                    // never let this service process satisfy its own session-child probe.
+                    if (p.Id == serviceProcessId) continue;
                     string pn = p.ProcessName;
                     if (string.IsNullOrEmpty(pn) ||
                         !string.Equals(pn, clientName, StringComparison.OrdinalIgnoreCase)) continue;
@@ -2813,12 +2818,11 @@ namespace NetGuard.Service
     {
         public const string EnableValueName = "WatchV1BundleEnabled";
 
-        /// <summary>True only when BOTH consumer markers prove a complete bundle.</summary>
+        /// <summary>True only when the single client marker proves a capable session consumer.</summary>
         public static bool Evaluate(bool enableFlagSet, string auditDir)
         {
             if (!enableFlagSet) return false;
-            return WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.GuardComponent)
-                && WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.OverlayComponent);
+            return WatchV1ConsumerCapability.TryReadMarker(auditDir, WatchV1ConsumerCapability.ClientComponent);
         }
 
         /// <summary>Reads the controlled enablement flag (read-only HKLM open; default off).</summary>

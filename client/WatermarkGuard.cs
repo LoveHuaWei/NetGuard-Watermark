@@ -183,7 +183,7 @@ namespace NetGuard.Guard
             try
             {
                 string dir = Path.Combine(_appDir, "audit");
-                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.GuardComponent);
+                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.ClientComponent);
             }
             catch { }
         }

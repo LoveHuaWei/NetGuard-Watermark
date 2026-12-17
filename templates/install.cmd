@@ -28,7 +28,6 @@ rem accepts mixed separators, so the shape is reachable). The flag is set only
 rem by an EXACT whole-argument case-insensitive match inside the shift /1
 rem argument walk below (a quoted "/user" argument is staged unquoted by
 rem %~1 there, consistent with the walk semantics).
-set "USERMODE=0"
 rem Task 14: standalone Watch v1 provisioning / downgrade modes (admin only).
 set "PROVISION_WATCH=0"
 set "DOWNGRADE_WATCH=0"
@@ -98,7 +97,6 @@ rem v3.3.1 (follow-up review fix): /user is an EXACT whole-argument match
 rem here, never a raw %* substring - /dest:D:/Users/NetGuard must not set
 rem user mode. %~1 above already stripped any outer quotes, so a quoted
 rem "/user" argument matches too, consistent with the walk semantics.
-if /i "!NGD_PA!"=="/user" set "USERMODE=1"
 rem v3.3.2: the four mode flags are EXACT whole-argument matches here too -
 rem never raw %* substring scans: /dest:D:/silent-install and
 rem /dest:D:/elevated-backup carry the flag text as a substring and must not
@@ -193,6 +191,7 @@ set "NGD_RC="
 set "NGD_HAVDEST="
 
 :: -- 名称来源: 构建生成的 _names.cmd (与 exe 编译名同源); 缺失则回退默认 --
+set "NG_CLIENT=WatermarkClient.exe"
 set "NG_OVERLAY=WatermarkOverlay.exe"
 set "NG_GUARD=WatermarkGuard.exe"
 set "NG_SERVICE=WatermarkService.exe"
@@ -208,9 +207,7 @@ if exist "%~dp0bin\_names.cmd" (
     if not errorlevel 1 call "%~dp0bin\_names.cmd"
 )
 rem In-place probes use the names loaded from bin\_names.cmd (custom-renamed builds included).
-if not exist "%~dp0bin\!NG_OVERLAY!" goto :NGD_REJECT
-if not exist "%~dp0bin\!NG_GUARD!" goto :NGD_REJECT
-if not exist "%~dp0bin\!NG_SERVICE!" goto :NGD_REJECT
+if not exist "%~dp0bin\!NG_CLIENT!" goto :NGD_REJECT
 
 :: -- 网络共享推送: cd /d 对 UNC 会失败, pushd 会自动映射盘符 --
 pushd "%~dp0"
@@ -251,21 +248,17 @@ whoami /groups 2>nul | findstr /c:"S-1-16-12288" >nul 2>&1
 if not errorlevel 1 goto :ADMIN_OK
 :: ---- 非管理员: 不再只是报错, 而是先尝试提权一次, 失败则降级为用户模式安装 ----
 if "!SILENT!"=="1" (
-    if "!USERMODE!"=="1" goto :USER_MODE
-    echo [X] silent install needs admin/SYSTEM. For user-mode silent install add /user. >> "%LOG%" 2>&1
+    echo [X] silent install needs admin/SYSTEM. >> "%LOG%" 2>&1
     popd
     exit /b 10
 )
-if "!USERMODE!"=="1" goto :USER_MODE
 :: 防死循环: 已被本脚本提权过一次仍不满足判定 -> 绝不再提权 (UAC 关闭时 RunAs
 ::   会以同样权限静默重启自己, 无此标记即无限套娃弹窗), 直接走用户模式。
-if "!ELEVATED!"=="1" goto :USER_MODE
+if "!ELEVATED!"=="1" goto :ADMIN_REQUIRED
 echo.
-echo   未检测到管理员权限。先尝试获取管理员权限 (弹出 UAC 请点"是");
-echo   若取消或没有管理员账号, 会自动改为按【用户模式】安装:
-echo     水印/截图管控照常生效, 但进程以你的身份运行, 可以被结束。
+echo   Administrator elevation is required for the supervised single-client install.
 echo.
-if not exist "%SystemRoot%\system32\windowspowershell\v1.0\powershell.exe" goto :USER_MODE
+if not exist "%SystemRoot%\system32\windowspowershell\v1.0\powershell.exe" goto :ADMIN_REQUIRED
 >> "%LOG%" echo phase=elevate src="%~f0"
 rem v3.2.2 (fix round 2): an environment-only destination (NGD_FROMENV=1) is
 rem NOT part of %%* - it is appended to the elevation argument list as a
@@ -288,33 +281,14 @@ powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory
 set "NGD_ELEVARGS="
 set "NGD_FROMENV="
 if not errorlevel 1 ( popd & exit /b 0 )
-echo   提权未成功, 转为用户模式安装 (如需防杀模式请右键"以管理员身份运行")。
+goto :ADMIN_REQUIRED
 
-:USER_MODE
-set "USERMODE=1"
-set "MODE=user"
-:: v2.26: 本机已是管理员模式时, 不再按用户模式装第二份 (会与系统服务抢同一个 Local 互斥体)
-set "IMODE="
-for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallMode 2^>nul ^| findstr /i "InstallMode"') do set "IMODE=%%B"
-set "IINST="
-for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v Installed 2^>nul ^| findstr /i "Installed"') do set "IINST=%%B"
-if /i "!IMODE!"=="admin" goto :ALREADY_ADMIN
-echo !IINST! | findstr /i "0x1" >nul 2>&1
-if not errorlevel 1 goto :ALREADY_ADMIN
-rem v3.3.1 (final review fix): the HKLM InstallMode/Installed checks above keep
-rem their historical ALREADY_ADMIN exit 0; with no existing admin install a
-rem deferred rc 12 destination aborts 12 BEFORE the user-mode install body
-rem - never a default directory.
-if "!NGD_PENDING12!"=="1" goto :NGD_ABORT12
-goto :USER_BODY_CONT
-:ALREADY_ADMIN
-echo.
-echo [X] 本机已安装【管理员模式】(SYSTEM 服务), 不能再按用户模式覆盖。
-echo     如确需重装, 请让管理员运行 install.cmd; 卸载请用 uninstall.cmd。
+:ADMIN_REQUIRED
+echo [X] Administrator elevation is required. No user-mode install was performed.
+>> "%LOG%" echo [RESULT] FAILED rc=10 reason=admin-required
 popd
 if "!SILENT!"=="0" pause
-exit /b 0
-:USER_BODY_CONT
+exit /b 10
 
 :ADMIN_OK
 rem v3.3.1 (final review fix): an admin/SYSTEM context cannot defer the rc 12
@@ -322,13 +296,15 @@ rem decision any further - the shared validator still failed with full
 rem privileges, so the install aborts with exit 12 and never falls back
 rem to a default directory.
 if "!NGD_PENDING12!"=="1" goto :NGD_ABORT12
+set "EXISTING_USER_MODE="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\SOFTWARE\NetGuard" /v InstallMode 2^>nul ^| findstr /i "InstallMode"') do set "EXISTING_USER_MODE=%%B"
+if /i "!EXISTING_USER_MODE!"=="user" goto :EXISTING_USER_INSTALL
 rem Task 14: standalone provisioning/downgrade modes - admin was verified above.
 if "!PROVISION_WATCH!"=="1" goto :WATCH_PROVISION
 if "!DOWNGRADE_WATCH!"=="1" goto :WATCH_DOWNGRADE
 
 :: -- 执行主体: 静默=只写日志; 交互=写日志并同步打印到屏幕 --
 set "BODYLBL=:BODY"
-if "!USERMODE!"=="1" set "BODYLBL=:USER_BODY"
 >> "%LOG%" echo ----- body start -----
 >> "%LOG%" echo mode=!MODE! time=%DATE% %TIME% user=%USERNAME%
 
@@ -344,11 +320,7 @@ if "!SILENT!"=="1" (
 if "!RC!"=="0" (
     if "!SILENT!"=="0" (
         echo.
-        if "!USERMODE!"=="1" (
-            echo [OK] 已按【用户模式】安装完成 —— 水印已上屏, 但进程可被你自己结束。
-        ) else (
-            echo [OK] 水印客户端已安装; 重启电脑后自动恢复。日志: !LOG!
-        )
+        echo [OK] NetGuard client installed; the SYSTEM service supervises session clients.
     ) else (
         rem v3.3.2: the body already wrote [RESULT] SUCCESS rc=0 through the call
         rem redirection handle; re-opening the log here fails with "file in use"
@@ -369,6 +341,13 @@ exit /b !RC!
 
 
 :: ================ 主体 (call 调用, 便于统一日志与退出码) ================
+:EXISTING_USER_INSTALL
+echo [X] An existing per-user NetGuard install was found. Uninstall it first, then run this admin install.
+>> "%LOG%" echo [RESULT] FAILED rc=12 reason=existing-user-install
+popd
+if "!SILENT!"=="0" pause
+exit /b 12
+
 :BODY
 
 :: -- 1. 安装目录 + 权限 --
@@ -467,6 +446,7 @@ echo [2/7] 停止旧版服务/进程并部署程序文件 ...
 sc stop "!NG_SVCNAME!" >nul 2>&1
 sc stop NetGuardWatermarkService >nul 2>&1
 ping -n 3 127.0.0.1 >nul
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_SERVICE!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
@@ -477,8 +457,6 @@ taskkill /f /im Water.exe >nul 2>&1
 taskkill /f /im Watermark.exe >nul 2>&1
 taskkill /f /im Guard.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
-set "SRCDIR=%~dp0bin\"
-set "COPY_FAIL=0"
 :: v3.0: 记住升级前的安装路径/版本 —— 新安装目录可能在 D:, 回滚必须回到旧 C: 安装。
 set "PREV_INSTALL="
 set "PREV_VERSION="
@@ -489,39 +467,48 @@ if not defined PREV_VERSION for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWAR
 :: v3.1: 先捕获旧安装根作为证据迁移源 —— 下面回滚用的 exe 判断清空 PREV_INSTALL
 ::        不影响 MIG_SRC, 迁移源绝不在安装侧被丢弃。
 set "MIG_SRC=!PREV_INSTALL!"
-if defined PREV_INSTALL if not exist "!PREV_INSTALL!\!NG_SERVICE!" set "PREV_INSTALL="
+if defined PREV_INSTALL if not exist "!PREV_INSTALL!\!NG_SERVICE!" if not exist "!PREV_INSTALL!\!NG_CLIENT!" if not exist "!PREV_INSTALL!\WatermarkService.exe" set "PREV_INSTALL="
 :: v3.0 升级事务: 先备份旧程序, 复制/注册失败时还原并重启旧服务
 set "ROLLBACK_READY=0"
 set "RBDIR=!DEST!\rollback"
 set "BACKUP_SRC=!DEST!"
 if defined PREV_INSTALL set "BACKUP_SRC=!PREV_INSTALL!"
-if exist "!BACKUP_SRC!\!NG_SERVICE!" (
+set "ROLLBACK_SERVICE_EXE="
+set "ROLLBACK_SERVICE_ARGS="
+if exist "!BACKUP_SRC!\!NG_CLIENT!" (
+    set "ROLLBACK_SERVICE_EXE=!NG_CLIENT!"
+    set "ROLLBACK_SERVICE_ARGS= --service"
+)
+if not defined ROLLBACK_SERVICE_EXE if exist "!BACKUP_SRC!\!NG_SERVICE!" set "ROLLBACK_SERVICE_EXE=!NG_SERVICE!"
+if not defined ROLLBACK_SERVICE_EXE if exist "!BACKUP_SRC!\WatermarkService.exe" set "ROLLBACK_SERVICE_EXE=WatermarkService.exe"
+if defined ROLLBACK_SERVICE_EXE (
     if not exist "!RBDIR!" mkdir "!RBDIR!" >nul 2>&1
-    for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!" "!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config") do (
+    for %%F in ("!NG_CLIENT!" "!NG_CLIENT!.config" "!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!" "!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config" "WatermarkOverlay.exe" "WatermarkGuard.exe" "WatermarkService.exe" "WatermarkOverlay.exe.config" "WatermarkGuard.exe.config" "WatermarkService.exe.config") do (
         if exist "!BACKUP_SRC!\%%~F" copy /y "!BACKUP_SRC!\%%~F" "!RBDIR!\" >nul 2>&1
     )
-    if exist "!RBDIR!\!NG_SERVICE!" set "ROLLBACK_READY=1"
+    if exist "!RBDIR!\!ROLLBACK_SERVICE_EXE!" set "ROLLBACK_READY=1"
 )
-for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!") do (
-    copy /y "!SRCDIR!%%~F" "!DEST!\" >nul 2>&1
-    if not exist "!DEST!\%%~F" set "COPY_FAIL=1"
-    fc /b "!SRCDIR!%%~F" "!DEST!\%%~F" >nul 2>&1
-    if errorlevel 1 set "COPY_FAIL=1"
-)
-for %%F in ("!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config") do (
-    copy /y "!SRCDIR!%%~F" "!DEST!\" >nul 2>&1
-)
-:: 0 字节/极小文件同样判失败 (源被占用/磁盘满/杀软隔离)
-for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!") do (
-    for %%S in ("!DEST!\%%~F") do if %%~zS LSS 4096 set "COPY_FAIL=1"
-)
+set "SRCDIR=%~dp0bin\"
+set "COPY_FAIL=0"
+copy /y "!SRCDIR!!NG_CLIENT!" "!DEST!\" >nul 2>&1
+if not exist "!DEST!\!NG_CLIENT!" set "COPY_FAIL=1"
+fc /b "!SRCDIR!!NG_CLIENT!" "!DEST!\!NG_CLIENT!" >nul 2>&1
+if errorlevel 1 set "COPY_FAIL=1"
+copy /y "!SRCDIR!!NG_CLIENT!.config" "!DEST!\" >nul 2>&1
+if not exist "!DEST!\!NG_CLIENT!.config" set "COPY_FAIL=1"
+fc /b "!SRCDIR!!NG_CLIENT!.config" "!DEST!\!NG_CLIENT!.config" >nul 2>&1
+if errorlevel 1 set "COPY_FAIL=1"
+for %%S in ("!DEST!\!NG_CLIENT!") do if %%~zS LSS 4096 set "COPY_FAIL=1"
 if "!COPY_FAIL!"=="1" (
-    echo [X] 程序文件部署失败。请确认本目录含 3 个 exe 且非 0 字节,
-    echo     并检查磁盘空间与杀软隔离。当前目录: !SRCDIR!
+    echo [X] Copy/verify failed for WatermarkClient.exe or its config.
+    echo     Source directory: !SRCDIR!
     call :ROLLBACK
     exit /b 11
 )
-:: 解除"来自网络"的文件阻止 (从共享/邮件推送时 exe 可能被标记)
+rem Remove legacy runtime binaries only after the new client and rollback backup verify.
+for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!" "!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config" "WatermarkOverlay.exe" "WatermarkGuard.exe" "WatermarkService.exe" "WatermarkOverlay.exe.config" "WatermarkGuard.exe.config" "WatermarkService.exe.config") do (
+    del /f /q "!DEST!\%%~F" >nul 2>&1
+)
 if exist "%SystemRoot%\system32\windowspowershell" (
     powershell -NoProfile -Command "Get-ChildItem -LiteralPath '!DEST!' -Filter *.exe -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 )
@@ -530,6 +517,7 @@ if exist "%SystemRoot%\system32\windowspowershell" (
 ::        服务启动后会按新版本重新播种, 避免升级失败时无备份可用。
 
 echo [3/7] 清理旧版进程与残留自启 ...
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_SERVICE!" >nul 2>&1
@@ -552,7 +540,9 @@ reg add "HKLM\SOFTWARE\NetGuard" /f >nul 2>&1
 :: v3.0: WER exclusion list -- a transient CLR early-startup failure (delay-load
 :: 0xc06d007e, seen randomly on FIRST boot after install/.NET setup) pops a scary
 :: system error dialog. The watchdog revives the process within 2s anyway; adding
-:: overlay/guard to WER "Excluded Applications" suppresses only the popup.
+:: the client and legacy names to WER "Excluded Applications" suppresses only the popup.
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkClient.exe /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkService.exe /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_OVERLAY!" /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_GUARD!" /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkOverlay.exe /t REG_DWORD /d 1 /f >nul 2>&1
@@ -561,9 +551,13 @@ sc stop "!NG_SVCNAME!" >nul 2>&1
 ping -n 2 127.0.0.1 >nul
 :: v3.0 升级事务: 不先 sc delete —— 服务注册保留, 只更新 binPath;
 ::        复制/配置失败可回滚旧程序并重启旧服务, 避免"服务被删+新程序没起来"。
+if /i "!NG_SVCNAME!"=="NetGuardWatermarkService" goto :LEGACY_SERVICE_CLEAN
+sc stop NetGuardWatermarkService >nul 2>&1
+sc delete NetGuardWatermarkService >nul 2>&1
+:LEGACY_SERVICE_CLEAN
 sc query "!NG_SVCNAME!" >nul 2>&1
 if errorlevel 1 (
-    sc create "!NG_SVCNAME!" binPath= "\"!DEST!\!NG_SERVICE!\"" start= auto DisplayName= "!NG_SVCNAME!" >nul 2>&1
+    sc create "!NG_SVCNAME!" binPath= "\"!DEST!\!NG_CLIENT!\" --service" start= auto DisplayName= "!NG_SVCNAME!" >nul 2>&1
     if errorlevel 1 (
         echo [X] 注册 SYSTEM 服务失败（sc create 返回错误）。
         echo     常见原因: 服务名被占用 / 组策略禁止 / 安全软件拦截。
@@ -571,7 +565,7 @@ if errorlevel 1 (
         exit /b 12
     )
 ) else (
-    sc config "!NG_SVCNAME!" binPath= "\"!DEST!\!NG_SERVICE!\"" start= auto >nul 2>&1
+    sc config "!NG_SVCNAME!" binPath= "\"!DEST!\!NG_CLIENT!\" --service" start= auto >nul 2>&1
     if errorlevel 1 (
         echo [X] 更新 SYSTEM 服务路径失败（sc config 返回错误）。
         call :ROLLBACK
@@ -583,6 +577,8 @@ sc failure "!NG_SVCNAME!" reset= 86400 actions= restart/1000/restart/1000/restar
 if errorlevel 1 echo [WARN] 崩溃自动重启策略未生效 (服务已注册, 互保自愈仍可用)。
 
 :: v3.0 加固 A: 安全模式也启动服务 (堵住开机 F8 进安全模式绕过水印)
+if /i not "!NG_SVCNAME!"=="NetGuardWatermarkService" reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\NetGuardWatermarkService" /f >nul 2>&1
+if /i not "!NG_SVCNAME!"=="NetGuardWatermarkService" reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\NetGuardWatermarkService" /f >nul 2>&1
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\!NG_SVCNAME!" /ve /t REG_SZ /d "Service" /f >nul 2>&1
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\!NG_SVCNAME!" /ve /t REG_SZ /d "Service" /f >nul 2>&1
 if errorlevel 1 echo [WARN] 安全模式注册失败 (F8 安全模式仍可绕过水印)。
@@ -593,12 +589,13 @@ sc sdset "!NG_SVCNAME!" D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRC
 if errorlevel 1 echo [WARN] 服务 DACL 收紧未生效 (不影响基本防杀)。
 
 :: v3.0 加固 C: HKLM Run 自启 (普通用户无权删改 HKLM), 登录即拉起水印进程
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v "!NG_SVCNAME!" /t REG_SZ /d "\"!DEST!\!NG_OVERLAY!\"" /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v "!NG_SVCNAME!" /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermark /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkService /f >nul 2>&1
 
-echo [5/7] 注册开机自启计划任务 (第二保险) ...
-schtasks /create /f /tn "NetGuardWatermarkBoot" /ru SYSTEM /sc onstart /tr "net start !NG_SVCNAME!" >nul 2>&1
-if errorlevel 1 echo [WARN] 开机计划任务注册失败 (服务 start= auto 本身仍会开机自启)。
+echo [5/7] Register single-client identity and clean legacy boot residues ...
+set "NG_LEGACY_TASK=NetGuardWatermark"
+schtasks /delete /f /tn "!NG_LEGACY_TASK!Boot" >nul 2>&1
 
 :: v3.0: 必须在服务/Guard 启动前写入 InstallPath —— StoragePaths 用它把
 ::        截图/保管库/日志定位到 DEST\data; 升级时若仍是旧 C: 路径会写回 C:。
@@ -614,22 +611,19 @@ if defined MIG_SRC if /i not "!MIG_SRC!"=="!MIG_DEST!" reg add "HKLM\SOFTWARE\Ne
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ /d "admin" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ /d "!NG_OVERLAY!" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v GuardExe    /t REG_SZ /d "!NG_GUARD!"   /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v ClientExe /t REG_SZ /d "!NG_CLIENT!" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v ClientExe /t REG_SZ /d "!NG_CLIENT!" /f /reg:32 >nul 2>&1
+reg delete "HKLM\SOFTWARE\NetGuard" /v OverlayExe /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\NetGuard" /v GuardExe /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\NetGuard" /v OverlayExe /f /reg:32 >nul 2>&1
+reg delete "HKLM\SOFTWARE\NetGuard" /v GuardExe /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!DEST!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ /d "!NG_VERSION!"  /f /reg:32 >nul 2>&1
 
-echo [6/7] 启动服务与水印 ...
+echo [6/7] Start the SYSTEM service (session clients are supervised) ...
 sc start "!NG_SVCNAME!" >nul 2>&1
-if errorlevel 1 echo [WARN] 服务启动返回错误, 以下直启兜底仍会拉起水印进程。
+if errorlevel 1 echo [WARN] Service start returned an error; inspect the service log.
 ping -n 2 127.0.0.1 >nul
-:: 静默推送常以 SYSTEM/会话0 运行: 此处直启会落在会话0(不可见),
-:: 交给服务按会话穿透拉起更正确, 故静默模式跳过直启。
-if "!SILENT!"=="1" if not "%NG_INSTALL_UI%"=="1" goto :AFTER_LAUNCH
-start "" "!DEST!\!NG_OVERLAY!"
-start "" "!DEST!\!NG_GUARD!"
-ping -n 4 127.0.0.1 >nul
-:AFTER_LAUNCH
 
 echo [7/7] 写入安装标记 (供后台/SCCM 检测) ...
 reg add "HKLM\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1             /f >nul 2>&1
@@ -642,8 +636,6 @@ reg add "HKLM\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1             /f
 reg add "HKLM\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"        /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ    /d "!DEST!"      /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v ServiceName /t REG_SZ    /d "!NG_SVCNAME!" /f /reg:32 >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ    /d "!NG_OVERLAY!" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\NetGuard" /v GuardExe    /t REG_SZ    /d "!NG_GUARD!"   /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "admin"      /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstallModeDetail /t REG_SZ /d "!MODE!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard" /v InstalledAt /t REG_SZ    /d "%DATE% %TIME%" /f >nul 2>&1
@@ -653,7 +645,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "!NG_VERSION!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v Publisher       /t REG_SZ    /d "NetGuard" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v InstallLocation /t REG_SZ    /d "!DEST!" /f >nul 2>&1
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_OVERLAY!" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_CLIENT!" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v UninstallString /t REG_SZ    /d "\"!DEST!\uninstall.cmd\"" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoModify        /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoRepair        /t REG_DWORD /d 1 /f >nul 2>&1
@@ -661,7 +653,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayVersion  /t REG_SZ    /d "!NG_VERSION!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v Publisher       /t REG_SZ    /d "NetGuard" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v InstallLocation /t REG_SZ    /d "!DEST!" /f /reg:32 >nul 2>&1
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_OVERLAY!" /f /reg:32 >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v DisplayIcon     /t REG_SZ    /d "!DEST!\!NG_CLIENT!" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v UninstallString /t REG_SZ    /d "\"!DEST!\uninstall.cmd\"" /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoModify        /t REG_DWORD /d 1 /f /reg:32 >nul 2>&1
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWatermark" /v NoRepair        /t REG_DWORD /d 1 /f /reg:32 >nul 2>&1
@@ -669,7 +661,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetGuardWaterm
 
 :: 安装报告 (管理员可见, 便于现场核对)
 > "!DEST!\install_report.txt" echo Install OK %DATE% %TIME% user=%USERNAME% mode=!MODE!
->> "!DEST!\install_report.txt" echo dest=!DEST! service=!NG_SVCNAME! overlay=!NG_OVERLAY! vault=!MACHVAULT!
+>> "!DEST!\install_report.txt" echo dest=!DEST! service=!NG_SVCNAME! client=!NG_CLIENT! vault=!MACHVAULT!
 ver >> "!DEST!\install_report.txt"
 
 echo [OK] 安装完成。
@@ -678,43 +670,71 @@ exit /b 0
 
 
 :ROLLBACK
-:: v3.0: 升级失败优先还原 DEST\rollback 中的旧程序并重启旧服务;
-::        仅全新安装且无旧程序时才删除本次新建目录。
 set "ROLLBACK_DIR=!DEST!"
 if defined PREV_INSTALL set "ROLLBACK_DIR=!PREV_INSTALL!"
-if "!ROLLBACK_READY!"=="1" (
-    taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
-    taskkill /f /im "!NG_GUARD!"   >nul 2>&1
-    sc stop "!NG_SVCNAME!" >nul 2>&1
-    for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!" "!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config") do (
-        if exist "!RBDIR!\%%~F" copy /y "!RBDIR!\%%~F" "!ROLLBACK_DIR!\" >nul 2>&1
-    )
-    if defined PREV_INSTALL (
-        reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!PREV_INSTALL!" /f >nul 2>&1
-        if defined PREV_VERSION reg add "HKLM\SOFTWARE\NetGuard" /v Version /t REG_SZ /d "!PREV_VERSION!" /f >nul 2>&1
-    )
-    sc config "!NG_SVCNAME!" binPath= "\"!ROLLBACK_DIR!\!NG_SERVICE!\"" start= auto >nul 2>&1
-    sc start "!NG_SVCNAME!" >nul 2>&1
-    echo [i] 升级失败: 已从 rollback 还原旧程序并尝试重启旧服务。
-    exit /b 40
+if "!ROLLBACK_READY!"=="1" goto :ROLLBACK_RESTORE
+if defined PREV_INSTALL goto :ROLLBACK_PREV
+goto :ROLLBACK_NEW
+
+:ROLLBACK_RESTORE
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
+taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
+taskkill /f /im "!NG_GUARD!" >nul 2>&1
+taskkill /f /im "!NG_SERVICE!" >nul 2>&1
+taskkill /f /im WatermarkOverlay.exe >nul 2>&1
+taskkill /f /im WatermarkGuard.exe >nul 2>&1
+taskkill /f /im WatermarkService.exe >nul 2>&1
+sc stop "!NG_SVCNAME!" >nul 2>&1
+for %%F in ("!NG_CLIENT!" "!NG_CLIENT!.config" "!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!" "!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config" "WatermarkOverlay.exe" "WatermarkGuard.exe" "WatermarkService.exe" "WatermarkOverlay.exe.config" "WatermarkGuard.exe.config" "WatermarkService.exe.config") do (
+    if exist "!RBDIR!\%%~F" copy /y "!RBDIR!\%%~F" "!ROLLBACK_DIR!\" >nul 2>&1
+    if not exist "!RBDIR!\%%~F" del /f /q "!ROLLBACK_DIR!\%%~F" >nul 2>&1
 )
 if defined PREV_INSTALL (
-    sc stop "!NG_SVCNAME!" >nul 2>&1
     reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!PREV_INSTALL!" /f >nul 2>&1
+    reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!PREV_INSTALL!" /f /reg:32 >nul 2>&1
     if defined PREV_VERSION reg add "HKLM\SOFTWARE\NetGuard" /v Version /t REG_SZ /d "!PREV_VERSION!" /f >nul 2>&1
-    sc config "!NG_SVCNAME!" binPath= "\"!PREV_INSTALL!\!NG_SERVICE!\"" start= auto >nul 2>&1
-    if exist "!PREV_INSTALL!\!NG_SERVICE!" sc start "!NG_SVCNAME!" >nul 2>&1
-    echo [i] 升级失败: 旧安装未被覆盖, 已恢复旧 InstallPath 并尝试重启旧服务。
-    exit /b 40
+    if defined PREV_VERSION reg add "HKLM\SOFTWARE\NetGuard" /v Version /t REG_SZ /d "!PREV_VERSION!" /f /reg:32 >nul 2>&1
 )
-if "!DEST_CREATED!"=="1" (
-    taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
-    taskkill /f /im "!NG_GUARD!"   >nul 2>&1
-    sc stop "!NG_SVCNAME!" >nul 2>&1
-    sc delete "!NG_SVCNAME!" >nul 2>&1
-    rd /s /q "!DEST!" >nul 2>&1
-    echo [i] 已回滚本次新建的安装目录。
-)
+if /i "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg add "HKLM\SOFTWARE\NetGuard" /v ClientExe /t REG_SZ /d "!NG_CLIENT!" /f >nul 2>&1
+if /i "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg add "HKLM\SOFTWARE\NetGuard" /v ClientExe /t REG_SZ /d "!NG_CLIENT!" /f /reg:32 >nul 2>&1
+if /i not "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg add "HKLM\SOFTWARE\NetGuard" /v OverlayExe /t REG_SZ /d "!NG_OVERLAY!" /f >nul 2>&1
+if /i not "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg add "HKLM\SOFTWARE\NetGuard" /v GuardExe /t REG_SZ /d "!NG_GUARD!" /f >nul 2>&1
+if /i not "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg delete "HKLM\SOFTWARE\NetGuard" /v ClientExe /f >nul 2>&1
+if /i not "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" reg delete "HKLM\SOFTWARE\NetGuard" /v ClientExe /f /reg:32 >nul 2>&1
+set "RB_BINPATH=\"!ROLLBACK_DIR!\!ROLLBACK_SERVICE_EXE!\""
+if /i "!ROLLBACK_SERVICE_EXE!"=="!NG_CLIENT!" set "RB_BINPATH=\"!ROLLBACK_DIR!\!NG_CLIENT!\" --service"
+sc config "!NG_SVCNAME!" binPath= "!RB_BINPATH!" start= auto >nul 2>&1
+sc start "!NG_SVCNAME!" >nul 2>&1
+echo [i] Install failed; the previous runtime files, registry identity and service path were restored.
+exit /b 40
+
+:ROLLBACK_PREV
+sc stop "!NG_SVCNAME!" >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!PREV_INSTALL!" /f >nul 2>&1
+reg add "HKLM\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ /d "!PREV_INSTALL!" /f /reg:32 >nul 2>&1
+if defined PREV_VERSION reg add "HKLM\SOFTWARE\NetGuard" /v Version /t REG_SZ /d "!PREV_VERSION!" /f >nul 2>&1
+set "PREV_SERVICE_EXE=!NG_SERVICE!"
+set "PREV_SERVICE_ARGS="
+if not exist "!PREV_INSTALL!\!PREV_SERVICE_EXE!" set "PREV_SERVICE_EXE=WatermarkService.exe"
+if exist "!PREV_INSTALL!\!NG_CLIENT!" set "PREV_SERVICE_EXE=!NG_CLIENT!"
+if exist "!PREV_INSTALL!\!NG_CLIENT!" set "PREV_SERVICE_ARGS= --service"
+set "PREV_BINPATH=\"!PREV_INSTALL!\!PREV_SERVICE_EXE!\"!PREV_SERVICE_ARGS!"
+sc config "!NG_SVCNAME!" binPath= "!PREV_BINPATH!" start= auto >nul 2>&1
+if exist "!PREV_INSTALL!\!PREV_SERVICE_EXE!" sc start "!NG_SVCNAME!" >nul 2>&1
+echo [i] Install failed; InstallPath and the previous service path were restored.
+exit /b 40
+
+:ROLLBACK_NEW
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
+taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
+taskkill /f /im "!NG_GUARD!" >nul 2>&1
+taskkill /f /im "!NG_SERVICE!" >nul 2>&1
+sc stop "!NG_SVCNAME!" >nul 2>&1
+sc delete "!NG_SVCNAME!" >nul 2>&1
+del /f /q "!DEST!\!NG_CLIENT!" >nul 2>&1
+del /f /q "!DEST!\!NG_CLIENT!.config" >nul 2>&1
+if "!DEST_CREATED!"=="1" rd /s /q "!DEST!" >nul 2>&1
+echo [i] Rolled back the new install directory when it was created by this run.
 exit /b 40
 
 :PickDrive
@@ -741,127 +761,6 @@ for %%D in (D E F G H I J) do (
 if defined DEST (echo [i] 安装目录: !DEST!) else (echo [WARN] 未找到可写的非系统固定盘, 回退 C: 用户配置目录。)
 exit /b 40
 
-:: ================ 用户模式主体 (无管理员权限时使用, 不注册服务) ================
-::   能力: 水印显示 / 截图管控(热键·剪贴板·取证工具) / 审计上报 / 截图加密存证 /
-::         当前用户登录自启 (HKCU Run) / Overlay 与 Guard 互相守护复活
-::   限制: 不注册 SYSTEM 服务 => 进程以用户身份运行, 可被用户结束;
-::         无 SYSTEM 保管库 => 存证就在用户目录下, 用户可删除;
-::         无 SafeBoot/服务 DACL/安装目录 ACL 等加固。
-:USER_BODY
-
-:: v3.1: 用户模式固定安装到当前用户 %LOCALAPPDATA% (无 /dest 时), 不再探测数据盘;
-::        不预建任何证据目录 —— 截图暂存由 Guard 运行时创建于
-::        %LOCALAPPDATA%\NetGuard\Evidence\Staging, 用户模式没有机器保管库。
-if not defined LOCALAPPDATA if not defined DEST set "DEST=%USERPROFILE%\NetGuardWatermark"
-if not defined DEST set "DEST=%LOCALAPPDATA%\NetGuardWatermark"
-if not exist "%DEST%" mkdir "%DEST%" >nul 2>&1
-if not exist "%DEST%" (
-    echo [X] 无法创建用户安装目录: %DEST%
-    exit /b 11
-)
-if not exist "%DEST%\audit" mkdir "%DEST%\audit" >nul 2>&1
-if not exist "%DEST%\data" mkdir "%DEST%\data" >nul 2>&1
-if not exist "%DEST%\data\logs" mkdir "%DEST%\data\logs" >nul 2>&1
-:: FIX OPS-01: 用户模式升级必须先停旧进程再复制 —— 旧版 Guard/Overlay 正在运行时
-::             copy /y 会因文件占用失败, 而目标旧文件仍存在且 >4096 字节, 旧逻辑
-::             会误判安装成功(静默保留旧 exe), 表现为"管理端改了终端没反应"。
-echo [1/5] 停止旧水印进程 ...
-:: 先杀 Guard 再杀 Overlay: 两者互保, 反序会被对方在 2 秒内拉起
-taskkill /f /im "!NG_GUARD!" >nul 2>&1
-taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
-taskkill /f /im "!NG_SERVICE!" >nul 2>&1
-taskkill /f /im WatermarkGuard.exe   >nul 2>&1
-taskkill /f /im WatermarkOverlay.exe >nul 2>&1
-ping -n 3 127.0.0.1 >nul
-:: 互保可能在等待期内又拉起对方, 再补杀一次并等文件解锁
-taskkill /f /im "!NG_GUARD!" >nul 2>&1
-taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
-ping -n 3 127.0.0.1 >nul
-
-echo [2/5] 部署程序文件到用户目录 ...
-echo       目录: %DEST%
-set "SRCDIR=%~dp0bin\"
-set "COPY_FAIL=0"
-for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!") do (
-    copy /y "!SRCDIR!%%~F" "!DEST!\" >nul 2>&1
-    if not exist "!DEST!\%%~F" set "COPY_FAIL=1"
-    rem FIX OPS-01: 复制后二进制校验, 不一致按部署失败处理
-    fc /b "!SRCDIR!%%~F" "!DEST!\%%~F" >nul 2>&1
-    if errorlevel 1 set "COPY_FAIL=1"
-)
-for %%F in ("!NG_OVERLAY!.config" "!NG_GUARD!.config" "!NG_SERVICE!.config") do (
-    copy /y "!SRCDIR!%%~F" "!DEST!\" >nul 2>&1
-    if not exist "!DEST!\%%~F" set "COPY_FAIL=1"
-    rem FIX OPS-01: .config 同样校验
-    fc /b "!SRCDIR!%%~F" "!DEST!\%%~F" >nul 2>&1
-    if errorlevel 1 set "COPY_FAIL=1"
-)
-for %%F in ("!NG_OVERLAY!" "!NG_GUARD!" "!NG_SERVICE!") do (
-    for %%S in ("!DEST!\%%~F") do if %%~zS LSS 4096 set "COPY_FAIL=1"
-)
-if "!COPY_FAIL!"=="1" (
-    echo [X] 程序文件部署失败（源文件缺失/被占用/复制后校验不一致）。当前目录: !SRCDIR!
-    exit /b 11
-)
-
-
-echo [3/5] 注册当前用户登录自启 (HKCU Run) ...
-reg add "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser /t REG_SZ /d "\"!DEST!\!NG_OVERLAY!\"" /f >nul 2>&1
-if errorlevel 1 echo [WARN] HKCU Run 自启写入失败 (登录后可能需要手工启动一次)。
-
-echo [4/5] 写入用户级安装标记 ...
-:: v3.1: 覆盖 HKCU InstallPath 前, 把旧用户根记为 HKCU MigrationSourcePath (换目录时),
-::        与管理员模式的 HKLM 记录等价。
-set "UMIG_SRC="
-for /f "tokens=2,*" %%A in ('reg query "HKCU\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "UMIG_SRC=%%B"
-if defined UMIG_SRC if "!UMIG_SRC:~-1!"=="\" set "UMIG_SRC=!UMIG_SRC:~0,-1!"
-set "UMIG_DEST=!DEST!"
-if "!UMIG_DEST:~-1!"=="\" set "UMIG_DEST=!UMIG_DEST:~0,-1!"
-if defined UMIG_SRC if /i not "!UMIG_SRC!"=="!UMIG_DEST!" reg add "HKCU\SOFTWARE\NetGuard" /v MigrationSourcePath /t REG_SZ /d "!UMIG_SRC!" /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v Installed   /t REG_DWORD /d 1        /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v Version     /t REG_SZ    /d "!NG_VERSION!"   /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v InstallMode /t REG_SZ    /d "user"   /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v InstallPath /t REG_SZ    /d "!DEST!" /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v OverlayExe  /t REG_SZ    /d "!NG_OVERLAY!" /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v GuardExe    /t REG_SZ    /d "!NG_GUARD!"   /f >nul 2>&1
-reg add "HKCU\SOFTWARE\NetGuard" /v InstalledAt /t REG_SZ    /d "%DATE% %TIME%" /f >nul 2>&1
-
-echo [5/5] 启动水印与守护进程 ...
-start "" "!DEST!\!NG_OVERLAY!"
-start "" "!DEST!\!NG_GUARD!"
-ping -n 4 127.0.0.1 >nul
-
-> "!DEST!\install_report.txt" echo Install OK (USER MODE) %DATE% %TIME% user=%USERNAME%
->> "!DEST!\install_report.txt" echo dest=!DEST! overlay=!NG_OVERLAY! guard=!NG_GUARD!
-ver >> "!DEST!\install_report.txt"
-
-echo.
-echo ==================================================================
-echo   已按【非管理员 / 用户模式】安装完成
-echo ------------------------------------------------------------------
-echo  生效的功能:
-echo    * 全屏水印显示 (含自适应变色、右上角标语)
-echo    * 截图管控 (热键拦截 / 剪贴板清理 / 取证工具阻断)
-echo    * 截图加密存证 (压缩+加密, 按 年\月\日 归档)
-echo    * 审计事件实时上报服务端
-echo    * 开机自启: 当前用户登录时自动启动
-echo    * 两个进程互相守护: 被杀一个会在 2 秒内自动复活
-echo.
-echo  本模式的固有限制 (如实说明):
-echo    * 未注册 SYSTEM 服务 → 进程以你的身份运行, 在任务管理器里可以把它们结束;
-echo      两个进程都被结束后, 水印会一直消失到下次登录。
-echo    * 无 SYSTEM 保管库 → 截图存证留在当前用户暂存目录, 你本人可以删除。
-echo      暂存目录: %LOCALAPPDATA%\NetGuard\Evidence\Staging
-echo    * 未写入系统级加固项 (安全模式注册 / 服务权限 / 安装目录权限)。
-echo.
-echo  如需"杀不掉 + 存证用户不可删"的防杀模式:
-echo    请让系统管理员在本机双击 install.cmd (或右键"以管理员身份运行") 重新安装,
-echo    管理员模式会覆盖本用户模式安装。
-echo ==================================================================
-echo [RESULT] SUCCESS rc=0
-exit /b 0
-
-
 rem ================= Task 14 Watch v1 provisioning (admin only) =================
 rem Invoke: install.cmd /provision-watch
 rem The device secret arrives OUT OF BAND through the environment:
@@ -873,10 +772,6 @@ rem subkey, hardened to SYSTEM/Administrators (normal users cannot read the
 rem secret). The NetGuard ROOT key is NEVER hardened here: normal users keep
 rem reading PolicyCache. The secret value is never echoed to the log.
 :WATCH_PROVISION
-if "!USERMODE!"=="1" (
-    echo [X] /provision-watch needs admin/SYSTEM. Watch mode needs the SYSTEM service.
-    exit /b 10
-)
 if not defined NG_WATCH_DEVICE_ID (
     echo [X] NG_WATCH_DEVICE_ID is not set. Provision it out of band.
     exit /b 11
@@ -894,8 +789,8 @@ if not defined NG_INSTALL_PATH (
     echo [X] InstallPath is not registered - run the admin install first.
     exit /b 11
 )
-if not exist "!NG_INSTALL_PATH!\!NG_SERVICE!" (
-    echo [X] The installed service was not found: !NG_INSTALL_PATH!\!NG_SERVICE!
+if not exist "!NG_INSTALL_PATH!\!NG_CLIENT!" (
+    echo [X] The installed client was not found: !NG_INSTALL_PATH!\!NG_CLIENT!
     exit /b 11
 )
 set "WATCH_AUDIT=!NG_INSTALL_PATH!\audit"
@@ -928,26 +823,16 @@ rem (3) the credential values from the environment, into the hardened subkey onl
 reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceId /t REG_SZ /d "%NG_WATCH_DEVICE_ID%" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchKeyId /t REG_SZ /d "%NG_WATCH_KEY_ID%" /f >nul 2>&1
 reg add "HKLM\SOFTWARE\NetGuard\WatchV1Credentials" /v WatchDeviceSecret /t REG_SZ /d "%NG_WATCH_DEVICE_SECRET%" /f >nul 2>&1
-rem (4) BOTH capability markers must prove protocol 2 (the plaintext identity wire)
-rem     BEFORE the enablement flag is set - old protocol-1 consumers would freeze
-rem     on the new wire, so a partial bundle stays Legacy.
-set "WATCH_MARKERS_BAD=0"
-for %%F in ("watch_v1_guard.cap" "watch_v1_overlay.cap") do if not exist "!WATCH_AUDIT!\%%~F" set "WATCH_MARKERS_BAD=1"
-if "!WATCH_MARKERS_BAD!"=="1" (
-    echo [X] The Guard/Overlay capability markers are missing. Start the NEW
-    echo     Guard and Overlay once first so they publish their markers, then retry.
+rem (4) The single client marker must prove protocol 2 before enablement.
+if not exist "!WATCH_AUDIT!\watch_v1_client.cap" (
+    echo [X] The client capability marker is missing. Start the NEW client once,
+    echo     allow the service supervisor to launch a session, then retry.
     exit /b 12
 )
-findstr /c:"policyWatchV1 2 guard" "!WATCH_AUDIT!\watch_v1_guard.cap" >nul 2>&1
+findstr /x /c:"policyWatchV1 2 client" "!WATCH_AUDIT!\watch_v1_client.cap" >nul 2>&1
 if errorlevel 1 (
-    echo [X] The Guard capability marker does not prove protocol 2 - identity wire
-    echo     Upgrade Guard to the new build and start it once, then retry.
-    exit /b 12
-)
-findstr /c:"policyWatchV1 2 overlay" "!WATCH_AUDIT!\watch_v1_overlay.cap" >nul 2>&1
-if errorlevel 1 (
-    echo [X] The Overlay capability marker does not prove protocol 2 - identity wire
-    echo     Upgrade Overlay to the new build and start it once, then retry.
+    echo [X] The client capability marker does not prove protocol 2.
+    echo     Upgrade WatermarkClient and start a supervised session once, then retry.
     exit /b 12
 )
 rem (5) the enablement flag: the Service bundle gate reads it; this script NEVER
@@ -958,7 +843,7 @@ rem     new Guard/Overlay resolve Watch mode from the fresh v1 wire on their sta
 rem     Never leave a running old Guard/Overlay on its own channels (no dual channel).
 call :WATCH_RESTART_BUNDLE
 echo [OK] Watch v1 enabled: credentials provisioned into the hardened subkey,
-echo     WatchV1BundleEnabled=1 set, Service + Guard + Overlay restarted as one bundle.
+echo     WatchV1BundleEnabled=1 set, the client service restarted; sessions resume under supervision.
 exit /b 0
 
 rem ================= Task 14 Watch v1 downgrade (admin only) =================
@@ -969,10 +854,6 @@ rem whole bundle: the Service returns to the legacy 30 s pull and Guard/Overlay
 rem resolve Legacy from the legacy wire on their next start. The server/client
 rem revisions and high-water marks NEVER roll back.
 :WATCH_DOWNGRADE
-if "!USERMODE!"=="1" (
-    echo [X] /downgrade-watch needs admin/SYSTEM.
-    exit /b 10
-)
 for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\NetGuard" /v InstallPath 2^>nul ^| findstr /i "REG_SZ"') do set "NG_INSTALL_PATH=%%B"
 if not defined NG_INSTALL_PATH (
     echo [X] InstallPath is not registered - run the admin install first.
@@ -982,14 +863,13 @@ set "WATCH_AUDIT=!NG_INSTALL_PATH!\audit"
 rem (1) clear the enablement flag FIRST: the Service gate never re-enables while
 rem     the flag is off.
 reg delete "HKLM\SOFTWARE\NetGuard" /v WatchV1BundleEnabled /f >nul 2>&1
-rem (2) invalidate BOTH capability markers: a later WatchV1BundleEnabled re-set
+rem (2) invalidate the client capability marker: a later WatchV1BundleEnabled re-set
 rem     must fail the gate until fresh protocol-2 consumers publish them again.
-del /q "!WATCH_AUDIT!\watch_v1_guard.cap" >nul 2>&1
-del /q "!WATCH_AUDIT!\watch_v1_overlay.cap" >nul 2>&1
+del /q "!WATCH_AUDIT!\watch_v1_client.cap" >nul 2>&1
 rem (3) restart the whole bundle back onto the legacy channels.
 call :WATCH_RESTART_BUNDLE
 echo [OK] Watch v1 downgraded: WatchV1BundleEnabled cleared, capability markers
-echo     deleted, Service + Guard + Overlay restarted on the legacy channels.
+echo     deleted, the client service restarted on Legacy; sessions resume under supervision.
 exit /b 0
 
 rem ================= Task 14 whole-bundle restart (internal) =================
@@ -1000,16 +880,11 @@ rem cleared, markers invalidated, whole-group restart.
 :WATCH_RESTART_BUNDLE
 sc stop "!NG_SVCNAME!" >nul 2>&1
 ping -n 3 127.0.0.1 >nul
-taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
-taskkill /f /im "!NG_GUARD!" >nul 2>&1
-taskkill /f /im "!NG_SERVICE!" >nul 2>&1
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 ping -n 3 127.0.0.1 >nul
-sc config "!NG_SVCNAME!" binPath= "\"!NG_INSTALL_PATH!\!NG_SERVICE!\"" start= auto >nul 2>&1
+sc config "!NG_SVCNAME!" binPath= "\"!NG_INSTALL_PATH!\!NG_CLIENT!\" --service" start= auto >nul 2>&1
 sc start "!NG_SVCNAME!" >nul 2>&1
 ping -n 2 127.0.0.1 >nul
-start "" "!NG_INSTALL_PATH!\!NG_OVERLAY!"
-start "" "!NG_INSTALL_PATH!\!NG_GUARD!"
-ping -n 4 127.0.0.1 >nul
 goto :eof
 
 rem ================= Task 14 secret validator (internal, fix round 1 I2) ==============

@@ -2127,7 +2127,7 @@ namespace NetGuard.Watermark
             {
                 string dir = AppDomain.CurrentDomain.BaseDirectory;
                 dir = Path.Combine(dir, "audit");
-                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.OverlayComponent);
+                WatchV1ConsumerCapability.WriteMarker(dir, WatchV1ConsumerCapability.ClientComponent);
             }
             catch { }
         }

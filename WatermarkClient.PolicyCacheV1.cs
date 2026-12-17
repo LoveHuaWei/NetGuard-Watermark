@@ -1470,13 +1470,13 @@ public sealed class WatchV1RegistryPolicyCacheStore : IWatchV1PolicyCacheStore
 }
 
 /// <summary>
-/// The per-install Watch-consumer capability markers (spec 10.2: the rollout
-/// unit is the DEVICE bundle). A Guard/Overlay build with the Watch consumer
-/// writes ONE marker file into the shared per-install audit directory at
-/// startup (idempotent, best-effort); the Service bundle gate requires BOTH
-/// markers before Watch mode can ever start. The audit directory is the one
-/// install.cmd already grants Users Modify (Guard/Overlay run as normal users
-/// and cannot write HKLM), so no new ACL surface is introduced.
+/// The per-install Watch-consumer capability marker (spec 10.2: the rollout
+/// unit is the DEVICE bundle). The merged WatermarkClient session role writes
+/// ONE marker file into the shared per-install audit directory at startup
+/// (idempotent, best-effort); the Service bundle gate requires that marker
+/// before Watch mode can ever start. The audit directory is the one install.cmd
+/// already grants Users Modify (the session role runs as a normal user and
+/// cannot write HKLM), so no new ACL surface is introduced.
 ///
 /// The marker is a compatibility gate, NOT a security boundary: it proves which
 /// consumer BUILDS are installed, never anything about a wire's validity (the
@@ -1494,17 +1494,15 @@ public static class WatchV1ConsumerCapability
     /// watch_session_id, spec 8.3) and compares it against the LOCAL session, so a ready KV
     /// written for user A can never be consumed by session B while the Service is down. A
     /// protocol-1 marker (the Task 13 consumer) REJECTS the protocol-2 wire and freezes on its
-    /// startup snapshot, so the Service bundle gate may only ever pass when BOTH markers
-    /// declare protocol 2 - old markers keep the whole bundle on Legacy (the safe direction).
+    /// startup snapshot, so the Service bundle gate may only pass when the client marker
+    /// declares protocol 2 - old markers keep the bundle on Legacy (the safe direction).
     /// </summary>
     public const int BundleProtocol = 2;
 
-    public const string GuardComponent = "guard";
-    public const string OverlayComponent = "overlay";
-    public const string GuardMarkerFileName = "watch_v1_guard.cap";
-    public const string OverlayMarkerFileName = "watch_v1_overlay.cap";
+    public const string ClientComponent = "client";
+    public const string ClientMarkerFileName = "watch_v1_client.cap";
 
-    /// <summary>The exact one-line marker text: "policyWatchV1 1 &lt;component&gt;".</summary>
+    /// <summary>The exact one-line marker text: "policyWatchV1 &lt;protocol&gt; &lt;component&gt;".</summary>
     public static string MarkerText(string component)
     {
         return Capability + " " + BundleProtocol.ToString(CultureInfo.InvariantCulture) + " " + component;
@@ -1513,8 +1511,8 @@ public static class WatchV1ConsumerCapability
     /// <summary>The marker file name of a component.</summary>
     public static string MarkerFileName(string component)
     {
-        return string.Equals(component, OverlayComponent, StringComparison.Ordinal)
-            ? OverlayMarkerFileName : GuardMarkerFileName;
+        return string.Equals(component, ClientComponent, StringComparison.Ordinal)
+            ? ClientMarkerFileName : null;
     }
 
     /// <summary>
@@ -1577,37 +1575,23 @@ public static class WatchV1ConsumerCapability
     }
 
     /// <summary>
-    /// Task 14 (the downgrade flow): invalidate BOTH capability markers - the files are deleted
-    /// so a later WatchV1BundleEnabled re-set without freshly upgraded protocol-2 consumers can
-    /// never pass the Service gate over stale markers, and the three components return to the
-    /// Legacy channels until a new Guard/Overlay start republishes them. Best-effort per file;
-    /// the deleted flag is returned per component so the downgrade log can name a survivor.
+    /// Invalidate the single client capability marker so a later enable-flag write
+    /// cannot pass over a stale consumer generation. Legacy Guard/Overlay marker
+    /// files, if left by an old install, are ignored by the converged gate.
     /// </summary>
     public static bool InvalidateMarkers(string auditDir)
     {
-        bool allDeleted = true;
         try
         {
             if (string.IsNullOrEmpty(auditDir)) return false;
-            for (int i = 0; i < 2; i++)
-            {
-                string component = i == 0 ? GuardComponent : OverlayComponent;
-                try
-                {
-                    string path = Path.Combine(auditDir, MarkerFileName(component));
-                    if (File.Exists(path)) File.Delete(path);
-                }
-                catch
-                {
-                    allDeleted = false;   // an undeletable marker stays Legacy (conservative)
-                }
-            }
+            string path = Path.Combine(auditDir, ClientMarkerFileName);
+            if (File.Exists(path)) File.Delete(path);
+            return true;
         }
         catch
         {
-            return false;
+            return false;   // an undeletable marker keeps the conservative failure result
         }
-        return allDeleted;
     }
 }
 

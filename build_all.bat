@@ -316,6 +316,8 @@ call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!"
 call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!.config"
 call :NG_DEL_FILE "release\client\bin\!NG_GUARD!"
 call :NG_DEL_FILE "release\client\bin\!NG_GUARD!.config"
+call :NG_DEL_FILE "release\client\bin\!NG_SERVICE!"
+call :NG_DEL_FILE "release\client\bin\!NG_SERVICE!.config"
 call :NG_DEL_FILE "release\client\_version.cmd"
 call :NG_DEL_FILE "release\client\_names.cmd"
 call :NG_DEL_FILE "release\client\uninstall.cmd"
@@ -334,10 +336,10 @@ if "!NG_ADMINS_BEFORE!"=="1" if not exist "release\server\admins.json" (
 echo del /f /q "release\server\*.bak" >nul 2>&1
      - [OK] test data cleaned, login data preserved
 echo.
-:: ── 3. 编译 5 个组件 ──
+:: ── 3. 编译 3 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
-echo [*] [1/5] Compiling WatermarkClient.exe...
+echo [*] [1/3] Compiling WatermarkClient.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs client\WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -359,28 +361,7 @@ if !errorlevel! neq 0 (
 >> "release\client\bin\WatermarkClient.exe.config" echo ^</configuration^>
 echo      - [OK] release\client\bin\WatermarkClient.exe
 
-echo [*] [3/5] Compiling WatermarkService.exe...
-"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\bin\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
-if !errorlevel! neq 0 (
-    color 0C
-    echo [ERROR] WatermarkService.exe compilation failed!
-    echo.
-    pause
-    exit /b 1
-)
-> "release\client\bin\!NG_SERVICE!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\bin\!NG_SERVICE!.config" echo ^<configuration^>
->> "release\client\bin\!NG_SERVICE!.config" echo   ^<startup^>
->> "release\client\bin\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\bin\!NG_SERVICE!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\bin\!NG_SERVICE!.config" echo   ^</startup^>
->> "release\client\bin\!NG_SERVICE!.config" echo   ^<runtime^>
->> "release\client\bin\!NG_SERVICE!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\bin\!NG_SERVICE!.config" echo   ^</runtime^>
->> "release\client\bin\!NG_SERVICE!.config" echo ^</configuration^>
-echo      - [OK] release\client\bin\WatermarkService.exe
-
-echo [*] [4/5] Compiling NetGuardSetup.exe...
+echo [*] [2/3] Compiling NetGuardSetup.exe...
 "!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu /main:NetGuard.Setup.NetGuardSetup /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"release\client\NetGuardSetup.exe" SetupWizard.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -407,7 +388,7 @@ rem it beside the scripts; deleting it disables every /dest install.
 >> "release\client\NetGuardSetup.exe.config" echo ^</configuration^>
 echo      - [OK] release\client\NetGuardSetup.exe
 
-echo [*] [5/5] Compiling WatermarkServer.exe...
+echo [*] [3/3] Compiling WatermarkServer.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:anycpu /r:System.dll /r:System.Core.dll /out:"release\server\WatermarkServer.exe" WatermarkServer.cs WatchV1Protocol.cs WatermarkServer.WatchV1Store.cs WatermarkServer.PolicyV1.cs WatermarkServer.WatchV1Registry.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
@@ -504,14 +485,14 @@ echo.
 
 :: ------------------------------------------------------------------
 :: FIX BLD-05: 编译后产物完整性校验
-::   3 个客户端 exe 必须大于 4KB, 服务端 exe 必须存在; 缺任一立即报错退出.
+::   2 个客户端 exe 必须大于 4KB, 服务端 exe 必须存在; 缺任一立即报错退出.
 ::   不使用 start, 不启动服务端, 不运行任何产品 exe.
 :: ------------------------------------------------------------------
 echo ======================================================================
 echo  [Step 6] Verify compiled artifacts
 echo ======================================================================
 set "NG_VFAIL=0"
-for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
+for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\NetGuardSetup.exe") do (
     set "NG_SZ=%%~zF"
     if "!NG_SZ!"=="" set "NG_SZ=0"
     if !NG_SZ! LEQ 4096 (
@@ -548,7 +529,7 @@ if "!NG_VFAIL!"=="1" (
 echo.
 
 :: ------------------------------------------------------------------
-:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 7 个 SHA256]
+:: FIX BLD-06: 生成发布清单 release\VERSION.txt [版本 + 构建 UTC 时间 + 5 个 SHA256]
 ::   SHA256 优先 certutil [Win7+], 失败回退 PowerShell Get-FileHash; 都失败则报错退出.
 ::   清单为纯 ASCII, 无 BOM, 明确写出 DO NOT SHIP if any hash missing.
 :: ------------------------------------------------------------------
@@ -567,8 +548,6 @@ if not defined NG_BUILD_UTC (
 )
 call :NG_SHA256 "release\client\bin\WatermarkClient.exe"
 set "NG_SHA_CLIENT=!NG_HASH!"
-call :NG_SHA256 "release\client\bin\!NG_SERVICE!"
-set "NG_SHA_SVC=!NG_HASH!"
 call :NG_SHA256 "release\client\NetGuardSetup.exe"
 set "NG_SHA_SETUP=!NG_HASH!"
 call :NG_SHA256 "release\server\WatermarkServer.exe"
@@ -579,7 +558,6 @@ call :NG_SHA256 "release\server\netguard-server.service"
 set "NG_SHA_LINUX_SVC=!NG_HASH!"
 set "NG_SHA_MISS="
 if not defined NG_SHA_CLIENT set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe]"
-if not defined NG_SHA_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_SERVICE!]"
 if not defined NG_SHA_SETUP set "NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]"
 if not defined NG_SHA_SRV set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkServer.exe]"
 if not defined NG_SHA_LINUX_SH set "NG_SHA_MISS=!NG_SHA_MISS! [start_server.sh]"
@@ -606,7 +584,6 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo SHA256 [verify: certutil -hashfile ^<file^> SHA256]:
 >> "release\VERSION.txt" echo !NG_SHA_CLIENT!  release\client\bin\WatermarkClient.exe
->> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\bin\!NG_SERVICE!
 >> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
 >> "release\VERSION.txt" echo !NG_SHA_LINUX_SH!  release\server\start_server.sh
@@ -621,14 +598,14 @@ if not exist "release\VERSION.txt" (
     pause
     exit /b 1
 )
-echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 6 SHA256 entries]
+echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 5 SHA256 entries]
 echo.
 echo ======================================================================
 echo [OK] All components compiled successfully!
 echo.
 echo WHAT TO DO NEXT:
 echo   1. Give employees the WHOLE release\client folder:
-echo        install.cmd + NetGuardSetup.exe at the folder root + bin\ with uninstall.cmd + diagnose.cmd + export_shots.cmd + _version.cmd + 2 exe + 2 config
+echo        install.cmd + NetGuardSetup.exe at the folder root + bin\ with uninstall.cmd + diagnose.cmd + export_shots.cmd + _version.cmd + 1 exe + 1 config
 echo      They double-click NetGuardSetup.exe (visual setup) or install.cmd, click "Yes" once, done.
 echo   2. Start policy server : Run as Admin release\server\start_server.cmd
 echo      Ubuntu 22.04 : use release\server\start_server.sh and netguard-server.service

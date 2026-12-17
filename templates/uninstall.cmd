@@ -27,6 +27,7 @@ set "KEY=%~2"
 if defined KEY set "KEY=!KEY:/key:=!"
 
 :: -- 名称来源 --
+set "NG_CLIENT=WatermarkClient.exe"
 set "NG_OVERLAY=WatermarkOverlay.exe"
 set "NG_GUARD=WatermarkGuard.exe"
 set "NG_SERVICE=WatermarkService.exe"
@@ -52,6 +53,7 @@ if "!ADMININST!"=="0" if not errorlevel 1 set "USERINST=1"
 set "UDEST=%LOCALAPPDATA%\NetGuardWatermark"
 if not defined LOCALAPPDATA set "UDEST=%USERPROFILE%\NetGuardWatermark"
 if "!ADMININST!"=="0" if exist "!UDEST!\!NG_OVERLAY!" set "USERINST=1"
+if "!ADMININST!"=="0" if exist "!UDEST!\!NG_CLIENT!" set "USERINST=1"
 set "USTAGING=%LOCALAPPDATA%\NetGuard\Evidence\Staging"
 if not defined LOCALAPPDATA set "USTAGING=%USERPROFILE%\NetGuard\Evidence\Staging"
 set "MACHVAULT=%ALLUSERSPROFILE%\NetGuard\Vault"
@@ -109,7 +111,10 @@ set "NG_UNINSTALL_HASH="
 if exist "%~dp0_version.cmd" call "%~dp0_version.cmd"
 :TOOL_RESOLVE
 :: -- 定位客户端工具 --
-set "TOOL=!DEST!\!NG_GUARD!"
+set "TOOL=!DEST!\!NG_CLIENT!"
+if not exist "!TOOL!" set "TOOL=%~dp0!NG_CLIENT!"
+rem Legacy Guard fallback keeps old three-exe installs uninstallable.
+if not exist "!TOOL!" set "TOOL=!DEST!\!NG_GUARD!"
 if not exist "!TOOL!" set "TOOL=%~dp0!NG_GUARD!"
 if not exist "!TOOL!" set "TOOL=!DEST!\WatermarkGuard.exe"
 if not exist "!TOOL!" set "TOOL=%~dp0WatermarkGuard.exe"
@@ -203,6 +208,7 @@ echo [1/4] 通知管理端把本终端标记为已卸载 ...
 "!TOOL!" /notify-offline >nul 2>&1
 
 echo [2/4] 结束水印进程并移除当前用户登录自启 ...
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 reg delete "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser /f >nul 2>&1
@@ -232,6 +238,7 @@ goto :EXIT_OK
 :DO_UNINSTALL
 :: 管理员模式卸载: 顺带清掉当前登录用户可能残留的"用户模式"安装 (HKCU 只能动自己)
 :: FIX OPS-02: 管理员模式成功后清理 HKCU Run / HKCU 标记 / 用户目录残留, 失败忽略, 退出码不变
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 reg delete "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermarkUser /f >nul 2>&1
@@ -243,11 +250,15 @@ echo [1/5] 通知管理端把本终端标记为已卸载 ...
 "!TOOL!" /notify-offline >nul 2>&1
 
 echo [2/5] 停止并移除服务 / 自启 / 计划任务 ...
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 taskkill /f /im WatermarkGuard.exe   >nul 2>&1
 taskkill /f /im WatermarkOverlay.exe >nul 2>&1
 taskkill /f /im WatermarkService.exe >nul 2>&1
+taskkill /f /im Water.exe >nul 2>&1
+taskkill /f /im Watermark.exe >nul 2>&1
+taskkill /f /im Guard.exe >nul 2>&1
 taskkill /f /im "!NG_SERVICE!" >nul 2>&1
 ping -n 2 127.0.0.1 >nul
 sc stop "!NG_SVCNAME!" >nul 2>&1
@@ -262,7 +273,11 @@ reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v "!NG_SVCNAME!
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v NetGuardWatermark /f >nul 2>&1
 reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\!NG_SVCNAME!" /f >nul 2>&1
 reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\!NG_SVCNAME!" /f >nul 2>&1
+reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\NetGuardWatermarkService" /f >nul 2>&1
+reg delete "HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\NetGuardWatermarkService" /f >nul 2>&1
 rem v3.0.2: remove WER exclusion entries written by install.cmd
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkClient.exe /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkService.exe /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkOverlay.exe /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v WatermarkGuard.exe /f >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Excluded Applications" /v "!NG_OVERLAY!" /f >nul 2>&1
@@ -288,6 +303,7 @@ if exist "!DEST!\data" (
 )
 
 echo [5/5] 复查残留进程 ...
+taskkill /f /im "!NG_CLIENT!" >nul 2>&1
 taskkill /f /im "!NG_GUARD!" >nul 2>&1
 taskkill /f /im "!NG_OVERLAY!" >nul 2>&1
 taskkill /f /im "!NG_SERVICE!" >nul 2>&1
