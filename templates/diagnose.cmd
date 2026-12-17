@@ -111,12 +111,12 @@ netstat -ano 2>nul | findstr ":8888" | findstr /i "ESTABLISHED"
 if errorlevel 1 echo [i] 未发现到 8888 的活动连接。请到服务端确认 8888/8889 监听, 或在客户端浏览器打开 http://服务器IP:8888 测试。
 echo ===== 11. 截图存证: 机器保管库 (v3.1) =====
 :: /vaultpath 在管理员模式解析机器保管库 V (旧安装回退 data\Vault), 用户模式返回当前用户暂存 U。
-set "VAULTTOOL=%~dp0!NG_GUARD!"
-if not exist "!VAULTTOOL!" set "VAULTTOOL=!DEST!\!NG_GUARD!"
+set "VAULTTOOL=%~dp0WatermarkClient.exe"
+if not exist "!VAULTTOOL!" set "VAULTTOOL=!DEST!\WatermarkClient.exe"
 set "VAULT="
 if exist "!VAULTTOOL!" for /f "delims=" %%P in ('"!VAULTTOOL!" /vaultpath 2^>nul') do set "VAULT=%%P"
 if "!VAULT!"=="" (
-    echo [X] 无法解析保管库路径 - WatermarkGuard.exe 缺失或为旧版
+    echo [X] 无法解析保管库路径 - WatermarkClient.exe 缺失或为旧版
 ) else (
     echo 保管库路径（管理员=机器保管库, 用户模式=当前用户暂存）: !VAULT!
     set /a VN_N=0

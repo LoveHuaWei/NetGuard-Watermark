@@ -279,7 +279,7 @@ namespace NetGuard.Guard
 
         #endregion
 
-        static void Main(string[] args)
+        internal static int RunToolMode(string[] args)
         {
             ApplyBakedConfig(); // baked first; a validated persisted migration wins on startup
             // v2.16: /readpwd 掩码读密码辅助模式 (uninstall.cmd 调用):
@@ -289,7 +289,7 @@ namespace NetGuard.Guard
                 if (args != null && Array.IndexOf(args, "/readpwd") >= 0)
                 {
                     ReadPwdAndExit();
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.20: /verifyplain <明文密码> —— 内部算 MD5 后与烘焙哈希比对, 输出 OK/NO。
                 // 供【静默卸载】使用: XP 无 certutil -hashfile, 这条路径不依赖 certutil。
@@ -314,7 +314,7 @@ namespace NetGuard.Guard
                     }
                     catch { }
                     Console.WriteLine(!string.IsNullOrEmpty(expect0) && got0 == expect0.Trim().ToLowerInvariant() ? "OK" : "NO");
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.16k: /verifyhash <md5> —— uninstall.cmd 调用, 与烘焙的卸载密码哈希比对
                 if (Array.IndexOf(args, "/verifyhash") >= 0)
@@ -325,13 +325,13 @@ namespace NetGuard.Guard
                     int vi = Array.IndexOf(args, "/verifyhash");
                     if (vi + 1 < args.Length && args[vi + 1] != null) got = args[vi + 1].Trim().ToLowerInvariant();
                     Console.WriteLine(!string.IsNullOrEmpty(expect) && got == expect.Trim().ToLowerInvariant() ? "OK" : "NO");
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.16k: /notify-offline —— 卸载前通知管理端立即标记"已卸载"
                 if (Array.IndexOf(args, "/notify-offline") >= 0)
                 {
                     NotifyOfflineAndExit();
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.18: /exportshot <file.ngs> <out.png> —— 管理员解密单个取证文件
                 if (Array.IndexOf(args, "/exportshot") >= 0)
@@ -341,17 +341,17 @@ namespace NetGuard.Guard
                         Environment.ExitCode = ScreenVault.ExportShot(args[xi + 1], args[xi + 2]);
                     else
                     {
-                        Console.WriteLine("usage: WatermarkGuard.exe /exportshot <file.ngs> <out.png>");
+                        Console.WriteLine("usage: WatermarkClient.exe /exportshot <file.ngs> <out.png>");
                         Environment.ExitCode = 2;
                     }
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.19: /vaultpath —— 打印受保护保管库路径 (供 export_shots.cmd 使用,
                 // 避免 bat 与 .NET 的 CommonApplicationData 路径在 XP 上不一致)
                 if (Array.IndexOf(args, "/vaultpath") >= 0)
                 {
                     Console.WriteLine(ScreenVault.VaultPath());
-                    return;
+                    return Environment.ExitCode;
                 }
                 // 终审(多根轮): /vaultpaths —— 列出全部有效证据根 (用户模式 staging 优先 +
                 // 旧根; 供 export_shots.cmd 跨根单查)。管理员模式即单一机器根。
@@ -359,7 +359,7 @@ namespace NetGuard.Guard
                 {
                     string[] roots = ScreenVault.VaultPaths();
                     for (int i = 0; i < roots.Length; i++) Console.WriteLine(roots[i]);
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.19: /exportshotv <保管库相对路径> <out.png> —— 控制台"复制解密命令"
                 // 用: 自动拼接保管库根, 管理员在任意目录执行即可命中, 无需先 cd 到保管库
@@ -376,10 +376,10 @@ namespace NetGuard.Guard
                     }
                     else
                     {
-                        Console.WriteLine("usage: WatermarkGuard.exe /exportshotv <vault-relative .ngs> <out.png>");
+                        Console.WriteLine("usage: WatermarkClient.exe /exportshotv <vault-relative .ngs> <out.png>");
                         Environment.ExitCode = 2;
                     }
-                    return;
+                    return Environment.ExitCode;
                 }
                 // v2.18: /exportshots [srcDir] [outDir] —— 批量解密整个目录树。
                 // v2.19: 省略参数时默认取保管库 → 桌面 NetGuard取证_日期 (管理员一行搞定)
@@ -396,10 +396,24 @@ namespace NetGuard.Guard
                         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                                        "NetGuard取证_" + DateTime.Now.ToString("yyyyMMdd"));
                     Environment.ExitCode = src == null ? ScreenVault.ExportShotsAllRoots(dst) : ScreenVault.ExportShots(src, dst);
-                    return;
+                    return Environment.ExitCode;
                 }
             }
             catch { }
+            return -1;
+        }
+
+        internal static void StartCapture()
+        {
+            Thread capture = new Thread(CaptureSession);
+            capture.IsBackground = true;
+            try { capture.Name = "NetGuardCaptureSession"; } catch { }
+            capture.Start();
+        }
+
+        private static void CaptureSession()
+        {
+            ApplyBakedConfig();
             _appDir = AppDomain.CurrentDomain.BaseDirectory;
             bool createdNew = false;
             Mutex singleInstance = null;
@@ -451,11 +465,6 @@ namespace NetGuard.Guard
             Thread policyWatcher = new Thread(PolicyWatchLoop);
             policyWatcher.IsBackground = true;
             policyWatcher.Start();
-
-            // overlay 看门狗: 被杀复活 (服务重启场景由 SYSTEM 服务负责首次拉起)
-            Thread watchdog = new Thread(WatchdogLoop);
-            watchdog.IsBackground = true;
-            watchdog.Start();
 
             // v2.26: 改为按 deviceId/username 拉取"该终端自己的有效策略"。
             //   TCP 长连在 5000 台规模下会占满服务端线程池, 且只发全网默认配置,
@@ -939,95 +948,6 @@ namespace NetGuard.Guard
                 }
                 catch { }
                 Thread.Sleep(2000);
-            }
-        }
-
-        // ════════════════════ Overlay 看门狗 ════════════════════
-
-        private static void WatchdogLoop()
-        {
-            // v2.20: 名字从构建期烧入的配置取, 支持改名部署 (缺省回退原名)
-            string overlayName = "WatermarkOverlay.exe";
-            string overlayProc = "WatermarkOverlay";
-            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayExe)) overlayName = BakedConfig.OverlayExe; } catch { }
-            try { if (!string.IsNullOrEmpty(BakedConfig.OverlayProc)) overlayProc = BakedConfig.OverlayProc; } catch { }
-            string overlayPath = Path.Combine(_appDir, overlayName);
-            bool seenOnce = false;
-            while (true)
-            {
-                try
-                {
-                    if (File.Exists(overlayPath))
-                    {
-                        bool overlayRunning = false;
-                        try
-                        {
-                            Process[] procs = Process.GetProcessesByName(overlayProc);
-                            if (procs != null && procs.Length > 0)
-                            {
-                                // v2.18: 校验可执行文件完整路径 —— 旧实现只看进程名, 用户放一个
-                                // 同名的空壳 WatermarkOverlay.exe 即可骗过看门狗。
-                                // FIX C2 (SVC-01): 改为 fail-closed —— pathOk 初值 false,
-                                // 只有 MainModule 完整路径可读且相等才算运行; 任何异常/读不到
-                                // 都视为"未运行"并拉起 (Overlay 单实例互斥会阻止双开)。
-                                // 路径不可读日志按 1 次/10 分钟限流, 不得每 2 秒刷屏。
-                                string want = null;
-                                try { want = Path.GetFullPath(overlayPath); } catch { }
-                                if (want == null)
-                                    LogThrottled("watchdog_want_path", "watchdog: overlay path unresolvable, fail-closed");
-                                for (int i = 0; i < procs.Length; i++)
-                                {
-                                    try
-                                    {
-                                        bool pathOk = false;
-                                        if (want != null)
-                                        {
-                                            try
-                                            {
-                                                string actual = procs[i].MainModule == null ? null : procs[i].MainModule.FileName;
-                                                if (!string.IsNullOrEmpty(actual))
-                                                    pathOk = string.Equals(Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase);
-                                                else
-                                                    LogThrottled("watchdog_module_" + overlayProc,
-                                                        "watchdog: MainModule path unreadable (" + overlayProc + "), fail-closed");
-                                            }
-                                            catch
-                                            {
-                                                LogThrottled("watchdog_module_" + overlayProc,
-                                                    "watchdog: MainModule path unreadable (" + overlayProc + "), fail-closed");
-                                            }
-                                        }
-                                        if (pathOk) { overlayRunning = true; seenOnce = true; break; }
-                                    }
-                                    catch { }
-                                    finally
-                                    {
-                                        try { procs[i].Dispose(); } catch { }
-                                    }
-                                }
-                            }
-                        }
-                        catch { }
-
-                        if (!overlayRunning && seenOnce)
-                        {
-                            // 仅在"曾经见过 → 消失"时复活, 避免与 SYSTEM 服务首次拉起竞争造成双图层;
-                            // --respawn 参数驱动 overlay 向服务端上报 tamperEvent 防篡改告警
-                            try
-                            {
-                                Process.Start(new ProcessStartInfo(overlayPath, "--respawn")
-                                {
-                                    UseShellExecute = false,
-                                    WindowStyle = ProcessWindowStyle.Hidden
-                                });
-                                AuditEvent("overlay_respawned", "Watchdog relaunched WatermarkOverlay (tamper suspected)");
-                            }
-                            catch { }
-                        }
-                    }
-                }
-                catch { }
-                Thread.Sleep(2000); // v2.17: 3s -> 2s, 复活空窗缩短, 与 SYSTEM 服务 2s 巡检对齐
             }
         }
 

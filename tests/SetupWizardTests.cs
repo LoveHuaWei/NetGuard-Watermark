@@ -1723,8 +1723,8 @@ internal static class SetupWizardTests
             "NetGuardSetup.exe must compile after WatermarkService and before WatermarkServer");
         Check(HasText(build, "[1/5] Compiling WatermarkClient.exe"),
             "the merged client compile step must be renumbered to [1/5]");
-        Check(HasText(build, "[2/5] Compiling WatermarkGuard.exe"),
-            "the guard compile step must be renumbered to [2/5]");
+        Check(!HasText(build, "[2/5] Compiling WatermarkGuard.exe"),
+            "the Guard compile step must be removed in T3");
         Check(HasText(build, "[3/5] Compiling WatermarkService.exe"),
             "the service compile step must be renumbered to [3/5]");
         Check(HasText(build, "[4/5] Compiling NetGuardSetup.exe"),
@@ -1780,10 +1780,10 @@ internal static class SetupWizardTests
         Check(HasText(build,
             ">> \"release\\VERSION.txt\" echo !NG_SHA_SETUP!  release\\client\\NetGuardSetup.exe"),
             "VERSION.txt must list the NetGuardSetup.exe SHA256 manifest line");
-        Check(HasText(build, ", 7 SHA256 entries]"),
-            "the final manifest echo must count 7 SHA256 entries");
-        Check(!HasText(build, ", 6 SHA256 entries]"),
-            "the stale 6 SHA256 entry count must be gone");
+        Check(HasText(build, ", 6 SHA256 entries]"),
+            "the final manifest echo must count 6 SHA256 entries after Guard removal");
+        Check(!HasText(build, ", 7 SHA256 entries]"),
+            "the stale 7 SHA256 entry count must be gone");
         int svc = build.IndexOf("call :NG_SHA256 \"release\\client\\bin\\!NG_SERVICE!\"", StringComparison.Ordinal);
         int setup = build.IndexOf("call :NG_SHA256 \"release\\client\\NetGuardSetup.exe\"", StringComparison.Ordinal);
         int server = build.IndexOf("call :NG_SHA256 \"release\\server\\WatermarkServer.exe\"", StringComparison.Ordinal);
@@ -1792,13 +1792,13 @@ internal static class SetupWizardTests
             "before the server hash");
     }
 
-    private static void Build_ArtifactCommentCountsFourClientExes()
+    private static void Build_ArtifactCommentCountsThreeClientExes()
     {
         string build = ReadBuildScript();
-        Check(HasText(build, "::   4 个客户端 exe 必须大于 4KB"),
-            "the Step 6 FIX BLD-05 comment must count all four client executables");
-        Check(!HasText(build, "::   3 个客户端 exe"),
-            "the stale three-client-exe artifact comment must be gone");
+        Check(HasText(build, "::   3 个客户端 exe 必须大于 4KB"),
+            "the Step 6 FIX BLD-05 comment must count the remaining three client executables");
+        Check(!HasText(build, "::   4 个客户端 exe"),
+            "the stale four-client-exe artifact comment must be gone");
     }
 
     // The wizard entry point must be [STAThread]: FolderBrowserDialog (the
@@ -1824,8 +1824,8 @@ internal static class SetupWizardTests
             "[STAThread] must sit on its own line directly above Main, not beside it");
     }
 
-    // The bin\ layout contract (commit 2): the client runtime files (3
-    // watermark exes + 3 configs + _version.cmd + _names.cmd +
+    // The bin\ layout contract (commit 2): the client runtime files (2
+    // watermark exes + 2 configs + _version.cmd + _names.cmd +
     // uninstall/diagnose/export_shots) build into release\client\bin\, and
     // only NetGuardSetup.exe + NetGuardSetup.exe.config + install.cmd stay at
     // the release\client root beside each other. The INSTALLED destination
@@ -1840,19 +1840,20 @@ internal static class SetupWizardTests
         Check(mkdirBin >= 0,
             "build_all.bat must mkdir release\\client\\bin before the [1/5] compile (csc /out: does not create directories)");
         int clientCompile = build.IndexOf("/out:\"release\\client\\bin\\WatermarkClient.exe\"", StringComparison.Ordinal);
-        int guardCompile = build.IndexOf("/out:\"release\\client\\bin\\!NG_GUARD!\"", StringComparison.Ordinal);
         int serviceCompile = build.IndexOf("/out:\"release\\client\\bin\\!NG_SERVICE!\"", StringComparison.Ordinal);
-        Check(clientCompile >= 0 && guardCompile >= 0 && serviceCompile >= 0,
-            "the merged client, guard and service exes must compile into release\\client\\bin\\ during T2");
+        Check(clientCompile >= 0 && serviceCompile >= 0,
+            "the merged client and legacy service exes must compile into release\\client\\bin\\ during T3");
+        Check(!HasText(build, "/out:\"release\\client\\bin\\!NG_GUARD!\""),
+            "WatermarkGuard.exe must no longer compile as a separate artifact");
         Check(!HasText(build, "/out:\"release\\client\\bin\\!NG_OVERLAY!\""),
             "WatermarkOverlay.exe must no longer compile as a separate artifact");
         Check(mkdirBin >= 0 && mkdirBin < clientCompile,
             "the release\\client\\bin mkdir must precede the first watermark compile");
-        // the three configs are written beside their exes in bin\
+        // the two remaining configs are written beside their exes in bin\
         Check(HasText(build, "> \"release\\client\\bin\\WatermarkClient.exe.config\""),
             "WatermarkClient.exe.config must be written into release\\client\\bin\\");
-        Check(HasText(build, "> \"release\\client\\bin\\!NG_GUARD!.config\""),
-            "WatermarkGuard.exe.config must be written into release\\client\\bin\\");
+        Check(!HasText(build, "> \"release\\client\\bin\\!NG_GUARD!.config\""),
+            "WatermarkGuard.exe.config must no longer be generated");
         Check(HasText(build, "> \"release\\client\\bin\\!NG_SERVICE!.config\""),
             "WatermarkService.exe.config must be written into release\\client\\bin\\");
         // NetGuardSetup.exe stays at the release\client root (beside install.cmd)
@@ -1892,23 +1893,24 @@ internal static class SetupWizardTests
             HasText(build, "call :NG_DEL_FILE \"release\\client\\export_shots.cmd\""),
             "the Step 2b cleanup must delete the old flat uninstall/diagnose/export_shots.cmd");
         Check(HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_OVERLAY!\"") &&
-            HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_OVERLAY!.config\""),
-            "an incremental rebuild must remove the dropped standalone Overlay artifacts from bin\\");
-        // Step 6 verifies the three exes at their bin\ paths and NetGuardSetup.exe at the root
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_OVERLAY!.config\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_GUARD!\"") &&
+            HasText(build, "call :NG_DEL_FILE \"release\\client\\bin\\!NG_GUARD!.config\""),
+            "an incremental rebuild must remove the dropped standalone Overlay and Guard artifacts from bin\\");
+        // Step 6 verifies the two exes at their bin\ paths and NetGuardSetup.exe at the root
         Check(HasText(build, "for %%F in (\"release\\client\\bin\\WatermarkClient.exe\" " +
-            "\"release\\client\\bin\\!NG_GUARD!\" \"release\\client\\bin\\!NG_SERVICE!\" " +
-            "\"release\\client\\NetGuardSetup.exe\")"),
-            "the Step 6 artifact loop must verify the merged client, guard and service in bin\\ and NetGuardSetup.exe at the root");
-        // Step 7 hashes and the manifest list the bin\ paths; the hash count stays 7
+            "\"release\\client\\bin\\!NG_SERVICE!\" \"release\\client\\NetGuardSetup.exe\")"),
+            "the Step 6 artifact loop must verify the merged client and service in bin\\ and NetGuardSetup.exe at the root");
+        // Step 7 hashes and the manifest list the bin\ paths; the hash count is now 6
         Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\WatermarkClient.exe\"") &&
-            HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_GUARD!\""),
-            "Step 7 must hash the merged client and the guard from release\\client\\bin\\");
+            !HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_GUARD!\""),
+            "Step 7 must hash the merged client without the removed guard");
         Check(HasText(build, "call :NG_SHA256 \"release\\client\\bin\\!NG_SERVICE!\""),
             "Step 7 must hash the service from release\\client\\bin\\");
         Check(HasText(build, "!NG_SHA_CLIENT!  release\\client\\bin\\WatermarkClient.exe"),
             "the VERSION.txt manifest must list the merged client hash at its bin\\ path");
-        Check(HasText(build, "!NG_SHA_GRD!  release\\client\\bin\\!NG_GUARD!"),
-            "the VERSION.txt manifest must list the guard hash at its bin\\ path");
+        Check(!HasText(build, "!NG_SHA_GRD!"),
+            "the VERSION.txt manifest must not retain a guard hash variable");
         Check(HasText(build, "!NG_SHA_SVC!  release\\client\\bin\\!NG_SERVICE!"),
             "the VERSION.txt manifest must list the service hash at its bin\\ path");
         Check(HasText(build, "!NG_SHA_SETUP!  release\\client\\NetGuardSetup.exe"),
@@ -2603,7 +2605,7 @@ internal static class SetupWizardTests
             "Build_SetupCompilePositionAndNumbering",
             "Build_SetupConfigAndArtifactChecks",
             "Build_SetupManifestHashesVisualSetup",
-            "Build_ArtifactCommentCountsFourClientExes",
+            "Build_ArtifactCommentCountsThreeClientExes",
             "Startup_WizardMainIsStaThread",
             "Build_ClientRuntimeFilesLiveInBin",
             "Install_SourcesRuntimeFilesFromBin",
@@ -2711,7 +2713,7 @@ internal static class SetupWizardTests
             new Action(Build_SetupCompilePositionAndNumbering),
             new Action(Build_SetupConfigAndArtifactChecks),
             new Action(Build_SetupManifestHashesVisualSetup),
-            new Action(Build_ArtifactCommentCountsFourClientExes),
+            new Action(Build_ArtifactCommentCountsThreeClientExes),
             new Action(Startup_WizardMainIsStaThread),
             new Action(Build_ClientRuntimeFilesLiveInBin),
             new Action(Install_SourcesRuntimeFilesFromBin),

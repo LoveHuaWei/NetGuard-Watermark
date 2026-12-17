@@ -80,9 +80,9 @@ exit /b 0
 
 :: ================= 主体 (用 call 调用, 保证任何分支都回到 pause) =================
 :MAIN
-set "TOOL=%~dp0WatermarkGuard.exe"
+set "TOOL=%~dp0WatermarkClient.exe"
 if not exist "!TOOL!" (
-    echo [X] 未找到 WatermarkGuard.exe
+    echo [X] 未找到 WatermarkClient.exe
     echo     请把本脚本放在 NetGuard 安装目录下运行
     echo     默认目录: 管理员 %ALLUSERSPROFILE%\NetGuardWatermark, 用户 %LOCALAPPDATA%\NetGuardWatermark
     exit /b 1

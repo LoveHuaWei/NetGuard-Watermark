@@ -194,6 +194,7 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
         tests.Add(new TestEntry("Client_OfflinePolicyReadVerifiedSurvivesSessionMerge", "Client", Client_OfflinePolicyReadVerifiedSurvivesSessionMerge));
+        tests.Add(new TestEntry("Client_SessionCaptureAndToolModesSurviveGuardRemoval", "Client", Client_SessionCaptureAndToolModesSurviveGuardRemoval));
         tests.Add(new TestEntry("EvidenceCrypto_SharedRoundTripMatchesLegacy", "EvidenceCrypto",
             EvidenceCryptoContractTests.SharedRoundTripMatchesLegacy));
         tests.Add(new TestEntry("EvidenceCrypto_InvalidBlobsPreserveLegacyErrors", "EvidenceCrypto",
@@ -501,6 +502,45 @@ internal static class WatchV1GuardTests
         Expect(snapshot != null && snapshot.State == WatchV1CacheState.Ready && snapshot.Kv == kv,
             "the session-role ReadVerified path did not recover the persisted offline policy");
         Console.WriteLine("PASS Client_OfflinePolicyReadVerifiedSurvivesSessionMerge");
+    }
+
+    private static void Client_SessionCaptureAndToolModesSurviveGuardRemoval()
+    {
+        Type guard = typeof(GuardProgram);
+        MethodInfo toolMode = guard.GetMethod("RunToolMode", BindingFlags.NonPublic | BindingFlags.Static,
+            null, new Type[] { typeof(string[]) }, null);
+        Expect(toolMode != null && toolMode.ReturnType == typeof(int),
+            "ClientMain has no GuardProgram.RunToolMode(string[]) dispatch target");
+        MethodInfo startCapture = guard.GetMethod("StartCapture", BindingFlags.NonPublic | BindingFlags.Static,
+            null, Type.EmptyTypes, null);
+        Expect(startCapture != null, "the session role has no Guard capture startup entry");
+
+        string clientSource = File.ReadAllText(RepoFile("client\\WatermarkClient.cs"), Encoding.UTF8);
+        Expect(clientSource.IndexOf("GuardProgram.RunToolMode(args)", StringComparison.Ordinal) >= 0,
+            "ClientMain does not dispatch the inherited Guard tool modes");
+        string overlaySource = File.ReadAllText(RepoFile("client\\WatermarkOverlay.cs"), Encoding.UTF8);
+        Expect(overlaySource.IndexOf("GuardProgram.StartCapture();", StringComparison.Ordinal) >= 0 &&
+            overlaySource.IndexOf("StartGuardWatchdog", StringComparison.Ordinal) < 0,
+            "session startup does not replace the deleted Guard watchdog with in-process capture");
+
+        string guardPath = RepoFile("client\\WatermarkGuard.cs");
+        Expect(File.Exists(guardPath) && !File.Exists(RepoFile("WatermarkGuard.cs")),
+            "WatermarkGuard.cs was not moved wholly into client/");
+        string guardSource = File.Exists(guardPath) ? File.ReadAllText(guardPath, Encoding.UTF8) : "";
+        Expect(guardSource.IndexOf("ScreenVault.CaptureClipboard(owner)", StringComparison.Ordinal) >= 0 &&
+            guardSource.IndexOf("ScreenVault.Start();", StringComparison.Ordinal) >= 0 &&
+            guardSource.IndexOf("Thread.Sleep(40)", StringComparison.Ordinal) >= 0 &&
+            guardSource.IndexOf("ScreenVault.OnShotStored = new ScreenVault.ShotStoredHandler(OnShotStored);", StringComparison.Ordinal) >= 0,
+            "the moved session type lost clipboard capture, ScreenVault enqueue, or audit flush metadata");
+        Expect(guardSource.IndexOf("MessagePumpWatchdogLoop", StringComparison.Ordinal) >= 0 &&
+            guardSource.IndexOf("private static void WatchdogLoop()", StringComparison.Ordinal) < 0 &&
+            guardSource.IndexOf("new Thread(WatchdogLoop)", StringComparison.Ordinal) < 0,
+            "the message-pump watchdog must stay while the Overlay-revival watchdog is deleted");
+        string build = File.ReadAllText(RepoFile("build_all.bat"), Encoding.Default);
+        Expect(build.IndexOf("/out:\"release\\client\\bin\\!NG_GUARD!\"", StringComparison.Ordinal) < 0 &&
+            build.IndexOf("!NG_SHA_GRD!", StringComparison.Ordinal) < 0,
+            "build_all.bat still builds or delivers WatermarkGuard.exe");
+        Console.WriteLine("PASS Client_SessionCaptureAndToolModesSurviveGuardRemoval");
     }
 
     // ============================== fixtures ==============================
@@ -2462,7 +2502,7 @@ internal static class WatchV1GuardTests
             // (7) Guard dispatch wiring (source assertions): the default /exportshots
             // aggregates all roots, an explicit srcDir keeps ExportShots, /exportshotv
             // resolves per root and /vaultpaths lists every active root.
-            string guard = File.ReadAllText(RepoFile("WatermarkGuard.cs"));
+            string guard = File.ReadAllText(RepoFile("client\\WatermarkGuard.cs"));
             Expect(guard.IndexOf("src == null ? ScreenVault.ExportShotsAllRoots(dst) : ScreenVault.ExportShots(src, dst)",
                 StringComparison.Ordinal) >= 0,
                 "Guard default /exportshots does not aggregate all roots (explicit srcDir must keep ExportShots)");
@@ -2728,7 +2768,7 @@ internal static class WatchV1GuardTests
                 "the Guard transport failure did not revert to baked");
             Expect(!File.Exists(path), "the Guard transport failure did not clear the override file");
 
-            string guardSource = File.ReadAllText(RepoFile("WatermarkGuard.cs"), Encoding.UTF8);
+            string guardSource = File.ReadAllText(RepoFile("client\\WatermarkGuard.cs"), Encoding.UTF8);
             Expect(ScriptSection(guardSource, "private static void NotifyOfflineAndExit()", "private static void ReadPwdAndExit()")
                 .IndexOf("CurrentServerUrlBase()", StringComparison.Ordinal) >= 0,
                 "Guard offline reporting remains baked-only");

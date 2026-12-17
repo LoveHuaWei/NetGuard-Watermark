@@ -1370,7 +1370,7 @@ table.data tr:hover td { background: #f8fbff; }
           <h4>编译服务端与客户端</h4>
           <p>在 Windows 服务器上双击 <span class="inline-code">build_all.bat</span>，自动定位 .NET 离线编译器 csc.exe 完成编译。</p>
           <pre>build_all.bat
-:: 产物: WatermarkServer.exe / WatermarkOverlay.exe / WatermarkGuard.exe / WatermarkService.exe</pre>
+:: 产物: WatermarkServer.exe / WatermarkOverlay.exe / WatermarkClient.exe / WatermarkService.exe</pre>
         </li>
         <li>
           <h4>启动服务端</h4>
@@ -1416,7 +1416,7 @@ table.data tr:hover td { background: #f8fbff; }
           <tbody>
             <tr><td>WatermarkService.exe</td><td>SYSTEM Windows 服务</td><td>服务列表可见 (普通用户无权操作)</td><td>sc failure 自动重启 (1s/1s/1s)</td></tr>
             <tr><td>WatermarkOverlay.exe</td><td>用户会话进程</td><td>无窗口 / 无托盘 / 不进任务栏与 Alt+Tab</td><td>服务与守护双重复活，复活后上报 tamperEvent</td></tr>
-            <tr><td>WatermarkGuard.exe</td><td>用户会话进程</td><td>无窗口 / 无托盘</td><td>服务在用户会话内自动重新拉起</td></tr>
+            <tr><td>WatermarkClient.exe</td><td>用户会话进程</td><td>无窗口 / 无托盘</td><td>服务在用户会话内自动重新拉起</td></tr>
           </tbody>
         </table>
       </div>
@@ -1548,7 +1548,7 @@ table.data tr:hover td { background: #f8fbff; }
             <tr><td>策略改了终端没反应？</td><td>v2.7 已修复 (旧版数字参数解析失败导致永远回退默认值)。服务端每次下发策略版本号 +1，终端心跳 / TCP 长连 6 秒内应用；可在<a href="#fleet">终端与分组</a>查看每台终端的版本达标情况。</td></tr>
             <tr><td>终端断网后策略会丢吗？</td><td>不会。终端把服务端策略持久化到 HKLM 注册表可信副本 (SYSTEM 服务 HMAC 签名写入，普通用户只读)，断网、重启后依然保持最后一次服务端下发的配置。</td></tr>
             <tr><td>支持 Windows XP 吗？</td><td>v2.17 起客户端兼容 XP SP3 (需离线安装 .NET Framework 3.5，安装包约 30MB)。XP 上"完全禁止截图"降级为热键拦截+剪贴板清理+截图工具阻断 (XP 无 WDA 硬件黑屏能力)；水印显示、审计上报、开机自启与防杀自愈不受影响。服务端建议运行在 Win7 及以上。</td></tr>
-            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkGuard.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
+            <tr><td>截图内容能留痕取证吗？</td><td>v2.19 起支持。任何截图 (含微信/QQ Alt+A 等 IM 内置截图) 写入剪贴板时，终端立即将图像内容 PNG→GZip→AES-256 加密；文件先落安装目录 data\screens 暂存，SYSTEM 水印服务 3 秒内搬入<b>受保护保管库 &lt;安装目录&gt;\data\Vault</b>（按 年\月\日 归档，默认 D:\NetGuardWatermark\data\Vault）。保管库 ACL 为 SYSTEM 独占、属主为 SYSTEM，<b>普通用户既不可读也不可删</b>（实测读写删三项均被拒绝），管理员可正常读取导出。默认配额 512MB + 保留期 90 天（策略键 <code>shot_vault_max_mb</code> / <code>shot_vault_days</code>，后者设 0 表示只按容量清理），超期或超量都从最旧开始自动删除。服务端审计日志只收到 shotId/相对路径/字节数/sha256 元数据，图像本体绝不出终端。管理员取证：右键以管理员运行 export_shots.cmd（一键解密为 PNG），或手动 WatermarkClient.exe /exportshotv "Vault\2026\10\11\NG_xxx.ngs" out.png。策略键 shot_vault=on/off 控制开关，shot_vault_max_mb=50~10240 调配额。</td></tr>
             <tr><td>截图与存证四级策略在哪里改？</td><td><a href="#capture">截图与存证</a>工作区，四种模式热切换，保存后心跳 ≤6 秒生效。</td></tr>
             <tr><td>服务端口？</td><td>HTTP 控制台 / API: 8888，TCP 策略广播: 8889。请确认服务器防火墙放行。</td></tr>
           </tbody>
@@ -6390,7 +6390,7 @@ table.data tr:hover td { background: #f8fbff; }
         // v2.19: 存证行专属渲染 —— ID / 大小 / 路径 / 哈希摘要 + 一键复制解密命令。
         // 命令前缀 .\ 让它在 PowerShell 与 cmd 里都能直接粘贴执行 (PowerShell
         // 默认不从当前目录加载程序, 缺 .\ 会报 CommandNotFoundException)。
-        var cmd = ".\\WatermarkGuard.exe /exportshotv \"" + (e.shotPath || "") + "\" " + (e.shotId || "shot") + ".png";
+        var cmd = ".\\WatermarkClient.exe /exportshotv \"" + (e.shotPath || "") + "\" " + (e.shotId || "shot") + ".png";
         var cmdIdx = window._shotCmds.length;
         window._shotCmds.push(cmd);
         // v2.22 一键解密: 服务端向该终端取件 -> 解密 -> 这里直接下载 PNG
@@ -6654,8 +6654,8 @@ table.data tr:hover td { background: #f8fbff; }
       "     在终端交付包的 bin\\ 子目录右键以管理员运行 export_shots.cmd\n" +
       "     输入存证 ID 即只解这一张; 直接回车则导出全部。\n\n" +
       "方式二 (命令行, 需管理员; 命令前缀 .\\ 可在 PowerShell 直接粘贴):\n" +
-      "  单张: .\\WatermarkGuard.exe /exportshotv \"Vault\\2026\\10\\11\\NG_xxx.ngs\" out.png\n" +
-      "  整库: .\\WatermarkGuard.exe /exportshots\n\n" +
+      "  单张: .\\WatermarkClient.exe /exportshotv \"Vault\\2026\\10\\11\\NG_xxx.ngs\" out.png\n" +
+      "  整库: .\\WatermarkClient.exe /exportshots\n\n" +
       "点每行的\"复制解密命令\"按钮即得可直接粘贴的单张命令。"
     );
   }

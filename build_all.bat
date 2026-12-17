@@ -314,6 +314,8 @@ call :NG_DEL_FILE "release\client\!NG_GUARD!.config"
 call :NG_DEL_FILE "release\client\!NG_SERVICE!.config"
 call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!"
 call :NG_DEL_FILE "release\client\bin\!NG_OVERLAY!.config"
+call :NG_DEL_FILE "release\client\bin\!NG_GUARD!"
+call :NG_DEL_FILE "release\client\bin\!NG_GUARD!.config"
 call :NG_DEL_FILE "release\client\_version.cmd"
 call :NG_DEL_FILE "release\client\_names.cmd"
 call :NG_DEL_FILE "release\client\uninstall.cmd"
@@ -336,7 +338,7 @@ echo.
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
 echo [*] [1/5] Compiling WatermarkClient.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs client\WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkClient.exe compilation failed!
@@ -356,27 +358,6 @@ if !errorlevel! neq 0 (
 >> "release\client\bin\WatermarkClient.exe.config" echo   ^</runtime^>
 >> "release\client\bin\WatermarkClient.exe.config" echo ^</configuration^>
 echo      - [OK] release\client\bin\WatermarkClient.exe
-
-echo [*] [2/5] Compiling WatermarkGuard.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:"release\client\bin\!NG_GUARD!" WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs ConfigBaked.cs
-if !errorlevel! neq 0 (
-    color 0C
-    echo [ERROR] WatermarkGuard.exe compilation failed!
-    echo.
-    pause
-    exit /b 1
-)
-> "release\client\bin\!NG_GUARD!.config" echo ^<?xml version="1.0" encoding="utf-8"?^>
->> "release\client\bin\!NG_GUARD!.config" echo ^<configuration^>
->> "release\client\bin\!NG_GUARD!.config" echo   ^<startup^>
->> "release\client\bin\!NG_GUARD!.config" echo     ^<supportedRuntime version="v2.0.50727"/^>
->> "release\client\bin\!NG_GUARD!.config" echo     ^<supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.0"/^>
->> "release\client\bin\!NG_GUARD!.config" echo   ^</startup^>
->> "release\client\bin\!NG_GUARD!.config" echo   ^<runtime^>
->> "release\client\bin\!NG_GUARD!.config" echo     ^<legacyUnhandledExceptionPolicy enabled="1"/^>
->> "release\client\bin\!NG_GUARD!.config" echo   ^</runtime^>
->> "release\client\bin\!NG_GUARD!.config" echo ^</configuration^>
-echo      - [OK] release\client\bin\WatermarkGuard.exe
 
 echo [*] [3/5] Compiling WatermarkService.exe...
 "!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:x86 /r:System.dll /r:System.ServiceProcess.dll /r:System.Core.dll /out:"release\client\bin\!NG_SERVICE!" WatermarkService.cs EvidenceCrypto.cs StoragePaths.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
@@ -523,14 +504,14 @@ echo.
 
 :: ------------------------------------------------------------------
 :: FIX BLD-05: 编译后产物完整性校验
-::   4 个客户端 exe 必须大于 4KB, 服务端 exe 必须存在; 缺任一立即报错退出.
+::   3 个客户端 exe 必须大于 4KB, 服务端 exe 必须存在; 缺任一立即报错退出.
 ::   不使用 start, 不启动服务端, 不运行任何产品 exe.
 :: ------------------------------------------------------------------
 echo ======================================================================
 echo  [Step 6] Verify compiled artifacts
 echo ======================================================================
 set "NG_VFAIL=0"
-for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\bin\!NG_GUARD!" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
+for %%F in ("release\client\bin\WatermarkClient.exe" "release\client\bin\!NG_SERVICE!" "release\client\NetGuardSetup.exe") do (
     set "NG_SZ=%%~zF"
     if "!NG_SZ!"=="" set "NG_SZ=0"
     if !NG_SZ! LEQ 4096 (
@@ -586,8 +567,6 @@ if not defined NG_BUILD_UTC (
 )
 call :NG_SHA256 "release\client\bin\WatermarkClient.exe"
 set "NG_SHA_CLIENT=!NG_HASH!"
-call :NG_SHA256 "release\client\bin\!NG_GUARD!"
-set "NG_SHA_GRD=!NG_HASH!"
 call :NG_SHA256 "release\client\bin\!NG_SERVICE!"
 set "NG_SHA_SVC=!NG_HASH!"
 call :NG_SHA256 "release\client\NetGuardSetup.exe"
@@ -600,7 +579,6 @@ call :NG_SHA256 "release\server\netguard-server.service"
 set "NG_SHA_LINUX_SVC=!NG_HASH!"
 set "NG_SHA_MISS="
 if not defined NG_SHA_CLIENT set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkClient.exe]"
-if not defined NG_SHA_GRD set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_GUARD!]"
 if not defined NG_SHA_SVC set "NG_SHA_MISS=!NG_SHA_MISS! [!NG_SERVICE!]"
 if not defined NG_SHA_SETUP set "NG_SHA_MISS=!NG_SHA_MISS! [NetGuardSetup.exe]"
 if not defined NG_SHA_SRV set "NG_SHA_MISS=!NG_SHA_MISS! [WatermarkServer.exe]"
@@ -628,7 +606,6 @@ if not errorlevel 1 set "NG_CLR=4.x [NG_ALLOW_CLR4=1]"
 >> "release\VERSION.txt" echo.
 >> "release\VERSION.txt" echo SHA256 [verify: certutil -hashfile ^<file^> SHA256]:
 >> "release\VERSION.txt" echo !NG_SHA_CLIENT!  release\client\bin\WatermarkClient.exe
->> "release\VERSION.txt" echo !NG_SHA_GRD!  release\client\bin\!NG_GUARD!
 >> "release\VERSION.txt" echo !NG_SHA_SVC!  release\client\bin\!NG_SERVICE!
 >> "release\VERSION.txt" echo !NG_SHA_SETUP!  release\client\NetGuardSetup.exe
 >> "release\VERSION.txt" echo !NG_SHA_SRV!  release\server\WatermarkServer.exe
@@ -644,14 +621,14 @@ if not exist "release\VERSION.txt" (
     pause
     exit /b 1
 )
-echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 7 SHA256 entries]
+echo      - [OK] release\VERSION.txt [version !NG_VERSION!, 6 SHA256 entries]
 echo.
 echo ======================================================================
 echo [OK] All components compiled successfully!
 echo.
 echo WHAT TO DO NEXT:
 echo   1. Give employees the WHOLE release\client folder:
-echo        install.cmd + NetGuardSetup.exe at the folder root + bin\ with uninstall.cmd + diagnose.cmd + export_shots.cmd + _version.cmd + 3 exe + 3 config
+echo        install.cmd + NetGuardSetup.exe at the folder root + bin\ with uninstall.cmd + diagnose.cmd + export_shots.cmd + _version.cmd + 2 exe + 2 config
 echo      They double-click NetGuardSetup.exe (visual setup) or install.cmd, click "Yes" once, done.
 echo   2. Start policy server : Run as Admin release\server\start_server.cmd
 echo      Ubuntu 22.04 : use release\server\start_server.sh and netguard-server.service

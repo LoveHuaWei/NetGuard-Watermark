@@ -1,5 +1,6 @@
 using System;
 using System.ServiceProcess;
+using NetGuard.Guard;
 using NetGuard.Service;
 using NetGuard.Watermark;
 
@@ -14,19 +15,11 @@ namespace NetGuard.Client
         {
             string mode = args != null && args.Length > 0 ? args[0] : null;
             if (mode == "--service") return RunService();
-            if (mode == "--session") return WatermarkForm.RunSession();
 
-            if (mode == "/verifyplain")
-            {
-                if (args.Length < 2)
-                {
-                    Console.Error.WriteLine("usage: WatermarkClient.exe /verifyplain <plain>");
-                    return 12;
-                }
-                // Task 1 tool-mode stub. Task 3 reconnects the existing Guard logic.
-                Console.WriteLine("NO");
-                return 0;
-            }
+            int toolExit = GuardProgram.RunToolMode(args);
+            if (toolExit >= 0) return toolExit;
+
+            if (mode == "--session") return WatermarkForm.RunSession();
 
             // No arguments and unrecognized arguments retain the session-mode default.
             return WatermarkForm.RunSession();

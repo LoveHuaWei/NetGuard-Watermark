@@ -2622,7 +2622,7 @@ function Deploy_WatchReadonlyAndAdminActionsRemainSeparated() {
         "deployment timeline must contain compile, start, install, and verify steps");
     var deploymentText = ["编译服务端与客户端", "启动服务端", "终端安装", "验证",
         "build_all.bat", "start_server.cmd", "install.cmd", "WatermarkServer.exe",
-        "WatermarkOverlay.exe", "WatermarkGuard.exe", "WatermarkService.exe"];
+        "WatermarkOverlay.exe", "WatermarkClient.exe", "WatermarkService.exe"];
     for (var d = 0; d < deploymentText.length; d++) {
         assert.ok(deploymentCard.indexOf(deploymentText[d]) >= 0,
             "deployment timeline lost " + deploymentText[d]);
@@ -2645,7 +2645,7 @@ function Deploy_WatchReadonlyAndAdminActionsRemainSeparated() {
         "Watch contains an editable status region");
 
     var protectCard = workspaceCard("deploy", "card-protect");
-    var protectionText = ["WatermarkService.exe", "WatermarkOverlay.exe", "WatermarkGuard.exe",
+    var protectionText = ["WatermarkService.exe", "WatermarkOverlay.exe", "WatermarkClient.exe",
         "卸载保护", "uninstall.cmd", "合规提示", "法务"];
     for (var p = 0; p < protectionText.length; p++) {
         assert.ok(protectCard.indexOf(protectionText[p]) >= 0,
@@ -3270,7 +3270,7 @@ function Capture_VaultPollingAndEvidenceLinksSurviveMove() {
     assert.strictEqual(finalRender.type, "shot_archived", "the final render did not use the archived-shot filter");
     assert.ok(finalRender.html.indexOf(shotId) >= 0 && finalRender.html.indexOf("OTHER-EVENT") < 0,
         "the archived-shot filter did not reduce the real event rows");
-    var expectedCommand = ".\\WatermarkGuard.exe /exportshotv \"" + shotPath + "\" " + shotId + ".png";
+    var expectedCommand = ".\\WatermarkClient.exe /exportshotv \"" + shotPath + "\" " + shotId + ".png";
     assert.strictEqual(evidenceConsole.context._shotCmds[0], expectedCommand, "the evidence row changed its copy command");
     assert.ok(auditBody.innerHTML.indexOf("copyShotCmd(0)") >= 0, "the evidence row lost copyShotCmd");
 

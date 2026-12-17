@@ -2787,7 +2787,7 @@ namespace NetGuard.Watermark
 
             EnforceTopMost();
             RequestImmediateRedraw(RenderDirtyReason.Startup);
-            StartGuardWatchdog();
+            NetGuard.Guard.GuardProgram.StartCapture();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -2816,70 +2816,6 @@ namespace NetGuard.Watermark
                 _frameBitmap = null;
             }
             base.Dispose(disposing);
-        }
-
-        /// <summary>
-        /// v2.7 反向看门狗: Guard 进程被终止后 2 秒内静默拉起, 与 Guard 形成
-        /// 互为守护闭环; SYSTEM 服务层再守护两者, 普通用户无法从任务管理器
-        /// 杀出持久缺口。
-        /// </summary>
-        private void StartGuardWatchdog()
-        {
-            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate()
-            {
-                // v2.20: Guard 名字从构建期烧入的配置取, 支持改名部署 (缺省回退原名)
-                string guardName = "WatermarkGuard.exe";
-                string guardProc = "WatermarkGuard";
-                try { if (!string.IsNullOrEmpty(BakedConfig.GuardExe)) guardName = BakedConfig.GuardExe; } catch { }
-                try { if (!string.IsNullOrEmpty(BakedConfig.GuardProc)) guardProc = BakedConfig.GuardProc; } catch { }
-                string guardPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, guardName);
-                while (true)
-                {
-                    try
-                    {
-                        if (System.IO.File.Exists(guardPath))
-                        {
-                            // v2.18: 按完整路径校验, 同名空壳进程不再能骗过反向看门狗
-                            bool running = false;
-                            string want = null;
-                            try { want = System.IO.Path.GetFullPath(guardPath); } catch { }
-                            System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName(guardProc);
-                            for (int i = 0; i < procs.Length; i++)
-                            {
-                                try
-                                {
-                                    bool pathOk = true;
-                                    if (want != null)
-                                    {
-                                        try
-                                        {
-                                            string actual = procs[i].MainModule == null ? null : procs[i].MainModule.FileName;
-                                            if (!string.IsNullOrEmpty(actual))
-                                                pathOk = string.Equals(System.IO.Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase);
-                                        }
-                                        catch { }
-                                    }
-                                    if (pathOk) { running = true; break; }
-                                }
-                                catch { }
-                                finally { try { procs[i].Dispose(); } catch { } }
-                            }
-                            if (!running)
-                            {
-                                System.Diagnostics.ProcessStartInfo pi = new System.Diagnostics.ProcessStartInfo(guardPath);
-                                pi.UseShellExecute = false;
-                                pi.CreateNoWindow = true;
-                                pi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
-                                System.Diagnostics.Process.Start(pi);
-                            }
-                        }
-                    }
-                    catch { }
-                    System.Threading.Thread.Sleep(2000);
-                }
-            }));
-            t.IsBackground = true;
-            t.Start();
         }
 
         private string _lastAppliedStyleBaselineKv = null;   // separate from every Watch cacheSeq/rev fence
