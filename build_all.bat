@@ -340,7 +340,7 @@ echo.
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK
 ::   误读, 水印里的中文文本会整体乱码。五条编译命令全部带上。
 echo [*] [1/3] Compiling WatermarkClient.exe...
-"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs client\WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
+"!CSC!" /nologo /codepage:65001 /target:winexe /optimize+ /platform:x86 /main:NetGuard.Client.ClientMain /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Management.dll /out:"release\client\bin\WatermarkClient.exe" client\WatermarkClient.cs client\WatermarkOverlay.cs client\WatermarkGuard.cs EvidenceCrypto.cs ScreenVault.cs StoragePaths.cs WatermarkService.cs WatchV1Protocol.cs WatermarkClient.IdentityV1.cs WatermarkClient.PolicyCacheV1.cs WatermarkService.WatchV1.cs ConfigBaked.cs
 if !errorlevel! neq 0 (
     color 0C
     echo [ERROR] WatermarkClient.exe compilation failed!

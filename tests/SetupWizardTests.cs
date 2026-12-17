@@ -1397,7 +1397,7 @@ internal static class SetupWizardTests
             SequenceFixture f = new SequenceFixture();
             f.Site.LogFile = Path.Combine(NewTempRoot(rootName), "NetGuard_install.log");
             f.Launcher.NextChild = f.Child;
-            f.Orchestrator = new InstallOrchestrator(f.Launcher, f.Elevation, f.Store, f.Lock,
+            f.Orchestrator = new InstallOrchestrator(f.Launcher, f.Elevation, f.Lock,
                 f.Site, f.Progress, f.Precheck, "C:\\fake\\NetGuardSetup.exe", 5);
             return f;
         }

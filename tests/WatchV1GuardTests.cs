@@ -195,6 +195,7 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
         tests.Add(new TestEntry("Client_SupervisorExcludesServiceRoleFromSessionProbe", "Client", Client_SupervisorExcludesServiceRoleFromSessionProbe));
+        tests.Add(new TestEntry("Client_SupervisorRejectsToolModeCommandLines", "Client", Client_SupervisorRejectsToolModeCommandLines));
         tests.Add(new TestEntry("Client_ServiceMaintenanceListsSingleExeAndLegacyWer", "Client", Client_ServiceMaintenanceListsSingleExeAndLegacyWer));
         tests.Add(new TestEntry("Client_HealthProbeFindsSessionClient", "Client", Client_HealthProbeFindsSessionClient));
         tests.Add(new TestEntry("Client_PumpWatchdogExitIsRevivedByServiceSupervisor", "Client", Client_PumpWatchdogExitIsRevivedByServiceSupervisor));
@@ -487,6 +488,50 @@ internal static class WatchV1GuardTests
         Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0,
             "excluding the service role removed the session-child relaunch path");
         Console.WriteLine("PASS Client_SupervisorExcludesServiceRoleFromSessionProbe");
+    }
+
+    private static void Client_SupervisorRejectsToolModeCommandLines()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string probe = ScriptSection(serviceSource, "private static bool IsProcessRunningInIndex",
+            "private static DateTime _lastPathRejectLog");
+        Expect(probe.IndexOf("TryReadProcessCommandLine(p.Id, out commandLine)", StringComparison.Ordinal) >= 0 &&
+            probe.IndexOf("IsSessionRoleCommandLine(commandLine)", StringComparison.Ordinal) >= 0 &&
+            probe.IndexOf("pathOk = false;", StringComparison.Ordinal) >= 0,
+            "the session-child probe does not enforce its command-line role check fail-closed");
+        int commandGate = probe.IndexOf("IsSessionRoleCommandLine(commandLine)", StringComparison.Ordinal);
+        int seenLatch = probe.IndexOf("seenOnce = true;", StringComparison.Ordinal);
+        Expect(commandGate >= 0 && seenLatch > commandGate,
+            "a rejected tool-mode process can still latch the respawn/tamper seen flag");
+
+        string exe = "\"C:\\Net Guard\\WatermarkClient.exe\"";
+        Expect((bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " --session"), "a real --session child command line was rejected");
+        Expect((bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " --session --respawn"), "a supervised --session --respawn child was rejected");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " --service"), "the --service role satisfied the session-child command-line gate");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " /exportshotv \"2026\\12\\17\\NG_test.ngs\" \"D:\\exports\\--session\\shot.png\""),
+            "an /exportshotv tool invocation satisfied the session-child command-line gate");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " /notify-offline"), "an /notify-offline tool invocation satisfied the session-child gate");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " --SESSION"), "role matching must retain ClientMain's case-sensitive argument semantics");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
+            exe + " /verifyhash --session"), "a later tool argument named --session bypassed the first-argument gate");
+        Expect(!(bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine", new object[] { null }),
+            "an unreadable command line must fail closed");
+        object[] queryArgs = new object[] { Process.GetCurrentProcess().Id, null };
+        Expect((bool)Invoke(typeof(WatermarkWindowsService), "TryReadProcessCommandLine", queryArgs) &&
+            queryArgs[1] is string && !string.IsNullOrEmpty((string)queryArgs[1]),
+            "the production WMI reader could not read this test process's own command line");
+
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        Expect(worker.IndexOf("string clientArgs = \"--session\"", StringComparison.Ordinal) >= 0,
+            "the supervisor's only session-child launch no longer supplies the required --session argument");
+        Console.WriteLine("PASS Client_SupervisorRejectsToolModeCommandLines");
     }
 
     private static void Client_ServiceMaintenanceListsSingleExeAndLegacyWer()

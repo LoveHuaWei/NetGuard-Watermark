@@ -1509,13 +1509,12 @@ namespace NetGuard.Setup
         private readonly int pollMilliseconds;
 
         public InstallOrchestrator(IProcessLauncher launcher, IElevationSource elevation,
-            IAdminInstallStore adminStore, ISingleInstanceLock singleInstance, IInstallSite site,
+            ISingleInstanceLock singleInstance, IInstallSite site,
             IInstallProgress progress, IDestinationPrecheck precheck, string selfExePath,
             int pollMilliseconds)
         {
             if (launcher == null) throw new ArgumentException("launcher is required");
             if (elevation == null) throw new ArgumentException("elevation is required");
-            if (adminStore == null) throw new ArgumentException("adminStore is required");
             if (site == null) throw new ArgumentException("site is required");
             if (progress == null) throw new ArgumentException("progress is required");
             if (precheck == null) throw new ArgumentException("precheck is required");
@@ -1802,7 +1801,6 @@ namespace NetGuard.Setup
             this.orchestrator = new InstallOrchestrator(
                 new RealProcessLauncher(),
                 new WindowsElevationSource(),
-                adminInstallStore == null ? new RegistryAdminInstallStore() : adminInstallStore,
                 singleInstance,
                 new DefaultInstallSite(Application.StartupPath),
                 new WizardProgressSink(this),

@@ -2278,12 +2278,72 @@ namespace NetGuard.Service
             return list.ToArray();
         }
 
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr CommandLineToArgvW(string lpCmdLine, out int pNumArgs);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        /// <summary>
+        /// Reads another process's command line through WMI. The service runs as SYSTEM,
+        /// but any query failure is deliberately fail-closed just like MainModule access.
+        /// </summary>
+        private static bool TryReadProcessCommandLine(int processId, out string commandLine)
+        {
+            commandLine = null;
+            try
+            {
+                string query = "SELECT CommandLine FROM Win32_Process WHERE ProcessId = " +
+                    processId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                using (System.Management.ManagementObjectSearcher searcher =
+                    new System.Management.ManagementObjectSearcher(query))
+                using (System.Management.ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (System.Management.ManagementBaseObject result in results)
+                    {
+                        using (result)
+                        {
+                            commandLine = result["CommandLine"] as string;
+                            return !string.IsNullOrEmpty(commandLine);
+                        }
+                    }
+                }
+            }
+            catch { }
+            commandLine = null;
+            return false;
+        }
+
+        /// <summary>
+        /// Only ClientMain's first argument selects the role. Requiring exactly --session
+        /// there rejects --service and every Guard-compatible tool mode; a tool argument
+        /// or quoted path that merely contains "--session" cannot satisfy the probe.
+        /// </summary>
+        private static bool IsSessionRoleCommandLine(string commandLine)
+        {
+            if (string.IsNullOrEmpty(commandLine)) return false;
+            IntPtr argv = IntPtr.Zero;
+            try
+            {
+                int argc;
+                argv = CommandLineToArgvW(commandLine, out argc);
+                if (argv == IntPtr.Zero || argc < 2) return false;
+                IntPtr firstArg = Marshal.ReadIntPtr(argv, IntPtr.Size);
+                return string.Equals(Marshal.PtrToStringUni(firstArg), "--session", StringComparison.Ordinal);
+            }
+            catch { return false; }
+            finally
+            {
+                if (argv != IntPtr.Zero) LocalFree(argv);
+            }
+        }
+
         // 检查指定进程是否运行在目标会话; seenOnce 记录"曾经存在"用于区分首次拉起与篡改复活。
         // v2.18: 增加可执行文件路径校验 —— 旧实现只看进程名, 普通用户放一个同名的空
         // 壳进程 (WatermarkOverlay.exe) 就能骗过服务, 真水印被杀后永不复活。
-        // FIX SVC-01: 校验改为 fail-closed —— 必须读到完整路径且与安装目录一致才算"运行中";
-        // 读不到/异常/无法校验一律视为"未运行", 交给 SVC-02 的拉活退避重新拉起 (Overlay/Guard
-        // 的 Local\ 互斥体会阻止双开, 不会产生双图层)。路径不可读日志限流 1 次/10 分钟。
+        // FIX SVC-01: 路径和命令行校验均为 fail-closed —— 必须读到安装目录内的目标 exe,
+        // 且首个参数确为 --session 才算"运行中"; 读不到/异常/工具或服务角色一律视为
+        // "未运行", 交给 SVC-02 的拉活退避重新拉起。路径/命令行不可读日志限流 1 次/10 分钟。
         // FIX-B B-5: 改为在"每轮一次进程快照"的 (ProcessName, SessionId) 索引上查找,
         // 只有命中的目标进程才读 MainModule, 不再按会话重复 Process.GetProcessesByName。
         private static bool IsProcessRunningInIndex(ProcSnapshotIndex index, string name, uint sessionId,
@@ -2319,6 +2379,20 @@ namespace NetGuard.Service
                                     pathOk = string.Equals(Path.GetFullPath(actual), want, StringComparison.OrdinalIgnoreCase);
                             }
                             catch { LogPathRejectOnce(name, sessionId, "MainModule read failed"); }
+                        }
+                        if (pathOk)
+                        {
+                            string commandLine;
+                            if (!TryReadProcessCommandLine(p.Id, out commandLine))
+                            {
+                                LogPathRejectOnce(name, sessionId, "command line unreadable");
+                                pathOk = false;
+                            }
+                            else if (!IsSessionRoleCommandLine(commandLine))
+                            {
+                                // Same-name tool and service processes are not session children.
+                                pathOk = false;
+                            }
                         }
                         if (pathOk)
                         {
@@ -2801,18 +2875,15 @@ namespace NetGuard.Service
     }
 
     /// <summary>
-    /// v3.5 Task 13 (spec 10.2): the Service-side full-bundle gate. Watch mode
-    /// requires ALL of:
+    /// The Service-side single-client Watch gate. Watch mode requires BOTH:
     ///   1. the controlled enablement flag HKLM\SOFTWARE\NetGuard\
     ///      WatchV1BundleEnabled == "1" (REG_SZ; SYSTEM/Administrators write;
-    ///      Task 14 provisioning owns setting it - NEVER this code);
-    ///   2. a Watch-consumer Guard capability marker in the shared per-install
-    ///      audit directory;
-    ///   3. a Watch-consumer Overlay marker (this build itself is the
-    ///      Watch-capable Service).
+    ///      provisioning owns setting it - NEVER this code);
+    ///   2. the merged client's Watch-consumer capability marker in the shared
+    ///      per-install audit directory.
     /// ANY miss keeps Legacy: the 30-second PolicyPullTick keeps exclusively
-    /// owning the policy network and HKLM\SOFTWARE\NetGuard\PolicyCache, and
-    /// Guard/Overlay keep their old channels (the partial-mix rules of spec 10.2).
+    /// owning the policy network and HKLM\SOFTWARE\NetGuard\PolicyCache, and the
+    /// session client keeps consuming the legacy policy channel.
     /// </summary>
     internal static class WatchV1ServiceBundleGate
     {
