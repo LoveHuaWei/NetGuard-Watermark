@@ -65,6 +65,7 @@ WatermarkClient.exe（单文件，双模式，由构建合并 Overlay+Service �
 - uninstall.cmd：清理清单从三 exe 收敛为单 exe（服务名不变），其余逐行保留（密码门原样）。
 - 交付：`build_all.bat` 的 csc 从 5 条减到 4 条（合并 Overlay 进 Client、删除 Guard 编译）；`build_singlefile_installer.cmd` 的固定 11 文件清单按新文件集重定义；`sign_all.cmd` 目标列表更新；`SingleFileInstaller.cs/Manifest` 与其 1071 行测试同步；SetupWizardTests/WatchV1/渲染测试随入口合并适配。
 - 文档：README 与使用手册的"分发方式"节重写为单 exe 双角色口径。
+- **全新子目录（用户 2026-12-17 要求）**：新客户端整体落在仓库根新子目录 `client/`——专属源码（WatermarkClient.cs 合并体）、构建脚本、测试入口、发布产物全部自包含于此；与旧线共享的基础源（WatchV1Protocol、PolicyCacheV1、IdentityV1、StoragePaths、EvidenceCrypto、ScreenVault）仍在仓库根由构建清单显式引用（不复制，防分叉）。旧三 exe 的根目录源在合并完成后删除，根目录只余服务端/共享库/console/麒麟线。用户拷贝测试/部署时以 `client/` 子目录（或其产物）为单位，不再携带全仓。
 
 ## 6. 留给实现者的开放点
 
