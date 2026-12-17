@@ -1997,6 +1997,8 @@ namespace NetGuard.Service
         {
             public int Fail;
             public DateTime NextTry;
+            public int AliveStreak;
+            public int UnverifiableStreak;
         }
 
         /// <summary>
@@ -2046,8 +2048,52 @@ namespace NetGuard.Service
             catch { }
         }
 
-        /// <summary>FIX SVC-02: 会话消失时清理退避状态, 避免 sessionId 复用后新会话被旧退避压住。</summary>
-        private static void PruneLaunchStates(System.Collections.Generic.Dictionary<uint, LaunchFailState> map, uint[] sessions)
+        /// <summary>
+        /// 更新每会话监督计数: 只有连续 15 轮 Verified (约 30 秒) 才允许复位退避;
+        /// 命令行不可验证时保持 aliveStreak, 前 29 轮抑制重拉, 第 30 轮按 Absent 恢复重拉。
+        /// </summary>
+        private static void UpdateClientSupervisionState(
+            System.Collections.Generic.Dictionary<uint, LaunchFailState> map,
+            uint sessionId, ProcessProbeResult probe, out bool relaunchAllowed, out bool resetBackoff)
+        {
+            relaunchAllowed = true;
+            resetBackoff = false;
+            try
+            {
+                LaunchFailState st;
+                if (!map.TryGetValue(sessionId, out st)) { st = new LaunchFailState(); map[sessionId] = st; }
+                if (probe == ProcessProbeResult.Verified)
+                {
+                    st.UnverifiableStreak = 0;
+                    if (st.AliveStreak < 15) st.AliveStreak++;
+                    relaunchAllowed = false;
+                    resetBackoff = st.AliveStreak >= 15;
+                }
+                else if (probe == ProcessProbeResult.PresentUnverifiable)
+                {
+                    if (st.UnverifiableStreak < 30) st.UnverifiableStreak++;
+                    if (st.UnverifiableStreak >= 30)
+                    {
+                        // 真僵尸进程不能永远挡住复活: 连续约 60 秒不可验证后按 Absent 处理。
+                        st.AliveStreak = 0;
+                    }
+                    else
+                    {
+                        // 不可验证既不算健康存活, 也不清零已经确认过的存活轮数。
+                        relaunchAllowed = false;
+                    }
+                }
+                else
+                {
+                    st.AliveStreak = 0;
+                    st.UnverifiableStreak = 0;
+                }
+            }
+            catch { relaunchAllowed = true; resetBackoff = false; }
+        }
+
+        /// <summary>FIX SVC-02: 会话消失时清理每会话状态, 避免 sessionId 复用继承旧状态。</summary>
+        private static void PruneLaunchStates<T>(System.Collections.Generic.Dictionary<uint, T> map, uint[] sessions)
         {
             try
             {
@@ -2147,6 +2193,9 @@ namespace NetGuard.Service
             // FIX SVC-02: 每会话独立拉活退避状态 (单 Client 子进程)
             System.Collections.Generic.Dictionary<uint, LaunchFailState> clientFails =
                 new System.Collections.Generic.Dictionary<uint, LaunchFailState>();
+            // FIX 5: 成功加载过 hive 的会话不再随每次 relaunch 重挂 profile。
+            System.Collections.Generic.Dictionary<uint, bool> clientProfiles =
+                new System.Collections.Generic.Dictionary<uint, bool>();
 
             while (_isRunning)
             {
@@ -2186,16 +2235,25 @@ namespace NetGuard.Service
                         bool seen = clientSeen.ContainsKey(sid) && clientSeen[sid];
 
                         // ── 单 Client 会话子进程守护 ──
-                        bool clientRunning = IsProcessRunningInIndex(procIndex, ClientProcName(), sid, clientExe, ref seen);
+                        ProcessProbeResult clientProbe = IsProcessRunningInIndex(procIndex, ClientProcName(), sid, clientExe, ref seen);
                         clientSeen[sid] = seen;
-                        if (clientRunning)
+                        bool relaunchAllowed;
+                        bool resetBackoff;
+                        UpdateClientSupervisionState(clientFails, sid, clientProbe, out relaunchAllowed, out resetBackoff);
+                        if (clientProbe == ProcessProbeResult.Verified)
                         {
-                            ResetLaunchBackoff(clientFails, sid, "Client");   // FIX SVC-02
+                            // FIX SVC-02: 活过 15 轮 (约 30 秒) 才算恢复, 防止 2-4 秒崩溃风暴反复清零退避。
+                            if (resetBackoff) ResetLaunchBackoff(clientFails, sid, "Client");
                             if (seen && _clientVerify > 0 && sid == SessionHelper.WTSGetActiveConsoleSessionId())
                             {
                                 ServiceLog.Write("[VERIFY] Client started SUCCESSFULLY - confirmed running after " + _clientVerify + " relaunch attempt(s).");
                                 _clientVerify = -1;
                             }
+                        }
+                        else if (!relaunchAllowed)
+                        {
+                            // 路径已核实但 WMI 命令行不可读: 本轮按 PRESENT 抑制重拉, 30 轮安全阀由状态计数控制。
+                            LogUnverifiablePresentOnce(ClientProcName(), sid, "command line unreadable");
                         }
                         else if (File.Exists(clientExe))
                         {
@@ -2208,7 +2266,11 @@ namespace NetGuard.Service
                                     _clientVerify++;
                                 }
                                 string clientArgs = "--session" + (seen ? " --respawn" : "");
-                                bool ok = SessionHelper.LaunchProcessInSession(clientExe, sid, clientArgs);
+                                // 仅首次或上次加载失败时调用 LoadUserProfile; CreateEnvironmentBlock 每次仍执行。
+                                bool loadUserProfile = !clientProfiles.ContainsKey(sid) || !clientProfiles[sid];
+                                bool profileLoadSucceeded;
+                                bool ok = SessionHelper.LaunchProcessInSession(clientExe, sid, clientArgs, loadUserProfile, out profileLoadSucceeded);
+                                if (profileLoadSucceeded) clientProfiles[sid] = true;
                                 // FIX SVC-02: 只有首次尝试才输出拉起结果, 后续失败由退避日志承载
                                 if (attempt == 1)
                                     ServiceLog.Write(ok ? "[OK] Client relaunched in session " + sid + (seen ? " (tamper respawn)" : "") + "."
@@ -2216,8 +2278,9 @@ namespace NetGuard.Service
                             }
                         }
                     }
-                    // FIX SVC-02: 会话消失后清理退避状态 (sessionId 会被复用)
+                    // FIX SVC-02: 会话消失后清理退避/profile 状态 (sessionId 会被复用)
                     PruneLaunchStates(clientFails, sessions);
+                    PruneLaunchStates(clientProfiles, sessions);
                 }
                 catch (Exception exLoop)
                 {
@@ -2285,8 +2348,9 @@ namespace NetGuard.Service
         private static extern IntPtr LocalFree(IntPtr hMem);
 
         /// <summary>
-        /// Reads another process's command line through WMI. The service runs as SYSTEM,
-        /// but any query failure is deliberately fail-closed just like MainModule access.
+        /// Reads another process's command line through WMI. MainModule failure remains
+        /// fail-closed; after a path match, a WMI failure is returned to the caller so it can
+        /// classify the process as present but unverifiable instead of immediately relaunching.
         /// </summary>
         private static bool TryReadProcessCommandLine(int processId, out string commandLine)
         {
@@ -2338,22 +2402,36 @@ namespace NetGuard.Service
             }
         }
 
+        private enum ProcessProbeResult
+        {
+            Absent,
+            Verified,
+            PresentUnverifiable
+        }
+
+        private static ProcessProbeResult ClassifyProcessProbe(bool pathOk, bool commandLineRead, bool sessionRole)
+        {
+            if (!pathOk) return ProcessProbeResult.Absent;
+            if (!commandLineRead) return ProcessProbeResult.PresentUnverifiable;
+            return sessionRole ? ProcessProbeResult.Verified : ProcessProbeResult.Absent;
+        }
+
         // 检查指定进程是否运行在目标会话; seenOnce 记录"曾经存在"用于区分首次拉起与篡改复活。
         // v2.18: 增加可执行文件路径校验 —— 旧实现只看进程名, 普通用户放一个同名的空
         // 壳进程 (WatermarkOverlay.exe) 就能骗过服务, 真水印被杀后永不复活。
-        // FIX SVC-01: 路径和命令行校验均为 fail-closed —— 必须读到安装目录内的目标 exe,
-        // 且首个参数确为 --session 才算"运行中"; 读不到/异常/工具或服务角色一律视为
-        // "未运行", 交给 SVC-02 的拉活退避重新拉起。路径/命令行不可读日志限流 1 次/10 分钟。
+        // FIX SVC-01: MainModule 路径校验保持 fail-closed; 路径匹配但 WMI 命令行读不到时
+        // 返回 PresentUnverifiable, 由巡检循环短暂抑制重拉 (30 轮安全阀), 避免 churn 风暴。
+        // 命令行可读但首参不是 --session 的工具/服务角色仍返回 Absent, 不 latch seenOnce。
         // FIX-B B-5: 改为在"每轮一次进程快照"的 (ProcessName, SessionId) 索引上查找,
         // 只有命中的目标进程才读 MainModule, 不再按会话重复 Process.GetProcessesByName。
-        private static bool IsProcessRunningInIndex(ProcSnapshotIndex index, string name, uint sessionId,
+        private static ProcessProbeResult IsProcessRunningInIndex(ProcSnapshotIndex index, string name, uint sessionId,
             string expectedExePath, ref bool seenOnce)
         {
-            bool running = false;
+            ProcessProbeResult result = ProcessProbeResult.Absent;
             try
             {
                 System.Collections.Generic.List<Process> list = index == null ? null : index.Get(name, sessionId);
-                if (list == null || list.Count == 0) return false;
+                if (list == null || list.Count == 0) return ProcessProbeResult.Absent;
                 string want = null;
                 try { want = Path.GetFullPath(expectedExePath); } catch { }
                 for (int i = 0; i < list.Count; i++)
@@ -2361,8 +2439,7 @@ namespace NetGuard.Service
                     Process p = list[i];
                     try
                     {
-                        // FIX SVC-01: fail-closed —— 只有读到完整路径且与安装目录一致才算运行中;
-                        // 读不到/异常/无法校验一律按"未运行"处理 (SVC-02 退避负责重拉)。
+                        // MainModule 读不到仍按 Absent; 只有路径已核实后的命令行读取失败才 fail-open。
                         bool pathOk = false;
                         if (want == null)
                         {
@@ -2380,32 +2457,40 @@ namespace NetGuard.Service
                             }
                             catch { LogPathRejectOnce(name, sessionId, "MainModule read failed"); }
                         }
+                        bool commandLineRead = false;
+                        bool sessionRole = false;
                         if (pathOk)
                         {
                             string commandLine;
-                            if (!TryReadProcessCommandLine(p.Id, out commandLine))
+                            commandLineRead = TryReadProcessCommandLine(p.Id, out commandLine);
+                            if (commandLineRead)
                             {
-                                LogPathRejectOnce(name, sessionId, "command line unreadable");
-                                pathOk = false;
-                            }
-                            else if (!IsSessionRoleCommandLine(commandLine))
-                            {
-                                // Same-name tool and service processes are not session children.
-                                pathOk = false;
+                                if (!IsSessionRoleCommandLine(commandLine))
+                                {
+                                    // Same-name tool and service processes are not session children.
+                                    pathOk = false;
+                                }
+                                else
+                                {
+                                    sessionRole = true;
+                                }
                             }
                         }
-                        if (pathOk)
+                        ProcessProbeResult candidate = ClassifyProcessProbe(pathOk, commandLineRead, sessionRole);
+                        if (candidate == ProcessProbeResult.Verified)
                         {
-                            running = true;
+                            result = ProcessProbeResult.Verified;
                             seenOnce = true;
                             break;
                         }
+                        if (candidate == ProcessProbeResult.PresentUnverifiable)
+                            result = ProcessProbeResult.PresentUnverifiable;
                     }
                     catch { }
                 }
             }
             catch { }
-            return running;
+            return result;
         }
 
         // FIX SVC-01: 路径不可读/无法校验的拒绝日志限流 (1 次/10 分钟, 避免每 2 秒刷屏)
@@ -2428,6 +2513,31 @@ namespace NetGuard.Service
                 {
                     ServiceLog.Write("[WATCHDOG] " + name + " in session " + sessionId + " path not verifiable (" +
                         reason + ") -> treated as NOT running (fail-closed). Further messages suppressed 10 min.");
+                }
+            }
+            catch { }
+        }
+
+        // 路径已核实但命令行不可读时使用独立限流日志, 不与 MainModule 的 fail-closed 文案混淆。
+        private static DateTime _lastUnverifiablePresentLog = DateTime.MinValue;
+        private static readonly object _unverifiablePresentLogSync = new object();
+        private static void LogUnverifiablePresentOnce(string name, uint sessionId, string reason)
+        {
+            try
+            {
+                bool write = false;
+                lock (_unverifiablePresentLogSync)
+                {
+                    if ((DateTime.Now - _lastUnverifiablePresentLog).TotalMinutes >= 10)
+                    {
+                        _lastUnverifiablePresentLog = DateTime.Now;
+                        write = true;
+                    }
+                }
+                if (write)
+                {
+                    ServiceLog.Write("[WATCHDOG] " + name + " in session " + sessionId + " present but not verifiable (" +
+                        reason + ") -> treated as PRESENT (fail-open), relaunch suppressed. Further messages suppressed 10 min.");
                 }
             }
             catch { }
@@ -2614,8 +2724,41 @@ namespace NetGuard.Service
             finally { if (buf != IntPtr.Zero) WTSFreeMemory(buf); }
         }
 
-        public static bool LaunchProcessInSession(string appPath, uint sessionId, string arguments)
+        private static string ReadLaunchEnvironmentValue(IntPtr envBlock, string name)
         {
+            if (envBlock == IntPtr.Zero) return "<null>";
+            try
+            {
+                int offset = 0;
+                string prefix = name + "=";
+                while (offset <= 524288)
+                {
+                    string entry = Marshal.PtrToStringUni(new IntPtr(envBlock.ToInt64() + offset));
+                    if (string.IsNullOrEmpty(entry)) return "<missing>";
+                    offset += (entry.Length + 1) * 2;
+                    if (entry.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = entry.Substring(prefix.Length);
+                        return value.Length > 120 ? value.Substring(0, 120) : value;
+                    }
+                }
+            }
+            catch { }
+            return "<unreadable>";
+        }
+
+        private static string FormatLaunchEnvironment(IntPtr envBlock)
+        {
+            return "[LaunchEnv] PATH=" + ReadLaunchEnvironmentValue(envBlock, "PATH") +
+                " | SystemRoot=" + ReadLaunchEnvironmentValue(envBlock, "SystemRoot") +
+                " | TEMP=" + ReadLaunchEnvironmentValue(envBlock, "TEMP") +
+                " | USERPROFILE=" + ReadLaunchEnvironmentValue(envBlock, "USERPROFILE");
+        }
+
+        public static bool LaunchProcessInSession(string appPath, uint sessionId, string arguments,
+            bool loadUserProfile, out bool profileLoadSucceeded)
+        {
+            profileLoadSucceeded = false;
             IntPtr userToken = IntPtr.Zero;
             IntPtr primaryToken = IntPtr.Zero;
             IntPtr envBlock = IntPtr.Zero;
@@ -2636,15 +2779,23 @@ namespace NetGuard.Service
                 // LoadUserProfile makes the target user's hive/profile available to the
                 // environment builder; PI_NOUI (0x1) keeps it silent in a service context.
                 // Failure is NOT fatal (the interactive profile is usually already loaded).
+                // The supervisor calls this only until the first success for each session.
                 // There is deliberately NO UnloadUserProfile: the hive belongs to the
                 // logged-on user and must stay loaded for the whole session, not the spawn.
-                PROFILEINFO profile = new PROFILEINFO();
-                profile.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
-                profile.dwFlags = 0x1; // PI_NOUI
-                profile.lpUserName = SessionUserName(sessionId);
-                if (!LoadUserProfileW(primaryToken, ref profile))
+                if (loadUserProfile)
                 {
-                    ServiceLog.Write("Launch: LoadUserProfile failed, Win32Error=" + Marshal.GetLastWin32Error());
+                    PROFILEINFO profile = new PROFILEINFO();
+                    profile.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
+                    profile.dwFlags = 0x1; // PI_NOUI
+                    profile.lpUserName = SessionUserName(sessionId);
+                    if (LoadUserProfileW(primaryToken, ref profile))
+                    {
+                        profileLoadSucceeded = true;
+                    }
+                    else
+                    {
+                        ServiceLog.Write("Launch: LoadUserProfile failed, Win32Error=" + Marshal.GetLastWin32Error());
+                    }
                 }
 
                 // bInherit=false builds the target user's environment instead of merging the
@@ -2685,6 +2836,7 @@ namespace NetGuard.Service
                 if (success)
                 {
                     ServiceLog.Write("Launch: " + Path.GetFileName(appPath) + " started in session " + sessionId + ", PID=" + pi.dwProcessId);
+                    ServiceLog.Write(FormatLaunchEnvironment(envBlock));
                     CloseHandle(pi.hProcess);
                     CloseHandle(pi.hThread);
                 }

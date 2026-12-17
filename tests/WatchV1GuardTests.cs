@@ -37,6 +37,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using NetGuard.Guard;
@@ -195,8 +196,12 @@ internal static class WatchV1GuardTests
         tests.Add(new TestEntry("Client_SessionBootstrapCarriesOverlayAndModesCoexist", "Client", Client_SessionBootstrapCarriesOverlayAndModesCoexist));
         tests.Add(new TestEntry("Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff", "Client", Client_SupervisorLaunchesOnlySessionClientWithRespawnAndBackoff));
         tests.Add(new TestEntry("Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment", "Client", Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment));
+        tests.Add(new TestEntry("Client_UserProfileLoadsOncePerSession", "Client", Client_UserProfileLoadsOncePerSession));
         tests.Add(new TestEntry("Client_SupervisorExcludesServiceRoleFromSessionProbe", "Client", Client_SupervisorExcludesServiceRoleFromSessionProbe));
         tests.Add(new TestEntry("Client_SupervisorRejectsToolModeCommandLines", "Client", Client_SupervisorRejectsToolModeCommandLines));
+        tests.Add(new TestEntry("Client_UnverifiableSessionProbeSuppressesChurnUntilTimeout", "Client", Client_UnverifiableSessionProbeSuppressesChurnUntilTimeout));
+        tests.Add(new TestEntry("Client_BackoffResetRequiresFifteenVerifiedRounds", "Client", Client_BackoffResetRequiresFifteenVerifiedRounds));
+        tests.Add(new TestEntry("Client_LaunchEnvironmentDiagnosticReadsUnicodeBlock", "Client", Client_LaunchEnvironmentDiagnosticReadsUnicodeBlock));
         tests.Add(new TestEntry("Client_ServiceMaintenanceListsSingleExeAndLegacyWer", "Client", Client_ServiceMaintenanceListsSingleExeAndLegacyWer));
         tests.Add(new TestEntry("Client_HealthProbeFindsSessionClient", "Client", Client_HealthProbeFindsSessionClient));
         tests.Add(new TestEntry("Client_PumpWatchdogExitIsRevivedByServiceSupervisor", "Client", Client_PumpWatchdogExitIsRevivedByServiceSupervisor));
@@ -457,7 +462,7 @@ internal static class WatchV1GuardTests
         Expect(supervised.IndexOf("\"WatermarkClient.exe\"", StringComparison.Ordinal) >= 0 ||
             serviceSource.IndexOf("return \"WatermarkClient.exe\";", StringComparison.Ordinal) >= 0,
             "the supervisor launch target is not WatermarkClient.exe");
-        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0 &&
+        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs, loadUserProfile, out profileLoadSucceeded)", StringComparison.Ordinal) >= 0 &&
             worker.IndexOf("\"--session\"", StringComparison.Ordinal) >= 0 &&
             worker.IndexOf("\" --respawn\"", StringComparison.Ordinal) >= 0,
             "the single child launch must use --session and preserve --respawn after a seen child disappears");
@@ -535,6 +540,45 @@ internal static class WatchV1GuardTests
         Console.WriteLine("PASS Client_SessionLaunchLoadsProfileAndBuildsUserEnvironment");
     }
 
+    /// <summary>
+    /// Win7 SHLWAPI/mscoree initialization regression: a successful LoadUserProfile is
+    /// latched by session, so the second and later relaunches only rebuild the environment.
+    /// A regression that reloads on every launch, clears the latch on retry events, latches
+    /// a failed load, or retains the latch after the session disappears must fail here.
+    /// </summary>
+    private static void Client_UserProfileLoadsOncePerSession()
+    {
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        int states = worker.IndexOf("Dictionary<uint, bool> clientProfiles", StringComparison.Ordinal);
+        int decision = worker.IndexOf("bool loadUserProfile = !clientProfiles.ContainsKey(sid) || !clientProfiles[sid];",
+            StringComparison.Ordinal);
+        int launch = worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs, loadUserProfile, out profileLoadSucceeded)",
+            StringComparison.Ordinal);
+        int latch = worker.IndexOf("if (profileLoadSucceeded) clientProfiles[sid] = true;", StringComparison.Ordinal);
+        int prune = worker.IndexOf("PruneLaunchStates(clientProfiles, sessions);", StringComparison.Ordinal);
+        Expect(states >= 0 && decision > states && launch > decision && latch > launch && prune > latch,
+            "the supervisor does not suppress second-launch LoadUserProfile calls with a pruned per-session success latch");
+        Expect(worker.IndexOf("clientProfiles.Clear()", StringComparison.Ordinal) < 0,
+            "a retry/power event clears the successful profile-load latch and reintroduces hive churn");
+
+        string sessionLaunch = ScriptSection(serviceSource, "public static bool LaunchProcessInSession(",
+            "static class ServiceRunner");
+        int gate = sessionLaunch.IndexOf("if (loadUserProfile)", StringComparison.Ordinal);
+        int createEnvironment = sessionLaunch.IndexOf("CreateEnvironmentBlock(out envBlock, primaryToken, false)",
+            StringComparison.Ordinal);
+        Expect(gate >= 0 && createEnvironment > gate,
+            "LaunchProcessInSession has no caller-controlled LoadUserProfile gate");
+        string profileBlock = ScriptSection(sessionLaunch, "if (loadUserProfile)", "// bInherit=false");
+        int load = profileBlock.IndexOf("LoadUserProfileW(primaryToken, ref profile)", StringComparison.Ordinal);
+        int success = profileBlock.IndexOf("profileLoadSucceeded = true;", StringComparison.Ordinal);
+        Expect(load >= 0 && success > load &&
+            profileBlock.IndexOf("Launch: LoadUserProfile failed, Win32Error=", StringComparison.Ordinal) >= 0,
+            "the profile gate does not latch only success or no longer tolerates/logs load failure");
+        Console.WriteLine("PASS Client_UserProfileLoadsOncePerSession");
+    }
+
     private static void Client_SupervisorExcludesServiceRoleFromSessionProbe()
     {
         string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
@@ -547,7 +591,7 @@ internal static class WatchV1GuardTests
             "the WatermarkClient.exe --service process can satisfy the session-child probe on XP/session 0");
         string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
             "private static uint[] EnumerateUserSessions()");
-        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0,
+        Expect(worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs, loadUserProfile, out profileLoadSucceeded)", StringComparison.Ordinal) >= 0,
             "excluding the service role removed the session-child relaunch path");
         Console.WriteLine("PASS Client_SupervisorExcludesServiceRoleFromSessionProbe");
     }
@@ -555,7 +599,7 @@ internal static class WatchV1GuardTests
     private static void Client_SupervisorRejectsToolModeCommandLines()
     {
         string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
-        string probe = ScriptSection(serviceSource, "private static bool IsProcessRunningInIndex",
+        string probe = ScriptSection(serviceSource, "private static ProcessProbeResult IsProcessRunningInIndex",
             "private static DateTime _lastPathRejectLog");
         Expect(probe.IndexOf("TryReadProcessCommandLine(p.Id, out commandLine)", StringComparison.Ordinal) >= 0 &&
             probe.IndexOf("IsSessionRoleCommandLine(commandLine)", StringComparison.Ordinal) >= 0 &&
@@ -565,6 +609,9 @@ internal static class WatchV1GuardTests
         int seenLatch = probe.IndexOf("seenOnce = true;", StringComparison.Ordinal);
         Expect(commandGate >= 0 && seenLatch > commandGate,
             "a rejected tool-mode process can still latch the respawn/tamper seen flag");
+        Expect(probe.IndexOf("ClassifyProcessProbe(pathOk, commandLineRead, sessionRole)", StringComparison.Ordinal) >= 0 &&
+            probe.IndexOf("candidate == ProcessProbeResult.PresentUnverifiable", StringComparison.Ordinal) >= 0,
+            "the real snapshot probe does not propagate the tri-state command-line classification");
 
         string exe = "\"C:\\Net Guard\\WatermarkClient.exe\"";
         Expect((bool)Invoke(typeof(WatermarkWindowsService), "IsSessionRoleCommandLine",
@@ -594,6 +641,191 @@ internal static class WatchV1GuardTests
         Expect(worker.IndexOf("string clientArgs = \"--session\"", StringComparison.Ordinal) >= 0,
             "the supervisor's only session-child launch no longer supplies the required --session argument");
         Console.WriteLine("PASS Client_SupervisorRejectsToolModeCommandLines");
+    }
+
+    private static object ProbeResult(string name)
+    {
+        Type resultType = typeof(WatermarkWindowsService).GetNestedType("ProcessProbeResult", BindingFlags.NonPublic);
+        Expect(resultType != null && resultType.IsEnum,
+            "the supervisor has no tri-state ProcessProbeResult enum");
+        return Enum.Parse(resultType, name);
+    }
+
+    private static System.Collections.IDictionary NewLaunchStates()
+    {
+        Type stateType = typeof(WatermarkWindowsService).GetNestedType("LaunchFailState", BindingFlags.NonPublic);
+        Expect(stateType != null, "the per-session LaunchFailState type is missing");
+        Type mapType = typeof(Dictionary<,>).MakeGenericType(typeof(uint), stateType);
+        return (System.Collections.IDictionary)Activator.CreateInstance(mapType);
+    }
+
+    private static int LaunchFailCount(System.Collections.IDictionary states, uint sessionId)
+    {
+        object state = states[sessionId];
+        Expect(state != null, "the supervision tick did not create per-session state");
+        return (int)state.GetType().GetField("Fail").GetValue(state);
+    }
+
+    private static bool BeginSupervisionLaunch(System.Collections.IDictionary states, uint sessionId)
+    {
+        MethodInfo method = typeof(WatermarkWindowsService).GetMethod("BeginLaunchAttempt",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Expect(method != null, "BeginLaunchAttempt is missing");
+        object[] args = new object[] { states, sessionId, "Client", 0 };
+        return (bool)method.Invoke(null, args);
+    }
+
+    private static object[] SupervisionTick(System.Collections.IDictionary states, uint sessionId, object probe)
+    {
+        MethodInfo update = typeof(WatermarkWindowsService).GetMethod("UpdateClientSupervisionState",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Expect(update != null, "UpdateClientSupervisionState is missing");
+        object[] args = new object[] { states, sessionId, probe, false, false };
+        update.Invoke(null, args);
+        if ((bool)args[4])
+            Invoke(typeof(WatermarkWindowsService), "ResetLaunchBackoff", states, sessionId, "Client");
+        return args;
+    }
+
+    /// <summary>
+    /// Win7 churn regression: a same-path process whose WMI command line cannot be read is
+    /// present but unverifiable, not absent. A regression to fail-closed relaunch, an early
+    /// timeout, or accepting a readable tool-role command line must fail here.
+    /// </summary>
+    private static void Client_UnverifiableSessionProbeSuppressesChurnUntilTimeout()
+    {
+        object absent = ProbeResult("Absent");
+        object verified = ProbeResult("Verified");
+        object unverifiable = ProbeResult("PresentUnverifiable");
+        Expect(Invoke(typeof(WatermarkWindowsService), "ClassifyProcessProbe", true, false, false).Equals(unverifiable),
+            "a matching path plus an unreadable command line was not classified PresentUnverifiable");
+        Expect(Invoke(typeof(WatermarkWindowsService), "ClassifyProcessProbe", true, true, false).Equals(absent),
+            "a readable non---session tool/service role no longer permits relaunch");
+        Expect(Invoke(typeof(WatermarkWindowsService), "ClassifyProcessProbe", true, true, true).Equals(verified),
+            "a readable --session child was not Verified");
+        Expect(Invoke(typeof(WatermarkWindowsService), "ClassifyProcessProbe", false, false, false).Equals(absent),
+            "an unreadable MainModule path must remain fail-closed Absent");
+
+        System.Collections.IDictionary states = NewLaunchStates();
+        for (int round = 1; round <= 29; round++)
+        {
+            object[] tick = SupervisionTick(states, 7, unverifiable);
+            Expect(!(bool)tick[3] && !(bool)tick[4],
+                "unverifiable round " + round + " allowed relaunch or reset backoff before the safety valve");
+        }
+        object[] timeout = SupervisionTick(states, 7, unverifiable);
+        Expect((bool)timeout[3] && !(bool)timeout[4],
+            "30 consecutive unverifiable rounds did not reopen the normal relaunch path");
+
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        int suppressed = worker.IndexOf("else if (!relaunchAllowed)", StringComparison.Ordinal);
+        int launch = worker.IndexOf("BeginLaunchAttempt(clientFails, sid, \"Client\"", StringComparison.Ordinal);
+        Expect(suppressed >= 0 && launch > suppressed &&
+            serviceSource.IndexOf("treated as PRESENT (fail-open), relaunch suppressed", StringComparison.Ordinal) >= 0,
+            "WorkerLoopInner does not consume the fail-open relaunch-suppression branch");
+        Console.WriteLine("PASS Client_UnverifiableSessionProbeSuppressesChurnUntilTimeout");
+    }
+
+    /// <summary>
+    /// Win7 churn regression: a process that lives for only one 2-second poll must not reset
+    /// exponential backoff. Removing the 15-verified-round gate, clearing the alive streak on
+    /// an unverifiable poll, or resetting on rounds 1-14 must fail this test.
+    /// </summary>
+    private static void Client_BackoffResetRequiresFifteenVerifiedRounds()
+    {
+        object absent = ProbeResult("Absent");
+        object verified = ProbeResult("Verified");
+        object unverifiable = ProbeResult("PresentUnverifiable");
+        System.Collections.IDictionary states = NewLaunchStates();
+        Expect(BeginSupervisionLaunch(states, 9) && LaunchFailCount(states, 9) == 1,
+            "the backoff fixture could not record its first launch attempt");
+        for (int round = 1; round <= 14; round++)
+        {
+            object[] tick = SupervisionTick(states, 9, verified);
+            Expect(!(bool)tick[4] && LaunchFailCount(states, 9) == 1,
+                "verified round " + round + " reset backoff before the 15-round threshold");
+        }
+        object[] missing = SupervisionTick(states, 9, absent);
+        Expect((bool)missing[3] && LaunchFailCount(states, 9) == 1,
+            "a missing process after 14 short-lived rounds reset backoff");
+        object state = states[9U];
+        SetField(state, "NextTry", DateTime.MinValue);
+        Expect(BeginSupervisionLaunch(states, 9) && LaunchFailCount(states, 9) == 2,
+            "backoff did not continue increasing after a short-lived child disappeared");
+
+        states = NewLaunchStates();
+        Expect(BeginSupervisionLaunch(states, 10), "the stable-child fixture could not start backoff");
+        for (int round = 1; round <= 14; round++)
+        {
+            object[] tick = SupervisionTick(states, 10, verified);
+            Expect(!(bool)tick[4] && LaunchFailCount(states, 10) == 1,
+                "the stable-child fixture reset backoff on round " + round);
+        }
+        object[] stable = SupervisionTick(states, 10, verified);
+        Expect((bool)stable[4] && LaunchFailCount(states, 10) == 0,
+            "15 consecutive verified rounds did not reset backoff");
+
+        states = NewLaunchStates();
+        Expect(BeginSupervisionLaunch(states, 11), "the mixed-probe fixture could not start backoff");
+        for (int round = 1; round <= 10; round++) SupervisionTick(states, 11, verified);
+        object[] held = SupervisionTick(states, 11, unverifiable);
+        Expect(!(bool)held[3] && !(bool)held[4] && LaunchFailCount(states, 11) == 1,
+            "an unverifiable round changed health/backoff instead of holding the alive streak");
+        for (int round = 11; round <= 14; round++)
+        {
+            object[] tick = SupervisionTick(states, 11, verified);
+            Expect(!(bool)tick[4], "an unverifiable round cleared the previous verified alive streak");
+        }
+        object[] resumed = SupervisionTick(states, 11, verified);
+        Expect((bool)resumed[4] && LaunchFailCount(states, 11) == 0,
+            "the held alive streak did not resume and reset on verified round 15");
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string worker = ScriptSection(serviceSource, "private void WorkerLoopInner()",
+            "private static uint[] EnumerateUserSessions()");
+        string verifiedBranch = ScriptSection(worker, "if (clientProbe == ProcessProbeResult.Verified)",
+            "else if (!relaunchAllowed)");
+        Expect(verifiedBranch.IndexOf("if (resetBackoff) ResetLaunchBackoff(clientFails, sid, \"Client\");",
+                StringComparison.Ordinal) >= 0,
+            "WorkerLoopInner can reset backoff without the 15-round resetBackoff gate");
+        Console.WriteLine("PASS Client_BackoffResetRequiresFifteenVerifiedRounds");
+    }
+
+    private static void Client_LaunchEnvironmentDiagnosticReadsUnicodeBlock()
+    {
+        string longPath = new string('p', 140);
+        string block = "PATH=" + longPath + "\0SystemRoot=C:\\Windows\0TEMP=C:\\Temp\0" +
+            "USERPROFILE=C:\\Users\\alice\0\0";
+        byte[] bytes = Encoding.Unicode.GetBytes(block);
+        IntPtr environment = Marshal.AllocHGlobal(bytes.Length + 2);
+        try
+        {
+            Marshal.Copy(bytes, 0, environment, bytes.Length);
+            Marshal.WriteInt16(environment, bytes.Length, 0);
+            string formatted = (string)Invoke(typeof(SessionHelper), "FormatLaunchEnvironment", environment);
+            Expect(formatted.IndexOf("[LaunchEnv] PATH=" + new string('p', 120) + " | ", StringComparison.Ordinal) >= 0 &&
+                formatted.IndexOf(new string('p', 121), StringComparison.Ordinal) < 0,
+                "the launch PATH diagnostic was not read from the Unicode block and truncated to 120 characters");
+            Expect(formatted.IndexOf("SystemRoot=C:\\Windows | TEMP=C:\\Temp | USERPROFILE=C:\\Users\\alice",
+                    StringComparison.Ordinal) >= 0,
+                "the launch diagnostic omitted SystemRoot, TEMP or USERPROFILE");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(environment);
+        }
+        string nullBlock = (string)Invoke(typeof(SessionHelper), "FormatLaunchEnvironment", IntPtr.Zero);
+        Expect(nullBlock.IndexOf("PATH=<null>", StringComparison.Ordinal) >= 0,
+            "a NULL environment block was not diagnosed explicitly");
+        string serviceSource = File.ReadAllText(RepoFile("WatermarkService.cs"), Encoding.UTF8);
+        string launch = ScriptSection(serviceSource, "public static bool LaunchProcessInSession(", "static class ServiceRunner");
+        int success = launch.IndexOf("if (success)", StringComparison.Ordinal);
+        int diagnostic = launch.IndexOf("ServiceLog.Write(FormatLaunchEnvironment(envBlock));", StringComparison.Ordinal);
+        int close = launch.IndexOf("CloseHandle(pi.hProcess);", StringComparison.Ordinal);
+        Expect(success >= 0 && diagnostic > success && close > diagnostic,
+            "the environment diagnostic is not emitted after a successful launch");
+        Console.WriteLine("PASS Client_LaunchEnvironmentDiagnosticReadsUnicodeBlock");
     }
 
     private static void Client_ServiceMaintenanceListsSingleExeAndLegacyWer()
@@ -682,7 +914,7 @@ internal static class WatchV1GuardTests
             "private static uint[] EnumerateUserSessions()");
         Expect(worker.IndexOf("else if (File.Exists(clientExe))", StringComparison.Ordinal) >= 0 &&
             worker.IndexOf("BeginLaunchAttempt(clientFails, sid, \"Client\"", StringComparison.Ordinal) >= 0 &&
-            worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs)", StringComparison.Ordinal) >= 0 &&
+            worker.IndexOf("LaunchProcessInSession(clientExe, sid, clientArgs, loadUserProfile, out profileLoadSucceeded)", StringComparison.Ordinal) >= 0 &&
             worker.IndexOf("_wakeSignal.WaitOne(2000)", StringComparison.Ordinal) >= 0,
             "a session client that exits(73) is not covered by the 2-second service relaunch loop");
         Console.WriteLine("PASS Client_PumpWatchdogExitIsRevivedByServiceSupervisor");
