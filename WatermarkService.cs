@@ -2674,7 +2674,15 @@ namespace NetGuard.Service
         [DllImport("userenv.dll", SetLastError = true)]
         public static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
 
-        [StructLayout(LayoutKind.Sequential)]
+        // v2.7c (0xC06D007E root fix): this struct MUST declare CharSet.Unicode. Without
+        // it the three string fields marshal as ANSI (LPSTR), while CreateProcessAsUser
+        // (CharSet.Auto -> the W entry point) reads lpDesktop as UTF-16: the ANSI buffer
+        // has no UTF-16 terminator, so the child's PEB DesktopInfo ends up filled with
+        // heap garbage past "winsta0\default". The child then dies inside the mscoree
+        // shim (delay-load of SHLWAPI fails with ERROR_DLL_INIT_FAILED -> 0xC06D007E)
+        // before mscorwks ever loads - exactly the service-launch-only crash. Field
+        // order/sizes are unchanged; only the string marshaling moves LPSTR -> LPWSTR.
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct STARTUPINFO
         {
             public int cb;
