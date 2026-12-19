@@ -264,6 +264,7 @@ echo      - [OK] Baked into exes: ConfigBaked.cs generated for compilation.
 if not exist "release\client" mkdir "release\client"
 if not exist "release\client\bin" mkdir "release\client\bin"
 if not exist "release\server" mkdir "release\server"
+if not exist "release\purge" mkdir "release\purge"
 if not exist "templates\install.cmd" (
     color 0C
     echo [ERROR] templates\install.cmd missing! Deploy scripts live in templates\ since v2.17.
@@ -334,7 +335,7 @@ if "!NG_ADMINS_BEFORE!"=="1" if not exist "release\server\admins.json" (
     exit /b 1
 )
 echo del /f /q "release\server\*.bak" >nul 2>&1
-     - [OK] test data cleaned, login data preserved
+echo      - [OK] test data cleaned, login data preserved
 echo.
 :: ── 3. 编译 3 个组件 ──
 ::   /codepage:65001: 源码为无 BOM UTF-8, 必须显式声明; 否则 csc 按 ANSI/GBK

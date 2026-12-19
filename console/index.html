@@ -391,6 +391,39 @@ table.data tr:hover td { background: #f8fbff; }
   .outline-dependents .outline-color-input { width: 100px; }
   .bp-badge { right: 24px; }
 }
+
+/* ============================================================
+   v3.2 皮肤覆盖层 —— 在旧内核约束内的级联微翻新。
+   只覆盖颜色/阴影/圆角/字重/间距/悬停, 不改结构、不引新语法
+   (仍无 flex gap / grid / CSS 变量 / oklch, 兼容旧内核浏览器)。
+   ============================================================ */
+body { background: #f1f5f9; }
+.topbar { box-shadow: 0 1px 2px rgba(16, 42, 83, 0.09); position: relative; z-index: 5; }
+.card { box-shadow: 0 1px 3px rgba(16, 42, 83, 0.07); }
+.card-title { letter-spacing: 0.2px; }
+.tabs { box-shadow: 0 1px 3px rgba(16, 42, 83, 0.07); }
+.tab-btn.active { font-weight: 700; }
+
+table.data th { background: #f2f6fb; color: #46596f; border-bottom-width: 2px; border-bottom-color: #dbe5f1; }
+table.data tbody tr:nth-child(even) td { background: #fafcff; }
+table.data tr:hover td { background: #f0f6ff; }
+table.data td { color: #22334a; }
+
+.btn { border-radius: 7px; font-weight: 400; }
+.btn-primary { box-shadow: 0 1px 2px rgba(36, 86, 230, 0.25); }
+.btn:hover { border-color: #a9bcda; background: #f3f8fd; }
+
+input[type="text"], input[type="password"], input[type="number"], textarea, select {
+  border-color: #d5dfec; border-radius: 6px;
+}
+input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus,
+textarea:focus, select:focus { border-color: #2456e6; background: #ffffff; }
+
+.chip, .rev-badge { border-radius: 999px; }
+.dot-ok { background: #17a05c; }
+.empty-row td { font-size: 13px; color: #8ba0b8; }
+.td-sub { color: #5c7089; }
+.save-msg { font-weight: 700; }
 </style>
 </head>
 <body>
@@ -945,6 +978,9 @@ table.data tr:hover td { background: #f8fbff; }
         <b>支持按部门匹配</b>：先在「终端管理」页给终端点 <code>+ 部门</code> 打部门标签，
         这里令牌写 <code>dept:财务部</code> 即可命中该部门全部终端。优先级由特异到宽泛：
         精确计算机名 &gt; 精确用户名 &gt; 精确 IP &gt; <code>dept:</code> 部门 &gt; <code>ip:</code> 网段 &gt; <code>host:</code> 前缀（同类前缀取最长匹配）。<br>
+        <b>v3.2 组织架构</b>：在「组织架构」页签导入 CSV（部门,小组,用户名）后，终端自动归组。
+        令牌可用下方「组织令牌」选择器插入：<code>dept:研发部/一组</code> 精确命中某小组，
+        <code>dept:研发部</code> 层级覆盖该部门全部小组（精确小组优先于部门）。<br>
         <b>v2.26 差异覆盖</b>：定向策略只落库与全网当前值不同的字段，全局改透明度/字号后部门策略会自动继承，不必逐条重发。<br>
         也可到「终端与分组」的终端表格勾选人员，跨部门批量应用一条已保存策略；勾选写入精确 deviceId，优先级高于部门/分组默认。</div>
       <div class="tgt-form">
@@ -960,6 +996,16 @@ table.data tr:hover td { background: #f8fbff; }
           <div class="tr-label">2. 终端清单</div>
           <div class="tr-field">
             <textarea id="tgtScope" style="width:100%;" placeholder="示例：&#10;PC-FINANCE-01, PC-FINANCE-02&#10;zhangsan&#10;10.20.31.50&#10;dept:财务部（部门标签，须先在终端管理打标签）"></textarea>
+          </div>
+        </div>
+        <div class="tgt-row">
+          <div class="tr-label">2b. 组织令牌</div>
+          <div class="tr-field">
+            <select id="orgTokenSel" style="width:100%; max-width:420px;">
+              <option value="">-- 插入组织令牌 (可选) --</option>
+            </select>
+            <div class="tgt-hint">名单来自「组织架构」页签的 CSV 导入；选中后点右侧按钮追加到终端清单。</div>
+            <button class="btn" onclick="orgTokenInsert()">插入令牌到清单</button>
           </div>
         </div>
         <div class="tgt-row">
@@ -2156,7 +2202,7 @@ table.data tr:hover td { background: #f8fbff; }
     if (name === "org") loadOrg();
     if (name === "audit" || name === "logs") loadAuditView(auditViewState.current, true);
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
-    if (name === "policy") { renderPreview(); loadPolicies(); }
+    if (name === "policy") { renderPreview(); loadPolicies(); orgTokenRefresh(); }
     if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
     if (name === "settings") { refreshAdmins(); }
   };
@@ -2219,6 +2265,7 @@ table.data tr:hover td { background: #f8fbff; }
       if (err) { orgSetMsg(false, "导入失败: " + err); loadOrg(); return; }
       orgSetMsg(true, "导入成功: " + data.departments + " 个部门 / " + data.groups + " 个小组 / " + data.members + " 名成员");
       loadOrg();
+      orgTokenRefresh();
     });
   }
   function orgReadFile(input) {
@@ -2232,7 +2279,39 @@ table.data tr:hover td { background: #f8fbff; }
       orgSetMsg(!err, err ? "清空失败: " + err : "名单已清空 (已派生的部门标签保留)");
       var el = $("orgCsv"); if (el) el.value = "";
       loadOrg();
+      orgTokenRefresh();
     });
+  }
+  function orgTokenRefresh() {
+    var sel = $("orgTokenSel");
+    if (!sel) return;
+    orgApi("GET", "/api/org", null, function (err, data) {
+      var html = "<option value=\"\">-- 插入组织令牌 (可选) --</option>";
+      if (!err && data && data.success && data.departments && data.departments.length) {
+        for (var i = 0; i < data.departments.length; i++) {
+          var dep = data.departments[i];
+          html += "<option value=\"dept:" + esc(dep.name) + "\">dept:" + esc(dep.name) + " (部门级 — 覆盖全部小组)</option>";
+          for (var j = 0; j < dep.groups.length; j++) {
+            var g = dep.groups[j];
+            html += "<option value=\"dept:" + esc(dep.name) + "/" + esc(g.name) + "\">　dept:" + esc(dep.name) + "/" + esc(g.name) + " (小组级)</option>";
+          }
+        }
+      } else {
+        html += "<option value=\"\">-- 请先在「组织架构」页签导入名单 --</option>";
+      }
+      sel.innerHTML = html;
+    });
+  }
+  function orgTokenInsert() {
+    var sel = $("orgTokenSel");
+    var ta = $("tgtScope");
+    if (!sel || !ta) return;
+    var tok = sel.value;
+    if (!tok) { setMsg("tgtMsg", "请先选择一个组织令牌", false); return; }
+    var cur = ta.value;
+    if (cur.length > 0 && cur.charAt(cur.length - 1) !== "\n" && cur.charAt(cur.length - 1) !== " ") cur += "\n";
+    ta.value = cur + tok;
+    setMsg("tgtMsg", "已插入令牌 " + tok, true);
   }
   function restoreTabFromHash(skipRefresh) {
     var route = "";
