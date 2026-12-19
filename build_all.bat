@@ -399,6 +399,17 @@ if !errorlevel! neq 0 (
 )
 echo      - [OK] release\server\WatermarkServer.exe
 
+echo [*] Compiling NetGuardPurge.exe (standalone legacy-cleanup push tool)...
+"!CSC!" /nologo /codepage:65001 /target:exe /optimize+ /platform:anycpu /r:System.dll /out:"release\purge\NetGuardPurge.exe" NetGuardPurge.cs
+if !errorlevel! neq 0 (
+    color 0C
+    echo [ERROR] NetGuardPurge.exe compilation failed!
+    echo.
+    pause
+    exit /b 1
+)
+echo      - [OK] release\purge\NetGuardPurge.exe
+
 :: ── 4. 部署 Web 控制台 [v3.0 版本闸门: 旧页面禁止混入] ──
 set "CONSOLE_SRC=console\index.html"
 set "CONSOLE_DST=release\server\index.html"
