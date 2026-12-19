@@ -3289,6 +3289,50 @@ namespace NetGuard.Server
                         response.OutputStream.Write(dBuffer, 0, dBuffer.Length);
                     }
                 }
+                // v3.2 组织架构: CSV 导入 (部门,小组,用户名; 管理员)。整份 fail-closed:
+                // 任何非法行拒绝整份导入。请求体 = 裸 CSV 文本 (text/plain)。
+                else if (path == "/api/org/import" && request.HttpMethod == "POST")
+                {
+                    string ob = request.HasEntityBody ? ReadBodyLimited(request.InputStream, 512 * 1024) : "";
+                    if (ob == null) { ReplyError(context, 413, "body too large"); return; }
+                    int deps, grps, mems;
+                    string ierr = ImportOrgCsv(ob, out deps, out grps, out mems);
+                    if (ierr != null)
+                    {
+                        NgWarn("POLICY", "组织架构导入被拒绝", new string[] { "error=" + ierr, "operator=" + CurrentAdminUser(request) });
+                        ReplyError(context, 400, ierr);
+                    }
+                    else
+                    {
+                        NgInfo("POLICY", "组织架构导入完成", new string[] {
+                            "departments=" + deps, "groups=" + grps, "members=" + mems,
+                            "operator=" + CurrentAdminUser(request) });
+                        byte[] ob2 = Encoding.UTF8.GetBytes("{\"success\":true,\"departments\":" +
+                            deps + ",\"groups\":" + grps + ",\"members\":" + mems + "}");
+                        response.ContentType = "application/json; charset=utf-8";
+                        response.ContentLength64 = ob2.Length;
+                        response.OutputStream.Write(ob2, 0, ob2.Length);
+                    }
+                }
+                // v3.2 组织架构: 树查询 (管理员) —— 部门 -> 小组 -> 用户名列表
+                else if (path == "/api/org" && request.HttpMethod == "GET")
+                {
+                    byte[] otb = Encoding.UTF8.GetBytes(OrgTreeJson());
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = otb.Length;
+                    response.OutputStream.Write(otb, 0, otb.Length);
+                }
+                // v3.2 组织架构: 清空名单 (管理员)。已派生的部门标签保留 —— 管理员可
+                // 用既有 /api/clients/{id}/dept 逐台清理, 或直接重装覆盖。
+                else if (path == "/api/org/clear" && request.HttpMethod == "POST")
+                {
+                    ClearOrgState();
+                    NgInfo("POLICY", "组织架构名单已清空", new string[] { "operator=" + CurrentAdminUser(request) });
+                    byte[] ctb = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = ctb.Length;
+                    response.OutputStream.Write(ctb, 0, ctb.Length);
+                }
                 // 4c. Remove a decommissioned endpoint from the live fleet registry
                 else if (path.StartsWith("/api/clients/") && request.HttpMethod == "DELETE")
                 {
@@ -4405,6 +4449,10 @@ namespace NetGuard.Server
                 string sanHost = Sanitize(hostname, "Windows-Terminal");
                 string sanIp = Sanitize(ip, clientIp);
                 string sanUser = Sanitize(username, "User");
+                // v3.2 组织架构: 心跳自报用户名命中导入名单 -> 自动归组 (部门/小组复合
+                // 标签), 变更在本次心跳的定向解析中立即可见; 仅在标签变化时写存储。
+                string orgTag = ApplyOrgTag(sanUser, sanDev);
+                if (orgTag.Length > 0) department = orgTag;
                 string resolvedGroup = ResolveGroupNameCached(sanIp, sanHost);
                 string resolvedPolicyId = ResolvePolicyIdFor(identity);
                 TargetedPolicy tpNow = ResolveTargetedPolicyCached(identity);
@@ -4796,6 +4844,29 @@ namespace NetGuard.Server
                     }
                 }
             }
+            // 第 3.6 轮 (v3.2 组织架构): 层级部门匹配 —— 终端标签为组织架构导入的
+            // "部门/小组" 复合形时, 令牌 dept:部门 命中该部门全部小组 (复合标签以
+            // "dept:部门/" 为前缀)。精确小组匹配已在前一轮完成。
+            if (d.Length > 0)
+            {
+                string deptTagH = LookupDeptTag(identity.DeviceId);
+                if (deptTagH.Length > 0 && deptTagH.IndexOf('/') >= 0)
+                {
+                    string compToken = "dept:" + deptTagH.Trim().ToLowerInvariant();
+                    for (int k = 0; k < snapshot.Count; k++)
+                    {
+                        TargetedPolicy tp = snapshot[k];
+                        if (tp.ScopeArr == null) continue;
+                        for (int t = 0; t < tp.ScopeArr.Length; t++)
+                        {
+                            string tok = tp.ScopeArr[t];
+                            if (tok.Length > 0 &&
+                                compToken.StartsWith(tok + "/", StringComparison.Ordinal))
+                                return tp;
+                        }
+                    }
+                }
+            }
             // 第 4 轮: ip 前缀 (ip:175.16. 或 ip:175.16.*)
             // v2.26: 多个前缀同时命中时取“最长前缀”, 而不是列表里的第一条,
             //        否则 host:PC- 会盖住更具体的 host:PC-FIN-。
@@ -4960,6 +5031,240 @@ namespace NetGuard.Server
             // Task 4 (Watch v1): 部门标签设置/修改/清除是匹配输入变化, 走统一发布器;
             // 写入相同标签时发布器按定义比较判为 no-op, 不分配 R。
             WatchV1PublishPolicyMutation(WatchV1MutationKind.DepartmentChange, "policy/dept", deviceId);
+        }
+
+        // ====================================================================
+        // v3.2 组织架构 (CSV 导入): username -> 部门/小组 归属, 驱动终端部门标签自动归组。
+        //   存储: watermark_org.json,
+        //   格式 {"members":[{"username":"...","dept":"...","group":"..."}]}
+        //   派生部门标签 = dept + "/" + group (例 "研发部/一组"):
+        //     - 定向策略令牌 dept:研发部/一组 精确覆盖该小组 (既有 3.5 轮)
+        //     - 定向策略令牌 dept:研发部  前缀覆盖该部门全部小组 (新增 3.6 轮)
+        //   信任模型: 心跳自报 username 与既有定向策略 pass 1 (username 精确匹配)
+        //   同一信任级别 —— 只有管理员导入名单内的用户名会生成标签, 未导入用户名
+        //   零影响; 攻击者伪报已导入用户名最多让自己的假设备拿到该组水印 (与直接
+        //   伪报用户名命中 pass 1 等价), 不产生新能力; 真实设备的心跳会重申自己的
+        //   标签, 不会被伪报设备污染。
+        // ====================================================================
+        private class OrgMember
+        {
+            public string Username;
+            public string Dept;
+            public string Group;
+        }
+
+        private static readonly object _orgLock = new object();
+        private static Dictionary<string, OrgMember> _orgMembers = new Dictionary<string, OrgMember>(StringComparer.OrdinalIgnoreCase);
+        private static readonly string OrgStateFile = DataPath("watermark_org.json");
+        private static bool _orgLoaded;
+
+        // 部门/小组名令牌: 长度 1-24, 不含路径/列表分隔符与引号 (防标签拼接逃逸)
+        private static string SafeOrgToken(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return null;
+            string t = s.Trim();
+            if (t.Length == 0 || t.Length > 24) return null;
+            foreach (char c in t)
+            {
+                if (c == '/' || c == '\\' || c == '"' || c == ',' || c == ';' || c == '|' ||
+                    c == '<' || c == '>' || c < 0x20 || c == 0x7f) return null;
+            }
+            return t;
+        }
+
+        private static void EnsureOrgLoaded()
+        {
+            if (_orgLoaded) return;
+            lock (_orgLock)
+            {
+                if (_orgLoaded) return;
+                try
+                {
+                    _orgMembers = new Dictionary<string, OrgMember>(StringComparer.OrdinalIgnoreCase);
+                    if (File.Exists(OrgStateFile))
+                    {
+                        string json = File.ReadAllText(OrgStateFile, Encoding.UTF8);
+                        List<string> objs = SplitTopLevelJsonObjects(json);
+                        // 兼容两种持久化形态: 数组 [ {...} ] 与对象 {"members":[...]}
+                        if (objs.Count == 0 && json.TrimStart().StartsWith("{"))
+                        {
+                            string inner = ExtractJsonVal(json, "members");
+                            if (!string.IsNullOrEmpty(inner)) objs = SplitTopLevelJsonObjects("[" + inner + "]");
+                        }
+                        for (int i = 0; i < objs.Count; i++)
+                        {
+                            string u = Sanitize(ExtractJsonVal(objs[i], "username"), "");
+                            string d = SafeOrgToken(ExtractJsonVal(objs[i], "dept"));
+                            string g = SafeOrgToken(ExtractJsonVal(objs[i], "group"));
+                            if (u.Length > 0 && d != null && g != null && u.Length <= 64)
+                                _orgMembers[u] = new OrgMember { Username = u, Dept = d, Group = g };
+                        }
+                    }
+                    _orgLoaded = true;
+                }
+                catch (Exception ex) { NgWarnEx("POLICY", "组织架构文件读取失败(忽略, 从空开始)", ex); }
+            }
+        }
+
+        private static void SaveOrgState()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder(256);
+                sb.Append("{\"members\":[");
+                lock (_orgLock)
+                {
+                    bool first = true;
+                    foreach (KeyValuePair<string, OrgMember> kv in _orgMembers)
+                    {
+                        if (!first) sb.Append(",");
+                        first = false;
+                        sb.Append("{\"username\":\"").Append(JsonEscape(kv.Value.Username))
+                          .Append("\",\"dept\":\"").Append(JsonEscape(kv.Value.Dept))
+                          .Append("\",\"group\":\"").Append(JsonEscape(kv.Value.Group)).Append("\"}");
+                    }
+                }
+                sb.Append("]}");
+                WriteFileAtomic(OrgStateFile, sb.ToString());
+            }
+            catch (Exception ex) { NgWarnEx("POLICY", "组织架构保存失败", ex); }
+        }
+
+        private static string OrgTagFor(string username)
+        {
+            EnsureOrgLoaded();
+            OrgMember m;
+            lock (_orgLock)
+            {
+                if (username == null || !_orgMembers.TryGetValue(username, out m)) return "";
+            }
+            string dept = Sanitize(m.Dept, "");
+            string group = Sanitize(m.Group, "");
+            if (dept.Length == 0 || group.Length == 0) return "";
+            string tag = dept + "/" + group;
+            return tag.Length > 32 ? tag.Substring(0, 32) : tag;
+        }
+
+        // 心跳路径调用: 用户名命中导入名单 -> 设置复合部门标签 (仅在变化时写存储)。
+        // 返回复合标签 (未命中返回空串), 供控制台展示与心跳应答字段使用。
+        private static string ApplyOrgTag(string username, string deviceId)
+        {
+            string tag = OrgTagFor(username);
+            if (tag.Length == 0) return "";
+            if (!string.IsNullOrEmpty(deviceId) &&
+                !string.Equals(LookupDeptTag(deviceId), tag, StringComparison.Ordinal))
+            {
+                SetDeptTag(deviceId, tag);
+            }
+            return tag;
+        }
+
+        // CSV 导入: 每行 部门,小组,用户名 (首行可为表头)。错误返回人类可读描述 (null=成功)。
+        // 任何一个非法行都会拒绝整份导入 (fail-closed), 避免半份名单造成静默错组。
+        private static string ImportOrgCsv(string csv, out int departments, out int groups, out int members)
+        {
+            departments = 0; groups = 0; members = 0;
+            if (string.IsNullOrEmpty(csv)) return "empty";
+            Dictionary<string, OrgMember> parsed = new Dictionary<string, OrgMember>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> deptSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> groupSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] lines = csv.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            for (int lineNo = 0; lineNo < lines.Length; lineNo++)
+            {
+                string line = lines[lineNo].Trim();
+                if (line.Length == 0) continue;
+                int row = lineNo + 1;
+                if (row == 1 && (line.StartsWith("部门") || line.ToLowerInvariant().StartsWith("dept"))) continue;
+                string[] cols = line.Split(',');
+                if (cols.Length < 3) return "第 " + row + " 行: 需要 部门,小组,用户名 三列";
+                string dept = SafeOrgToken(cols[0]);
+                string group = SafeOrgToken(cols[1]);
+                string uname = cols[2].Trim();
+                if (dept == null) return "第 " + row + " 行: 部门名非法 (长度 1-24, 不含 / \\ , ; | \" 等字符)";
+                if (group == null) return "第 " + row + " 行: 小组名非法 (长度 1-24, 不含分隔符)";
+                if (uname.Length == 0 || uname.Length > 64) return "第 " + row + " 行: 用户名长度需 1-64";
+                if (parsed.ContainsKey(uname)) return "第 " + row + " 行: 用户名重复 " + uname;
+                parsed[uname] = new OrgMember { Username = uname, Dept = dept, Group = group };
+                deptSet.Add(dept);
+                groupSet.Add(dept + "/" + group);
+            }
+            if (parsed.Count == 0) return "没有数据行";
+            lock (_orgLock)
+            {
+                _orgMembers = parsed;
+                _orgLoaded = true;
+            }
+            SaveOrgState();
+            departments = deptSet.Count;
+            groups = groupSet.Count;
+            members = parsed.Count;
+            return null;
+        }
+
+        private static void ClearOrgState()
+        {
+            lock (_orgLock)
+            {
+                _orgMembers = new Dictionary<string, OrgMember>(StringComparer.OrdinalIgnoreCase);
+                _orgLoaded = true;
+            }
+            SaveOrgState();
+        }
+
+        // 控制台树视图 JSON: {"departments":[{"name":..,"groups":[{"name":..,"members":[..]}]}],"total":N}
+        private static string OrgTreeJson()
+        {
+            EnsureOrgLoaded();
+            List<string> deptNames = new List<string>();
+            Dictionary<string, Dictionary<string, List<string>>> tree =
+                new Dictionary<string, Dictionary<string, List<string>>>(StringComparer.OrdinalIgnoreCase);
+            lock (_orgLock)
+            {
+                foreach (KeyValuePair<string, OrgMember> kv in _orgMembers)
+                {
+                    Dictionary<string, List<string>> groups;
+                    if (!tree.TryGetValue(kv.Value.Dept, out groups))
+                    {
+                        groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                        tree[kv.Value.Dept] = groups;
+                        deptNames.Add(kv.Value.Dept);
+                    }
+                    List<string> members;
+                    if (!groups.TryGetValue(kv.Value.Group, out members))
+                    {
+                        members = new List<string>();
+                        groups[kv.Value.Group] = members;
+                    }
+                    members.Add(kv.Value.Username);
+                }
+            }
+            deptNames.Sort(StringComparer.OrdinalIgnoreCase);
+            StringBuilder sb = new StringBuilder(512);
+            sb.Append("{\"success\":true,\"total\":").Append(_orgMembers.Count).Append(",\"departments\":[");
+            for (int d = 0; d < deptNames.Count; d++)
+            {
+                if (d > 0) sb.Append(",");
+                string dn = deptNames[d];
+                sb.Append("{\"name\":\"").Append(JsonEscape(dn)).Append("\",\"groups\":[");
+                List<string> groupNames = new List<string>(tree[dn].Keys);
+                groupNames.Sort(StringComparer.OrdinalIgnoreCase);
+                for (int g = 0; g < groupNames.Count; g++)
+                {
+                    if (g > 0) sb.Append(",");
+                    sb.Append("{\"name\":\"").Append(JsonEscape(groupNames[g])).Append("\",\"members\":[");
+                    List<string> members = tree[dn][groupNames[g]];
+                    members.Sort(StringComparer.OrdinalIgnoreCase);
+                    for (int m = 0; m < members.Count; m++)
+                    {
+                        if (m > 0) sb.Append(",");
+                        sb.Append("\"").Append(JsonEscape(members[m])).Append("\"");
+                    }
+                    sb.Append("]}");
+                }
+                sb.Append("]}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
         }
 
         private static void LoadGroups()

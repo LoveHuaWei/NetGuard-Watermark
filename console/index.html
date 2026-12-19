@@ -435,6 +435,7 @@ table.data tr:hover td { background: #f8fbff; }
       <button id="overview-tab" class="tab-btn active" data-tab="overview" role="tab" aria-controls="tab-overview" aria-selected="true" tabindex="0" onclick="switchTab('overview')" onkeydown="return workspaceNavKey(event,'overview')">安全概览</button>
       <button id="policy-tab" class="tab-btn" data-tab="policy" role="tab" aria-controls="tab-policy" aria-selected="false" tabindex="-1" onclick="switchTab('policy')" onkeydown="return workspaceNavKey(event,'policy')">策略管理</button>
       <button id="fleet-tab" class="tab-btn" data-tab="fleet" role="tab" aria-controls="tab-fleet" aria-selected="false" tabindex="-1" onclick="switchTab('fleet')" onkeydown="return workspaceNavKey(event,'fleet')">终端与分组</button>
+      <button id="org-tab" class="tab-btn" data-tab="org" role="tab" aria-controls="tab-org" aria-selected="false" tabindex="-1" onclick="switchTab('org')" onkeydown="return workspaceNavKey(event,'org')">组织架构</button>
       <button id="audit-tab" class="tab-btn" data-tab="audit" role="tab" aria-controls="tab-audit" aria-selected="false" tabindex="-1" onclick="switchTab('audit')" onkeydown="return workspaceNavKey(event,'audit')">审计与日志</button>
       <button id="capture-tab" class="tab-btn" data-tab="capture" role="tab" aria-controls="tab-capture" aria-selected="false" tabindex="-1" onclick="switchTab('capture')" onkeydown="return workspaceNavKey(event,'capture')">截图与存证</button>
       <button id="deploy-tab" class="tab-btn" data-tab="deploy" role="tab" aria-controls="tab-deploy" aria-selected="false" tabindex="-1" onclick="switchTab('deploy')" onkeydown="return workspaceNavKey(event,'deploy')">部署与 Watch</button>
@@ -1246,6 +1247,26 @@ table.data tr:hover td { background: #f8fbff; }
   </section>
 
   <!-- ============ 审计日志 ============ -->
+  <section id="tab-org" class="tab-pane" role="tabpanel" aria-labelledby="org-tab" aria-hidden="true" hidden>
+    <div class="card">
+      <div class="card-title">组织架构名单 (CSV 导入)</div>
+      <div class="card-desc">每行三列: <code>部门,小组,用户名</code> (首行表头可省略)。导入后按终端心跳上报的用户名自动归组:
+        终端部门标签被设为「部门/小组」, 定向策略用 <code>dept:部门/小组</code> 精确命中某小组,
+        或 <code>dept:部门</code> 覆盖该部门全部小组。导入为整份生效, 任一非法行拒绝整份。</div>
+      <textarea id="orgCsv" rows="10" style="width:98%;font-family:Consolas,monospace;" placeholder="研发部,一组,zhang.san&#10;研发部,二组,li.si&#10;市场部,一组,wang.wu"></textarea>
+      <div style="margin-top:8px;">
+        <button class="btn" onclick="orgImportCsv()">导入 / 覆盖名单</button>
+        <input type="file" id="orgCsvFile" accept=".csv,.txt" style="display:none" onchange="orgReadFile(this)">
+        <button class="btn" onclick="document.getElementById('orgCsvFile').click()">从文件读取</button>
+        <button class="btn" onclick="orgClear()">清空名单</button>
+        <span id="orgMsg" style="margin-left:10px;"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">组织树</div>
+      <div id="orgTree" style="font-size:13px;line-height:1.9;">—</div>
+    </div>
+  </section>
   <section id="tab-audit" class="tab-pane" role="tabpanel" aria-labelledby="audit-tab" aria-hidden="true" hidden>
     <div class="policy-nav audit-view-nav" role="tablist" aria-label="审计与日志子视图">
       <span class="pn-label" role="presentation">审计与日志</span>
@@ -1784,13 +1805,14 @@ table.data tr:hover td { background: #f8fbff; }
     { id: "overview", label: "安全概览", tabs: ["overview"] },
     { id: "policy", label: "策略管理", tabs: ["policy"] },
     { id: "fleet", label: "终端与分组", tabs: ["fleet"] },
+    { id: "org", label: "组织架构", tabs: ["org"] },
     { id: "audit", label: "审计与日志", tabs: ["audit", "logs"] },
     { id: "capture", label: "截图与存证", tabs: ["capture"] },
     { id: "deploy", label: "部署与 Watch", tabs: ["deploy"] },
     { id: "settings", label: "管理员设置", tabs: ["settings"] }
   ];
   var WORKSPACE_ROUTE_NAMES = {
-    overview: true, policy: true, fleet: true, audit: true,
+    overview: true, policy: true, fleet: true, org: true, audit: true,
     logs: true, capture: true, deploy: true, settings: true
   };
   function isWorkspaceRoute(name) {
@@ -2131,12 +2153,87 @@ table.data tr:hover td { background: #f8fbff; }
     if (name === "overview") { loadSummary(); refreshFleet(); }
     if (name === "fleet") refreshFleet();
     if (name === "capture") refreshShotStats();
+    if (name === "org") loadOrg();
     if (name === "audit" || name === "logs") loadAuditView(auditViewState.current, true);
     if (name === "fleet") { refreshGroups(); }   // v2.21: 分组实况条随页签刷新
     if (name === "policy") { renderPreview(); loadPolicies(); }
     if (name === "deploy") { refreshWatchStatus(); }   // v3.1: Watch 只读状态随页签刷新(仅 GET, 不触发策略下发)
     if (name === "settings") { refreshAdmins(); }
   };
+  // v3.2 组织架构: 导入体是裸 CSV 文本, 不走 api() 的 JSON 序列化, 用独立 XHR。
+  function orgApi(method, path, bodyText, cb) {
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open(method, path, true);
+      var _auth = authInfo();
+      if (_auth && _auth.token) xhr.setRequestHeader("X-Admin-Token", _auth.token);
+      xhr.timeout = 15000;
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        var data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+        if (xhr.status === 401) {
+          try { localStorage.removeItem("netguard_admin"); } catch (e2) {}
+          refreshAdminUI();
+          showLogin("会话已过期或未登录, 请重新登录");
+          cb("未登录", null);
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) cb(null, data);
+        else cb("HTTP " + xhr.status + ": " + String(xhr.responseText).substring(0, 160), data);
+      };
+      if (bodyText) xhr.send(bodyText); else xhr.send();
+    } catch (e) { cb(String(e), null); }
+  }
+  function orgSetMsg(ok, text) {
+    var el = $("orgMsg");
+    if (!el) return;
+    el.style.color = ok ? "#1a7f37" : "#d64545";
+    el.innerHTML = text;
+  }
+  function loadOrg() {
+    orgApi("GET", "/api/org", null, function (err, data) {
+      var el = $("orgTree");
+      if (!el) return;
+      if (err || !data || !data.success) { el.innerHTML = err ? "加载失败: " + err : "—"; return; }
+      if (!data.departments || data.departments.length === 0) { el.innerHTML = "尚无名单 — 请先在上方导入 CSV"; return; }
+      var html = "";
+      for (var i = 0; i < data.departments.length; i++) {
+        var dep = data.departments[i];
+        html += "<b>" + dep.name + "</b> (" + dep.groups.length + " 个小组)<br>";
+        for (var j = 0; j < dep.groups.length; j++) {
+          var g = dep.groups[j];
+          html += "&nbsp;&nbsp;└ <b>" + g.name + "</b> — 定向策略令牌 <code>dept:" + dep.name + "/" + g.name + "</code>; 部门级令牌 <code>dept:" + dep.name + "</code><br>";
+          html += "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;成员: " + g.members.join(", ") + "<br>";
+        }
+      }
+      html += "<br>共 " + data.total + " 名成员。终端心跳上报命中名单的用户名后自动归组。";
+      el.innerHTML = html;
+    });
+  }
+  function orgImportCsv() {
+    var el = $("orgCsv");
+    var csv = el ? el.value : "";
+    if (!csv || csv.replace(/\s/g, "").length === 0) { orgSetMsg(false, "请先粘贴或从文件读取 CSV 内容"); return; }
+    orgApi("POST", "/api/org/import", csv, function (err, data) {
+      if (err) { orgSetMsg(false, "导入失败: " + err); loadOrg(); return; }
+      orgSetMsg(true, "导入成功: " + data.departments + " 个部门 / " + data.groups + " 个小组 / " + data.members + " 名成员");
+      loadOrg();
+    });
+  }
+  function orgReadFile(input) {
+    if (!input.files || !input.files[0]) return;
+    var reader = new FileReader();
+    reader.onload = function () { var el = $("orgCsv"); if (el) el.value = String(reader.result || ""); };
+    reader.readAsText(input.files[0], "utf-8");
+  }
+  function orgClear() {
+    orgApi("POST", "/api/org/clear", null, function (err, data) {
+      orgSetMsg(!err, err ? "清空失败: " + err : "名单已清空 (已派生的部门标签保留)");
+      var el = $("orgCsv"); if (el) el.value = "";
+      loadOrg();
+    });
+  }
   function restoreTabFromHash(skipRefresh) {
     var route = "";
     try { route = String(location.hash || "").replace(/^#/, ""); } catch (e) {}

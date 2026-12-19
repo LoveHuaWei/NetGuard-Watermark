@@ -2303,12 +2303,13 @@ function Workspace_ShellRoutesOverviewAndSettings() {
     requireFunction(c.api.workspaceForTab, "workspaceForTab");
     requireFunction(c.api.restoreTabFromHash, "restoreTabFromHash");
     requireFunction(c.api.tick, "tick");
-    assert.ok(c.api.WORKSPACE_NAV && c.api.WORKSPACE_NAV.length === 7,
-        "WORKSPACE_NAV must describe exactly seven primary workspaces");
+    assert.ok(c.api.WORKSPACE_NAV && c.api.WORKSPACE_NAV.length === 8,
+        "WORKSPACE_NAV must describe exactly eight primary workspaces");
     var expectedNav = [
         ["overview", "安全概览"],
         ["policy", "策略管理"],
         ["fleet", "终端与分组"],
+        ["org", "组织架构"],
         ["audit", "审计与日志"],
         ["capture", "截图与存证"],
         ["deploy", "部署与 Watch"],

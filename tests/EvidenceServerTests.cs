@@ -1217,6 +1217,7 @@ internal static class EvidenceServerTests
         tests.Add(new TestEntry("SaveUiPoliciesRemovesHistoricalEmptyIds", "Policy", delegate { SaveUiPoliciesRemovesHistoricalEmptyIds(); }));
         tests.Add(new TestEntry("SaveUiPoliciesStillUpsertsFullPoliciesById", "Policy", delegate { SaveUiPoliciesStillUpsertsFullPoliciesById(); }));
         WatchV1ServerTests.Register(tests);
+        OrgPolicyTests.Register(tests);
         return tests;
     }
 

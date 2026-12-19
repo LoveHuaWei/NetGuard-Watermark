@@ -19,5 +19,6 @@
     <Compile Include="..\tests\EvidenceServerTests.cs" />
     <Compile Include="..\tests\WatchV1ServerTests.cs" />
     <Compile Include="..\tests\TargetedDispatchTests.cs" />
+    <Compile Include="..\tests\OrgPolicyTests.cs" />
   </ItemGroup>
 </Project>
