@@ -1,27 +1,4 @@
-# Build output: regenerate with build_all.bat; source and Linux templates are tracked.
-/release/
-
-# .NET 8 SDK intermediate output for the Linux native server package
-# (regenerate with build_server_linux.bat)
-/server-dotnet/bin/
-/server-dotnet/obj/
-/server-dotnet/publish/
-
-# .NET 8 SDK intermediate output for the Kylin V10 headless client packages
-# (regenerate with build_client_kylin.bat)
-/client-dotnet/bin/
-/client-dotnet/obj/
-/client-dotnet/publish/
-
-# ZCode machine-owned workflow drafts
-/.zcode/workflow-drafts/
-__pycache__/
-*.pyc
-
-# plugin machine state
-/.mimosa/
-
-# v3.0.13 portable build machine (编译机搬家): copied .NET SDK / NuGet cache,
-# machine-local copies (~1.2 GB total) - never commit
-/dotnet/
-/nuget-cache/
+tests/bin/
+release/
+*.zip
+ng-server*
